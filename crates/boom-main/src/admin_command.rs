@@ -67,8 +67,8 @@ pub async fn admin_command_handler(mut rx: tokio::sync::mpsc::Receiver<AdminComm
                     }
                 }
             }
-            AdminCommand::UpdateConfigSection { path, value, reply } => {
-                let result = state.update_config_section(&path, value).await;
+            AdminCommand::UpdateConfigSections { patches, reply } => {
+                let result = state.update_config_sections(patches).await;
                 let _ = reply.send(result);
             }
             AdminCommand::SetRouterPolicy { policy, reply } => {
