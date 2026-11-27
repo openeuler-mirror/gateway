@@ -1711,7 +1711,19 @@ impl AppState {
         let mut root: serde_yaml::Value = boom_config::read_raw_yaml(config_path)
             .map_err(|e| format!("Failed to read config: {}", e))?;
 
-        let yaml_value = json_to_yaml(&value).map_err(|e| format!("JSON→YAML: {}", e))?;
+        let mut yaml_value = json_to_yaml(&value).map_err(|e| format!("JSON→YAML: {}", e))?;
+        // The Prompt log form replaces the whole section and does not expose
+        // the instance-local JSONL exporter. Preserve the raw YAML value so
+        // environment references survive a save, including with older UIs.
+        if let (["prompt_log"], Some(export), Some(section)) = (
+            segments.as_slice(),
+            root.get("prompt_log").and_then(|p| p.get("jsonl_export")),
+            yaml_value.as_mapping_mut(),
+        ) {
+            section
+                .entry(serde_yaml::Value::String("jsonl_export".to_owned()))
+                .or_insert_with(|| export.clone());
+        }
         boom_config::set_yaml_path(&mut root, &segments, yaml_value)
             .map_err(|e| format!("Failed to set path: {}", e))?;
 

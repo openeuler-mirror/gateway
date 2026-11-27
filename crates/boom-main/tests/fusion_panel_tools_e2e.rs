@@ -108,6 +108,10 @@ impl GatewayProcess {
             .arg("--port")
             .arg(port.to_string())
             .env("RUST_LOG", "warn")
+            .env(
+                "BOOM_TEST_PROMPT_EXPORT_DIR",
+                config_path.with_file_name("prompt-export"),
+            )
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
@@ -805,6 +809,75 @@ async fn wait_for_disconnect(upstream: &MockUpstream) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("Gateway did not close the mock upstream response body");
+}
+
+#[tokio::test]
+async fn saving_prompt_log_retention_preserves_yaml_jsonl_export() {
+    let unused_upstream = "127.0.0.1:9".parse().unwrap();
+    let config = TempConfig::create_with_options(
+        unused_upstream,
+        unused_upstream,
+        unused_upstream,
+        None,
+        true,
+        false,
+        true,
+    );
+    let mut yaml: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(&config.path).unwrap()).unwrap();
+    // Check the persisted value directly, including the unexpanded reference.
+    let export: serde_yaml::Value = serde_yaml::from_str(
+        "enabled: true\ndir: os.environ/BOOM_TEST_PROMPT_EXPORT_DIR\nmax_file_mb: 128\nmax_files: 9\nmax_file_age_secs: 900",
+    )
+    .unwrap();
+    yaml["prompt_log"]["jsonl_export"] = export.clone();
+    fs::write(&config.path, serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    let gateway = TestGateway::start_with_config(config).await;
+    let cookie = admin_session_cookie(&gateway.client, &gateway.base_url).await;
+    let endpoint = format!("{}/dashboard/api/admin/config", gateway.base_url);
+
+    // In no-DB mode the dashboard persists the retention form in this PUT.
+    // DB mode sends the same whole-section PUT after saving the policy in DB.
+    let replace_section = |value: Value| {
+        gateway
+            .client
+            .put(&endpoint)
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&json!({"path": "prompt_log", "value": value}))
+    };
+    let response = replace_section(json!({
+        "enabled": true,
+        "dir": gateway.config.prompt_log_dir,
+        "retention": {"enabled": true, "max_age_days": 7}
+    }))
+    .send()
+    .await
+    .unwrap();
+    response.error_for_status().unwrap();
+    let saved: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(&gateway.config.path).unwrap()).unwrap();
+    assert_eq!(saved["prompt_log"]["jsonl_export"], export);
+    assert_eq!(
+        saved["prompt_log"]["retention"]["enabled"].as_bool(),
+        Some(true)
+    );
+
+    let response = replace_section(json!({
+        "enabled": true,
+        "dir": gateway.config.prompt_log_dir,
+        "retention": {"enabled": true, "max_age_days": 7},
+        "jsonl_export": {"enabled": false}
+    }))
+    .send()
+    .await
+    .unwrap();
+    response.error_for_status().unwrap();
+    let saved: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(&gateway.config.path).unwrap()).unwrap();
+    assert_eq!(
+        saved["prompt_log"]["jsonl_export"]["enabled"].as_bool(),
+        Some(false)
+    );
 }
 
 #[tokio::test]
