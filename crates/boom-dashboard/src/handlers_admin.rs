@@ -4800,10 +4800,23 @@ pub async fn get_rollback_stats(
             Err(_) => Vec::new(),
         },
         // No-DB mode: derive pools from the in-memory store (YAML-built
-        // providers). stage2 is always ✗ no_db — boom_model_rollback_target
-        // is DB-backed. Rows carry the provider surface only.
+        // providers). Rollback targets come from the YAML section too (the
+        // mem map — the DB table is the authority only where a DB exists),
+        // so stage2 labels compute exactly like the DB branch.
         None => {
+            use std::collections::{HashMap, HashSet};
             let names = state.deployment_store.model_names();
+            let mut has_rows: HashSet<String> = HashSet::new();
+            let mut enabled_counts: HashMap<String, usize> = HashMap::new();
+            let mut target_declared: HashMap<String, bool> = HashMap::new();
+            for m in &names {
+                has_rows.insert(m.clone());
+                let providers = state.deployment_store.get_providers(m).unwrap_or_default();
+                *enabled_counts.entry(m.clone()).or_insert(0) += providers.len();
+                if providers.iter().any(|p| p.max_context_tokens().is_some()) {
+                    target_declared.insert(m.clone(), true);
+                }
+            }
             names
                 .iter()
                 .map(|model| {
@@ -4820,9 +4833,9 @@ pub async fn get_rollback_stats(
                         model,
                         providers.len(),
                         declared,
-                        &std::collections::HashSet::new(),
-                        &std::collections::HashMap::new(),
-                        &std::collections::HashMap::new(),
+                        &has_rows,
+                        &enabled_counts,
+                        &target_declared,
                         providers
                             .iter()
                             .map(|p| {
@@ -4850,7 +4863,9 @@ pub async fn get_rollback_stats(
 /// - stage2  ✓ ⇔ target configured && target pool has routable instances
 ///   (`plain` = target pool all-undeclared → plain policy ordering there);
 ///   ✗ reasons: unset / no_instances (rows exist, all disabled) / gone
-///   (dangling target — direct DB writes only) / no_db.
+///   (dangling target — direct DB writes only).
+///   No-DB mode computes the same way: targets come from the YAML section
+///   (mem map), pools from the in-memory store.
 fn pool_json(
     state: &std::sync::Arc<DashboardState>,
     model: &str,
@@ -4881,9 +4896,7 @@ fn pool_json(
     let (stage2_ok, stage2_reason, stage2_plain) = match &target {
         None => (false, "unset", false),
         Some(t) => {
-            if state.db_pool.is_none() {
-                (false, "no_db", false)
-            } else if !has_rows.contains(t) {
+            if !has_rows.contains(t) {
                 // No rows at all — dangling (normal write paths + cascade
                 // cleanup make this direct-DB-writes only).
                 (false, "gone", false)

@@ -98,6 +98,14 @@ cost_templates:
   - name: gpt-4-turbo
     input_cost_per_million_tokens: 10.0
     cached_input_cost_per_million_tokens: 5.0
+
+# 跨模型回退目标（rollback-design.md §3.2）：模型 → 回退目标模型。
+# 一个模型一个目标（PK 结构保证）；stage1（同模型重试）失败后在目标
+# 模型的最优候选上重试一次。此节是 seed 源（首启空表导入）与无 DB 模式
+# 的运行时源；有 DB 时以 boom_model_rollback_target 表为准（本节 inert，
+# reload 忽略）。导出/回写快照会携带本节（灾备恢复用）。
+rollback_targets:
+  # "glm-5.3": "glm-air"   # 示例：glm-5.3 的 stage2 回退到 glm-air
     output_cost_per_million_tokens: 30.0
 
 # ──────────────────────────────────────────────

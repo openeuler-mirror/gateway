@@ -86,7 +86,8 @@ router_settings:
 - **级联清理**（组从非空变空 = 触发事件）：`DELETE ... WHERE model_name = <空组> OR target_model = <空组>` → 内存同步 → bump；删除响应/日志列出被清理引用名单（非静默）——防同名模型重建时旧引用"复活"接通；直改 DB 残余悬空由 Pool States ⚠ 防御渲染兜底；
 - 读路径：`deployment_store.rollback_target_of(model)`（目标是模型级属性，不做 Provider trait 盖章）；
 - UI：编辑弹窗「Rollback 配置」卡 select（排除本模型与 "\*"）+ 清除项；
-- 多实例：CATEGORY_ROUTING bump → watcher 对账分支全量 reload 该表。
+- 多实例：CATEGORY_ROUTING bump → watcher 对账分支全量 reload 该表；
+- **YAML 节 `rollback_targets`（模型 → 目标映射）**：①seed 源——首启空表导入（marker 门控，同 model_list 语义）；②无 DB 模式的运行时源（mem map 注入，stage2 可用）；③有 DB 时 inert（reload 忽略）；④**导出/回写快照携带本节**（灾备恢复工件，空表移除键防复活）。
 
 ### 3.3 参与信号与克隆成本门
 
@@ -226,7 +227,7 @@ pool_rescue = full（声明实例 ≥2） → 上下文回退 ✓
 | 10 | `"*"` 通配组 | 照常入列（服务未匹配名请求）；**不可作为目标**（保存校验拒绝） |
 | 11 | fusion 虚拟模型 | v1 不参与，错误直返 |
 | 12 | 空组（删空残留 key） | 隐藏不显示；直改 DB 残留则 `⚠ 残留空组` 防御展示 |
-| 13 | 无 DB 模式 | stage1 可用（声明来自 YAML）；stage2 一律 `✗ 无DB` |
+| 13 | 无 DB 模式 | stage1 / context / stage2 三标签照常判定（声明与目标均来自 YAML——targets 经 mem map 注入） |
 | 14 | 目标校验排除项 | 保存即拒：自指 / `"*"` / fusion 虚拟名（不在 store）/ 无在线实例模型 |
 | 15 | 链全败 | 返回最后一次错误；最终错误命中上下文模式 → 400 透传，否则原样 |
 | 16 | alias 归并 | 按真实 model_name 展示；alias 请求计入目标模型行 |
@@ -253,6 +254,9 @@ pool_rescue = full（声明实例 ≥2） → 上下文回退 ✓
 | ΔPR1 配置面 | `boom_model_rollback_target` 表 + store + AdminCommand + CATEGORY_ROUTING 对账分支 + 编辑弹窗 select + patterns 节改名（alias 兼容） | ✅ 52fc003 |
 | ΔPR2+3 执行改造 | attempt_rollback 两跳平铺 + 通用分桶排序 + trigger 放宽全 Err + stage2 能力门 + stats 链词表（stage 维度）+ 审计/trace 带 stage | ✅ 962f0da |
 | ΔPR4 观测 | Debug 页链卡片 + per-model 树（事件行 + 码/边嵌套）+ Pool States 三能力标签（实例行含 rollback_target）+ i18n + 冒烟测试 | ✅ |
+| 后续① | dt-test 集成用例（rollback.rs 9 例：两跳/门拦/全未声明池双路径/混合池/不变式） | ✅ |
+| 后续② | rollback_targets YAML 节：seed / 无 DB 运行时 / 导出回写携带（空表移除键） | ✅ |
+| 后续③ | stage1 真实 502 场景的测试环境实测 | 待环境（自动化部分已由 dt-test 覆盖） |
 
 ### 8.3 测试要点
 

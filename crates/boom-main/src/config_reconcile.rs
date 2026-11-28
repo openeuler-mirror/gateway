@@ -132,6 +132,26 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
         outcome.imported |= n > 0;
     }
 
+    // ── Rollback targets (rollback-design.md §3.2) ──
+    // Same seed semantics as deployments/aliases: once-only on an empty
+    // table, marker-gated. The YAML section comes from the export/write-back
+    // (disaster-recovery artifact) or hand authoring.
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_model_rollback_target")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| anyhow::anyhow!("seed: count rollback targets: {}", e))?;
+    if count == 0 && !config.rollback_targets.is_empty() {
+        let targets: Vec<(String, String)> = config
+            .rollback_targets
+            .iter()
+            .map(|(m, t)| (m.clone(), t.clone()))
+            .collect();
+        let n = DeploymentStore::seed_rollback_targets_db(&mut tx, &targets)
+            .await
+            .map_err(|e| anyhow::anyhow!("seed: rollback targets: {}", e))?;
+        outcome.imported |= n > 0;
+    }
+
     // ── Block rules ──
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_client_block_rule")
         .fetch_one(&mut *tx)

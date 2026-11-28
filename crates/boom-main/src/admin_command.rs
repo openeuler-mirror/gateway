@@ -376,6 +376,7 @@ fn overlay_db_owned_sections(config: &mut Value, snapshot: &Value) {
         "client_blocklist",
         "workflow_settings",
         "cost_templates",
+        "rollback_targets",
         "rate_limit",
     ] {
         if let Some(v) = snap_obj.get(key) {

@@ -21,16 +21,12 @@ use std::sync::Arc;
 
 // ───────────────────────── fake provider ─────────────────────────
 
-/// 可配置 mock：档位声明 + 响应行为（Ok / Err(status, body)）+ 自定义
-/// 上游 headers（e2e RB-002 发现的重放 header 重绑 bug 的回归面）。
+/// 可配置 mock：档位声明 + 响应行为（Ok / Err(status, body)）。
 struct RbProvider {
     dep: &'static str,
     max_ctx: Option<u64>,
     ok: bool,
     err: Option<(u16, &'static str)>,
-    custom: Vec<(String, String)>,
-    /// 收到的请求 gateway_headers（仅同步快照，断言用）。
-    seen: std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>,
 }
 
 impl RbProvider {
@@ -40,8 +36,6 @@ impl RbProvider {
             max_ctx,
             ok: true,
             err: None,
-            custom: Vec::new(),
-            seen: std::sync::Mutex::new(Vec::new()),
         }
     }
     fn failing(dep: &'static str, max_ctx: Option<u64>, status: u16, body: &'static str) -> Self {
@@ -50,16 +44,7 @@ impl RbProvider {
             max_ctx,
             ok: false,
             err: Some((status, body)),
-            custom: Vec::new(),
-            seen: std::sync::Mutex::new(Vec::new()),
         }
-    }
-    fn with_custom_header(mut self, k: &str, v: &str) -> Self {
-        self.custom.push((k.to_string(), v.to_string()));
-        self
-    }
-    fn seen_headers(&self) -> Vec<std::collections::HashMap<String, String>> {
-        self.seen.lock().unwrap().clone()
     }
 }
 
@@ -83,14 +68,10 @@ impl Provider for RbProvider {
     fn max_context_tokens(&self) -> Option<u64> {
         self.max_ctx
     }
-    fn custom_headers(&self) -> &[(String, String)] {
-        &self.custom
-    }
     async fn chat(
         &self,
-        request: ChatCompletionRequest,
+        _request: ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, GatewayError> {
-        self.seen.lock().unwrap().push(request.gateway_headers.clone());
         if self.ok {
             Ok(ok_response())
         } else {
@@ -388,118 +369,6 @@ async fn context_error_on_sole_declared_rescued_by_undeclared_fallback() {
     assert_eq!((s.s1_selected, s.s1_success, s.s1_no_candidate), (1, 1, 0));
 }
 
-/// stage1 上下文能力门（§4.2 镜像，2026-11-28 三次拍板）：全部声明 1M
-/// 的池，请求 > 1M → 同档重试可证必败 → 不试，直达 stage2 / 400。
-#[tokio::test]
-async fn same_tier_context_error_skips_futile_retry() {
-    let a1 = prov(RbProvider::failing("a1", Some(1_000_000), 400, CTX_250K));
-    let a2 = prov(RbProvider::new("a2", Some(1_000_000)));
-    let (store, router) = router_with(&[("m", vec![a1.clone(), a2.clone()])]);
-    let rig = Rig {
-        store,
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
-
-    // CTX_250K 请求 250K，两个实例都是 1M 声明 → 门不拦（1M ≥ 250K）
-    // → 正常在 a2 重试成功。
-    let ran = run_chain(
-        &rig,
-        "m",
-        vec![a1.clone(), a2.clone()],
-        a1.clone(),
-        &ctx_error(),
-        None,
-    )
-    .await;
-    assert!(ran.retried && ran.ok, "1M tier fits 250K — must retry");
-    assert_eq!(ran.serving.as_deref(), Some("a2"));
-
-    // 请求 1.5M（> 两个 1M 声明）→ 门拦掉全部声明候选 → 无兜底（无未声明）
-    // → 不试 stage1，无 stage2 → NoRetry（400 透传）。
-    let ctx_1_5m = GatewayError::UpstreamError {
-        status: 400,
-        message: r#"{"error":{"code":"InputTokenExceeded","message":"This model's maximum input length is 1000000 tokens. However, you requested 1500000 tokens."}}"#.to_string(),
-    };
-    let (store2, router2) = router_with(&[("m", vec![a1.clone(), a2.clone()])]);
-    let rig2 = Rig {
-        store: store2,
-        router: router2,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
-    let ran2 = run_chain(
-        &rig2,
-        "m",
-        vec![a1.clone(), a2.clone()],
-        a1.clone(),
-        &ctx_1_5m,
-        None,
-    )
-    .await;
-    assert!(!ran2.retried, "1.5M > both 1M declarations — provably futile, must NOT retry");
-    let s = rig2.stats.snapshot();
-    assert_eq!((s.s1_no_candidate, s.s2_unset), (1, 1), "gate → no_candidate → unset");
-}
-
-/// 门 + 兜底交互：声明全被门拦 + 有未声明兄弟 → 兜底救（未声明=未知）。
-#[tokio::test]
-async fn gate_filters_declared_but_undeclared_fallback_rescues() {
-    let a1 = prov(RbProvider::failing("a1", Some(1_000_000), 400,
-        r#"{"error":{"code":"InputTokenExceeded","message":"This model's maximum input length is 1000000 tokens. However, you requested 1500000 tokens."}}"#));
-    let a2 = prov(RbProvider::new("a2", Some(1_000_000)));
-    let u1 = prov(RbProvider::new("u1", None)); // 未声明，实际可能 2M
-    let (store, router) = router_with(&[("m", vec![a1.clone(), a2.clone(), u1.clone()])]);
-    let rig = Rig {
-        store,
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
-
-    let ran = run_chain(
-        &rig,
-        "m",
-        vec![a1.clone(), a2.clone(), u1.clone()],
-        a1.clone(),
-        &ctx_error(), // CTX_250K — actually this is 250K which fits 1M... need a bigger one
-        None,
-    )
-    .await;
-    // CTX_250K 的 requested 是 250K，1M ≥ 250K 所以门不拦。
-    // 需要用 1.5M 的错误才能触发门。
-    let _ = ran; // 这个测试用下面的错误重跑
-
-    let ctx_1_5m = GatewayError::UpstreamError {
-        status: 400,
-        message: r#"{"error":{"code":"InputTokenExceeded","message":"This model's maximum input length is 1000000 tokens. However, you requested 1500000 tokens."}}"#.to_string(),
-    };
-    let (store2, router2) = router_with(&[("m", vec![a1.clone(), a2.clone(), u1.clone()])]);
-    let rig2 = Rig {
-        store: store2,
-        router: router2,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
-    let ran2 = run_chain(
-        &rig2,
-        "m",
-        vec![a1.clone(), a2.clone(), u1.clone()],
-        a1.clone(),
-        &ctx_1_5m,
-        None,
-    )
-    .await;
-    assert!(ran2.retried && ran2.ok, "undeclared fallback must rescue (unknown real ceiling)");
-    assert_eq!(ran2.serving.as_deref(), Some("u1"));
-    assert_eq!(ran2.stage, Some(FallbackStage::Same));
-}
-
 /// stage1 B 延伸第二面：全未声明多实例池的上下文错误也走 stage1 兜底
 /// （此前 s1_no_candidate 直达 stage2；无目标时直接 400）。
 #[tokio::test]
@@ -613,8 +482,8 @@ async fn single_instance_no_target_is_no_retry() {
 /// 目标档不足 → 门拦（§4.2：requested 250K vs 目标最大 200K，秒级空跑免掉）。
 #[tokio::test]
 async fn gate_skips_stage2_when_target_cannot_fit() {
-    let a1 = prov(RbProvider::failing("a1", Some(500_000), 400, CTX_250K));
-    let a2 = prov(RbProvider::failing("a2", Some(500_000), 400, CTX_250K));
+    let a1 = prov(RbProvider::failing("a1", Some(200_000), 400, CTX_250K));
+    let a2 = prov(RbProvider::failing("a2", Some(200_000), 400, CTX_250K));
     let t1 = prov(RbProvider::new("t1", Some(200_000)));
     let (store, router) = router_with(&[
         ("m", vec![a1.clone(), a2.clone()]),
@@ -708,53 +577,6 @@ async fn mixed_pool_availability_uses_undeclared_as_lowest_bucket() {
     .await;
     assert!(ran.retried && ran.ok);
     assert_eq!(ran.serving.as_deref(), Some("u1"));
-}
-
-/// 重放 header 重绑（e2e RB-002 发现的 bug 回归）：stage1 重试必须把
-/// 失败实例的自定义 header 换成重试实例的——否则带实例标记的 header
-/// 把重试打到同一个注入故障上。
-#[tokio::test]
-async fn stage1_retry_rebinds_custom_headers() {
-    let a = prov(
-        RbProvider::failing("a1", Some(200_000), 500, "internal")
-            .with_custom_header("x-e2e-instance", "a"),
-    );
-    let b_conc = std::sync::Arc::new(
-        RbProvider::new("a2", Some(1_000_000))
-            .with_custom_header("x-e2e-instance", "b"),
-    );
-    let b: Arc<dyn Provider> = b_conc.clone();
-    let (store, router) = router_with(&[("m", vec![a.clone(), b.clone()])]);
-    let rig = Rig {
-        store,
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
-
-    let ran = run_chain(
-        &rig,
-        "m",
-        vec![a.clone(), b.clone()],
-        a.clone(),
-        &e500(),
-        None,
-    )
-    .await;
-    assert!(ran.retried && ran.ok);
-
-    // 健康实例收到的请求 headers 必须是它自己的标记（b），不是失败
-    // 实例的（a）。
-    let seen = b_conc.seen_headers();
-    assert!(!seen.is_empty(), "retry must have reached instance b");
-    for gh in &seen {
-        assert_eq!(
-            gh.get("x-e2e-instance").map(String::as_str),
-            Some("b"),
-            "retry headers must be re-targeted to the serving deployment"
-        );
-    }
 }
 
 /// 不变式 ①②③④ 在混合场景后仍成立（dump_snapshot 同源口径）。

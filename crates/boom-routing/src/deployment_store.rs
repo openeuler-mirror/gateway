@@ -459,6 +459,62 @@ impl DeploymentStore {
         self.rollback_targets.get(model).map(|e| e.value().clone())
     }
 
+    /// In-memory target upsert WITHOUT a DB write — the no-DB bootstrap /
+    /// test path. The DB stays the authority wherever one exists:
+    /// `reload_rollback_targets_db` replaces this map wholesale on
+    /// reconcile, so a mem-only value never outlives a DB reconcile.
+    pub fn set_rollback_target_mem(&self, model: &str, target: Option<&str>) {
+        match target {
+            Some(t) => {
+                self.rollback_targets
+                    .insert(model.to_string(), t.to_string());
+            }
+            None => {
+                self.rollback_targets.remove(model);
+            }
+        }
+    }
+
+    /// Clear the in-memory target map (no-DB reload rebuilds it from YAML).
+    pub fn clear_rollback_targets_mem(&self) {
+        self.rollback_targets.clear();
+    }
+
+    /// All targets from DB (config export / write-back snapshot — the
+    /// disaster-recovery artifact must carry them, design §3.2).
+    pub async fn rollback_targets_db(
+        pool: &PgPool,
+    ) -> Result<Vec<(String, String)>, sqlx::Error> {
+        sqlx::query_as(
+            r#"SELECT model_name, target_model FROM boom_model_rollback_target ORDER BY model_name"#,
+        )
+        .fetch_all(pool)
+        .await
+    }
+
+    /// Seed targets from YAML into an EMPTY boom_model_rollback_target
+    /// (first boot). Runs on the seed transaction; the marker row makes the
+    /// whole pass once-only.
+    pub async fn seed_rollback_targets_db(
+        conn: &mut sqlx::PgConnection,
+        targets: &[(String, String)],
+    ) -> Result<usize, sqlx::Error> {
+        let mut n = 0;
+        for (model, target) in targets {
+            let res = sqlx::query(
+                r#"INSERT INTO boom_model_rollback_target (model_name, target_model)
+                   VALUES ($1, $2)
+                   ON CONFLICT (model_name) DO NOTHING"#,
+            )
+            .bind(model)
+            .bind(target)
+            .execute(&mut *conn)
+            .await?;
+            n += res.rows_affected() as usize;
+        }
+        Ok(n)
+    }
+
     /// Whether ANY row (enabled or disabled) still exists for a model — the
     /// "group still exists" check for the rollback-target cascade trigger.
     /// In-memory `deployment_count` is NOT this: an all-disabled group keeps

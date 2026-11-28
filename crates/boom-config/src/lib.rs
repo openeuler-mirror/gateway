@@ -73,6 +73,14 @@ pub struct Config {
     /// content) with a configurable message. Optional; absent = no blocking.
     #[serde(default)]
     pub client_blocklist: Option<ClientBlocklistConfig>,
+    /// Cross-model rollback targets (rollback-design.md §3.2), model →
+    /// target. YAML is the SEED source (first boot against an empty
+    /// `boom_model_rollback_target`) and the RUNTIME source in no-DB mode;
+    /// with a DB the table is authoritative and this section is inert
+    /// (reload ignores it). Carried by the config export/write-back so a
+    /// disaster-recovery restart keeps the targets.
+    #[serde(default)]
+    pub rollback_targets: std::collections::BTreeMap<String, String>,
 }
 
 /// Top-level hook configuration. Each entry corresponds to one hook point
