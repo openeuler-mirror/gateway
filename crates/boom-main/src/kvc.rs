@@ -358,7 +358,7 @@ mod tests {
 
     // ════════════════════════════════════════════════════════════════
     // PR2 回归闭环：真实 trie + 真实 kvc_aware 策略 + 内存 Router。
-    // 钉死三条不变量（docs/context-rollback-design.md §7）：
+    // 钉死三条不变量（docs/rollback-design.md §7，原 context-rollback §7 已合并）：
     //   1. route() 不学习（路由时记录已移除）
     //   2. provider Ok 后 record_success 学习 → 下一同前缀请求亲和命中
     //   3. 未记录（= 失败）的前缀保持冷（失败不学习）
