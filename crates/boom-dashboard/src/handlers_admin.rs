@@ -698,6 +698,63 @@ pub async fn set_rate_limit_fallback(
     }
 }
 
+/// PUT /admin/models/rollback-target — set or clear a model's cross-model
+/// rollback target (`boom_model_rollback_target`, model-level single value;
+/// rollback-design.md §3.2). The write is owned by boom-main via the
+/// AdminCommand channel: validation needs the live deployment store (target
+/// must have ≥1 online instance — an emptied group's lingering empty key
+/// must not be misjudged as a valid target). No-DB mode rejects here: the
+/// target table is DB-backed.
+#[derive(Debug, Deserialize)]
+pub struct SetModelRollbackTargetRequest {
+    pub model_name: String,
+    /// None or empty string clears the target.
+    pub target: Option<String>,
+}
+
+pub async fn set_model_rollback_target(
+    _session: AdminSession,
+    Extension(state): Extension<std::sync::Arc<DashboardState>>,
+    Json(req): Json<SetModelRollbackTargetRequest>,
+) -> Response {
+    if state.db_pool.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "Database not available — rollback targets are DB-backed; \
+                          no-DB mode has no cross-model rollback (stage2)"
+            })),
+        )
+            .into_response();
+    }
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if state
+        .admin_tx
+        .send(crate::state::AdminCommand::SetModelRollbackTarget {
+            model_name: req.model_name,
+            target: req.target,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Admin command handler unavailable"})),
+        )
+            .into_response();
+    }
+    match reply_rx.await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(msg)) => (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Admin command handler dropped reply"})),
+        )
+            .into_response(),
+    }
+}
+
 /// PUT /admin/router-policy — replace the DB-authoritative scheduling
 /// policy group (`boom_router_policy` single row; the YAML
 /// `router_settings` counterparts are seed-only). The write is owned by
@@ -2972,6 +3029,10 @@ pub async fn list_models(
                 "serve_not_match": r.serve_not_match,
                 "allowed_teams": r.allowed_teams,
                 "visibility": r.visibility.clone().unwrap_or_else(|| "normal".to_string()),
+                // Model-level cross-model rollback target (same value for every
+                // row of the group — boom_model_rollback_target is one row per
+                // model). The edit modal renders it per-instance row.
+                "rollback_target": state.deployment_store.rollback_target_of(&r.model_name),
                 "model_info": r.model_info,
                 "cost_per_million": {
                     "input": per_million(rate.input_cost_per_token),

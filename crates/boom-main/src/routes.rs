@@ -1474,7 +1474,7 @@ async fn chat_completions_inner(
     // ── Context rollback setup (design §6): identities rebind on a
     // successful fallback; a request clone is kept only when the pool
     // could roll back (the feature's only steady-state cost). ──
-    let rb_patterns = &inner.config.router_settings.rollback.context.patterns;
+    let rb_patterns = inner.config.router_settings.rollback.effective_patterns();
     let rb_route = boom_rollback::RollbackRoute {
         model: &resolved_model,
         key_hash: Some(&identity.key_hash),
@@ -4316,7 +4316,7 @@ pub async fn messages(
     // 4. Route to provider.
     // ── Context rollback setup (design §6; see the chat handler for the
     // full rationale — clone reserved only on rollback-capable pools). ──
-    let rb_patterns = &inner.config.router_settings.rollback.context.patterns;
+    let rb_patterns = inner.config.router_settings.rollback.effective_patterns();
     let rb_route = boom_rollback::RollbackRoute {
         model: &resolved_model,
         key_hash: Some(&identity.key_hash),
@@ -5414,7 +5414,7 @@ pub async fn responses(
     // 4. Route to provider.
     // ── Context rollback setup (design §6; see the chat handler for the
     // full rationale — clone reserved only on rollback-capable pools). ──
-    let rb_patterns = &inner.config.router_settings.rollback.context.patterns;
+    let rb_patterns = inner.config.router_settings.rollback.effective_patterns();
     let rb_route = boom_rollback::RollbackRoute {
         model: &resolved_model,
         key_hash: Some(&identity.key_hash),

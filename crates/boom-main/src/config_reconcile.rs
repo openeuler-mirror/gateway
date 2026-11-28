@@ -278,9 +278,20 @@ pub async fn reconcile_db_config(deps: &ReconcileDeps<'_>) -> anyhow::Result<()>
     reconcile_cost_templates(deps).await?;
     reconcile_deployments(deps).await?;
     reconcile_aliases(deps).await?;
+    reconcile_rollback_targets(deps).await?;
     reconcile_plans(deps).await?;
     reconcile_block_rules(deps).await?;
     reconcile_workflows(deps).await?;
+    Ok(())
+}
+
+/// Rollback targets: full-table reload (small — one row per model, design
+/// §3.2). Replaces the in-memory map wholesale; the DB is the authority and
+/// the table has no incremental-diff need.
+async fn reconcile_rollback_targets(deps: &ReconcileDeps<'_>) -> anyhow::Result<()> {
+    deps.deployment_store
+        .reload_rollback_targets_db(deps.pool)
+        .await?;
     Ok(())
 }
 
@@ -293,6 +304,7 @@ pub(crate) async fn reconcile_routing_config(deps: &ReconcileDeps<'_>) -> anyhow
     reconcile_cost_templates(deps).await?;
     reconcile_deployments(deps).await?;
     reconcile_aliases(deps).await?;
+    reconcile_rollback_targets(deps).await?;
     reconcile_workflows(deps).await?;
     Ok(())
 }

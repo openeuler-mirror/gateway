@@ -118,6 +118,10 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     // clears declarations in pools that had rollback disabled, then drops
     // the column. No-op on fresh DBs.
     boom_routing::migrations::migration_drop_rollback_enabled(&mut conn).await?;
+    // Model-level rollback target table (rollback-design.md §3.2): PK on
+    // model_name structurally guarantees one target per model.
+    run_ddl_on_conn(&mut conn, boom_routing::migrations::migration_create_rollback_target())
+        .await?;
     // Backfill deployment_id for legacy rows written before insert-path
     // auto-generation (NULL/''): gives them a stable persisted identity for
     // flow-control slots and kv affinity. Idempotent — fires at most once

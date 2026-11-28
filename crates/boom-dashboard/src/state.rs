@@ -43,6 +43,18 @@ pub enum AdminCommand {
         id: Uuid,
         reply: oneshot::Sender<Result<Value, String>>,
     },
+    /// Set or clear a model's cross-model rollback target
+    /// (`boom_model_rollback_target`, one row per model — design §3.2).
+    /// Validation and the write are owned by boom-main: the target must be a
+    /// configured model with ≥1 online instance (deployment_count — NOT
+    /// contains: emptied groups keep an empty key for wildcard suppression),
+    /// differ from the source model, and not be the "*" catch-all.
+    SetModelRollbackTarget {
+        model_name: String,
+        /// None = clear the target.
+        target: Option<String>,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
     /// Explicit "import from YAML" pass: import model deployments present in
     /// the YAML model_list but missing from the DB (matched by model_name;
     /// existing models are never overwritten). Boom-main owns the YAML

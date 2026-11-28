@@ -65,6 +65,22 @@ ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS max_context_tokens BI
 "#
 }
 
+/// Model-level rollback target table (docs/rollback-design.md §3.2): one row
+/// per model — the PK on model_name IS the structural "one model one target"
+/// guarantee. Deliberately NOT a per-row column on boom_model_deployment:
+/// per-row storage allowed divergent values within a group, an
+/// aggregate-guessed effective value, and row deletion silently losing the
+/// config — three smells this table removes (design U12).
+pub fn migration_create_rollback_target() -> &'static str {
+    r#"
+CREATE TABLE IF NOT EXISTS boom_model_rollback_target (
+    model_name   TEXT PRIMARY KEY,
+    target_model TEXT NOT NULL,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)
+"#
+}
+
 /// Intent-carrying removal of `rollback_enabled` (the Models-page pool
 /// toggle). Participation is now the `max_context_tokens` DECLARATION alone,
 /// so the old toggle's expressed intent must not be lost: any pool that had

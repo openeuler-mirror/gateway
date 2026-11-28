@@ -335,7 +335,7 @@ impl AppState {
         let kvc_stats = Arc::new(KvcSchedulerStats::new());
         let rollback_stats = Arc::new(boom_rollback::RollbackStats::new());
         let rollback_patterns = Arc::new(std::sync::RwLock::new(
-            config.router_settings.rollback.context.patterns.clone(),
+            config.router_settings.rollback.effective_patterns().to_vec(),
         ));
         let request_rate = Arc::new(RequestRateTracker::new());
         let agent_stats = Arc::new(AgentStatsTracker::new());

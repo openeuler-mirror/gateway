@@ -6679,6 +6679,10 @@
           <div class="form-card-title">${t("model_card.rollback")}</div>
           <div class="form-card-grid">
             <div class="form-group field-full"><label>${t("form.model.max_context_tokens")} ${tip(t("tip.model.max_context_tokens"))}</label><input id="m-model-max-context-tokens" type="number" min="0" step="1" value="${p.max_context_tokens ? Math.round(p.max_context_tokens / 1000) : ""}" placeholder="e.g. 200 (=200000) / 1000 (=1M)"></div>
+            ${p.id && p.model_name ? `
+            <div class="form-group field-full"><label>${t("form.model.rollback_target")} ${tip(t("tip.model.rollback_target"))}</label>
+              <div id="m-model-rollback-target"></div>
+            </div>` : ""}
           </div>
         </div>
       </div>
@@ -6767,6 +6771,71 @@
     // user renames the model in this form, aliases still target the old
     // name until submitted; ops here are immediate per-alias CRUD.
     if (p.id && p.model_name) setupAliasCard(p.model_name);
+    // Rollback target select (edit mode only — the model must exist).
+    // Model-level single value: same option shown from every row of the
+    // group; options = all other configured models (excluding "*" and
+    // this model — validated server-side too). Submitted via its own
+    // endpoint after the deployment CRUD, under the FORM's model name so
+    // a rename carries the target to the new name.
+    // Rollback target picker (edit mode only — the model must exist).
+    // Model-level single value: same option shown from every row of the
+    // group; options = all other configured models (excluding "*" and
+    // this model — validated server-side too). Searchable single-select
+    // (team-picker visual family): model lists get long — filtering beats
+    // scrolling a native select.
+    let rbTargetValue = p.rollback_target || null;
+    const rbTargetSel = document.getElementById("m-model-rollback-target");
+    if (rbTargetSel) {
+      rbTargetSel.classList.add("team-picker");
+      rbTargetSel.innerHTML = `
+        <div class="tp-display">${esc(rbTargetValue || t("form.model.rollback_target_none"))}</div>
+        <div class="tp-list rbt-list hidden">
+          <input class="rbt-search" type="text" placeholder="${esc(t("form.model.rollback_target_search"))}">
+          <div class="rbt-items"></div>
+        </div>`;
+      const display = rbTargetSel.querySelector(".tp-display");
+      const list = rbTargetSel.querySelector(".tp-list");
+      const search = rbTargetSel.querySelector(".rbt-search");
+      const items = rbTargetSel.querySelector(".rbt-items");
+      let allNames = [];
+      const renderItems = (q) => {
+        const needle = (q || "").trim().toLowerCase();
+        const shown = allNames.filter((n) => !needle || n.toLowerCase().includes(needle));
+        items.innerHTML = shown.map((n) =>
+          `<span class="rbt-item${rbTargetValue === n ? " selected" : ""}" data-value="${esc(n)}" title="${esc(n)}">${esc(n)}</span>`
+        ).join("") || `<span class="muted" style="display:block;padding:4px 8px">${esc(t("form.model.rollback_target_no_match"))}</span>`;
+        items.querySelectorAll(".rbt-item").forEach((el) => {
+          el.addEventListener("click", () => {
+            rbTargetValue = el.dataset.value || null;
+            display.textContent = rbTargetValue || t("form.model.rollback_target_none");
+            list.classList.add("hidden");
+          });
+        });
+      };
+      display.addEventListener("click", (e) => {
+        e.stopPropagation();
+        list.classList.toggle("hidden");
+        if (!list.classList.contains("hidden")) {
+          search.value = "";
+          renderItems("");
+          search.focus();
+        }
+      });
+      search.addEventListener("input", () => renderItems(search.value));
+      search.addEventListener("click", (e) => e.stopPropagation());
+      document.addEventListener("click", (e) => {
+        if (!rbTargetSel.contains(e.target)) list.classList.add("hidden");
+      });
+      (async () => {
+        try {
+          const data = await api("/admin/models");
+          allNames = [...new Set((data.models || []).map((x) => x.model_name))]
+            .filter((n) => n !== "*" && n !== p.model_name)
+            .sort();
+          renderItems("");
+        } catch (err) { /* list stays empty; submission still allowed */ }
+      })();
+    }
     document.getElementById("m-model-submit").addEventListener("click", async () => {
       try {
         const providerVal = document.getElementById("m-model-provider").value;
@@ -6841,6 +6910,22 @@
         const url = p.id ? `/admin/models/${p.id}` : "/admin/models";
         const method = p.id ? "PUT" : "POST";
         await api(url, { method, body: JSON.stringify(body) });
+        // Model-level rollback target: own endpoint, AFTER the deployment
+        // CRUD (the model must exist; a rename also runs the old name's
+        // cascade first). Written when the value changed or the model was
+        // renamed (rename moves the target to the new name — the form is
+        // the operator's explicit confirmation of that link, U14).
+        if (rbTargetSel) {
+          const newTarget = rbTargetValue || null;
+          const oldTarget = p.rollback_target || null;
+          const renamed = p.model_name && p.model_name !== body.model_name;
+          if (newTarget !== oldTarget || (renamed && newTarget)) {
+            await api("/admin/models/rollback-target", {
+              method: "PUT",
+              body: JSON.stringify({ model_name: body.model_name, target: newTarget }),
+            });
+          }
+        }
         hideModal();
         invalidateCaches();
         loadModels();
