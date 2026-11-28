@@ -1519,6 +1519,7 @@ async fn chat_completions_inner(
     let mut rollback_from: Option<String> = None;
     let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
     let mut rollback_hops: Vec<boom_rollback::RollbackHop> = Vec::new();
+    let mut rollback_serving_model: String = resolved_model.clone();
     let rb_ctx = boom_rollback::RollbackCtx {
         router: &state.router,
         flow_controller: &state.flow_controller,
@@ -1560,13 +1561,14 @@ async fn chat_completions_inner(
     macro_rules! rb_rebind { ($outcome:expr, $orig:expr, $stream:expr) => {{
         match ($outcome) {
             boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream),
-            boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id, stage: rb_hop_stage, hops: rb_hop_list } => {
+            boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id, stage: rb_hop_stage, hops: rb_hop_list, serving_model: rb_serving_model } => {
                 provider = p2;
                 deployment_id = d2;
                 fc_guard = g2;
                 rollback_from = from_deployment_id;
                 rollback_stage = Some(rb_hop_stage);
                 rollback_hops = rb_hop_list;
+                rollback_serving_model = rb_serving_model;
                 match result {
                     Ok(s) => s,
                     Err(e2) => rb_fail!(e2, $stream),
@@ -1603,7 +1605,7 @@ async fn chat_completions_inner(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&resolved_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref());
         if let Some(g) = trace_guard.as_ref() {
@@ -1810,7 +1812,7 @@ async fn chat_completions_inner(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&resolved_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref());
         if let Some(g) = trace_guard.as_ref() {
@@ -4372,6 +4374,7 @@ pub async fn messages(
     let mut rollback_from: Option<String> = None;
     let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
     let mut rollback_hops: Vec<boom_rollback::RollbackHop> = Vec::new();
+    let mut rollback_serving_model: String = resolved_model.clone();
     let rb_ctx = boom_rollback::RollbackCtx {
         router: &state.router,
         flow_controller: &state.flow_controller,
@@ -4411,13 +4414,14 @@ pub async fn messages(
     macro_rules! rb_rebind { ($outcome:expr, $orig:expr, $stream:expr) => {{
         match ($outcome) {
             boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream),
-            boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id, stage: rb_hop_stage, hops: rb_hop_list } => {
+            boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id, stage: rb_hop_stage, hops: rb_hop_list, serving_model: rb_serving_model } => {
                 provider = p2;
                 deployment_id = d2;
                 fc_guard = g2;
                 rollback_from = from_deployment_id;
                 rollback_stage = Some(rb_hop_stage);
                 rollback_hops = rb_hop_list;
+                rollback_serving_model = rb_serving_model;
                 match result {
                     Ok(s) => s,
                     Err(e2) => rb_fail!(e2, $stream),
@@ -4450,7 +4454,7 @@ pub async fn messages(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&resolved_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref());
         if let Some(g) = trace_guard.as_ref() {
@@ -4621,7 +4625,7 @@ pub async fn messages(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&resolved_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref());
         if let Some(g) = trace_guard.as_ref() {
@@ -5481,6 +5485,7 @@ pub async fn responses(
     let mut rollback_from: Option<String> = None;
     let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
     let mut rollback_hops: Vec<boom_rollback::RollbackHop> = Vec::new();
+    let mut rollback_serving_model: String = resolved_model.clone();
     let rb_ctx = boom_rollback::RollbackCtx {
         router: &state.router,
         flow_controller: &state.flow_controller,
@@ -5545,13 +5550,14 @@ pub async fn responses(
     macro_rules! rb_rebind { ($outcome:expr, $orig:expr, $stream:expr) => {{
         match ($outcome) {
             boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream),
-            boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id, stage: rb_hop_stage, hops: rb_hop_list } => {
+            boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id, stage: rb_hop_stage, hops: rb_hop_list, serving_model: rb_serving_model } => {
                 provider = p2;
                 deployment_id = d2;
                 fc_guard = g2;
                 rollback_from = from_deployment_id;
                 rollback_stage = Some(rb_hop_stage);
                 rollback_hops = rb_hop_list;
+                rollback_serving_model = rb_serving_model;
                 match result {
                     Ok(s) => s,
                     Err(e2) => rb_fail!(e2, $stream),
@@ -5583,7 +5589,7 @@ pub async fn responses(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&resolved_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref());
         if let Some(g) = trace_guard.as_ref() {
@@ -5767,7 +5773,7 @@ pub async fn responses(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&resolved_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref());
         if let Some(g) = trace_guard.as_ref() {

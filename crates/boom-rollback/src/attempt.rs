@@ -65,6 +65,14 @@ pub enum RollbackOutcome<T> {
         stage: FallbackStage,
         /// Every executed hop, in order (per-hop trace/audit rendering).
         hops: Vec<RollbackHop>,
+        /// The model whose pool the serving provider belongs to — equals
+        /// the requested model for stage1, the rollback target for
+        /// stage2. The handler uses this for kvc trie recording: a
+        /// cross-model success must learn under the TARGET model's trie
+        /// (the prefix→worker affinity is only useful there), NOT under
+        /// the source model's trie (a worker that will never appear in
+        /// the source pool's candidate set = dead entry).
+        serving_model: String,
     },
 }
 
@@ -336,12 +344,16 @@ where
 
     // ── stage2: cross-model rollback target — only when stage1 failed or
     // had no candidate (design §2.1). Guard failures are terminal. ──
+    // Track the model whose pool is serving — starts as the requested
+    // model, switches to the target model when stage2 fires. Used for
+    // kvc trie recording (cross-model learning under the TARGET trie).
+    let mut serving_model = route.model.to_string();
     let enter_stage2 = match &last {
         None => true, // stage1 never fired
         Some(h) => h.result.is_err() && !is_guard_failure(&h.result),
     };
     if !enter_stage2 {
-        return finish(last, failed_deployment_id, hops);
+        return finish(last, failed_deployment_id, hops, serving_model);
     }
 
     // Owned copies of the stage2 inputs — the immutable borrow of `last`
@@ -357,13 +369,13 @@ where
     // Target configured?
     let Some(target_model) = target_model.filter(|t| !t.is_empty()) else {
         ctx.stats.record_s2_unset(route.model);
-        return finish(last, failed_deployment_id, hops);
+        return finish(last, failed_deployment_id, hops, serving_model);
     };
     // Defensive: a self-referencing target can't be followed (validation
     // rejects it at write time).
     if target_model == route.model {
         ctx.stats.record_s2_unset(route.model);
-        return finish(last, failed_deployment_id, hops);
+        return finish(last, failed_deployment_id, hops, serving_model);
     }
 
     // Target pool candidates.
@@ -371,14 +383,14 @@ where
     if t_pool.is_empty() {
         ctx.stats
             .record_s2_no_target(route.model, Some(first_error), from_id);
-        return finish(last, failed_deployment_id, hops);
+        return finish(last, failed_deployment_id, hops, serving_model);
     }
 
     // Context capability gate (design §4.2): provably futile target → skip.
     if let Stage2Gate::Skip { .. } = stage2_gate(&dispatch, &t_pool) {
         ctx.stats
             .record_s2_gate_skipped(route.model, first_error, from_id);
-        return finish(last, failed_deployment_id, hops);
+        return finish(last, failed_deployment_id, hops, serving_model);
     }
 
     // stage2 candidates: same per-class rule on the TARGET pool (U6), no
@@ -399,10 +411,14 @@ where
     if s2_cands.is_empty() {
         ctx.stats
             .record_s2_no_target(route.model, Some(first_error), from_id);
-        return finish(last, failed_deployment_id, hops);
+        return finish(last, failed_deployment_id, hops, serving_model);
     }
 
-    // stage2 select: EMPTY prefix bytes (U7) — no cache affinity across
+    serving_model = target_model.to_string();
+    // stage2 select: pass the ACTUAL prefix bytes (U7 revised 2026-11-28:
+    // cross-model trie affinity IS meaningful — if stage2 to model B
+    // succeeded with prefix P on worker B1, future stage2 attempts to B
+    // with the same prefix should prefer B1, which has the KV cache) — no cache affinity across
     // models, and never poison the source model's trie.
     let Some(p2) = select_best(
         ctx.router,
@@ -410,11 +426,11 @@ where
         &s2_cands,
         route.key_hash,
         route.input_chars,
-        &[],
+        route.prefix_bytes,
     ) else {
         ctx.stats
             .record_s2_no_target(route.model, Some(first_error), from_id);
-        return finish(last, failed_deployment_id, hops);
+        return finish(last, failed_deployment_id, hops, serving_model);
     };
     ctx.stats.record_s2_selected(route.model, from_id, p2.deployment_id());
 
@@ -486,7 +502,7 @@ where
         stage: FallbackStage::Cross,
     });
 
-    finish(last, failed_deployment_id, hops)
+    finish(last, failed_deployment_id, hops, serving_model)
 }
 
 /// Re-target the request's upstream custom headers to the retry
@@ -533,6 +549,7 @@ fn finish<T>(
     last: Option<HopOutcome<T>>,
     failed_deployment_id: Option<String>,
     hops: Vec<RollbackHop>,
+    serving_model: String,
 ) -> RollbackOutcome<T> {
     match last {
         Some(h) => RollbackOutcome::Retried {
@@ -543,6 +560,7 @@ fn finish<T>(
             from_deployment_id: failed_deployment_id,
             stage: h.stage,
             hops,
+            serving_model,
         },
         None => RollbackOutcome::NoRetry,
     }
