@@ -8,6 +8,6 @@ pub mod proc;
 
 pub use assert::Evidence;
 pub use db::{Bind, DbProbe};
-pub use http::{ChatOutcome, HttpTestClient, Usage};
+pub use http::{AdminClient, ChatOutcome, HttpTestClient, Usage};
 pub use proc::ManagedChild;
 pub mod keys;

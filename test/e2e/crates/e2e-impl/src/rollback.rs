@@ -1,0 +1,251 @@
+//! 通用回退链用例（docs/rollback-design.md §8.3 的黑盒子集）。
+//!
+//! 实例区分技巧：所有 deployment 指向同一 mock，靠自定义 header
+//! `x-e2e-instance` 区分"实例"；mock 的失败注入按该 header 匹配——
+//! 这正是网关把 deployment headers 透传上游的既有能力。
+
+use crate::{CaseEntry, EnvGroup};
+use e2e_tools::{AdminClient, HttpTestClient};
+use futures::future::BoxFuture;
+
+const CTX_BODY: &str = r#"{"error":{"code":"InputTokenExceeded","message":"This model's maximum input length is 200000 tokens. However, you requested 250000 tokens."}}"#;
+
+fn client(env: &e2e_envs::TestEnv) -> HttpTestClient {
+    env.gateway("gw-a").client_with(e2e_envs::fixture::KEY_MAIN)
+}
+
+/// RB-001：stage1 同模型回退——实例 a 注入 500，请求仍 200（实例 b 接住），
+/// 审计行 schedule_policy 带 +rollback，stats s1_success=1。
+fn rb001<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let c = client(env);
+        // 健康基线：注入前可正常服务。
+        let ok = c.chat("rb-model", "rb001-baseline").await?;
+        anyhow::ensure!(ok.status == 200, "baseline must be 200, got {}", ok.status);
+
+        // 注入：实例 a 接下来 1 个请求 500。
+        AdminClient::inject_fail(&env.mock.base_url, "a", 1, 500, "boom").await?;
+
+        // 触发回退：round-robin 可能落到 a 或 b；落到 b 直接 200（未回退），
+        // 落到 a 则 stage1 换 b 重试。循环发送直到观察到一次 500 注入被
+        // 消费（mock 侧计数不可见——以 stats/审计为准），最多 4 轮。
+        let admin = AdminClient::login(&env.gateway("gw-a").base_url, &env.master_key).await?;
+        let mut saw_s1 = false;
+        for i in 0..4 {
+            let out = c.chat("rb-model", &format!("rb001-{i}")).await?;
+            anyhow::ensure!(out.status == 200, "client must stay 200, got {}", out.status);
+            let (_, stats) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+            if stats["s1_success"].as_u64().unwrap_or(0) >= 1 {
+                saw_s1 = true;
+                break;
+            }
+        }
+        anyhow::ensure!(saw_s1, "stage1 success never observed in 4 rounds");
+
+        // 审计面：boom_request_log 出现 +rollback 标记的 200 行
+        // （请求日志异步落库——poll 而非立即断言）。
+        let n = env
+            .db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_request_log \
+                 WHERE model = 'rb-model' AND status_code = 200 \
+                 AND schedule_policy LIKE '%+rollback%'",
+                vec![],
+                |v| v.as_i64().filter(|n| *n >= 1),
+            )
+            .await?;
+        Ok(vec![
+            "client stayed 200 across the injected 500".into(),
+            "stats.s1_success >= 1 (Debug stats surface)".into(),
+            format!("audit +rollback rows = {n}"),
+        ])
+    })
+}
+
+/// RB-002：stage2 跨模型回退——rb-a 单实例（注入 500），seed 目标 rb-b；
+/// 请求 200，审计 +rollback-cross，DB 有 rb-a→rb-b 目标行（seed 路径）。
+fn rb002<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let c = client(env);
+
+        // seed 路径先验证：rollback_targets YAML 节进了 DB。
+        let target = env
+            .db
+            .scalar_opt(
+                "SELECT target_model FROM boom_model_rollback_target WHERE model_name = 'rb-a'",
+                &[],
+            )
+            .await?;
+        anyhow::ensure!(
+            target.as_ref().and_then(|v| v.as_str()) == Some("rb-b"),
+            "seeded target rb-a→rb-b missing: {target:?}"
+        );
+
+        // 注入：实例 a（rb-a 的唯一部署）持续 500。
+        AdminClient::inject_fail(&env.mock.base_url, "a", 10, 500, "boom").await?;
+
+        let out = c.chat("rb-a", "rb002").await?;
+        if out.status != 200 {
+            // 取证：stats 全量 + rb-a/rb-b 的 pools 标签（mem map 视角）。
+            let admin = AdminClient::login(&env.gateway("gw-a").base_url, &env.master_key).await?;
+            let (_, stats) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+            let pools: Vec<serde_json::Value> = stats["pools"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p["model"].as_str().unwrap_or("").starts_with("rb-"))
+                .collect();
+            anyhow::bail!(
+                "stage2 must rescue to 200, got {} \nstats={stats}\npools={pools:?}",
+                out.status
+            );
+        }
+
+        // 审计面：跨模型标记（异步落库——poll）。
+        let n = env
+            .db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_request_log \
+                 WHERE model = 'rb-a' AND status_code = 200 \
+                 AND schedule_policy LIKE '%+rollback-cross%'",
+                vec![],
+                |v| v.as_i64().filter(|n| *n >= 1),
+            )
+            .await?;
+
+        // 统计面：s2 链生效。
+        let admin = AdminClient::login(&env.gateway("gw-a").base_url, &env.master_key).await?;
+        let (_, stats) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+        anyhow::ensure!(
+            stats["s2_selected"].as_u64().unwrap_or(0) >= 1,
+            "stats.s2_selected missing: {stats}"
+        );
+        Ok(vec![
+            "seeded rb-a→rb-b in boom_model_rollback_target".into(),
+            "client got 200 via cross-model retry".into(),
+            format!("audit +rollback-cross rows = {n}"),
+            "stats.s2_selected >= 1".into(),
+        ])
+    })
+}
+
+/// RB-003：上下文错误 400 透传——单实例无目标，注入 400 InputTokenExceeded；
+/// 客户端收 400（不是误导性 502），审计 error_type=context_length_exceeded。
+fn rb003<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let c = client(env);
+        AdminClient::inject_fail(&env.mock.base_url, "c", 1, 400, CTX_BODY).await?;
+
+        let out = c.chat("rb-ctx", "rb003").await?;
+        anyhow::ensure!(
+            out.status == 400,
+            "context error must passthrough as 400, got {} body={}",
+            out.status,
+            out.body_snippet
+        );
+
+        let n = env
+            .db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_request_log \
+                 WHERE model = 'rb-ctx' AND status_code = 400 \
+                 AND error_type = 'context_length_exceeded'",
+                vec![],
+                |v| v.as_i64().filter(|n| *n >= 1),
+            )
+            .await?;
+        Ok(vec![
+            "client received 400 (not the misleading 502)".into(),
+            format!("audit context_length_exceeded rows = {n}"),
+        ])
+    })
+}
+
+/// RB-004：异质池 stage1 上下文兜底（B 延伸）——唯一声明实例（200K）报
+/// 上下文错，未声明兄弟普通排序兜一次（此前直接 400 透传）。
+fn rb004<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let c = client(env);
+        let admin = AdminClient::login(&env.gateway("gw-a").base_url, &env.master_key).await?;
+
+        // 注入：声明实例 d 接下来 1 个请求 400 InputTokenExceeded。
+        AdminClient::inject_fail(&env.mock.base_url, "d", 1, 400, CTX_BODY).await?;
+
+        // rb-mix 双部署 rr 轮转：失败可能落在 d（兜底路径）或 e（直接
+        // 200）。循环直到注入被消费（stats 出现 s1 成功）。
+        let mut saw_fallback = false;
+        for i in 0..4 {
+            let out = c.chat("rb-mix", &format!("rb004-{i}")).await?;
+            anyhow::ensure!(out.status == 200, "client must stay 200, got {}", out.status);
+            let (_, stats) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+            if stats["s1_selected"].as_u64().unwrap_or(0) >= 1
+                && stats["s1_success"].as_u64().unwrap_or(0) >= 1
+            {
+                saw_fallback = true;
+                break;
+            }
+        }
+        anyhow::ensure!(saw_fallback, "stage1 undeclared fallback never observed in 4 rounds");
+
+        // 审计面：+rollback 标记的 200 行（异步落库——poll）。
+        let n = env
+            .db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_request_log \
+                 WHERE model = 'rb-mix' AND status_code = 200 \
+                 AND schedule_policy LIKE '%+rollback%'",
+                vec![],
+                |v| v.as_i64().filter(|n| *n >= 1),
+            )
+            .await?;
+        Ok(vec![
+            "client stayed 200 across the injected context 400".into(),
+            "stats.s1_selected / s1_success >= 1 (undeclared fallback)".into(),
+            format!("audit +rollback rows = {n}"),
+        ])
+    })
+}
+
+pub const ALL: &[CaseEntry] = &[
+    CaseEntry {
+        id: "RB-001",
+        title: "stage1 同模型回退：实例故障换最优候选，客户端无感",
+        env_group: EnvGroup::GRollback,
+        severity: "P1",
+        decision_base_shared: false,
+        run: rb001,
+    },
+    CaseEntry {
+        id: "RB-002",
+        title: "stage2 跨模型回退：单实例池直达目标模型，seed 目标生效",
+        env_group: EnvGroup::GRollback,
+        severity: "P1",
+        decision_base_shared: false,
+        run: rb002,
+    },
+    CaseEntry {
+        id: "RB-004",
+        title: "异质池 stage1 上下文兜底：唯一声明实例失败由未声明兄弟接住",
+        env_group: EnvGroup::GRollback,
+        severity: "P1",
+        decision_base_shared: false,
+        run: rb004,
+    },
+    CaseEntry {
+        id: "RB-003",
+        title: "上下文错误 400 透传：单实例无目标不打成 502",
+        env_group: EnvGroup::GRollback,
+        severity: "P2",
+        decision_base_shared: false,
+        run: rb003,
+    },
+];

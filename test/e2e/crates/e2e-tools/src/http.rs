@@ -178,3 +178,91 @@ fn snippet(s: &str) -> String {
         format!("{}…", &s[..300])
     }
 }
+
+// ───────────────────────── admin 观察面 ─────────────────────────
+
+/// Dashboard admin 会话客户端：master_key 登录（session cookie），随后
+/// GET/PUT admin 端点。观察面 = 配置/统计 API（黑盒）。
+#[derive(Clone)]
+pub struct AdminClient {
+    base: String,
+    client: reqwest::Client,
+}
+
+impl AdminClient {
+    /// POST /dashboard/api/login {user_id:"admin", api_key: master_key}，
+    /// 成功后 cookie store 持有 session（HttpOnly, Path=/dashboard）。
+    pub async fn login(base: &str, master_key: &str) -> anyhow::Result<Self> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .cookie_store(true)
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .expect("reqwest client");
+        let resp = client
+            .post(format!("{base}/dashboard/api/auth/login"))
+            .json(&serde_json::json!({
+                "user_id": "admin",
+                "api_key": master_key,
+            }))
+            .send()
+            .await?;
+        anyhow::ensure!(
+            resp.status().as_u16() == 200,
+            "admin login failed: {}",
+            resp.status()
+        );
+        Ok(Self {
+            base: base.trim_end_matches('/').to_string(),
+            client,
+        })
+    }
+
+    /// GET 一个 admin JSON 端点（路径以 /dashboard 开头）。
+    pub async fn get_json(&self, path: &str) -> anyhow::Result<(u16, serde_json::Value)> {
+        let resp = self.client.get(format!("{}{}", self.base, path)).send().await?;
+        let status = resp.status().as_u16();
+        let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        Ok((status, body))
+    }
+
+    /// PUT 一个 admin JSON 端点。
+    pub async fn put_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        let resp = self
+            .client
+            .put(format!("{}{}", self.base, path))
+            .json(body)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let v: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        Ok((status, v))
+    }
+
+    /// 直连 mock 的失败注入控制端点（不经网关——编排动词，非观察面）。
+    pub async fn inject_fail(
+        mock_base: &str,
+        instance: &str,
+        next: u64,
+        status: u16,
+        body: &str,
+    ) -> anyhow::Result<()> {
+        let client = reqwest::Client::builder().no_proxy().build().expect("reqwest");
+        let resp = client
+            .post(format!("{mock_base}/internal/fail"))
+            .json(&serde_json::json!({
+                "instance": instance,
+                "next": next,
+                "status": status,
+                "body": body,
+            }))
+            .send()
+            .await?;
+        anyhow::ensure!(resp.status().as_u16() == 200, "inject_fail failed: {}", resp.status());
+        Ok(())
+    }
+}

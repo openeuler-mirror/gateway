@@ -294,7 +294,11 @@ where
         let guard_failed = guard_err.is_err();
         let result = match guard_err {
             Err(e) => Err(e),
-            Ok(()) => call(target.clone(), req.clone(), call_ctx.clone()).await,
+            Ok(()) => {
+                let mut retry_req = req.clone();
+                rebind_custom_headers(&mut retry_req, &failed_provider, &target);
+                call(target.clone(), retry_req, call_ctx.clone()).await
+            }
         };
         let ms = retry_start.elapsed().as_millis() as u64;
         hops.push(RollbackHop {
@@ -439,7 +443,16 @@ where
     let guard_failed = guard_err.is_err();
     let result = match guard_err {
         Err(e) => Err(e),
-        Ok(()) => call(p2.clone(), req, call_ctx).await,
+        Ok(()) => {
+            let prev = last.as_ref().map(|h| h.provider.clone());
+            let mut retry_req = req;
+            if let Some(prev_provider) = prev {
+                rebind_custom_headers(&mut retry_req, &prev_provider, &p2);
+            } else {
+                rebind_custom_headers(&mut retry_req, &failed_provider, &p2);
+            }
+            call(p2.clone(), retry_req, call_ctx).await
+        }
     };
     let ms = retry_start.elapsed().as_millis() as u64;
     hops.push(RollbackHop {
@@ -474,6 +487,32 @@ where
     });
 
     finish(last, failed_deployment_id, hops)
+}
+
+/// Re-target the request's upstream custom headers to the retry
+/// deployment. The merged `gateway_headers` map was composed for the
+/// FAILED deployment (routes.rs compose_gateway_headers: gateway-injected
+/// > deployment custom > client whitelist); a verbatim retry would carry
+/// the OLD deployment's customs to the NEW one — wrong upstream identity
+/// (e2e RB-002: instance-tagging headers made the retry hit the same
+/// injected failure). Gateway-injected and whitelist entries survive; the
+/// new deployment's customs fill their place (compose-order preserved:
+/// whitelist wins name collisions, matching the original precedence's
+/// intent for surviving entries).
+fn rebind_custom_headers(
+    req: &mut ChatCompletionRequest,
+    from: &Arc<dyn Provider>,
+    to: &Arc<dyn Provider>,
+) {
+    {
+        let gh = &mut req.gateway_headers;
+        for (k, _) in from.custom_headers() {
+            gh.remove(k);
+        }
+        for (k, v) in to.custom_headers() {
+            gh.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
 }
 
 /// A hop result that is a guard-swap failure (no provider call was made —

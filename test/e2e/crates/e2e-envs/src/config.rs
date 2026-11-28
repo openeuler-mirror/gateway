@@ -12,11 +12,16 @@ pub struct RenderConfig {
     pub model_name: String,
     pub mock_url: String,
     pub quota_sync_interval_secs: u32,
+    /// 回退链用例：覆盖默认单模型 model_list（多模型多部署 + 自定义
+    /// headers 供 mock 失败注入区分"实例"）。None = 默认单模型形态。
+    pub model_list_yaml: Option<String>,
+    /// 回退链用例：rollback_targets 节（模型 → 跨模型回退目标，seed 源）。
+    pub rollback_targets_yaml: Option<String>,
 }
 
 pub fn render(cfg: &RenderConfig) -> String {
     // 与主仓 config.yaml 同构；model_list 在 DB 权威模式下空库首次 boot 自动 seed
-    format!(
+    let head = format!(
         r#"server:
   host: 127.0.0.1
   port: {port}
@@ -32,21 +37,40 @@ router_settings:
 quota_sync:
   interval_secs: {interval}
 
-model_list:
-  - model_name: {model}
-    litellm_params:
-      model: openai/gpt-4o-mini
-      api_base: {mock_url}
-      api_key: sk-e2e-mock
 "#,
         port = cfg.port,
         instance_id = cfg.instance_id,
         master_key = cfg.master_key,
         dsn = cfg.dsn,
         interval = cfg.quota_sync_interval_secs,
-        model = cfg.model_name,
-        mock_url = cfg.mock_url,
-    )
+    );
+
+    // model_list：覆盖形态（回退链）优先；否则默认单模型。
+    let model_list = match &cfg.model_list_yaml {
+        Some(override_yaml) => format!(
+            "model_list:\n{}",
+            indent_yaml(&override_yaml.replace("{mock_url}", &cfg.mock_url))
+        ),
+        None => format!(
+            "model_list:\n  - model_name: {model}\n    litellm_params:\n      model: openai/gpt-4o-mini\n      api_base: {mock_url}\n      api_key: sk-e2e-mock\n",
+            model = cfg.model_name,
+            mock_url = cfg.mock_url,
+        ),
+    };
+    let targets = match &cfg.rollback_targets_yaml {
+        Some(t) => format!("\nrollback_targets:\n{}", indent_yaml(t)),
+        None => String::new(),
+    };
+    format!("{head}{model_list}{targets}")
+}
+
+/// 把覆盖 YAML 文本整体缩进两格（嵌入 model_list:/rollback_targets: 节下）。
+fn indent_yaml(s: &str) -> String {
+    s.lines()
+        .map(|l| if l.trim().is_empty() { String::new() } else { format!("  {l}") })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
 }
 
 pub fn render_to_file(path: &Path, cfg: &RenderConfig) -> anyhow::Result<()> {

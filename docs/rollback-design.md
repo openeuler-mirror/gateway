@@ -256,7 +256,7 @@ pool_rescue = full（声明实例 ≥2） → 上下文回退 ✓
 | ΔPR4 观测 | Debug 页链卡片 + per-model 树（事件行 + 码/边嵌套）+ Pool States 三能力标签（实例行含 rollback_target）+ i18n + 冒烟测试 | ✅ |
 | 后续① | dt-test 集成用例（rollback.rs 9 例：两跳/门拦/全未声明池双路径/混合池/不变式） | ✅ |
 | 后续② | rollback_targets YAML 节：seed / 无 DB 运行时 / 导出回写携带（空表移除键） | ✅ |
-| 后续③ | stage1 真实 502 场景的测试环境实测 | 待环境（自动化部分已由 dt-test 覆盖） |
+| 后续③ | 本地 e2e（G-rollback 环境组 + RB-001/002/003 黑盒用例，test/e2e） | ✅ 发现并修复重放 header 重绑 bug（重试须换新实例的自定义 header），附 dt-test 回归用例 |
 
 ### 8.3 测试要点
 

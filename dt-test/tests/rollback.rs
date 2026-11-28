@@ -21,12 +21,16 @@ use std::sync::Arc;
 
 // ───────────────────────── fake provider ─────────────────────────
 
-/// 可配置 mock：档位声明 + 响应行为（Ok / Err(status, body)）。
+/// 可配置 mock：档位声明 + 响应行为（Ok / Err(status, body)）+ 自定义
+/// 上游 headers（e2e RB-002 发现的重放 header 重绑 bug 的回归面）。
 struct RbProvider {
     dep: &'static str,
     max_ctx: Option<u64>,
     ok: bool,
     err: Option<(u16, &'static str)>,
+    custom: Vec<(String, String)>,
+    /// 收到的请求 gateway_headers（仅同步快照，断言用）。
+    seen: std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>,
 }
 
 impl RbProvider {
@@ -36,6 +40,8 @@ impl RbProvider {
             max_ctx,
             ok: true,
             err: None,
+            custom: Vec::new(),
+            seen: std::sync::Mutex::new(Vec::new()),
         }
     }
     fn failing(dep: &'static str, max_ctx: Option<u64>, status: u16, body: &'static str) -> Self {
@@ -44,7 +50,16 @@ impl RbProvider {
             max_ctx,
             ok: false,
             err: Some((status, body)),
+            custom: Vec::new(),
+            seen: std::sync::Mutex::new(Vec::new()),
         }
+    }
+    fn with_custom_header(mut self, k: &str, v: &str) -> Self {
+        self.custom.push((k.to_string(), v.to_string()));
+        self
+    }
+    fn seen_headers(&self) -> Vec<std::collections::HashMap<String, String>> {
+        self.seen.lock().unwrap().clone()
     }
 }
 
@@ -68,10 +83,14 @@ impl Provider for RbProvider {
     fn max_context_tokens(&self) -> Option<u64> {
         self.max_ctx
     }
+    fn custom_headers(&self) -> &[(String, String)] {
+        &self.custom
+    }
     async fn chat(
         &self,
-        _request: ChatCompletionRequest,
+        request: ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, GatewayError> {
+        self.seen.lock().unwrap().push(request.gateway_headers.clone());
         if self.ok {
             Ok(ok_response())
         } else {
@@ -577,6 +596,53 @@ async fn mixed_pool_availability_uses_undeclared_as_lowest_bucket() {
     .await;
     assert!(ran.retried && ran.ok);
     assert_eq!(ran.serving.as_deref(), Some("u1"));
+}
+
+/// 重放 header 重绑（e2e RB-002 发现的 bug 回归）：stage1 重试必须把
+/// 失败实例的自定义 header 换成重试实例的——否则带实例标记的 header
+/// 把重试打到同一个注入故障上。
+#[tokio::test]
+async fn stage1_retry_rebinds_custom_headers() {
+    let a = prov(
+        RbProvider::failing("a1", Some(200_000), 500, "internal")
+            .with_custom_header("x-e2e-instance", "a"),
+    );
+    let b_conc = std::sync::Arc::new(
+        RbProvider::new("a2", Some(1_000_000))
+            .with_custom_header("x-e2e-instance", "b"),
+    );
+    let b: Arc<dyn Provider> = b_conc.clone();
+    let (store, router) = router_with(&[("m", vec![a.clone(), b.clone()])]);
+    let rig = Rig {
+        store,
+        router,
+        fc: Arc::new(FlowController::new()),
+        stats: Arc::new(RollbackStats::new()),
+        pat: patterns(),
+    };
+
+    let ran = run_chain(
+        &rig,
+        "m",
+        vec![a.clone(), b.clone()],
+        a.clone(),
+        &e500(),
+        None,
+    )
+    .await;
+    assert!(ran.retried && ran.ok);
+
+    // 健康实例收到的请求 headers 必须是它自己的标记（b），不是失败
+    // 实例的（a）。
+    let seen = b_conc.seen_headers();
+    assert!(!seen.is_empty(), "retry must have reached instance b");
+    for gh in &seen {
+        assert_eq!(
+            gh.get("x-e2e-instance").map(String::as_str),
+            Some("b"),
+            "retry headers must be re-targeted to the serving deployment"
+        );
+    }
 }
 
 /// 不变式 ①②③④ 在混合场景后仍成立（dump_snapshot 同源口径）。

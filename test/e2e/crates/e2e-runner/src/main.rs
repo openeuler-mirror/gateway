@@ -298,7 +298,12 @@ async fn run(cmd: RunArgs) -> anyhow::Result<()> {
 
     // 按 (环境组, 判定口径) 分组：同组同口径共享一个环境串行执行
     let mut outcomes = Vec::new();
-    for group in [EnvGroup::GBase, EnvGroup::GFresh, EnvGroup::GFault] {
+    for group in [
+        EnvGroup::GBase,
+        EnvGroup::GFresh,
+        EnvGroup::GFault,
+        EnvGroup::GRollback,
+    ] {
         for shared in [false, true] {
             let group_cases: Vec<&&CaseEntry> = selected
                 .iter()
@@ -379,10 +384,17 @@ async fn start_group_env(
         mock_bin: mock_bin(),
         master_key: "sk-e2e-master".to_string(),
         model_name: "e2e-model".to_string(),
-        instances: vec![
-            e2e_envs::InstanceSpec { name: "gw-a", instance_id: "gw-a" },
-            e2e_envs::InstanceSpec { name: "gw-b", instance_id: "gw-b" },
-        ],
+        instances: match group {
+            // 回退链是单实例行为（不测多实例广播），一个网关足够。
+            EnvGroup::GRollback => vec![e2e_envs::InstanceSpec {
+                name: "gw-a",
+                instance_id: "gw-a",
+            }],
+            _ => vec![
+                e2e_envs::InstanceSpec { name: "gw-a", instance_id: "gw-a" },
+                e2e_envs::InstanceSpec { name: "gw-b", instance_id: "gw-b" },
+            ],
+        },
         decision_base_shared,
         // G-fresh 特意并发首启（空库迁移竞态是用例靶子）；其余组顺序起，首实例先完成迁移
         boot_mode: match group {
@@ -392,6 +404,69 @@ async fn start_group_env(
         // 定长响应：completion tokens 逐请求固定（240/4=60），精确剧本（MI-002 等）可做确定算术
         mock_min_chars: 240,
         mock_max_chars: 240,
+        // 回退链组（G-rollback）：多模型多部署 + 实例 headers（mock 失败
+        // 注入按 x-e2e-instance 区分"实例"）+ 回退目标 seed
+        // （rollback-design.md §3.2 的 YAML 节；{mock_url} 由 render 期替换）。
+        model_list_yaml: match group {
+            EnvGroup::GRollback => Some(
+                r#"- model_name: rb-model
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: a
+- model_name: rb-model
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: b
+- model_name: rb-a
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: a
+- model_name: rb-b
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: b
+- model_name: rb-ctx
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: c
+- model_name: rb-mix
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    max_context_tokens: 200000
+    headers:
+      x-e2e-instance: d
+- model_name: rb-mix
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: e"#
+                .to_string(),
+            ),
+            _ => None,
+        },
+        rollback_targets_yaml: match group {
+            EnvGroup::GRollback => Some("rb-a: rb-b".to_string()),
+            _ => None,
+        },
     };
     e2e_envs::start_env(&root, &params).await
 }

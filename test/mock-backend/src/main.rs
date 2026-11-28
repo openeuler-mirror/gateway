@@ -89,6 +89,19 @@ struct AppState {
     args: Args,
     semaphore: Arc<Semaphore>,
     stats: Arc<Stats>,
+    /// E2E 失败注入：请求头 x-e2e-instance 的值 → 失败规格（回退链用例
+    /// 用同一 mock 区分"实例"：网关侧每个 deployment 配不同 headers）。
+    fail_map: std::sync::Mutex<std::collections::HashMap<String, FailSpec>>,
+}
+
+/// 控制端点写入的失败规格：接下来 next 个匹配请求返回 status/body。
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+struct FailSpec {
+    instance: String,
+    /// 剩余注入次数；0 = 清除该实例的注入。
+    next: u64,
+    status: u16,
+    body: String,
 }
 
 #[derive(Default)]
@@ -135,6 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args: args.clone(),
         semaphore,
         stats,
+        fail_map: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
 
     let app = Router::new()
@@ -144,6 +158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/models", get(list_models))
         .route("/health", get(health))
         .route("/internal/stats", get(get_stats))
+        .route("/internal/fail", post(set_fail))
         .with_state(state);
 
     let addr: SocketAddr = args.bind.parse()?;
@@ -199,6 +214,37 @@ async fn handle_any(
     object_kind: &str,
 ) -> Response {
     st.stats.total_received.fetch_add(1, Ordering::Relaxed);
+
+    // E2E 失败注入：按 x-e2e-instance 头匹配（消费一次计数）。
+    if let Some(inst) = headers
+        .get("x-e2e-instance")
+        .and_then(|v| v.to_str().ok())
+    {
+        let mut map = st.fail_map.lock().expect("fail_map lock");
+        if let Some(spec) = map.get_mut(inst) {
+            if spec.next > 0 {
+                spec.next -= 1;
+                let status = spec.status;
+                let body = spec.body.clone();
+                if spec.next == 0 {
+                    map.remove(inst);
+                }
+                drop(map);
+                let content_type = if body.trim_start().starts_with('{') {
+                    "application/json"
+                } else {
+                    "text/plain"
+                };
+                tracing::info!(instance = inst, status, "fail injection fired");
+                return (
+                    axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+                    [(axum::http::header::CONTENT_TYPE, content_type)],
+                    body,
+                )
+                    .into_response();
+            }
+        }
+    }
 
     if st.args.dump_headers {
         let pairs: Vec<String> = headers
@@ -421,6 +467,24 @@ async fn list_models(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "object": "list",
         "data": models
     }))
+}
+
+/// POST /internal/fail —— 失败注入控制（测试专用）。
+/// Body: {"instance": "a", "next": 2, "status": 500, "body": "..."}。
+/// 匹配请求头 x-e2e-instance == instance 的接下来 next 个请求返回
+/// status/body；next=0 清除注入。返回当前全量注入表便于断言。
+async fn set_fail(
+    State(st): State<Arc<AppState>>,
+    Json(spec): Json<FailSpec>,
+) -> Response {
+    let mut map = st.fail_map.lock().expect("fail_map lock");
+    if spec.next == 0 {
+        map.remove(&spec.instance);
+    } else {
+        map.insert(spec.instance.clone(), spec);
+    }
+    let snapshot: Vec<FailSpec> = map.values().cloned().collect();
+    Json(json!({"ok": true, "active": snapshot})).into_response()
 }
 
 async fn health() -> impl IntoResponse {
