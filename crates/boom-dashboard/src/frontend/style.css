@@ -1860,6 +1860,24 @@ div[id$="-table-wrap"]:not(.bare) > table > thead:first-child > tr:first-child >
 }
 .rbt-item:hover { color: var(--text); background: var(--surface3); }
 .rbt-item.selected { color: var(--success); font-weight: 600; }
+
+/* ── Rollback chain card: per-stage rows with semantic chips ── */
+.rb-chain-card { padding: 8px 12px; }
+.rb-chain-row {
+  display: flex; align-items: baseline; gap: 12px;
+  padding: 6px 0; border-bottom: 1px solid var(--border);
+  font-size: 13px; line-height: 1.5;
+}
+.rb-chain-row:last-child { border-bottom: none; }
+.rb-chain-label {
+  flex: 0 0 140px; font-weight: 600; color: var(--text2); font-size: 12.5px;
+  white-space: nowrap;
+}
+.rb-chain-vals { flex: 1; display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
+.rb-chain-ok { color: var(--success); font-weight: 500; }
+.rb-chain-warn { color: var(--warn, #e6a700); font-weight: 500; }
+.rb-chain-dim { color: var(--text3); }
+.kcs-dim .kcs-value { color: var(--text3); }
 .mcc-item-all { font-weight: 600; }
 .mcc-divider { height: 1px; background: var(--border); margin: 4px 0; }
 

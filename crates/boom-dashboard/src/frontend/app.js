@@ -3675,20 +3675,15 @@
   function renderRollbackStats(data) {
     const wrap = document.getElementById("rollback-stats-wrap");
     if (!wrap) return;
-    const total = Number(data.identify_total || 0);
-    const miss = Number(data.identify_miss || 0);
-    const inert = Number(data.pool_inert || 0);
-    const noTarget = Number(data.no_target || 0);
-    const selected = Number(data.fallback_selected || 0);
-    const success = Number(data.retry_success || 0);
-    const retryErr = Number(data.retry_error || 0);
-    const guardErr = Number(data.guard_error || 0);
-    const pass400 = Number(data.no_fallback_return || 0);
-    const direct = Number(data.affinity_direct || 0);
-    const denom = direct + success;
-    const conv = denom > 0 ? Math.round(direct * 100 / denom) : null;
-    const inv1ok = total === miss + inert + noTarget + selected;
-    const inv2ok = selected === success + retryErr + guardErr;
+    // Chain vocabulary (rollback-design.md §6.1). All counters are
+    // process-lifetime; pools the chain never ran on count nothing.
+    const n = (k) => Number(data[k] || 0);
+    const triggers = n("triggers");
+    const s1Sel = n("s1_selected"), s1NoCand = n("s1_no_candidate");
+    const s1Ok = n("s1_success"), s1Err = n("s1_error"), s1Guard = n("s1_guard_error");
+    const s2Sel = n("s2_selected"), s2Unset = n("s2_unset"), s2NoT = n("s2_no_target"), s2Gate = n("s2_gate_skipped");
+    const s2Ok = n("s2_success"), s2Err = n("s2_error"), s2Guard = n("s2_guard_error");
+    const p400 = n("passthrough_400"), direct = n("affinity_direct");
     const models = data.models || {};
 
     const cell = (label, val, cls) =>
@@ -3697,186 +3692,242 @@
         '<div class="kcs-label">' + esc(label) + '</div>' +
       '</div>';
 
-    // Tree node: label + total + per-model rows. For "miss" nodes, each
-    // model row further breaks down by error type (two-level tree). For
-    // "success" nodes, each model row shows avg retry duration inline.
-    const treeNode = (label, count, eventKey, models) => {
-      const entries = Object.entries(models)
-        .map(([m, stats]) => {
-          const v = Number(stats[eventKey] || 0);
-          const avg = stats.avg_retry_ms;
-          const errorCodes = stats.error_codes || {};
-          const deploys = stats.deploys || {};
-          return { m, v, avg, errorCodes, deploys };
-        })
-        .filter(e => e.v > 0)
-        .sort((a, b) => b.v - a.v);
-      let html = '<div class="rb-tree-node">' +
-        '<div class="rb-tree-head" onclick="this.parentElement.classList.toggle(\'rb-open\')">' +
-          '<span class="rb-tree-arrow">' + (count > 0 ? '▸' : '·') + '</span>' +
-          '<span class="rb-tree-label">' + esc(label) + '</span>' +
-          '<span class="rb-tree-count">' + count.toLocaleString() + '</span>' +
-        '</div>';
-      html += '<div class="rb-tree-children">';
-      if (entries.length) {
-        for (const e of entries) {
-          // Main model row — for success, append avg duration
-          let suffix = '';
-          if (eventKey === 'retry_success' && e.avg != null) {
-            suffix = ' <span class="rb-tree-avg">' + t("debug.rollback.avg_ms", { ms: e.avg }) + '</span>';
-          }
+    // ── 全局概览:触发/成功/失败 大数字 + 明细两跳 + 页脚自检 ──
+    const chainOk = s1Ok + s2Ok;
+    const chainFail = triggers - chainOk;
+    const p400fail = p400; // 上下文模式命中,客户端收到语义明确的 400
+    const otherFail = Math.max(0, chainFail - p400fail); // 其余:连接/超时/5xx 等
+    const s2Entered = s2Sel + s2Unset + s2NoT + s2Gate;
+    const inv1ok = triggers === s1Sel + s1NoCand;
+    const inv2ok = s1Err + s1NoCand === s2Entered;
+
+    let html = '<div class="kcs-grid">' +
+      cell(t("debug.rollback.triggers"), triggers.toLocaleString()) +
+      cell(t("debug.rollback.chain_ok"), chainOk.toLocaleString(), "kcs-highlight") +
+      cell(t("debug.rollback.chain_fail"), chainFail.toLocaleString(), "kcs-dim") +
+    '</div>';
+
+    html += '<div class="rb-tree-section">' + t("debug.rollback.card_title") + '</div>';
+    html += '<div class="rb-tree rb-chain-card">';
+    // stage1 row
+    html += '<div class="rb-chain-row">' +
+      '<span class="rb-chain-label">' + esc(t("debug.rollback.s1_label")) + '</span>' +
+      '<span class="rb-chain-vals">' +
+        '<span class="rb-chain-ok">' + esc(t("debug.rollback.rescued", { n: s1Ok.toLocaleString() })) + '</span>' +
+        (s1Err > 0 ? ' · <span class="rb-chain-warn">' + esc(t("debug.rollback.retry_failed", { n: s1Err.toLocaleString() })) + '</span>' : '') +
+        (s1Guard > 0 ? ' · <span class="rb-chain-warn">' + esc(t("debug.rollback.flowctl_blocked", { n: s1Guard.toLocaleString() })) + '</span>' : '') +
+        (s1NoCand > 0 ? ' · <span class="rb-chain-dim">' + esc(t("debug.rollback.no_peer", { n: s1NoCand.toLocaleString() })) + '</span>' : '') +
+      '</span>' +
+    '</div>';
+    // stage2 row
+    html += '<div class="rb-chain-row">' +
+      '<span class="rb-chain-label">' + esc(t("debug.rollback.s2_label")) + '</span>' +
+      '<span class="rb-chain-vals">' +
+        '<span class="rb-chain-ok">' + esc(t("debug.rollback.rescued", { n: s2Ok.toLocaleString() })) + '</span>' +
+        (s2Err > 0 ? ' · <span class="rb-chain-warn">' + esc(t("debug.rollback.retry_failed", { n: s2Err.toLocaleString() })) + '</span>' : '') +
+        (s2Guard > 0 ? ' · <span class="rb-chain-warn">' + esc(t("debug.rollback.flowctl_blocked", { n: s2Guard.toLocaleString() })) + '</span>' : '') +
+        (s2Unset > 0 ? ' · <span class="rb-chain-dim">' + esc(t("debug.rollback.target_unset", { n: s2Unset.toLocaleString() })) + '</span>' : '') +
+        (s2NoT > 0 ? ' · <span class="rb-chain-dim">' + esc(t("debug.rollback.target_empty", { n: s2NoT.toLocaleString() })) + '</span>' : '') +
+        (s2Gate > 0 ? ' · <span class="rb-chain-dim">' + esc(t("debug.rollback.gate_skipped", { n: s2Gate.toLocaleString() })) + '</span>' : '') +
+      '</span>' +
+    '</div>';
+    // failure breakdown row (only when there are failures)
+    if (chainFail > 0) {
+      html += '<div class="rb-chain-row">' +
+        '<span class="rb-chain-label">' + esc(t("debug.rollback.fail_label")) + '</span>' +
+        '<span class="rb-chain-vals">' +
+          (p400fail > 0 ? '<span class="rb-chain-warn">' + esc(t("debug.rollback.ctx_rejected", { n: p400fail.toLocaleString() })) + '</span>' : '') +
+          (p400fail > 0 && otherFail > 0 ? ' · ' : '') +
+          (otherFail > 0 ? '<span class="rb-chain-warn">' + esc(t("debug.rollback.svc_unavail", { n: otherFail.toLocaleString() })) + '</span>' : '') +
+        '</span>' +
+      '</div>';
+    }
+    html += '</div>';
+
+    // 页脚自检(数字可信标记,不是业务指标)
+    html += '<p class="kcs-breakdown">' + (inv1ok ? "✓" : "✗") + " " + t("debug.rollback.inv1") + '</p>';
+    html += '<p class="kcs-breakdown">' + (inv2ok ? "✓" : "✗") + " " + t("debug.rollback.inv2") + '</p>';
+    const denom = direct + chainOk;
+    if (denom > 0) {
+      const conv = Math.round(direct * 100 / denom);
+      html += '<p class="kcs-breakdown">' + esc(t("debug.rollback.conv_detail", {
+        direct: direct.toLocaleString(), success: chainOk.toLocaleString(), pct: conv,
+      })) + '</p>';
+    }
+
+    // ── per-model 树:模型为节点,事件为子行,错误码/部署边嵌套(同原机制) ──
+    html += '<div class="rb-tree-section">' + t("debug.rollback.decision_tree") + '</div>';
+    html += '<div class="rb-tree">';
+    const EVENT_ORDER = [
+      "trigger", "s1_no_candidate", "s1_selected", "s1_success", "s1_error",
+      "s1_guard_error", "s2_unset", "s2_no_target", "s2_gate_skipped",
+      "s2_selected", "s2_success", "s2_error", "s2_guard_error",
+      "passthrough_400", "affinity_direct",
+    ];
+    const eventLabel = (ev) => t("debug.rb.event." + ev);
+    const modelEntries = Object.entries(models)
+      .map(([m, st]) => {
+        const events = st.events || {};
+        const total = Number(events.trigger || 0);
+        const ok = Number(events.s1_success || 0) + Number(events.s2_success || 0);
+        const cross = Number(events.s2_selected || 0);
+        return { m, st, total, ok, cross, avg: st.avg_retry_ms };
+      })
+      .filter(e => e.total > 0 || e.ok > 0)
+      .sort((a, b) => b.total - a.total);
+    if (modelEntries.length) {
+      for (const e of modelEntries) {
+        const events = e.st.events || {};
+        let headSuffix = "";
+        if (e.avg != null) {
+          headSuffix += ' <span class="rb-tree-avg">' + esc(t("debug.rollback.avg_ms", { ms: e.avg })) + '</span>';
+        }
+        if (e.cross > 0) {
+          headSuffix += ' <span class="rb-tree-avg">' + esc(t("debug.rollback.cross_tag", { n: e.cross })) + '</span>';
+        }
+        html += '<div class="rb-tree-node">' +
+          '<div class="rb-tree-head" onclick="this.parentElement.classList.toggle(\'rb-open\')">' +
+            '<span class="rb-tree-arrow">' + (e.total > 0 ? '▸' : '·') + '</span>' +
+            '<span class="rb-tree-label">' + esc(e.m) + headSuffix + '</span>' +
+            '<span class="rb-tree-count">' + esc(t("debug.rollback.model_summary", {
+              n: e.total.toLocaleString(), ok: e.ok.toLocaleString(),
+            })) + '</span>' +
+          '</div><div class="rb-tree-children">';
+        // 事件子行 + 错误码/部署边嵌套(error_codes 键 "{event}:{code}",
+        // deploys 键 "{event}:{code}|{edge}" — 前缀匹配同原机制)
+        for (const ev of EVENT_ORDER) {
+          const v = Number(events[ev] || 0);
+          if (v <= 0) continue;
           html += '<div class="rb-tree-child">' +
-            '<span class="rb-tree-model">' + esc(e.m) + suffix + '</span>' +
-            '<span class="rb-tree-val">' + e.v.toLocaleString() + '</span>' +
+            '<span class="rb-tree-model">' + esc(eventLabel(ev)) + '</span>' +
+            '<span class="rb-tree-val">' + v.toLocaleString() + '</span>' +
           '</div>';
-          // Error-code sub-rows: ALL error counters, unified.
-          // Backend stores as "{event}:{code}" in one map; frontend
-          // filters by "{eventKey}:" prefix and strips it for display.
-          {
-            // Backend keys are the SNAPSHOT FIELD NAMES — exactly this
-            // tree's eventKey, so the prefix match is by construction.
-            // error_codes: "{event}:{code}"; deploys (JOINT): "{event}:
-            // {code}|{from}→{to}" — edges nest UNDER their error code
-            // (truthful attribution in multi-code nodes). Codeless edges
-            // (fallback_selected decision) sit at the code level.
-            const prefix = eventKey + ':';
-            const parseDeploys = () => Object.entries(e.deploys || {})
-              .filter(([k, v]) => k.startsWith(prefix) && v > 0)
-              .map(([k, v]) => {
-                const rest = k.slice(prefix.length);
-                const bar = rest.indexOf('|');
-                return bar < 0 ? [rest, '', v] : [rest.slice(0, bar), rest.slice(bar + 1), v];
-              });
-            const edgeRows = parseDeploys();
-            const codes = Object.entries(e.errorCodes)
-              .filter(([k, v]) => k.startsWith(prefix) && v > 0)
-              .map(([k, v]) => [k.slice(prefix.length), v])
-              .sort((a, b) => b[1] - a[1]);
-            const renderedCodes = new Set(codes.map(([c]) => c));
-            for (const [code, cv] of codes) {
-              html += '<div class="rb-tree-child rb-tree-sub">' +
-                '<span class="rb-tree-model">' + esc(code) + '</span>' +
-                '<span class="rb-tree-val">' + cv + '</span>' +
-              '</div>';
-              // 归属于此错误码的部署边:嵌套一层(mono)
-              const nested = edgeRows
-                .filter(([c]) => c === code)
-                .sort((a, b) => b[2] - a[2]);
-              for (const [, edge, dv] of nested) {
-                html += '<div class="rb-tree-child rb-tree-sub rb-tree-edge">' +
-                  '<span class="rb-tree-model mono">' + esc(edge) + '</span>' +
-                  '<span class="rb-tree-val">' + dv + '</span>' +
-                '</div>';
-              }
-            }
-            // 无码边(selected 决策)与孤儿边(码被封顶丢弃):码层级展示
-            const topEdges = edgeRows
-              .filter(([c]) => !renderedCodes.has(c))
-              .sort((a, b) => b[2] - a[2]);
-            for (const [, edge, dv] of topEdges) {
-              html += '<div class="rb-tree-child rb-tree-sub">' +
-                '<span class="rb-tree-model mono rb-tree-deploy">' + esc(edge) + '</span>' +
+          const prefix = ev + ':';
+          const parseDeploys = () => Object.entries(e.st.deploys || {})
+            .filter(([k, dv]) => k.startsWith(prefix) && dv > 0)
+            .map(([k, dv]) => {
+              const rest = k.slice(prefix.length);
+              const bar = rest.indexOf('|');
+              return bar < 0 ? [rest, '', dv] : [rest.slice(0, bar), rest.slice(bar + 1), dv];
+            });
+          const edgeRows = parseDeploys();
+          const codes = Object.entries(e.st.error_codes || {})
+            .filter(([k, cv]) => k.startsWith(prefix) && cv > 0)
+            .map(([k, cv]) => [k.slice(prefix.length), cv])
+            .sort((a, b) => b[1] - a[1]);
+          const renderedCodes = new Set(codes.map(([c]) => c));
+          for (const [code, cv] of codes) {
+            html += '<div class="rb-tree-child rb-tree-sub">' +
+              '<span class="rb-tree-model">' + esc(code) + '</span>' +
+              '<span class="rb-tree-val">' + cv + '</span>' +
+            '</div>';
+            const nested = edgeRows.filter(([c]) => c === code).sort((a, b) => b[2] - a[2]);
+            for (const [, edge, dv] of nested) {
+              html += '<div class="rb-tree-child rb-tree-sub rb-tree-edge">' +
+                '<span class="rb-tree-model mono">' + esc(edge) + '</span>' +
                 '<span class="rb-tree-val">' + dv + '</span>' +
               '</div>';
             }
           }
-
-
+          const topEdges = edgeRows.filter(([c]) => !renderedCodes.has(c)).sort((a, b) => b[2] - a[2]);
+          for (const [, edge, dv] of topEdges) {
+            html += '<div class="rb-tree-child rb-tree-sub">' +
+              '<span class="rb-tree-model mono rb-tree-deploy">' + esc(edge) + '</span>' +
+              '<span class="rb-tree-val">' + dv + '</span>' +
+            '</div>';
+          }
         }
-        
+        html += '</div></div>';
       }
-      if (!entries.length && count > 0) {
-        html += '<div class="rb-tree-child rb-tree-sub"><span class="rb-tree-model" style="color:var(--text3)">no per-model data</span></div>';
-      }
-      html += '</div>';
-      return html + '</div>';
-    };
-
-    // Header: 2 big numbers
-    let html = '<div class="kcs-grid">' +
-      cell(t("debug.rollback.total"), total.toLocaleString()) +
-      cell(t("debug.rollback.convergence"), conv === null ? "—" : conv + "%", "kcs-highlight") +
-    '</div>';
-
-    // Decision tree
-    html += '<div class="rb-tree-section">' + t("debug.rollback.decision_tree") + '</div>';
-    html += '<div class="rb-tree">' +
-      treeNode(t("debug.rollback.miss"), miss, "identify_miss", models) +
-      treeNode(t("debug.rollback.inert"), inert, "pool_inert", models) +
-      treeNode(t("debug.rollback.no_target"), noTarget, "no_target", models) +
-      treeNode(t("debug.rollback.selected"), selected, "fallback_selected", models) +
-    '</div>';
-
-    // Outcome tree
-    html += '<div class="rb-tree-section">' + t("debug.rollback.outcome_tree") + '</div>';
-    html += '<div class="rb-tree">' +
-      treeNode(t("debug.rollback.success"), success, "retry_success", models) +
-      treeNode(t("debug.rollback.retry_error"), retryErr, "retry_error", models) +
-      treeNode(t("debug.rollback.guard_error"), guardErr, "guard_error", models) +
-      treeNode(t("debug.rollback.no_fallback"), pass400, "no_fallback_return", models) +
-      treeNode(t("debug.rollback.affinity_direct"), direct, "affinity_direct", models) +
-    '</div>';
-
-    // Invariants
-    html += '<p class="kcs-breakdown">' + (inv1ok ? "✓" : "✗") + " " + t("debug.rollback.inv1") + '</p>';
-    html += '<p class="kcs-breakdown">' + (inv2ok ? "✓" : "✗") + " " + t("debug.rollback.inv2") + '</p>';
-    if (conv !== null) {
-      html += '<p class="kcs-breakdown">' + t("debug.rollback.conv_detail", {
-        direct: direct.toLocaleString(), success: success.toLocaleString(),
-      }) + '</p>';
+    } else {
+      html += '<div class="rb-tree-child rb-tree-sub"><span class="rb-tree-model" style="color:var(--text3)">no per-model data</span></div>';
     }
+    html += '</div>';
 
-    // ── 池状态(可折叠树,rb-tree 同款交互):池头 = 模型+状态+
-    // 总数/已配置/未配置(为后续 rollback 策略预留同构计数位——
-    // 届时每策略一组计数);展开 = 每个部署的原始声明配置。
-    // 数值用紧凑格式(200K/1M);状态判定仅计启用行,原始行展示全部。
+    // ── Pool States:三能力标签(design §6.2)。树头 = 模型 + 三标签,
+    // 展开 = 实例字段行(字段名:值 同构追加,含模型级 rollback_target
+    // ——同池各行同值);不可用原因走 tooltip(§7 场景清单)。运行数字
+    // 由上面的运行时统计区承载,本面板不混排。 ──
     const pools = data.pools || [];
     if (pools.length) {
-      const stateKey = { active: "debug.rollback.state_active", rescue: "debug.rollback.state_rescue", single: "debug.rollback.state_single", unconfigured: "debug.rollback.state_unconfigured" };
       const fmtCtx = (v) => v == null ? null
         : (v >= 1000000 && v % 1000000 === 0) ? (v / 1000000) + "M"
         : v >= 1000 ? Math.round(v / 1000) + "K"
         : String(v);
+      const s1Text = (p) => p.stage1 && p.stage1.ok ? t("debug.rb.stage1_ok")
+        : t("debug.rb.stage1_single");
+      // Label states (design §6.2, stage1 B-extension): ✓ full (declared
+      // ≥2) / ◐ undeclared-fallback (multi-instance, ≤1 declared — one
+      // plain-ordered undeclared retry) / ⚠ cross-only (single-instance
+      // pool, target named inline) / ✗ single. "Undeclared" alone is no
+      // longer a ✗ — the fallback covers it.
+      const ctxText = (p) => {
+        if (!p.context) return { label: "—", tip: "" };
+        const c = p.context;
+        const rescue = c.pool_rescue || (c.ok ? "full" : "none");
+        if (rescue === "full") return { label: t("debug.rb.ctx_ok"), tip: t("debug.rb.ctx_tip_ok") };
+        if (rescue === "fallback") return { label: t("debug.rb.ctx_fallback"), tip: t("debug.rb.ctx_tip_fallback") };
+        if (c.cross_ok) {
+          const target = p.rollback_target || "?";
+          return {
+            label: t("debug.rb.ctx_cross", { target }),
+            tip: t("debug.rb.ctx_tip_cross", { target }),
+          };
+        }
+        return { label: t("debug.rb.ctx_single"), tip: t("debug.rb.ctx_tip_single") };
+      };
+      const s2Text = (p) => {
+        if (!p.stage2) return "stage2 —";
+        const target = p.rollback_target || "?";
+        if (p.stage2.ok) {
+          return p.stage2.plain
+            ? t("debug.rb.s2_plain", { target })
+            : t("debug.rb.s2_ok", { target });
+        }
+        switch (p.stage2.reason) {
+          case "unset": return t("debug.rb.s2_unset");
+          case "no_instances": return t("debug.rb.s2_noinst");
+          case "gone": return t("debug.rb.s2_gone");
+          case "no_db": return t("debug.rb.s2_nodb");
+          default: return "stage2 ✗";
+        }
+      };
       html += '<div class="rb-tree-section">' + t("debug.rollback.pools_title") + '</div>';
       html += '<div class="rb-tree">';
       for (const p of pools) {
+        const ctx = ctxText(p);
         const deps = p.deployments || [];
-        const configured = deps.filter((d) => d.max_context_tokens != null).length;
-        const label = stateKey[p.state] ? t(stateKey[p.state]) : p.state;
-        const cls = (p.state === "active" || p.state === "rescue") ? "rb-state-on" : "rb-state-dim";
+        const target = p.rollback_target || null;
+        const cls = (p.stage1 && p.stage1.ok) ? "rb-state-on" : "rb-state-dim";
         html += '<div class="rb-tree-node">' +
           '<div class="rb-tree-head" onclick="this.parentElement.classList.toggle(\'rb-open\')">' +
             '<span class="rb-tree-arrow">' + (deps.length ? '▸' : '·') + '</span>' +
             '<span class="rb-tree-label">' + esc(p.model) +
-              ' <span class="rb-state ' + cls + '">' + esc(label) + '</span></span>' +
-            '<span class="rb-tree-count">' + esc(t("debug.rollback.pool_counts", {
-              total: deps.length, configured, unconfigured: deps.length - configured,
-            })) + '</span>' +
+              ' <span class="rb-state ' + cls + '">' + esc(s1Text(p)) + '</span>' +
+              ' <span class="rb-state ' + (p.context && (p.context.pool_rescue === "full" || p.context.pool_rescue === "fallback") ? 'rb-state-on' : 'rb-state-dim') + '" title="' + esc(ctx.label) + ' — ' + esc(ctx.tip) + '">' + esc(ctx.label) + '</span>' +
+              ' <span class="rb-state ' + (p.stage2 && p.stage2.ok ? 'rb-state-on' : 'rb-state-dim') + '">' + esc(s2Text(p)) + '</span></span>' +
           '</div><div class="rb-tree-children">';
         for (const d of deps) {
           const val = fmtCtx(d.max_context_tokens);
-          // 字段名:值 —— 维测形态,后续策略新增字段按同构行追加
+          // 字段名:值 —— 维测形态;rollback_target 为模型级单值(U12),
+          // 同池各行同值,未配显示 —
           html += '<div class="rb-tree-child">' +
             '<span class="rb-tree-model mono">' + esc(d.deployment_id || "-") +
               (d.enabled === false ? ' <span class="badge badge-blocked">' + esc(t("debug.rollback.disabled")) + '</span>' : '') + '</span>' +
-            '<span class="rb-tree-val">' + (val != null
-              ? '<span class="rb-field-name">max_context_tokens</span> ' + esc(val)
-              : '<span class="muted">—</span>') + '</span>' +
+            '<span class="rb-tree-val">' +
+              (val != null
+                ? '<span class="rb-field-name">max_context_tokens</span> ' + esc(val)
+                : '<span class="muted">max_context_tokens —</span>') +
+              (target != null
+                ? ' · <span class="rb-field-name">rollback_target</span> ' + esc(target)
+                : ' · <span class="rb-field-name">rollback_target</span> <span class="muted">—</span>') +
+            '</span>' +
           '</div>';
         }
         html += '</div></div>';
       }
       html += '</div>';
     }
-
-    // ── 维测④:识别自检——新报错形态离线验证,零副作用。
-    html += '<div class="rb-tree-section">' + t("debug.rollback.selftest_title") + '</div>';
-    html += '<div class="rb-selftest"><p class="kcs-breakdown">' + t("debug.rollback.selftest_hint") + '</p>' +
-      '<textarea id="rb-st-body" rows="3" style="width:100%;font-family:var(--mono);font-size:12px" placeholder="' + t("debug.rollback.selftest_placeholder") + '"></textarea>' +
-      '<div style="display:flex;gap:8px;margin-top:6px;align-items:center">' +
-      '<input id="rb-st-status" type="number" value="400" min="100" max="599" style="width:80px" class="search-input">' +
-      '<button class="btn-small btn-primary" onclick="window._rbSelfTest()">' + t("debug.rollback.selftest_run") + '</button>' +
-      '<span id="rb-st-result" style="font-size:12px"></span></div></div>';
 
     wrap.innerHTML = html;
   }

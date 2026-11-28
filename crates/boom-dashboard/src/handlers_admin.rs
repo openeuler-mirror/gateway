@@ -4731,89 +4731,207 @@ pub async fn rollback_self_test(
 
 pub async fn get_rollback_stats(
     _session: AdminSession,
-    Extension(state): Extension<Arc<DashboardState>>,
+    Extension(state): Extension<std::sync::Arc<DashboardState>>,
 ) -> Response {
-    // Snapshot field names are the API contract. Invariants:
-    //   identify_total == identify_miss + pool_inert + no_target + fallback_selected
-    //   fallback_selected == retry_success + retry_error + guard_error
+    // Snapshot field names are the API contract. Invariants
+    // (rollback-design.md §6.1, displayed on the pane):
+    //   ① triggers == s1_selected + s1_no_candidate
+    //   ② s1_error + s1_no_candidate == s2_selected + s2_unset
+    //      + s2_no_target + s2_gate_skipped
+    //   ③ s1_selected == s1_success + s1_error + s1_guard_error
+    //     s2_selected == s2_success + s2_error + s2_guard_error
     //
-    // `pools` carries the per-model rollback POOL STATE (moved here from
-    // the Models page): declaration is the sole participation signal, so
-    // the state is derived from the deployment rows — enabled rows only
-    // (a disabled instance is not routable, it is neither a tier nor a
-    // rescue target). Computed server-side; absent rows → empty list.
+    // `pools` carries the per-model rollback STATE as the three capability
+    // labels (design §6.2): stage1 / context / stage2 — each label shows
+    // the model's ACTUAL capability, not "what was configured". Labels
+    // derive from ROUTABLE (enabled) rows + the in-memory rollback-target
+    // map. No-DB mode derives from the in-memory store instead (stage2 is
+    // always ✗ there — the target table is DB-backed).
     let mut v = serde_json::to_value(state.rollback_stats.snapshot())
         .unwrap_or_else(|_| serde_json::json!({}));
     let pools: Vec<serde_json::Value> = match &state.db_pool {
         Some(db_pool) => match boom_routing::DeploymentStore::list_all_db(db_pool).await {
             Ok(rows) => {
-                // Group by model (rows arrive model-sorted), enabled only.
-                use std::collections::BTreeMap;
+                use std::collections::{BTreeMap, HashMap, HashSet};
+                // Group RAW rows by model (expansion shows every row incl.
+                // disabled, with its original declaration); label verdicts
+                // use ENABLED rows only. has_rows/enabled_counts drive the
+                // target-side stage2 labels (gone vs 0-instances).
                 let mut by_model: BTreeMap<String, Vec<&boom_routing::DeploymentRow>> =
                     BTreeMap::new();
+                let mut has_rows: HashSet<String> = HashSet::new();
+                let mut enabled_counts: HashMap<String, usize> = HashMap::new();
+                let mut target_declared: HashMap<String, bool> = HashMap::new();
                 for r in &rows {
+                    has_rows.insert(r.model_name.clone());
                     if r.enabled.unwrap_or(true) {
-                        by_model.entry(r.model_name.clone()).or_default().push(r);
+                        *enabled_counts.entry(r.model_name.clone()).or_insert(0) += 1;
+                        if r.max_context_tokens.is_some() {
+                            target_declared.insert(r.model_name.clone(), true);
+                        }
                     }
+                    by_model.entry(r.model_name.clone()).or_default().push(r);
                 }
                 by_model
                     .into_iter()
                     .map(|(model, rs)| {
-                        // State verdict from ROUTABLE rows only (a disabled
-                        // instance is neither a tier nor a rescue target);
-                        // the deployment list is RAW — every row shown with
-                        // its original declaration value.
                         let enabled_rows: Vec<&boom_routing::DeploymentRow> =
                             rs.iter().copied().filter(|r| r.enabled.unwrap_or(true)).collect();
-                        let tiers: Vec<i64> = {
-                            let mut v: Vec<i64> = enabled_rows
-                                .iter()
-                                .filter_map(|r| r.max_context_tokens)
-                                .collect();
-                            v.sort_unstable();
-                            v.dedup();
-                            v
-                        };
-                        let undeclared = enabled_rows.len() - declared_len(&enabled_rows);
-                        let state = if tiers.is_empty() {
-                            "unconfigured"
-                        } else if tiers.len() >= 2 {
-                            "active"
-                        } else if undeclared > 0 {
-                            "rescue"
-                        } else {
-                            "single"
-                        };
-                        let deployments: Vec<serde_json::Value> = rs
-                            .iter()
-                            .map(|r| {
+                        let declared = declared_len(&enabled_rows);
+                        pool_json(
+                            &state,
+                            &model,
+                            enabled_rows.len(),
+                            declared,
+                            &has_rows,
+                            &enabled_counts,
+                            &target_declared,
+                            rs.iter().map(|r| {
                                 json!({
                                     "deployment_id": r.deployment_id.clone().unwrap_or_else(|| r.id.to_string()),
                                     "max_context_tokens": r.max_context_tokens,
                                     "enabled": r.enabled.unwrap_or(true),
                                 })
-                            })
-                            .collect();
-                        json!({
-                            "model": model,
-                            "state": state,
-                            "deployments": deployments,
-                        })
+                            }).collect(),
+                        )
                     })
                     .collect()
             }
             Err(_) => Vec::new(),
         },
-        None => Vec::new(),
+        // No-DB mode: derive pools from the in-memory store (YAML-built
+        // providers). stage2 is always ✗ no_db — boom_model_rollback_target
+        // is DB-backed. Rows carry the provider surface only.
+        None => {
+            let names = state.deployment_store.model_names();
+            names
+                .iter()
+                .map(|model| {
+                    let providers = state
+                        .deployment_store
+                        .get_providers(model)
+                        .unwrap_or_default();
+                    let declared = providers
+                        .iter()
+                        .filter(|p| p.max_context_tokens().is_some())
+                        .count();
+                    pool_json(
+                        &state,
+                        model,
+                        providers.len(),
+                        declared,
+                        &std::collections::HashSet::new(),
+                        &std::collections::HashMap::new(),
+                        &std::collections::HashMap::new(),
+                        providers
+                            .iter()
+                            .map(|p| {
+                                json!({
+                                    "deployment_id": p.deployment_id().map(str::to_string),
+                                    "max_context_tokens": p.max_context_tokens(),
+                                    "enabled": true,
+                                })
+                            })
+                            .collect(),
+                    )
+                })
+                .collect()
+        }
     };
     v["pools"] = json!(pools);
     Json(v).into_response()
 }
 
+/// Compose one pool's three-label JSON (rollback-design.md §6.2):
+/// - stage1  ✓ ⇔ ≥2 routable instances (availability retry, no config
+///   prerequisite — U16);
+/// - context ✓ ⇔ stage1 ✓ && some declaration exists (declaration =
+///   context capability proof; stage1 ✗ collapses context to ✗);
+/// - stage2  ✓ ⇔ target configured && target pool has routable instances
+///   (`plain` = target pool all-undeclared → plain policy ordering there);
+///   ✗ reasons: unset / no_instances (rows exist, all disabled) / gone
+///   (dangling target — direct DB writes only) / no_db.
+fn pool_json(
+    state: &std::sync::Arc<DashboardState>,
+    model: &str,
+    routable: usize,
+    declared: usize,
+    has_rows: &std::collections::HashSet<String>,
+    enabled_counts: &std::collections::HashMap<String, usize>,
+    target_declared: &std::collections::HashMap<String, bool>,
+    deployments: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let stage1_ok = routable >= 2;
+    // Context-capability pool rescue (label states, rollback-design.md
+    // §6.2): FULL = ≥2 declared instances (a context error anywhere has a
+    // declared-tier retry); FALLBACK = ≤1 declared but multi-instance —
+    // with the stage1 B-extension, context errors still get ONE
+    // plain-ordered undeclared retry (heterogeneous pools: undeclared
+    // siblings' real ceilings are unknown); NONE = single-instance pool
+    // (no retry target exists, fallback or otherwise).
+    let pool_rescue = if declared >= 2 {
+        "full"
+    } else if routable >= 2 {
+        "fallback"
+    } else {
+        "none"
+    };
+    let context_ok = stage1_ok;
+    let target = state.deployment_store.rollback_target_of(model);
+    let (stage2_ok, stage2_reason, stage2_plain) = match &target {
+        None => (false, "unset", false),
+        Some(t) => {
+            if state.db_pool.is_none() {
+                (false, "no_db", false)
+            } else if !has_rows.contains(t) {
+                // No rows at all — dangling (normal write paths + cascade
+                // cleanup make this direct-DB-writes only).
+                (false, "gone", false)
+            } else {
+                let n = enabled_counts.get(t).copied().unwrap_or(0);
+                if n == 0 {
+                    (false, "no_instances", false)
+                } else {
+                    (true, "", !target_declared.get(t).copied().unwrap_or(false))
+                }
+            }
+        }
+    };
+    // Cross-model context rescue (B ruling): ANY stage2-ok target can
+    // rescue a context error — a declared target via its declared
+    // instances, an all-undeclared target via the plain-ordered one-shot
+    // (design §4.2). So cross_ok == stage2_ok.
+    let cross_ok = stage2_ok;
+    json!({
+        "model": model,
+        "stage1": {
+            "ok": stage1_ok,
+            "reason": if stage1_ok { "" } else { "single" },
+        },
+        "context": {
+            "ok": context_ok,
+            // "single" inherits stage1's unavailability; "none_declared"
+            // only when stage1 is fine but the pool has no declarations.
+            "reason": if context_ok { "" } else { "single" },
+            // Label-state inputs (§6.2): pool_rescue =
+            // full/fallback/none, cross_ok = context errors rescuable via
+            // the target model.
+            "pool_rescue": pool_rescue,
+            "cross_ok": cross_ok,
+        },
+        "stage2": {
+            "ok": stage2_ok,
+            "reason": stage2_reason,
+            "plain": stage2_plain,
+        },
+        "rollback_target": target,
+        "deployments": deployments,
+    })
+}
+
 fn declared_len<'a>(rows: &[&'a boom_routing::DeploymentRow]) -> usize {
     rows.iter().filter(|r| r.max_context_tokens.is_some()).count()
 }
-
 // ═══════════════════════════════════════════════════════════
 // KVC Scheduler Stats (global counters, process lifetime)
 // ═══════════════════════════════════════════════════════════

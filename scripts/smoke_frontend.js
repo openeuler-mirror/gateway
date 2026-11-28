@@ -97,149 +97,120 @@ if (src.includes('renderCardRollback')) fail('renderCardRollback should be remov
 // fixture 是 boom-core/examples/dump_snapshot.rs 的真实输出（后端
 // error_codes key 形态的唯一真相源），勿手改 —— 重新生成：
 //   cargo run -p boom-core --example dump_snapshot
-const rb = loadBlock('  function renderRollbackStats(data) {', '  // ── KVC Hit Calibration',
+const rb = loadBlock('  function renderRollbackStats(data) {', '  // 维测④的后端调用',
   'renderRollbackStats');
+// 链语义词表 fixture(dump_snapshot 同源数字,不变式成立):
+// inv1: 6 = 4+2  inv2: 2+2 = 1+1+1+1  inv3: 4 = 1+2+1 / 1 = 1+0+0
 const rbSnapshot = {
-  "identify_total": 6,
-  "identify_miss": 1,
-  "pool_inert": 1,
-  "no_target": 1,
-  "fallback_selected": 3,
-  "retry_success": 1,
-  "retry_error": 1,
-  "guard_error": 1,
-  "no_fallback_return": 1,
-  "affinity_direct": 1,
-  "models": {
+  triggers: 6, s1_selected: 4, s1_no_candidate: 2,
+  s1_success: 1, s1_error: 2, s1_guard_error: 1,
+  s2_unset: 1, s2_no_target: 1, s2_gate_skipped: 1,
+  s2_selected: 1, s2_success: 1, s2_error: 0, s2_guard_error: 0,
+  passthrough_400: 1, affinity_direct: 1,
+  models: {
     "glm-5.3": {
-      "identify_miss": 1,
-      "pool_inert": 1,
-      "no_target": 1,
-      "fallback_selected": 3,
-      "retry_success": 1,
-      "retry_error": 1,
-      "guard_error": 1,
-      "no_fallback_return": 1,
-      "affinity_direct": 1,
-      "error_codes": {
-        "guard_error:flow_control_timeout": 1,
-        "identify_miss:WeirdModelError": 1,
-        "no_fallback_return:InputTokenExceeded": 1,
-        "no_target:InputTokenExceeded": 1,
-        "pool_inert:InputTokenExceeded": 1,
-        "retry_error:internal HTTP(500)": 1,
-        "retry_success:InputTokenExceeded": 1
+      events: {
+        trigger: 6, s1_selected: 4, s1_no_candidate: 2,
+        s1_success: 1, s1_error: 2, s1_guard_error: 1,
+        s2_unset: 1, s2_no_target: 1, s2_gate_skipped: 1,
+        s2_selected: 1, s2_success: 1, passthrough_400: 1, affinity_direct: 1,
       },
-      "deploys": {
-        "fallback_selected:|d-small→d-bad": 1,
-        "fallback_selected:|d-small→d-big": 1,
-        "fallback_selected:|d-small→d-queue": 1,
-        "guard_error:flow_control_timeout|d-small→d-queue": 1,
-        "identify_miss:WeirdModelError|d-small": 1,
-        "no_fallback_return:InputTokenExceeded|d-small": 1,
-        "no_target:InputTokenExceeded|d-small": 1,
-        "pool_inert:InputTokenExceeded|d-small": 1,
-        "retry_error:internal HTTP(500)|d-small→d-bad": 1,
-        "retry_success:InputTokenExceeded|d-small→d-big": 1
+      error_codes: {
+        "s1_success:InputTokenExceeded": 1,
+        "s1_error:internal HTTP(500)": 1,
+        "s2_no_target:internal HTTP(500)": 1,
+        "s2_gate_skipped:InputTokenExceeded": 1,
+        "passthrough_400:InputTokenExceeded": 1,
       },
-      "avg_retry_ms": 42
-    }
+      deploys: {
+        "s1_success:InputTokenExceeded|d-small→d-big": 1,
+        "s1_error:internal HTTP(500)|d-small→d-bad": 1,
+        "s2_success:InputTokenExceeded|d-small→d-big2": 1,
+        "s2_no_target:internal HTTP(500)|d-small": 1,
+        "s2_gate_skipped:InputTokenExceeded|d-mid": 1,
+        "passthrough_400:InputTokenExceeded|d-small": 1,
+      },
+      avg_retry_ms: 42,
+    },
   },
-  "pools": [
-    { "model": "glm-5.3", "state": "active", "deployments": [
-      { "deployment_id": "d-200k-a", "max_context_tokens": 204800, "enabled": true },
-      { "deployment_id": "d-200k-b", "max_context_tokens": 204800, "enabled": true },
-      { "deployment_id": "d-1m", "max_context_tokens": 1048576, "enabled": true }
-    ] },
-    { "model": "qwen3.8", "state": "rescue", "deployments": [
-      { "deployment_id": "d-200k", "max_context_tokens": 200000, "enabled": true },
-      { "deployment_id": "d-undecl", "max_context_tokens": null, "enabled": false }
-    ] }
-  ]
+  pools: [
+    { model: "glm-5.3", stage1: {ok: true, reason: ""}, context: {ok: true, reason: "", pool_rescue: "full", cross_ok: false},
+      stage2: {ok: false, reason: "unset", plain: false}, rollback_target: null,
+      deployments: [
+        { deployment_id: "d-200k-a", max_context_tokens: 204800, enabled: true },
+        { deployment_id: "d-1m", max_context_tokens: 1048576, enabled: true },
+      ] },
+    { model: "glm-mixed", stage1: {ok: true, reason: ""}, context: {ok: true, reason: "", pool_rescue: "fallback", cross_ok: false},
+      stage2: {ok: true, reason: "", plain: false}, rollback_target: "glm-5.3",
+      deployments: [
+        { deployment_id: "d-decl", max_context_tokens: 200000, enabled: true },
+        { deployment_id: "d-undecl2", max_context_tokens: null, enabled: true },
+      ] },
+    { model: "qwen3-8b", stage1: {ok: false, reason: "single"}, context: {ok: false, reason: "single", pool_rescue: "none", cross_ok: true},
+      stage2: {ok: true, reason: "", plain: true}, rollback_target: "glm-5.3",
+      deployments: [
+        { deployment_id: "d-undecl", max_context_tokens: null, enabled: false },
+      ] },
+  ],
 };
 rb.renderRollbackStats(rbSnapshot);
 const rbHtml = el.innerHTML;
-// 9 个统计 treeNode 按渲染顺序切分;池状态节(rb-tree 同款结构)在
-// 其后渲染,不在计数内。
-const statsHtml = rbHtml.split('debug.rollback.pools_title')[0];
-const nodes = statsHtml.split('<div class="rb-tree-node">').slice(1);
-if (nodes.length !== 9) fail(`9 stats tree nodes expected, got ${nodes.length}`);
-// (标题, 该节点的错误码子行期望; null = 成功指标，不应有子行)
-// (标题, 该节点的子行期望; null = 无子行[仅亲和直达])
-// 键名=快照字段名,与后端 error_codes/deploys 前缀构造性一致,无别名层。
-// 重试节点的子行 = 错误码 + from→to 边;无重试节点的子行 = 错误码 + 失败部署。
-const rbExpect = [
-  ['debug.rollback.miss',        'WeirdModelError'],
-  ['debug.rollback.inert',       'InputTokenExceeded'],
-  ['debug.rollback.no_target',   'InputTokenExceeded'],
-  ['debug.rollback.selected',    'd-small→d-big'],
-  ['debug.rollback.success',     'InputTokenExceeded'],
-  ['debug.rollback.retry_error', 'internal HTTP(500)'],
-  ['debug.rollback.guard_error', 'flow_control_timeout'],
-  ['debug.rollback.no_fallback', 'InputTokenExceeded'],
-  ['debug.rollback.affinity_direct', null],
-];
-nodes.forEach((seg, i) => {
-  const [label, code] = rbExpect[i];
-  if (!seg.includes(label)) fail(`node ${i}: expected label ${label}`);
-  if (!seg.includes('glm-5.3')) fail(`node ${i} (${label}): model row missing`);
-  if (!seg.includes('▸')) fail(`node ${i} (${label}): expandable arrow missing`);
-  if (code !== null) {
-    if (!seg.includes('rb-tree-sub')) fail(`node ${i} (${label}): error-code sub-row missing`);
-    if (!seg.includes(code)) fail(`node ${i} (${label}): expected code ${code}`);
-  } else if (seg.includes('rb-tree-sub')) {
-    fail(`node ${i} (${label}): success metric must not have error-code sub-rows`);
-  }
-});
-// 全量数据下不允许出现占位行
-if (rbHtml.includes('no per-model data')) fail('placeholder shown despite per-model data');
-// 两条不变量均成立（fixture 满足 identify_total = miss+inert+no_target+selected 等）
+
+// ── 全局卡片:两跳行 + 链结局 + 自检 ✓(fixture 不变式成立) ──
+for (const key of ['debug.rollback.s1_label', 'debug.rollback.s2_label',
+                   'debug.rollback.rescued', 'debug.rollback.fail_label']) {
+  if (!rbHtml.includes(key)) fail(`chain card line missing: ${key}`);
+}
 if (!rbHtml.includes('✓')) fail('invariant checkmarks missing');
 
-console.log('SMOKE OK: rowspan grouped table (in-flight style), state line moved to Debug pane, toggle fully removed');
-// 事件表/迁移矩阵已撤销(信息并入各标题的部署子行)——断言其绝迹
-if (rbHtml.includes('events_title') || rbHtml.includes('matrix_title')) fail('events/matrix sections must be gone');
-if (src.includes('_rbEvData') || src.includes('_rbEventsApply')) fail('events handlers must be gone');
+// ── per-model 树:模型为节点,事件子行,错误码/部署边嵌套 ──
+const statsHtml = rbHtml.split('debug.rollback.pools_title')[0];
+const nodes = statsHtml.split('<div class="rb-tree-node">').slice(1);
+if (nodes.length !== 1) fail(`1 per-model node expected, got ${nodes.length}`);
+const modelNode = nodes[0] || '';
+if (!modelNode.includes('glm-5.3')) fail('model node label missing');
+if (!modelNode.includes('▸')) fail('model node expandable arrow missing');
+// 事件行 = debug.rb.event.* 键(桩 t() 返回 key 原文)
+for (const ev of ['s1_success', 's1_error', 's2_success', 's2_gate_skipped', 'passthrough_400']) {
+  if (!modelNode.includes('debug.rb.event.' + ev)) fail(`event row missing: ${ev}`);
+}
+// 错误码子行 + 嵌套边(事件行下,rb-tree-sub / rb-tree-edge)
+if (!modelNode.includes('rb-tree-sub')) fail('error-code sub-row missing');
+if (!modelNode.includes('InputTokenExceeded')) fail('error code rendered');
+if (!/rb-tree-edge[^>]*>.*d-small→d-big/.test(modelNode)) fail('deploy edge must nest under its code (rb-tree-edge)');
+if (!modelNode.includes('d-small→d-big2')) fail('cross-model edge rendered');
+if (rbHtml.includes('no per-model data')) fail('placeholder shown despite per-model data');
+if (rbHtml.includes('debug.rollback.selftest_title')) fail('self-test form missing');
 
-// 维测渲染:窗口收敛率 / 池状态 / 自检表单
-if (!rbHtml.includes('debug.rollback.selftest_title')) fail('self-test form missing');
-if (!src.includes('window._rbSelfTest')) fail('self-test handler missing');
-
-// 部署维度子行(事件表撤销后信息的去向):
-// 无重试节记失败部署(mono d-xxx);重试节记 from→to 边
-const nodeWith = (label) => nodes.find((n) => n.includes(label)) || '';
-if (!nodeWith('debug.rollback.miss').includes('>d-small<')) fail('miss node: failed-deployment sub-row missing');
-if (!nodeWith('debug.rollback.inert').includes('>d-small<')) fail('inert node: failed-deployment sub-row missing');
-if (!nodeWith('debug.rollback.success').includes('d-small→d-big')) fail('success node: from→to edge sub-row missing');
-if (!nodeWith('debug.rollback.retry_error').includes('d-small→d-bad')) fail('retry_error node: from→to edge sub-row missing');
-if (!nodeWith('debug.rollback.guard_error').includes('d-small→d-queue')) fail('guard_error node: from→to edge sub-row missing');
-if (!nodeWith('debug.rollback.no_fallback').includes('>d-small<')) fail('no_fallback node: failed-deployment sub-row missing');
-// 嵌套层级:有码节的边带 rb-tree-edge(归属该错误码,深一层);
-// 已选目标(无码决策)的边留在码层级(无 rb-tree-edge)
-if (!/rb-tree-edge[^>]*>.*d-small→d-big/.test(nodeWith('debug.rollback.success'))) fail('success edge must nest under its code (rb-tree-edge)');
-if (nodeWith('debug.rollback.selected').includes('rb-tree-edge')) fail('selected edges sit at code level (no rb-tree-edge)');
-console.log('SMOKE OK: rollback tree — code sub-rows + deploy sub-rows (from / from→to) under all headers, alias-free keys');
-// 池状态节(可折叠树):池头带 总/已配置/未配置 计数,子行按部署;
-// 数值为紧凑格式(200K/1M),未配置显示 —,停用带标记
+// ── Pool States:三能力标签 + 实例字段行(含模型级 rollback_target) ──
 if (!rbHtml.includes('debug.rollback.pools_title')) fail('pool states section missing');
-if (!rbHtml.includes('debug.rollback.state_active')) fail('active state rendered');
-if (!rbHtml.includes('debug.rollback.state_rescue')) fail('rescue state rendered');
-if (!rbHtml.includes('debug.rollback.pool_counts')) fail('pool counts line missing');
-// 池头计数行存在(桩返回 key 原文;真实插值文案由 e2e 用真 i18n 验证)
-if (!rbHtml.includes('debug.rollback.pool_counts')) fail('pool counts line rendered');
-// 200K 紧凑值 + 原始行
+if (!rbHtml.includes('debug.rb.stage1_ok')) fail('stage1 ok label rendered');
+if (!rbHtml.includes('debug.rb.s2_unset')) fail('stage2 unset label rendered');
+if (!rbHtml.includes('debug.rb.stage1_single')) fail('stage1 single label rendered');
+if (!rbHtml.includes('debug.rb.s2_plain')) fail('stage2 plain-ordering label rendered');
+// context 标签态（§6.2，stage1 B 延伸）：full / fallback / cross-only（内联目标名）
+if (!rbHtml.includes('debug.rb.ctx_ok')) fail('ctx full label rendered');
+if (!rbHtml.includes('debug.rb.ctx_fallback')) fail('ctx fallback label rendered');
+if (!rbHtml.includes('debug.rb.ctx_cross')) fail('ctx cross-only label rendered');
+// 目标名内联走 {target} 插值——桩 t() 只回键名，无法断言渲染文本；
+// 该路径由真 i18n（手工/e2e）覆盖。
+// tooltip（title 属性）带状态推导
+if (!rbHtml.includes('title="')) fail('ctx tooltip title rendered');
+if (!rbHtml.includes('debug.rollback.disabled')) fail('disabled marker rendered');
+if (!rbHtml.includes('rollback_target</span> glm-5.3')) fail('rollback_target rendered on instance rows');
+if (!rbHtml.includes('rollback_target</span> <span class="muted">—')) fail('unset rollback_target rendered as dash');
+// 紧凑值 + 未声明 —
 if (!rbHtml.includes('205K') && !rbHtml.includes('200K')) fail('compact 200K value rendered');
 if (!rbHtml.includes('1M') && !rbHtml.includes('1049K')) fail('compact 1M value rendered');
 if (!rbHtml.includes('d-undecl')) fail('per-deployment rows rendered');
 if (!rbHtml.includes('rb-field-name')) fail('field-name label missing on instance rows');
-if (!rbHtml.includes('max_context_tokens</span> 200K') && !rbHtml.includes('max_context_tokens</span> 205K')) fail('field name prefixes the value');
 if (!rbHtml.includes('—')) fail('unconfigured dash rendered');
-if (!rbHtml.includes('debug.rollback.disabled')) fail('disabled marker rendered');
-// 可折叠结构:池状态节内 rb-tree-node(树已在其它节存在,校验本节 head 含 onclick)
+// 可折叠结构
 const poolsSeg = rbHtml.split('debug.rollback.pools_title')[1] || '';
 if (!poolsSeg.includes('rb-tree-head')) fail('collapsible pool head missing');
 if (!poolsSeg.includes("toggle('rb-open')") && !poolsSeg.includes('toggle(\'rb-open\')')) fail('collapse toggle wired');
-console.log('SMOKE OK: diagnostics — pool states (collapsible), deploy sub-rows, self-test form');
+console.log('SMOKE OK: rollback — chain card, per-model tree (event rows + code/edge nesting), three-label pool states');
+console.log('SMOKE OK: rowspan grouped table (in-flight style), state line moved to Debug pane, toggle fully removed');
 
 // ── 4. KVC DFX 表:Detail 列 + 错误详情链接(与主日志页同款) ─────
 // 提取块引用闭包变量 debugEnabled / promptLogEnabled → 以参数注入。

@@ -177,20 +177,20 @@ origin 为上下文错误且解析出 `requested_tokens` 时启用（其余错�
 | 标签 | ✓ | ✗ | 判定 |
 |---|---|---|---|
 | stage1 | `stage1 ✓` | `stage1 ✗ 单实例` | ≥2 在线实例（可用性回退，无配置前提） |
-| context | `上下文回退 ✓` | `上下文回退 ◐ 池内兜底` / `上下文回退 ⚠ 仅跨模型→{目标}` / `上下文回退 ✗ 单实例` | **4 态**（stage1 B 延伸后）：full（声明 ≥2）/ fallback（多实例但声明 ≤1——池内兜底一次）/ none（单实例池）；none 且 stage2 ✓ → ⚠ 仅跨模型（内联目标名）；“无声明”不再是 ✗（兜底覆盖） |
+| context | `上下文回退 ✓` | `上下文回退 ◐ 未声明兜底` / `上下文回退 ⚠ 仅跨模型→{目标}` / `上下文回退 ✗ 单实例` | **4 态**（stage1 B 延伸后）：full（声明 ≥2）/ fallback（多实例但声明 ≤1——未声明兜底一次）/ none（单实例池）；none 且 stage2 ✓ → ⚠ 仅跨模型（内联目标名）；“无声明”不再是 ✗（兜底覆盖） |
 | stage2 | `stage2 ✓`（目标池全未声明时 `(普通排序)`） | `✗ 未配` / `✗ 0实例` / `⚠ 目标已不存在` | 目标已配 && 目标池候选非空 |
 
 ```
-▸ glm-5.3      stage1 ✓ · context ✓ · stage2 ✓
+▸ glm-5.3      stage1 ✓ · 上下文回退 ✓ · stage2 ✓→glm-air
     air-1   max_context_tokens 200K · rollback_target → glm-air
     air-2   max_context_tokens 1M · rollback_target → glm-air
     air-3   max_context_tokens — · rollback_target → glm-air   ← 未声明：可用性最低档候选；B 延伸后兼作上下文兜底
-▸ glm-mixed    stage1 ✓ · 上下文回退 ◐ 池内兜底 · stage2 ✓→glm-air     ← 声明=1 + 未声明混池
+▸ glm-mixed    stage1 ✓ · 上下文回退 ◐ 未声明兜底 · stage2 ✓→glm-air     ← 声明=1 + 未声明混池
 ▸ nas-mini     stage1 ✗ 单实例 · 上下文回退 ⚠ 仅跨模型→big · stage2 ✓→big  ← 单实例池，靠 big 救（B 案含普通排序）
 ▸ deepseek-v4  stage1 ✗ 单实例 · 上下文回退 ⚠ 仅跨模型→rb-b · stage2 ✓→rb-b
-▸ v4-edge      stage1 ✓ · 上下文回退 ◐ 池内兜底 · stage2 ✗ 未配
+▸ v4-edge      stage1 ✓ · 上下文回退 ◐ 未声明兜底 · stage2 ✗ 未配
 ▸ legacy-7b    stage1 ✗ 单实例 · 上下文回退 ✗ 单实例 · stage2 ✗ 未配
-▸ rb-mix      stage1 ✓ · 上下文回退 ◐ 池内兜底 · stage2 ✗ 未配       ← 唯一声明者失败，未声明兄弟兜（RB-004）
+▸ rb-mix      stage1 ✓ · 上下文回退 ◐ 未声明兜底 · stage2 ✗ 未配       ← 唯一声明者失败，未声明兄弟兜（RB-004）
 ▸ fusion-auto  stage1 — · 上下文回退 — · stage2 —（fusion v1 不参与）
 ▸ "*"          stage1 ✓ · 上下文回退 ✓ · stage2 ✗ 未配
 ```
@@ -199,7 +199,7 @@ origin 为上下文错误且解析出 `requested_tokens` 时启用（其余错�
 
 ```
 pool_rescue = full（声明实例 ≥2） → 上下文回退 ✓
-            = fallback（多实例但声明 ≤1） → ◐ 池内兜底（B 延伸：兜一次）
+            = fallback（多实例但声明 ≤1） → ◐ 未声明兜底（B 延伸：兜一次）
             = none（单实例池）：
                 cross_ok（= stage2 ✓）→ ⚠ 仅跨模型→{目标}
                 否则 → ✗ 单实例
@@ -246,14 +246,13 @@ pool_rescue = full（声明实例 ≥2） → 上下文回退 ✓
 | 5 | 401/403 原路径不回落 | 进链（auto-offline 计数不变） | U1 推论 |
 | 6 | 识别仅服务 context 分派 | 识别服务候选分派 + finalize + §4.2 门 | 统一推论 |
 
-### 8.2 ΔPRs
+### 8.2 ΔPRs（已全部落地：52fc003 / 962f0da / ΔPR4 提交）
 
-| ΔPR | 内容 | 风险 |
+| ΔPR | 内容 | 状态 |
 |---|---|---|
-| ΔPR1 配置面 | `boom_model_rollback_target` 表 + store + AdminCommand + CATEGORY_ROUTING 对账分支 + 编辑弹窗 select + patterns 节改名（alias 兼容）+ 徽标语义 | 低 |
-| ΔPR2 执行改造 | attempt → attempt_rollback 两跳平铺；select_fallback 档位逻辑 → 通用分桶排序；trigger 放宽到全 Err；rb_rebind 改两跳 outcome | 核心 |
-| ΔPR3 finalize/gate | finalize 保留改造 + stage2 上下文能力门 | 低 |
-| ΔPR4 观测 | stats 树 stage 维度 + i18n + Pool States rb-tree 三标签 | 低 |
+| ΔPR1 配置面 | `boom_model_rollback_target` 表 + store + AdminCommand + CATEGORY_ROUTING 对账分支 + 编辑弹窗 select + patterns 节改名（alias 兼容） | ✅ 52fc003 |
+| ΔPR2+3 执行改造 | attempt_rollback 两跳平铺 + 通用分桶排序 + trigger 放宽全 Err + stage2 能力门 + stats 链词表（stage 维度）+ 审计/trace 带 stage | ✅ 962f0da |
+| ΔPR4 观测 | Debug 页链卡片 + per-model 树（事件行 + 码/边嵌套）+ Pool States 三能力标签（实例行含 rollback_target）+ i18n + 冒烟测试 | ✅ |
 
 ### 8.3 测试要点
 
