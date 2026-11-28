@@ -501,8 +501,8 @@ async fn single_instance_no_target_is_no_retry() {
 /// 目标档不足 → 门拦（§4.2：requested 250K vs 目标最大 200K，秒级空跑免掉）。
 #[tokio::test]
 async fn gate_skips_stage2_when_target_cannot_fit() {
-    let a1 = prov(RbProvider::failing("a1", Some(200_000), 400, CTX_250K));
-    let a2 = prov(RbProvider::failing("a2", Some(200_000), 400, CTX_250K));
+    let a1 = prov(RbProvider::failing("a1", Some(500_000), 400, CTX_250K));
+    let a2 = prov(RbProvider::failing("a2", Some(500_000), 400, CTX_250K));
     let t1 = prov(RbProvider::new("t1", Some(200_000)));
     let (store, router) = router_with(&[
         ("m", vec![a1.clone(), a2.clone()]),

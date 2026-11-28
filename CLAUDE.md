@@ -61,6 +61,7 @@ boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依
 | boom-provider | 构建 Provider 实例（OpenAI/Anthropic/Bedrock 等） | 不做密钥校验、不做计费 |
 | boom-limiter | 滑动窗口限流、并发控制、PlanStore、配额增量同步协议（§12） | 不感知 Provider |
 | boom-routing | DeploymentStore、AliasStore、调度策略、Fusion 虚拟 Provider 编排 | 不实现上游 HTTP 协议；只调用 `Provider` trait |
+| boom-rollback | 两级回退链执行（stage1 同模型 → stage2 跨模型；候选分桶/能力门/记忆跟随衔接），依赖 boom-core/routing/flowcontrol | 不持有 AppState；handler 胶水（rb_fail!/rb_rebind! 宏）留在 boom-main |
 | boom-gatekeeper | 客户端拦截（client blocklist 规则匹配 + enabled 开关，DB 权威） | 不做密钥校验、不做路由 |
 | boom-audit | 请求日志读写（boom_request_log 表） | 不做路由决策 |
 | boom-trace | 请求级 trace 链路 + 延迟分布（in-memory 直方图、慢请求 ring buffer、OTLP traces 导出） | 不写 DB 表（持久化归 boom-audit）、不记 prompt 内容（归 boom-promptlog）、不做路由决策 |
@@ -74,7 +75,7 @@ boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依
 每个模块拥有且只操作自己的表。**跨模块直接操作他人的表是禁止的**。
 
 - boom-audit: `boom_request_log`, `boom_user_tag_config`
-- boom-routing: `boom_model_deployment`, `boom_model_alias`, `boom_workflow_definition`, `boom_workflow_model`, `boom_cost_template`
+- boom-routing: `boom_model_deployment`, `boom_model_alias`, `boom_model_rollback_target`（模型级跨模型回退目标，PK=model_name 单目标结构保证）, `boom_workflow_definition`, `boom_workflow_model`, `boom_cost_template`
 - boom-limiter: `boom_rate_limit_state`（复合主键 cache_key+window_start，窗口代次共存）, `boom_rate_limit_cumulative`, `boom_quota_delta`（增量水位）, `boom_key_plan_assignment`, `boom_rate_limit_plan`, `boom_team_plan_assignment`
 - boom-gatekeeper: `boom_client_block_rule`, `boom_client_blocklist_state`
 - boom-state: `boom_instance_state`（心跳）, `boom_config_revision`（category 计数器）
@@ -141,7 +142,7 @@ Dashboard 需要执行写操作（创建模型、修改配置等）时：
 三个测试都不过 → 进 DB，且**必须在看板上可见可编辑**（否则就是死配置）。配套角色分界：**YAML = 部署者的环境参数，DB = 运营者的业务参数**。
 
 - SIGHUP / `POST /admin/config/reload` 触发热加载。
-- **DB 是唯一运行时权威（业务配置）**：model_list、alias、plan、client_blocklist（含 enabled 开关与规则）、workflow_settings、cost 模板、`general_settings.user_tag_headers`（业务观测配置，唯一从 general_settings 迁出的例外）全部以 DB 为准。YAML 中的这些 runtime section / 字段 **完全 inert**（reload 忽略、启动只作 seed）。
+- **DB 是唯一运行时权威（业务配置）**：model_list、alias、rollback_targets（跨模型回退目标；无 DB 模式下 YAML 是运行时源）、plan、client_blocklist（含 enabled 开关与规则）、workflow_settings、cost 模板、`general_settings.user_tag_headers`（业务观测配置，唯一从 general_settings 迁出的例外）全部以 DB 为准。YAML 中的这些 runtime section / 字段 **完全 inert**（reload 忽略、启动只作 seed；rollback_targets 写走 `PUT /admin/models/rollback-target`，组删空/改名移走最后一行时级联清理双向引用）。
 - **YAML 只保留进程/主机级配置**：server、general_settings（master_key/database_url）、router_settings 非全局字段、prompt_log、trace、hooks、deployment_health_check。自举链（db_url/master_key/监听地址）永远来自 YAML 或环境变量。**调度策略组六字段**（schedule_policy / key_affinity_context_threshold / key_affinity_ttl_secs / rebalance_threshold / kvc_aware.router_ttl_secs / kvc_aware.max_blocks）DB 化：`boom_router_policy` 单行表首启 seed（存量行 kvc_max_blocks 列为 NULL 时从 YAML 值一次性回填）、写走 `PUT /admin/router-policy`（boom-main 校验+写行+bump+重建策略对象，schedule_policy 翻转才重建 KV trie；max_blocks 单独变化走 set_block_capacity 热调容不清 trie）；adopt 在策略构建之前 overlay 到 router_settings（policy 构造期冻结参数值）；reload 的 adopt 在 kvc 重建门控之前（门控比较 effective 值，防 YAML 残留分歧值误清 trie）。**行为开关三元组**（enable_priority_header / strip_claude_code_attribution / forward_client_headers）亦 DB 化：`boom_config` KV `router_behavior` 首启 seed、写走 `PUT /admin/router-behavior`（boom-main 写 KV + bump + swap inner config；三字段逐请求读 inner.config，无需重建任何机制）。
 - **seed 幂等**：启动时若业务表全空且 `boom_config_meta` 无 seed 标记，才从 YAML runtime section 导入（`seed_if_empty`，单事务 + advisory lock，GaussDB 不支持时 warn 降级）。标记存在则跳过——"删光模型后重启被 YAML 复活"不会发生。灾备恢复 = 空库 + 回写生成的 YAML 快照重启。
 - **无 DB 回退模式**（`general_settings.database_url` 缺失，master-key-only/e2e fixture）：保留 YAML 构建路径（clear+rebuild），这是部署形态选择（Kong dbless 模式），不是双权威合并。
@@ -195,7 +196,7 @@ CRUD handler（model/alias/plan/quota/blocklist/workflow/cost template 等）的
 - **回写按钮**（`POST /dashboard/api/admin/config/writeback`）：同上管道 → 写回启动文件（先 `.bak` 单槽备份）。env bootstrap 模式下则在 cwd 生成新 `config.yaml`（0600）。用途 = 回滚种子/灾备工件，**不是**恢复同步语义。
 - 文件含明文 secrets（api_key 等）——0600、视同备份工件。
 
-**进程级配置写路径不变**：Config 页 section editor 走 `update_config_section`（读 YAML → 改单 section → 写回 → reload），但带**黑名单**（`DB_OWNED_PATHS`，与 state.rs 保持同步）：`model_list` / `plan_settings` / `client_blocklist` / `router_settings.model_group_alias` / `workflow_settings` / `cost_templates` / `general_settings.user_tag_headers` / `rate_limit` 一律拒绝并指向 Dashboard CRUD（倒数第二项走 `PUT /admin/user-tag-headers`）。env bootstrap 模式（无文件）下 section editor 报错指向回写按钮。
+**进程级配置写路径不变**：Config 页 section editor 走 `update_config_section`（读 YAML → 改单 section → 写回 → reload），但带**黑名单**（`DB_OWNED_PATHS`，与 state.rs 保持同步）：`model_list` / `plan_settings` / `client_blocklist` / `router_settings.model_group_alias` / `workflow_settings` / `cost_templates` / `rollback_targets` / `general_settings.user_tag_headers` / `rate_limit` 一律拒绝并指向 Dashboard CRUD（倒数第三项走 `PUT /admin/models/rollback-target`，倒数第二项走 `PUT /admin/user-tag-headers`）。env bootstrap 模式（无文件）下 section editor 报错指向回写按钮。
 
 **plan_settings.default_plan / default_team_plan / client_blocklist.enabled 三个原 YAML 项**已 DB 化（`boom_rate_limit_plan.is_default_team` 部分唯一索引 + `boom_client_blocklist_state` 单行表），各有专属 Dashboard 端点。**rate_limit 兜底节（enabled/default_rpm/default_tpm/window_limits）**亦已 DB 化：`boom_config` KV `rate_limit_fallback` + CATEGORY_PLAN 广播，`PlanStore` 持运行时值，端点 `PUT /admin/rate-limit-fallback`（rate-limit 计数器集群共享，阈值必须同源，否则同一 key 经不同实例执法不一致）。**调度策略组**亦已 DB 化（`boom_router_policy` 单行表 + CATEGORY_ROUTER_POLICY，端点 `PUT /admin/router-policy`，重建逻辑归 boom-main `apply_router_policy`）。**行为开关三元组**亦已 DB 化（`boom_config` KV `router_behavior` + CATEGORY_ROUTER_BEHAVIOR，端点 `PUT /admin/router-behavior`，apply = `swap_inner_config`，General 卡片保存为三通道混合：user_tag PUT + behavior PUT + 点状 YAML seed 写）。`router_settings` 整节**不进** section editor 黑名单——混合节（trace 先例），YAML 值作 seed 写入合法。
 
@@ -234,6 +235,7 @@ crates/                 — 全部 workspace 成员 crate
   boom-provider/        — LLM Provider 实现（OpenAI/Anthropic/Bedrock 等）
   boom-limiter/         — 速率限制 + 并发控制 + PlanStore + 配额增量同步协议
   boom-routing/         — DeploymentStore + AliasStore
+  boom-rollback/        — 两级回退链（docs/rollback-design.md）
   boom-audit/           — 请求日志读写
   boom-trace/           — 请求级 trace 链路 + 延迟分布
   boom-dashboard/       — Web 管理 UI + REST API
