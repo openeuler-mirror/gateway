@@ -474,6 +474,9 @@ pub struct RollbackStats {
     // ── stage2 (cross-model retry) ──
     /// Stage2 evaluated, no rollback target configured.
     s2_unset: std::sync::atomic::AtomicU64,
+    /// Stage2 evaluated, target configured, but the key lacks access to
+    /// the target model — stage2 blocked by permission (design U9 revised).
+    s2_permission_denied: std::sync::atomic::AtomicU64,
     /// Stage2 evaluated, target pool has no candidates (empty/gone, or
     /// no declared instances for a context error — design §4.2).
     s2_no_target: std::sync::atomic::AtomicU64,
@@ -507,6 +510,7 @@ pub struct RollbackStatsSnapshot {
     pub s1_error: u64,
     pub s1_guard_error: u64,
     pub s2_unset: u64,
+    pub s2_permission_denied: u64,
     pub s2_no_target: u64,
     pub s2_gate_skipped: u64,
     pub s2_selected: u64,
@@ -834,6 +838,14 @@ impl RollbackStats {
         self.record_model(model, "s2_unset");
     }
 
+    /// stage2 evaluation: target configured but key lacks access — blocked.
+    /// Distinct from s2_unset (no target configured): operators need to
+    /// tell "forgot to configure" from "configured but key can't use it".
+    pub fn record_s2_permission_denied(&self, model: &str) {
+        Self::rb_bump(&self.s2_permission_denied);
+        self.record_model(model, "s2_permission_denied");
+    }
+
     /// stage2 evaluation: target configured but no candidates (pool
     /// empty/gone, or a context error with no declared instances in the
     /// target pool — design §4.2: an undeclared instance is not a context
@@ -961,6 +973,7 @@ impl RollbackStats {
             s1_error: self.s1_error.load(Relaxed),
             s1_guard_error: self.s1_guard_error.load(Relaxed),
             s2_unset: self.s2_unset.load(Relaxed),
+            s2_permission_denied: self.s2_permission_denied.load(Relaxed),
             s2_no_target: self.s2_no_target.load(Relaxed),
             s2_gate_skipped: self.s2_gate_skipped.load(Relaxed),
             s2_selected: self.s2_selected.load(Relaxed),

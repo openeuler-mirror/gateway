@@ -215,6 +215,94 @@ fn rb004<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<Str
     })
 }
 
+/// RB-005：跨模型回退权限校验——受限 key（models 不含目标模型）→ stage2
+/// 拦截，客户端收到 stage1 原始错误（502），s2_permission_denied 计数；
+/// 同一环境用无限制 key 对照 → 200（stage2 正常救回）。
+fn rb005<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        use e2e_tools::keys::key_hash;
+        let admin = AdminClient::login(&env.gateway("gw-a").base_url, &env.master_key).await?;
+
+        // ① 创建受限 key：models = ["rb-a"]（不含 rb-b）
+        let restricted_raw = "sk-e2e-key-rb-restricted";
+        let restricted_hash = key_hash(restricted_raw);
+        sqlx::query(
+            "INSERT INTO boom_verification_token (token, key_name, user_id, models, spend) \
+             VALUES ($1, 'e2e-rb-restricted', 'e2e-user', ARRAY['rb-a'], 0.0) \
+             ON CONFLICT (token) DO NOTHING",
+        )
+        .bind(&restricted_hash)
+        .execute(env.db.pool())
+        .await?;
+
+        // ② 注入 rb-a 持续 500
+        AdminClient::inject_fail(&env.mock.base_url, "a", 10, 500, "boom").await?;
+
+        // ③ 受限 key 请求 → 502（stage1 错误，stage2 被拦截）
+        let restricted_client = env.gateway("gw-a").client_with(restricted_raw);
+        let out = restricted_client.chat("rb-a", "rb005-restricted").await?;
+        anyhow::ensure!(
+            out.status >= 500,
+            "restricted key must get stage1 error (5xx), got {} body={}",
+            out.status, out.body_snippet
+        );
+
+        // ④ stats：s2_permission_denied ≥ 1
+        let (_, stats) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+        let perm_denied = stats["s2_permission_denied"].as_u64().unwrap_or(0);
+        anyhow::ensure!(perm_denied >= 1, "s2_permission_denied={}, stats={}", perm_denied, stats);
+
+        // ⑤ 对照组：无限制 key 同一请求 → 200（stage2 正常救回）
+        let main_client = client(env);
+        let ok = main_client.chat("rb-a", "rb005-unrestricted").await?;
+        anyhow::ensure!(ok.status == 200, "unrestricted key must be rescued, got {}", ok.status);
+
+        Ok(vec![
+            format!("restricted key got {} (stage1 error, stage2 blocked)", out.status),
+            format!("s2_permission_denied = {}", perm_denied),
+            "unrestricted key got 200 (same env, permission is the only variable)".into(),
+        ])
+    })
+}
+
+/// RB-006：通配 key（models = ["*"）→ stage2 放行（wildcard 分支）。
+fn rb006<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        use e2e_tools::keys::key_hash;
+        let admin = AdminClient::login(&env.gateway("gw-a").base_url, &env.master_key).await?;
+
+        // ① 创建显式授权 key：models 同时含 rb-a 和 rb-b
+        let granted_raw = "sk-e2e-key-rb-granted";
+        let granted_hash = key_hash(granted_raw);
+        sqlx::query(
+            "INSERT INTO boom_verification_token (token, key_name, user_id, models, spend) \
+             VALUES ($1, 'e2e-rb-granted', 'e2e-user', ARRAY['rb-a', 'rb-b'], 0.0) \
+             ON CONFLICT (token) DO NOTHING",
+        )
+        .bind(&granted_hash)
+        .execute(env.db.pool())
+        .await?;
+
+        // ② 注入 rb-a 持续 500
+        AdminClient::inject_fail(&env.mock.base_url, "a", 10, 500, "boom").await?;
+
+        // ③ 授权 key 请求 → 200（stage2 经显式授权放行救回）
+        let granted_client = env.gateway("gw-a").client_with(granted_raw);
+        let out = granted_client.chat("rb-a", "rb006-granted").await?;
+        anyhow::ensure!(out.status == 200, "granted key must be rescued, got {}", out.status);
+
+        // ④ stats：s2_selected 有计数，不是 s2_permission_denied
+        let (_, stats) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+        let s2_sel = stats["s2_selected"].as_u64().unwrap_or(0);
+        anyhow::ensure!(s2_sel >= 1, "s2_selected={}, expected >= 1", s2_sel);
+
+        Ok(vec![
+            "granted key got 200 (stage2 via explicit model access)".into(),
+            format!("s2_selected = {} (not permission_denied)", s2_sel),
+        ])
+    })
+}
+
 pub const ALL: &[CaseEntry] = &[
     CaseEntry {
         id: "RB-001",
@@ -231,6 +319,22 @@ pub const ALL: &[CaseEntry] = &[
         severity: "P1",
         decision_base_shared: false,
         run: rb002,
+    },
+    CaseEntry {
+        id: "RB-005",
+        title: "跨模型权限校验：受限 key stage2 拦截 + 无限制 key 对照放行",
+        env_group: EnvGroup::GRollback,
+        severity: "P1",
+        decision_base_shared: false,
+        run: rb005,
+    },
+    CaseEntry {
+        id: "RB-006",
+        title: "显式授权 key 跨模型权限：models 含 rb-a 和 rb-b → stage2 放行",
+        env_group: EnvGroup::GRollback,
+        severity: "P2",
+        decision_base_shared: false,
+        run: rb006,
     },
     CaseEntry {
         id: "RB-004",

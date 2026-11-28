@@ -1488,7 +1488,29 @@ async fn chat_completions_inner(
         prefix_bytes: &prefix_bytes,
         candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
     };
-    let rb_target = state.deployment_store.rollback_target_of(&resolved_model);
+        let rb_target = state.deployment_store.rollback_target_of(&resolved_model);
+    // Cross-model permission gate (design U9 revised 2026-11-28): stage2
+    // requires the key to have access to the target model — the existing
+    // check_model_access covers public/private/team-ACL/wildcard/alias.
+    // Denied → stage2 blocked, chain runs stage1 only. The client sees the
+    // stage1 error (permission is an internal routing decision).
+    let rb_target = match rb_target {
+        Some(t) => {
+            if check_model_access(&identity, &t, &state.router).is_ok() {
+                Some(t)
+            } else {
+                tracing::warn!(
+                    key = ?identity.key_name,
+                    model = %resolved_model,
+                    target = %t,
+                    "stage2 blocked: key lacks access to rollback target model"
+                );
+                state.rollback_stats.record_s2_permission_denied(&resolved_model);
+                None
+            }
+        }
+        None => None,
+    };
     let rb_capable = boom_rollback::chain_capable(rb_route.candidates.len(), rb_target.is_some());
     let mut provider = provider;
     let mut deployment_id = deployment_id;
@@ -4319,7 +4341,29 @@ pub async fn messages(
         prefix_bytes: &prefix_bytes,
         candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
     };
-    let rb_target = state.deployment_store.rollback_target_of(&resolved_model);
+        let rb_target = state.deployment_store.rollback_target_of(&resolved_model);
+    // Cross-model permission gate (design U9 revised 2026-11-28): stage2
+    // requires the key to have access to the target model — the existing
+    // check_model_access covers public/private/team-ACL/wildcard/alias.
+    // Denied → stage2 blocked, chain runs stage1 only. The client sees the
+    // stage1 error (permission is an internal routing decision).
+    let rb_target = match rb_target {
+        Some(t) => {
+            if check_model_access(&identity, &t, &state.router).is_ok() {
+                Some(t)
+            } else {
+                tracing::warn!(
+                    key = ?identity.key_name,
+                    model = %resolved_model,
+                    target = %t,
+                    "stage2 blocked: key lacks access to rollback target model"
+                );
+                state.rollback_stats.record_s2_permission_denied(&resolved_model);
+                None
+            }
+        }
+        None => None,
+    };
     let rb_capable = boom_rollback::chain_capable(rb_route.candidates.len(), rb_target.is_some());
     let mut provider = provider;
     let mut deployment_id = deployment_id;
@@ -5406,7 +5450,29 @@ pub async fn responses(
         prefix_bytes: &prefix_bytes,
         candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
     };
-    let rb_target = state.deployment_store.rollback_target_of(&resolved_model);
+        let rb_target = state.deployment_store.rollback_target_of(&resolved_model);
+    // Cross-model permission gate (design U9 revised 2026-11-28): stage2
+    // requires the key to have access to the target model — the existing
+    // check_model_access covers public/private/team-ACL/wildcard/alias.
+    // Denied → stage2 blocked, chain runs stage1 only. The client sees the
+    // stage1 error (permission is an internal routing decision).
+    let rb_target = match rb_target {
+        Some(t) => {
+            if check_model_access(&identity, &t, &state.router).is_ok() {
+                Some(t)
+            } else {
+                tracing::warn!(
+                    key = ?identity.key_name,
+                    model = %resolved_model,
+                    target = %t,
+                    "stage2 blocked: key lacks access to rollback target model"
+                );
+                state.rollback_stats.record_s2_permission_denied(&resolved_model);
+                None
+            }
+        }
+        None => None,
+    };
     let rb_capable = boom_rollback::chain_capable(rb_route.candidates.len(), rb_target.is_some());
     let mut provider = provider;
     let mut deployment_id = deployment_id;

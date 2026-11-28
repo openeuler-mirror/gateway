@@ -390,6 +390,7 @@ dependencies = [
  "e2e-tools",
  "futures",
  "serde_json",
+ "sqlx",
  "tokio",
 ]
 

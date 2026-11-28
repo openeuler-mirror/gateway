@@ -3681,7 +3681,7 @@
     const triggers = n("triggers");
     const s1Sel = n("s1_selected"), s1NoCand = n("s1_no_candidate");
     const s1Ok = n("s1_success"), s1Err = n("s1_error"), s1Guard = n("s1_guard_error");
-    const s2Sel = n("s2_selected"), s2Unset = n("s2_unset"), s2NoT = n("s2_no_target"), s2Gate = n("s2_gate_skipped");
+    const s2Sel = n("s2_selected"), s2Unset = n("s2_unset"), s2Perm = n("s2_permission_denied"), s2NoT = n("s2_no_target"), s2Gate = n("s2_gate_skipped");
     const s2Ok = n("s2_success"), s2Err = n("s2_error"), s2Guard = n("s2_guard_error");
     const p400 = n("passthrough_400"), direct = n("affinity_direct");
     const models = data.models || {};
@@ -3697,7 +3697,7 @@
     const chainFail = triggers - chainOk;
     const p400fail = p400; // 上下文模式命中,客户端收到语义明确的 400
     const otherFail = Math.max(0, chainFail - p400fail); // 其余:连接/超时/5xx 等
-    const s2Entered = s2Sel + s2Unset + s2NoT + s2Gate;
+    const s2Entered = s2Sel + s2Unset + s2Perm + s2NoT + s2Gate;
     const inv1ok = triggers === s1Sel + s1NoCand;
     const inv2ok = s1Err + s1NoCand === s2Entered;
 
@@ -3727,6 +3727,7 @@
         (s2Err > 0 ? ' · <span class="rb-chain-warn">' + esc(t("debug.rollback.retry_failed", { n: s2Err.toLocaleString() })) + '</span>' : '') +
         (s2Guard > 0 ? ' · <span class="rb-chain-warn">' + esc(t("debug.rollback.flowctl_blocked", { n: s2Guard.toLocaleString() })) + '</span>' : '') +
         (s2Unset > 0 ? ' · <span class="rb-chain-dim">' + esc(t("debug.rollback.target_unset", { n: s2Unset.toLocaleString() })) + '</span>' : '') +
+        (s2Perm > 0 ? ' · <span class="rb-chain-warn">' + esc(t("debug.rollback.perm_denied", { n: s2Perm.toLocaleString() })) + '</span>' : '') +
         (s2NoT > 0 ? ' · <span class="rb-chain-dim">' + esc(t("debug.rollback.target_empty", { n: s2NoT.toLocaleString() })) + '</span>' : '') +
         (s2Gate > 0 ? ' · <span class="rb-chain-dim">' + esc(t("debug.rollback.gate_skipped", { n: s2Gate.toLocaleString() })) + '</span>' : '') +
       '</span>' +

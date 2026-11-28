@@ -114,7 +114,7 @@ chain_capable  = 本池 ≥2 在线实例 || 回退目标已配   ← 克隆成�
 | 审计 | deployment_id = 最终实例；schedule_policy 后缀带 stage：stage1 = `+rollback`（不变）、stage2 = `+rollback-cross`（含 `+rollback` 子串 → 现有 ILIKE 筛选兼容）；失败路径不加标记（与现状一致，stage 由 stats/trace 覆盖） |
 | trace | `rollback { stage: same/cross, from, to, error_class, ms }` **逐跳记录**（链 A1→A2→B1 记两条，中间跳不丢；attribute `boom-gateway.rollback.stage`） |
 | kvc 记忆 | stage1 带 prefix_bytes 正常走（Err 零记录不变）；stage2 **空 prefix_bytes**（跨模型无缓存亲和意义，防污染源模型 trie） |
-| 权限 | 跨模型回退是**内部路由决策，不经 key 模型白名单**（拍板通过 2026-11-26） |
+| 权限 | 跨模型回退**必须经 key 模型白名单**（`check_model_access`——覆盖 public/private/team-ACL/wildcard/alias；无权限 → stage2 拦截，`s2_permission_denied` 计数，客户端收到 stage1 原始错误——权限是内部路由决策）**U9 修订 2026-11-28** |
 | 延迟预算 | 最坏 3 次尝试；context 类失败往返秒级（实测 4.1s），最坏 ~12s+——有界，avg_ms 监控 |
 
 ### 4.2 stage2 上下文能力门（唯一的 context 专项残留）
@@ -278,7 +278,7 @@ A1(200K) 400 → stage1 落最优档 A2(1M)；A2 也 400 → stage2 落目标池
 | U6 | 候选集按错误类别（U16）：可用性 = 全部实例（未声明最低档）、上下文 = 声明实例 |
 | U7 | stage2 空 prefix_bytes |
 | U8 | fusion 虚拟模型 v1 不参与 |
-| U9 | 跨模型回退不经 key 模型白名单——✅ 拍板通过 |
+| U9 | 跨模型回退**必须经 key 模型白名单**（~~不经~~ → 修订 2026-11-28：`check_model_access` 校验，无权限拦截 stage2，`s2_permission_denied` 独立计数） |
 | U10 | finalize 作用于最终错误（命中模式才 400 透传） |
 | U11 | 命名统一 rollback（无 fallback/chain）；文档唯一化 |
 | U12 | 一个模型一个回退目标 = 模型级单值表 PK 结构保证（废弃 per-row 列）——✅ 拍板 |
