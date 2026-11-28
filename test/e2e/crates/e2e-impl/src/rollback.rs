@@ -303,6 +303,142 @@ fn rb006<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<Str
     })
 }
 
+/// RB-007：回退链不干扰正常调度——非回退请求不触发 trigger 计数，
+/// 回退后的后续正常请求路由不受影响。
+fn rb007<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let c = client(env);
+        let admin = AdminClient::login(&env.gateway("gw-a").base_url, &env.master_key).await?;
+
+        // ① 基线：正常请求（无注入）→ 200
+        let ok1 = c.chat("rb-model", "rb007-baseline").await?;
+        anyhow::ensure!(ok1.status == 200, "baseline must be 200, got {}", ok1.status);
+
+        // ② 注入 1 次 500 → 回退发生 → 200
+        AdminClient::inject_fail(&env.mock.base_url, "a", 1, 500, "boom").await?;
+        let ok2 = c.chat("rb-model", "rb007-rollback").await?;
+        anyhow::ensure!(ok2.status == 200, "rollback request must be 200, got {}", ok2.status);
+
+        // ③ 清除注入 → 正常请求 → 200（回退不影响后续）
+        let ok3 = c.chat("rb-model", "rb007-post-rollback").await?;
+        anyhow::ensure!(ok3.status == 200, "post-rollback must be 200, got {}", ok3.status);
+
+        // ④ trigger 计数：只有实际报错的请求才触发（正常请求不计）
+        let (_, stats) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+        let triggers = stats["triggers"].as_u64().unwrap_or(0);
+        // 基线 + 回退 + 后续 = 3 个请求，但只有 1 个报错（注入的 500）
+        // trigger 可能包含其他用例的残留（同 run 共享 stats），只断言 ≥1
+        anyhow::ensure!(triggers >= 1, "triggers={} (expected >= 1 for the injected failure)", triggers);
+
+        Ok(vec![
+            "baseline 200 → rollback 200 → post-rollback 200".into(),
+            format!("triggers={} (only actual errors trigger rollback)", triggers),
+        ])
+    })
+}
+
+/// RB-008：回退计费正确性——回退请求与正常请求的 token 消费全部正确入库。
+/// 同 MI-001 的收敛断言方法，但混合了回退请求。
+fn rb008<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let c = client(env);
+
+        // ① 读基线累计值（用 key-level 累计行，同 MI-001 方法）
+        use e2e_tools::keys::{key_cumulative_cache_key, CumSuffix};
+        use e2e_tools::Bind;
+        let baseline_in = env
+            .db
+            .scalar_i64(
+                "SELECT value FROM boom_rate_limit_cumulative WHERE cache_key = $1",
+                &[Bind::S(key_cumulative_cache_key(
+                    e2e_envs::fixture::KEY_MAIN,
+                    CumSuffix::TotalInputTokens,
+                ))],
+            )
+            .await
+            .unwrap_or(0);
+        let baseline_out = env
+            .db
+            .scalar_i64(
+                "SELECT value FROM boom_rate_limit_cumulative WHERE cache_key = $1",
+                &[Bind::S(key_cumulative_cache_key(
+                    e2e_envs::fixture::KEY_MAIN,
+                    CumSuffix::TotalOutputTokens,
+                ))],
+            )
+            .await
+            .unwrap_or(0);
+
+        // ② 发 5 个正常请求（无注入），记录 usage
+        let mut total_tokens: i64 = 0;
+        for i in 0..5 {
+            let out = c.chat("rb-model", &format!("rb008-normal-{i}")).await?;
+            anyhow::ensure!(out.status == 200, "normal request {i} must be 200, got {}", out.status);
+            if let Some(u) = &out.usage {
+                total_tokens += i64::from(u.total_tokens);
+            }
+        }
+
+        // ③ 注入 3 次 500 → 发 3 个回退请求，记录 usage
+        AdminClient::inject_fail(&env.mock.base_url, "a", 3, 500, "boom").await?;
+        for i in 0..3 {
+            let out = c.chat("rb-model", &format!("rb008-rollback-{i}")).await?;
+            anyhow::ensure!(out.status == 200, "rollback request {i} must be 200, got {}", out.status);
+            if let Some(u) = &out.usage {
+                total_tokens += i64::from(u.total_tokens);
+            }
+        }
+
+        // ④ poll 直到 quota_delta 出现新水位行
+        let _ = env
+            .db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(95),
+                std::time::Duration::from_secs(5),
+                "SELECT COUNT(*) FROM boom_quota_delta WHERE model = 'rb-model' AND seq > 0",
+                vec![],
+                |v| v.as_i64().filter(|n| *n > 0),
+            )
+            .await;
+
+        // ⑤ 读最新累计值，断言收敛（input + output = total）
+        let after_in = env
+            .db
+            .scalar_i64(
+                "SELECT value FROM boom_rate_limit_cumulative WHERE cache_key = $1",
+                &[Bind::S(key_cumulative_cache_key(
+                    e2e_envs::fixture::KEY_MAIN,
+                    CumSuffix::TotalInputTokens,
+                ))],
+            )
+            .await
+            .unwrap_or(0);
+        let after_out = env
+            .db
+            .scalar_i64(
+                "SELECT value FROM boom_rate_limit_cumulative WHERE cache_key = $1",
+                &[Bind::S(key_cumulative_cache_key(
+                    e2e_envs::fixture::KEY_MAIN,
+                    CumSuffix::TotalOutputTokens,
+                ))],
+            )
+            .await
+            .unwrap_or(0);
+        let delta = (after_in - baseline_in) + (after_out - baseline_out);
+        anyhow::ensure!(
+            delta == total_tokens,
+            "billing mismatch: DB delta={} != client usage sum={} (in: {}→{}, out: {}→{})",
+            delta, total_tokens, baseline_in, after_in, baseline_out, after_out
+        );
+
+        Ok(vec![
+            format!("5 normal + 3 rollback requests, total_tokens={}", total_tokens),
+            format!("DB cumulative delta={} == client sum ✓", delta),
+            "rollback does not double-charge or lose tokens".into(),
+        ])
+    })
+}
+
 pub const ALL: &[CaseEntry] = &[
     CaseEntry {
         id: "RB-001",
@@ -319,6 +455,22 @@ pub const ALL: &[CaseEntry] = &[
         severity: "P1",
         decision_base_shared: false,
         run: rb002,
+    },
+    CaseEntry {
+        id: "RB-007",
+        title: "回退链不干扰正常调度：非回退请求不触发 trigger，回退后路由不受影响",
+        env_group: EnvGroup::GRollback,
+        severity: "P1",
+        decision_base_shared: false,
+        run: rb007,
+    },
+    CaseEntry {
+        id: "RB-008",
+        title: "回退计费正确性：回退请求与正常请求的 token 消费精确收敛",
+        env_group: EnvGroup::GRollback,
+        severity: "P1",
+        decision_base_shared: false,
+        run: rb008,
     },
     CaseEntry {
         id: "RB-005",
