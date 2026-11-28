@@ -26,7 +26,7 @@ pub fn finalize_error(
             if let Some(stats) = stats {
                 // Composite method — counters + per-model + code + deploy
                 // dimension in one call.
-                stats.record_no_fallback_return(model, &e, from);
+                stats.record_passthrough_400(model, &e, from);
             }
             return GatewayError::ContextLengthExceeded(message.clone());
         }

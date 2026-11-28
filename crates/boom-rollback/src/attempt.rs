@@ -1,20 +1,27 @@
-//! Single retry orchestration: guard swap, verbatim re-call, outcome
-//! packaging. The only submodule that takes `&AppState` (for flow control
-//! and the observability counters).
+//! Two-hop retry orchestration (docs/rollback-design.md §4): stage1
+//! (same-model best candidate) → stage2 (cross-model rollback target).
+//! Each hop reuses the shipped attempt core — guard swap, verbatim re-call,
+//! identity rebinding — and records its stats with the s1_/s2_ stage
+//! prefix. Flat: at most two hops, no recursion, no re-dispatch of the
+//! stage2 result (design U3).
 
-use super::decision::{select_fallback, FallbackDecision, RollbackRoute};
+use super::decision::{
+    stage2_gate, stage_candidates, select_best, ErrorClass, ErrorDispatch,
+    FallbackStage, RollbackRoute, Stage2Gate,
+};
 
 /// Everything the retry orchestration needs from the calling context.
 /// Replaces a direct `&AppState` dependency so this crate stands alone —
 /// boom-main constructs it from its state, tests construct it from fakes.
 pub struct RollbackCtx<'a> {
-    /// Router for the fallback's second select (full policy pipeline).
+    /// Router for the retry selects (full policy pipeline) + target pool
+    /// lookup.
     pub router: &'a boom_routing::Router,
     /// Flow controller for the guard swap (release old slot, acquire new).
     pub flow_controller: &'a boom_flowcontrol::FlowController,
-    /// Observability counters (identify/retry/guard/passthrough).
+    /// Observability counters (s1_/s2_ chain vocabulary, design §6.1).
     pub stats: &'a boom_core::context_error::RollbackStats,
-    /// Identification patterns (`router_settings.rollback.context.patterns`).
+    /// Identification patterns (`router_settings.rollback.patterns`).
     pub patterns: &'a [String],
     /// Flow-control queue timeout in seconds.
     pub fc_queue_timeout_secs: u64,
@@ -25,23 +32,39 @@ use boom_core::provider::{Provider, ProviderCallContext};
 use boom_core::types::{ChatCompletionRequest, ChatCompletionResponse, ChatStream};
 use std::sync::Arc;
 
-/// Result of a rollback attempt. `NoRetry` leaves everything untouched —
+/// One executed hop of the retry chain — carried back to the handler for
+/// per-hop trace/audit rendering (design §4.1: the A1→A2→B1 chain records
+/// TWO hop lines, the middle hop must not be lost).
+#[derive(Debug, Clone)]
+pub struct RollbackHop {
+    pub stage: FallbackStage,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// The hop's retry-call duration (ms).
+    pub ms: u64,
+}
+
+/// Result of the rollback chain. `NoRetry` leaves everything untouched —
 /// the handler runs its normal error path with the original error.
 pub enum RollbackOutcome<T> {
     NoRetry,
-    /// The retry was attempted on a fallback-tier deployment. `result` is
-    /// the SECOND call's outcome; the identities are what the handler
-    /// should use from here on (audit, trace, inflight, Ok-continuation).
+    /// The chain retried (one or both hops; see `hops`). `result` is the
+    /// LAST call's outcome; the identities are what the handler should use
+    /// from here on (audit, trace, inflight, Ok-continuation). `stage` is
+    /// the hop that produced `result` (drives the audit suffix).
     Retried {
         result: Result<T, GatewayError>,
         provider: Arc<dyn Provider>,
         deployment_id: Option<String>,
-        /// Re-acquired flow-control guard for the fallback deployment
-        /// (the failed one's slot was released).
+        /// Re-acquired flow-control guard for the serving deployment (the
+        /// failed one's slot was released).
         fc_guard: Option<boom_flowcontrol::FlowControlGuard>,
-        /// The deployment the request originally failed on (audit/trace
-        /// marker: `from -> to`).
+        /// The ORIGINAL failed deployment (audit from→to marker).
         from_deployment_id: Option<String>,
+        /// The hop whose call produced `result`.
+        stage: FallbackStage,
+        /// Every executed hop, in order (per-hop trace/audit rendering).
+        hops: Vec<RollbackHop>,
     },
 }
 
@@ -111,22 +134,34 @@ async fn swap_fc_guard(
     }
 }
 
+/// Parts of a hop outcome the next hop (or the return) needs.
+struct HopOutcome<T> {
+    result: Result<T, GatewayError>,
+    provider: Arc<dyn Provider>,
+    deployment_id: Option<String>,
+    fc_guard: Option<boom_flowcontrol::FlowControlGuard>,
+    stage: FallbackStage,
+}
 
-/// Retry core: identify → gate → second select → guard swap → ONE re-call
-/// of the ORIGINAL request on the fallback provider, invoked via `call`.
-/// The caller passes the request it saved (clone) and the provider
-/// identities of the failed attempt; on `Retried` the caller rebinds
-/// provider/deployment_id/fc_guard to the returned values and treats
-/// `result` as the call outcome.
-/// Flat: one decision, one guard swap, one provider call. No loops.
+/// Retry core (design §2.1): classify → stage1 (same-model best candidate)
+/// → on failure, stage2 (cross-model target best candidate). One guard
+/// swap + one verbatim re-call per hop; the caller passes the request it
+/// saved (clone) and the identities of the failed attempt; on `Retried`
+/// the caller rebinds provider/deployment_id/fc_guard to the returned
+/// values and treats `result` as the call outcome.
 ///
 /// The ONLY per-flavor difference is the provider invocation (stream vs
 /// non-stream), passed as a boxed-future closure (async closures are not
 /// stable). All decision recording and retry bookkeeping lives here ONCE
 /// — the two flavors used to duplicate ~110 lines that drifted apart once
 /// (an invariant-comment divergence silently broke a patch).
+///
+/// `target_model` is the model-level rollback target (None = stage2 can
+/// never fire). The ORIGINAL error class dispatches BOTH hops' candidate
+/// sets (design U3: no mid-chain re-classification — a too-large request
+/// stays a too-large request whichever instance reports it).
 #[allow(clippy::too_many_arguments)]
-async fn attempt<T, F>(
+async fn rollback<T, F>(
     ctx: &RollbackCtx<'_>,
     first_error: &GatewayError,
     req: ChatCompletionRequest,
@@ -137,10 +172,11 @@ async fn attempt<T, F>(
     is_vip: bool,
     key_alias: Option<String>,
     route: &RollbackRoute<'_>,
+    target_model: Option<&str>,
     call: F,
 ) -> RollbackOutcome<T>
 where
-    F: FnOnce(
+    F: Fn(
             Arc<dyn Provider>,
             ChatCompletionRequest,
             Option<ProviderCallContext>,
@@ -148,98 +184,333 @@ where
             Box<dyn std::future::Future<Output = Result<T, GatewayError>> + Send>,
         >,
 {
-    let patterns = ctx.patterns.to_vec();
-    let decision = select_fallback(first_error, &patterns, route, &ctx.router, &failed_provider);
-    // Composite event methods: each bumps its counters + per-model entry +
-    // error code + deploy dimension, all derived INTERNALLY from the error
-    // (error_code_of) — no caller-side extraction, no hand-crafted codes,
-    // one request → one identical code string in every tree section.
-    match &decision {
-        FallbackDecision::Target(target) => {
-            ctx.stats.record_selected(
+    let dispatch = ErrorDispatch::of(first_error, ctx.patterns);
+    // Chain entry — every capable-pool trigger counts exactly once (inv ①).
+    ctx.stats
+        .record_trigger(route.model, first_error, failed_deployment_id.as_deref());
+
+    let mut hops: Vec<RollbackHop> = Vec::new();
+    // The currently-held flow-control slot: the ORIGINAL failed
+    // deployment's guard until a hop swaps it, then that hop's guard.
+    let mut guard_owned = fc_guard;
+
+    // ── stage1: same-model best candidate (design §2.1) ──
+    // Stage1 context-class fallback (design §3, B-ruling extension
+    // 2026-11-28 #2 — heterogeneous pools): when the declared-minus-failed
+    // candidate set is empty (the sole declared instance IS the failed
+    // one, or the pool declares nothing), fall back to ALL remaining
+    // instances for one plain-ordered attempt. Same rationale as the
+    // stage2 fallback: a pool that declares one instance is often
+    // deliberately heterogeneous — the undeclared siblings' real ceilings
+    // are unknown, not provably insufficient. Uniform chain rule:
+    // declared preferred, undeclared = lowest-bucket last resort, always
+    // one bounded try.
+    let mut s1_cands = if dispatch.class == ErrorClass::Context {
+        // Declared candidates, gated by the parsed request size (§4.2
+        // mirror at stage1): a declared tier below the request is
+        // PROVABLY futile — the error already told us the request exceeds
+        // it, retrying on a same-or-smaller declared instance just burns
+        // a seconds-level round trip.
+        let declared =
+            stage_candidates(route.candidates, Some(&failed_provider), ErrorClass::Context);
+        match dispatch.requested_tokens {
+            Some(requested) => declared
+                .into_iter()
+                .filter(|c| c.max_context_tokens().map_or(true, |t| t >= requested))
+                .collect(),
+            None => declared,
+        }
+    } else {
+        stage_candidates(route.candidates, Some(&failed_provider), dispatch.class)
+    };
+    // B-extension fallback (context only, undeclared siblings ONLY — the
+    // declared ones just gated out must not come back): when no declared
+    // candidate survives (sole declared IS the failed one, all declared
+    // tiers gated out, or the pool declares nothing), undeclared siblings
+    // are genuine unknown — one plain-ordered try.
+    if s1_cands.is_empty() && dispatch.class == ErrorClass::Context {
+        s1_cands = route
+            .candidates
+            .iter()
+            .filter(|c| c.max_context_tokens().is_none())
+            .filter(|c| !Arc::ptr_eq(c, &failed_provider))
+            .cloned()
+            .collect();
+    }
+    let s1_target = if s1_cands.is_empty() {
+        ctx.stats.record_s1_no_candidate(
+            route.model,
+            Some(first_error),
+            failed_deployment_id.as_deref(),
+        );
+        None
+    } else {
+        let picked = select_best(
+            ctx.router,
+            route.model,
+            &s1_cands,
+            route.key_hash,
+            route.input_chars,
+            route.prefix_bytes,
+        );
+        if picked.is_none() {
+            // Non-empty candidates always yield a selection in practice;
+            // defensive branch keeps invariant ① intact.
+            ctx.stats.record_s1_no_candidate(
+                route.model,
+                Some(first_error),
+                failed_deployment_id.as_deref(),
+            );
+        } else {
+            ctx.stats.record_s1_selected(
                 route.model,
                 failed_deployment_id.as_deref(),
-                target.deployment_id(),
+                picked.as_ref().and_then(|p| p.deployment_id()),
             );
         }
-        FallbackDecision::MissIdentify => {
-            ctx.stats
-                .record_miss_identified(route.model, first_error, failed_deployment_id.as_deref());
-        }
-        FallbackDecision::PoolInert => {
-            ctx.stats
-                .record_pool_inert_identified(route.model, first_error, failed_deployment_id.as_deref());
-        }
-        FallbackDecision::NoTarget => {
-            ctx.stats
-                .record_no_target_identified(route.model, first_error, failed_deployment_id.as_deref());
-        }
-    }
-    let Some(target) = decision.target()
-    else {
-        return RollbackOutcome::NoRetry;
+        picked
     };
-    let new_id = target.deployment_id().map(str::to_string);
+
+    // Execute stage1 when a candidate exists.
+    let mut last: Option<HopOutcome<T>> = None;
+    if let Some(target) = s1_target {
+        let new_id = target.deployment_id().map(str::to_string);
+        let (new_guard, guard_err) = swap_fc_guard(
+            ctx,
+            guard_owned.take(),
+            new_id.as_deref().unwrap_or(""),
+            route.input_chars,
+            is_vip,
+            key_alias.clone(),
+            route.key_hash,
+            route.model,
+        )
+        .await;
+        if let Some(ref ge) = guard_err.as_ref().err() {
+            ctx.stats
+                .record_s1_guard_error(route.model, ge, failed_deployment_id.as_deref(), new_id.as_deref());
+        }
+        let retry_start = std::time::Instant::now();
+        let guard_failed = guard_err.is_err();
+        let result = match guard_err {
+            Err(e) => Err(e),
+            Ok(()) => call(target.clone(), req.clone(), call_ctx.clone()).await,
+        };
+        let ms = retry_start.elapsed().as_millis() as u64;
+        hops.push(RollbackHop {
+            stage: FallbackStage::Same,
+            from: failed_deployment_id.clone(),
+            to: new_id.clone(),
+            ms,
+        });
+        match &result {
+            Ok(_) => {
+                ctx.stats.record_s1_success(
+                    route.model,
+                    first_error,
+                    ms,
+                    failed_deployment_id.as_deref(),
+                    new_id.as_deref(),
+                );
+            }
+            // Guard-swap failure is terminal (no call was made) — counted
+            // as guard_error, does NOT flow into stage2 (inv ②).
+            Err(ref e) if !guard_failed => {
+                ctx.stats
+                    .record_s1_error(route.model, e, failed_deployment_id.as_deref(), new_id.as_deref());
+            }
+            Err(_) => {}
+        }
+        last = Some(HopOutcome {
+            result,
+            provider: target,
+            deployment_id: new_id,
+            fc_guard: new_guard,
+            stage: FallbackStage::Same,
+        });
+    }
+
+    // ── stage2: cross-model rollback target — only when stage1 failed or
+    // had no candidate (design §2.1). Guard failures are terminal. ──
+    let enter_stage2 = match &last {
+        None => true, // stage1 never fired
+        Some(h) => h.result.is_err() && !is_guard_failure(&h.result),
+    };
+    if !enter_stage2 {
+        return finish(last, failed_deployment_id, hops);
+    }
+
+    // Owned copies of the stage2 inputs — the immutable borrow of `last`
+    // ends here so the guard take below can borrow it mutably. The
+    // driving error for the tree codes is the ORIGIN error (the
+    // "修复了什么错误" semantics — the error the client would have seen).
+    let from_id: Option<String> = match &last {
+        Some(h) => h.deployment_id.clone(),
+        None => failed_deployment_id.clone(),
+    };
+    let from_id = from_id.as_deref();
+
+    // Target configured?
+    let Some(target_model) = target_model.filter(|t| !t.is_empty()) else {
+        ctx.stats.record_s2_unset(route.model);
+        return finish(last, failed_deployment_id, hops);
+    };
+    // Defensive: a self-referencing target can't be followed (validation
+    // rejects it at write time).
+    if target_model == route.model {
+        ctx.stats.record_s2_unset(route.model);
+        return finish(last, failed_deployment_id, hops);
+    }
+
+    // Target pool candidates.
+    let t_pool = ctx.router.candidates_for(target_model).unwrap_or_default();
+    if t_pool.is_empty() {
+        ctx.stats
+            .record_s2_no_target(route.model, Some(first_error), from_id);
+        return finish(last, failed_deployment_id, hops);
+    }
+
+    // Context capability gate (design §4.2): provably futile target → skip.
+    if let Stage2Gate::Skip { .. } = stage2_gate(&dispatch, &t_pool) {
+        ctx.stats
+            .record_s2_gate_skipped(route.model, first_error, from_id);
+        return finish(last, failed_deployment_id, hops);
+    }
+
+    // stage2 candidates: same per-class rule on the TARGET pool (U6), no
+    // failed-instance exclusion (the failed instance is in the source pool).
+    // Context-class fallback (design §4.2, ruling B 2026-11-28): an
+    // ALL-undeclared TARGET pool still gets ONE plain-ordered attempt — a
+    // cross-model undeclared instance is genuine unknown (a different
+    // model's real ceiling may be far larger), unlike a same-pool
+    // undeclared sibling (same deployment config ≈ same ceiling — which is
+    // why stage1 keeps the declared-only rule for context errors).
+    let mut s2_cands = stage_candidates(&t_pool, None, dispatch.class);
+    if s2_cands.is_empty()
+        && dispatch.class == ErrorClass::Context
+        && !t_pool.is_empty()
+    {
+        s2_cands = t_pool.clone();
+    }
+    if s2_cands.is_empty() {
+        ctx.stats
+            .record_s2_no_target(route.model, Some(first_error), from_id);
+        return finish(last, failed_deployment_id, hops);
+    }
+
+    // stage2 select: EMPTY prefix bytes (U7) — no cache affinity across
+    // models, and never poison the source model's trie.
+    let Some(p2) = select_best(
+        ctx.router,
+        target_model,
+        &s2_cands,
+        route.key_hash,
+        route.input_chars,
+        &[],
+    ) else {
+        ctx.stats
+            .record_s2_no_target(route.model, Some(first_error), from_id);
+        return finish(last, failed_deployment_id, hops);
+    };
+    ctx.stats.record_s2_selected(route.model, from_id, p2.deployment_id());
+
+    let new_id = p2.deployment_id().map(str::to_string);
+    // Guard swap: release the currently-held slot — the ORIGINAL failed
+    // deployment's (stage1 never fired) or stage1's retry deployment's.
+    let carry_guard = guard_owned
+        .take()
+        .or_else(|| last.as_mut().and_then(|h| h.fc_guard.take()));
     let (new_guard, guard_err) = swap_fc_guard(
         ctx,
-        fc_guard,
+        carry_guard,
         new_id.as_deref().unwrap_or(""),
         route.input_chars,
         is_vip,
         key_alias.clone(),
         route.key_hash,
-        route.model,
+        target_model,
     )
     .await;
     if let Some(ref ge) = guard_err.as_ref().err() {
         ctx.stats
-            .record_guard_error(route.model, ge, failed_deployment_id.as_deref(), new_id.as_deref());
+            .record_s2_guard_error(route.model, ge, from_id, new_id.as_deref());
     }
     let retry_start = std::time::Instant::now();
     let guard_failed = guard_err.is_err();
     let result = match guard_err {
         Err(e) => Err(e),
-        Ok(()) => call(target.clone(), req, call_ctx).await,
+        Ok(()) => call(p2.clone(), req, call_ctx).await,
     };
+    let ms = retry_start.elapsed().as_millis() as u64;
+    hops.push(RollbackHop {
+        stage: FallbackStage::Cross,
+        from: from_id.map(str::to_string),
+        to: new_id.clone(),
+        ms,
+    });
     match &result {
         Ok(_) => {
-            let ms = retry_start.elapsed().as_millis() as u64;
-            // `first_error` = the ORIGINAL context error the retry FIXED —
-            // its code feeds the retry-success tree's sub-rows ("成功修复
-            // 了什么错误、各多少次").
-            ctx.stats.record_retry_success_fixed(
+            ctx.stats.record_s2_success(
                 route.model,
                 first_error,
                 ms,
-                failed_deployment_id.as_deref(),
+                from_id,
                 new_id.as_deref(),
             );
         }
-        // Guard-swap failure is already counted as guard_error (terminal:
-        // no retry call was made) — bumping retry_error here too would
-        // double-count and break invariant ② selected = success +
-        // retry_error + guard_error.
         Err(ref e) if !guard_failed => {
-            ctx.stats.record_retry_error(
-                route.model,
-                e,
-                failed_deployment_id.as_deref(),
-                new_id.as_deref(),
-            );
+            ctx.stats
+                .record_s2_error(route.model, e, from_id, new_id.as_deref());
         }
         Err(_) => {}
     }
-    RollbackOutcome::Retried {
+    // The stage2 outcome replaces `last` — it is the chain's final word.
+    last = Some(HopOutcome {
         result,
-        provider: target,
+        provider: p2,
         deployment_id: new_id,
         fc_guard: new_guard,
-        from_deployment_id: failed_deployment_id,
+        stage: FallbackStage::Cross,
+    });
+
+    finish(last, failed_deployment_id, hops)
+}
+
+/// A hop result that is a guard-swap failure (no provider call was made —
+/// terminal; guard failures do not chain into stage2). Only swap_fc_guard
+/// produces these two variants; a provider call never does.
+fn is_guard_failure<T>(result: &Result<T, GatewayError>) -> bool {
+    match result {
+        Err(GatewayError::FlowControlQueueTimeout { .. }) => true,
+        Err(GatewayError::RateLimitExceeded {
+            limit_type: "flow_control_context",
+            ..
+        }) => true,
+        _ => false,
     }
 }
 
-/// Streaming retry — same contract as [`attempt`].
-pub async fn attempt_stream(
+fn finish<T>(
+    last: Option<HopOutcome<T>>,
+    failed_deployment_id: Option<String>,
+    hops: Vec<RollbackHop>,
+) -> RollbackOutcome<T> {
+    match last {
+        Some(h) => RollbackOutcome::Retried {
+            result: h.result,
+            provider: h.provider,
+            deployment_id: h.deployment_id,
+            fc_guard: h.fc_guard,
+            from_deployment_id: failed_deployment_id,
+            stage: h.stage,
+            hops,
+        },
+        None => RollbackOutcome::NoRetry,
+    }
+}
+
+/// Streaming retry — same contract as [`rollback`].
+pub async fn attempt_rollback_stream(
     ctx: &RollbackCtx<'_>,
     first_error: &GatewayError,
     req: ChatCompletionRequest,
@@ -250,8 +521,9 @@ pub async fn attempt_stream(
     is_vip: bool,
     key_alias: Option<String>,
     route: &RollbackRoute<'_>,
+    target_model: Option<&str>,
 ) -> RollbackOutcome<ChatStream> {
-    attempt(
+    rollback(
         ctx,
         first_error,
         req,
@@ -262,6 +534,7 @@ pub async fn attempt_stream(
         is_vip,
         key_alias,
         route,
+        target_model,
         |p, r, cc| {
             Box::pin(async move {
                 match cc {
@@ -274,8 +547,8 @@ pub async fn attempt_stream(
     .await
 }
 
-/// Non-streaming retry — same contract as [`attempt`].
-pub async fn attempt_call(
+/// Non-streaming retry — same contract as [`rollback`].
+pub async fn attempt_rollback_call(
     ctx: &RollbackCtx<'_>,
     first_error: &GatewayError,
     req: ChatCompletionRequest,
@@ -286,8 +559,9 @@ pub async fn attempt_call(
     is_vip: bool,
     key_alias: Option<String>,
     route: &RollbackRoute<'_>,
+    target_model: Option<&str>,
 ) -> RollbackOutcome<ChatCompletionResponse> {
-    attempt(
+    rollback(
         ctx,
         first_error,
         req,
@@ -298,6 +572,7 @@ pub async fn attempt_call(
         is_vip,
         key_alias,
         route,
+        target_model,
         |p, r, cc| {
             Box::pin(async move {
                 match cc {

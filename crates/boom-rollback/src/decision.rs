@@ -1,162 +1,347 @@
-//! L1+L2 decision: identify the error, gate the pool, pick the target
-//! tier, run the second select through the router. Pure — no AppState,
-//! no side effects; every exit is a named [`FallbackDecision`] reason.
+//! L1+L2 decision (docs/rollback-design.md §2-§4): error-class dispatch,
+//! per-class candidate sets, unified best-first selection, and the stage2
+//! context capability gate. Pure — no AppState, no side effects; every
+//! exit is a named reason the stats can count.
 
 use boom_core::error::GatewayError;
 use boom_core::provider::Provider;
 use boom_routing::Router;
 use std::sync::Arc;
 
-/// Routing context for the fallback's second select — everything the
-/// normal first select used, so the retry rides the identical policy
-/// pipeline (just on a tier-confined candidate list).
+/// Which hop a retry executed on — recorded on stats edges (the s1_/s2_
+/// event prefix), the audit schedule_policy suffix (+rollback /
+/// +rollback-cross) and trace hop lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackStage {
+    /// stage1 — same-model retry.
+    Same,
+    /// stage2 — cross-model retry on the rollback target.
+    Cross,
+}
+
+impl FallbackStage {
+    /// Short label for trace/audit rendering.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Same => "same",
+            Self::Cross => "cross",
+        }
+    }
+
+    /// Audit schedule_policy suffix (rollback-design.md §4.1): stage1 keeps
+    /// the legacy `+rollback`; stage2 uses `+rollback-cross` which contains
+    /// the `+rollback` substring — existing ILIKE filters match both.
+    pub fn audit_suffix(&self) -> &'static str {
+        match self {
+            Self::Same => "+rollback",
+            Self::Cross => "+rollback-cross",
+        }
+    }
+}
+
+/// Error class for candidate dispatch (design §2 / U6): a context error's
+/// candidates are the DECLARED instances (declaration = capability proof);
+/// every other error ("availability") retries on ALL instances (undeclared
+/// = lowest bucket — "instance broke, swap instance" needs no declaration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorClass {
+    Context,
+    Availability,
+}
+
+/// Classify the origin error and carry the identification match (parsed
+/// `requested_tokens` feeds the stage2 gate, design §4.2).
+pub struct ErrorDispatch {
+    pub class: ErrorClass,
+    pub requested_tokens: Option<u64>,
+}
+
+impl ErrorDispatch {
+    pub fn of(error: &GatewayError, patterns: &[String]) -> Self {
+        let m = error.context_error_match(patterns);
+        Self {
+            class: if m.matched {
+                ErrorClass::Context
+            } else {
+                ErrorClass::Availability
+            },
+            requested_tokens: m.requested_tokens,
+        }
+    }
+}
+
+/// Routing context for a retry's second select — everything the first
+/// select used, so the retry rides the identical policy pipeline.
 pub struct RollbackRoute<'a> {
     pub model: &'a str,
     pub key_hash: Option<&'a str>,
     pub input_chars: u64,
     pub prefix_bytes: &'a [u8],
     /// Full online candidate pool for the model (the same list the first
-    /// select used).
+    /// select used) — the stage1 candidate source.
     pub candidates: &'a [Arc<dyn Provider>],
 }
 
-/// Decision outcome from [`select_fallback`] — every exit is a named
-/// reason so the stats can count exactly why fallbacks do or don't fire.
-pub enum FallbackDecision {
-    /// A fallback target was selected; retry should proceed.
-    Target(Arc<dyn Provider>),
-    /// L1 miss: not an identified context error.
-    MissIdentify,
-    /// L2 gate: pool not participating (not enrolled / mixed / single tier).
-    PoolInert,
-    /// L2 gate: pool active but no larger tier online.
-    NoTarget,
+/// The stage-N candidate set (design §2 / U6, applied identically at both
+/// hops):
+/// - Context error: DECLARED instances only — an undeclared instance is not
+///   a context rollback target (no capability proof). The failed instance's
+///   own context errors are still rescued by the declared subset (the
+///   "救" scheme, unchanged from the shipped implementation).
+/// - Availability error (everything else): ALL instances, undeclared ones
+///   included — config only affects PRIORITY, never participation.
+/// `failed` (ptr-eq) is excluded — never retry the instance that just
+/// failed. Cross-model (stage2) passes `failed = None`: the failed
+/// instance lives in the source pool, not the target pool.
+pub fn stage_candidates(
+    pool: &[Arc<dyn Provider>],
+    failed: Option<&Arc<dyn Provider>>,
+    class: ErrorClass,
+) -> Vec<Arc<dyn Provider>> {
+    pool.iter()
+        .filter(|c| match class {
+            ErrorClass::Context => c.max_context_tokens().is_some(),
+            ErrorClass::Availability => true,
+        })
+        .filter(|c| match failed {
+            Some(f) => !Arc::ptr_eq(c, f),
+            None => true,
+        })
+        .cloned()
+        .collect()
 }
 
-impl FallbackDecision {
-    pub fn target(self) -> Option<Arc<dyn Provider>> {
-        match self {
-            Self::Target(p) => Some(p),
-            _ => None,
-        }
-    }
-}
-
-/// L1 + L2 decision: identify the error, gate the pool, pick the target
-/// tier, run the second select through the router (full policy pipeline).
-/// Every exit is a named [`FallbackDecision`] reason. Flat: identify →
-/// gates → tier → one select; no recursion.
-pub fn select_fallback(
-    error: &GatewayError,
-    patterns: &[String],
-    route: &RollbackRoute<'_>,
+/// Unified best-first selection (design §3 / U2): bucket the candidates by
+/// declared `max_context_tokens` DESCENDING (undeclared = lowest bucket),
+/// then run the FULL policy pipeline (rr / key_affinity / kvc + rebalance)
+/// on the best non-empty bucket. Replaces the old "smallest capable tier"
+/// rule — one selection rule for every error class. Returns None only when
+/// `candidates` is empty (the policy pipeline always produces a winner on
+/// a non-empty list).
+pub fn select_best(
     router: &Router,
-    failed_provider: &Arc<dyn Provider>,
-) -> FallbackDecision {
-    // ── L1: identification (status gate + code/message patterns). ──
-    let m = error.context_error_match(patterns);
-    if !m.matched {
-        return FallbackDecision::MissIdentify;
+    model: &str,
+    candidates: &[Arc<dyn Provider>],
+    key_hash: Option<&str>,
+    input_chars: u64,
+    prefix_bytes: &[u8],
+) -> Option<Arc<dyn Provider>> {
+    if candidates.is_empty() {
+        return None;
     }
+    // Distinct declared tiers, descending; undeclared bucket last.
+    let mut tiers: Vec<u64> = candidates
+        .iter()
+        .filter_map(|c| c.max_context_tokens())
+        .collect();
+    tiers.sort_unstable_by(|a, b| b.cmp(a));
+    tiers.dedup();
 
-    // ── L2: participation set = DECLARED instances only ──
-    // `max_context_tokens` is the sole participation signal (the pool
-    // toggle was removed). Undeclared instances are never TARGETS; but a
-    // context error that fired on an UNDECLARED instance is still rescued
-    // — the request fell to it via normal routing and the declared subset
-    // may fit it (the "救" scheme). Semantics:
-    //   failed instance declared (tier T) → strictly larger tiers eligible
-    //   failed instance undeclared            → ALL declared tiers eligible
-    //   declared subset empty                 → PoolInert (defensive;
-    //                                          the capable() precheck
-    //                                          normally routes these to
-    //                                          the handler's else branch)
-    let failed_max = failed_provider.max_context_tokens();
-    let mut tiers = std::collections::BTreeSet::new();
-    for c in route.candidates {
-        if let Some(v) = c.max_context_tokens() {
-            tiers.insert(v);
+    for tier in tiers {
+        let bucket: Vec<Arc<dyn Provider>> = candidates
+            .iter()
+            .filter(|c| c.max_context_tokens() == Some(tier))
+            .cloned()
+            .collect();
+        if bucket.is_empty() {
+            continue;
+        }
+        if let Some(sel) = router.select_with_candidates(
+            model,
+            &bucket,
+            key_hash,
+            input_chars,
+            prefix_bytes,
+        ) {
+            return Some(sel.provider);
         }
     }
-    if tiers.is_empty() {
-        return FallbackDecision::PoolInert;
-    }
-
-    let larger: Vec<u64> = match failed_max {
-        Some(fm) => tiers.iter().copied().filter(|&v| v > fm).collect(),
-        // Undeclared-origin rescue (first-class, not the old defensive
-        // branch): pick the smallest declared tier satisfying the parsed
-        // request size, else the largest.
-        None => tiers.iter().copied().collect(),
-    };
-    if larger.is_empty() {
-        return FallbackDecision::NoTarget;
-    }
-    let target_tier = match m.requested_tokens {
-        Some(r) => larger
-            .iter()
-            .copied()
-            .find(|&v| v >= r) // smallest satisfying tier
-            .unwrap_or(*larger.last().unwrap()), // exceeds all → largest anyway
-        None => *larger.last().unwrap(), // unparsed → largest (design §5)
-    };
-
-    // ── Tier candidates: declared instances of the target tier only
-    // (undeclared are never targets), excluding the failed deployment
-    // itself. For an undeclared-origin rescue the failed instance is not
-    // in any declared tier, so the ptr_eq guard is a no-op. ──
-    let tier_candidates: Vec<Arc<dyn Provider>> = route
-        .candidates
+    // Undeclared bucket (only reached when every declared bucket failed to
+    // select — practically unreachable, defensive).
+    let undeclared: Vec<Arc<dyn Provider>> = candidates
         .iter()
-        .filter(|c| c.max_context_tokens() == Some(target_tier))
-        .filter(|c| !Arc::ptr_eq(c, failed_provider))
+        .filter(|c| c.max_context_tokens().is_none())
         .cloned()
         .collect();
-    if tier_candidates.is_empty() {
-        return FallbackDecision::NoTarget;
+    if undeclared.is_empty() {
+        return None;
     }
+    router
+        .select_with_candidates(model, &undeclared, key_hash, input_chars, prefix_bytes)
+        .map(|sel| sel.provider)
+}
 
-    // ── Second select: the FULL policy pipeline on the tier's list. ──
-    match router.select_with_candidates(
-        route.model,
-        &tier_candidates,
-        route.key_hash,
-        route.input_chars,
-        route.prefix_bytes,
-    ) {
-        Some(selection) => FallbackDecision::Target(selection.provider),
-        None => FallbackDecision::NoTarget,
+/// stage2 context capability gate (design §4.2 — the only context-specific
+/// logic left in the chain). Evaluated BEFORE selecting stage2 candidates:
+/// with the origin error classified Context and `requested_tokens` parsed,
+/// a target whose best declared tier is below the request is provably
+/// futile — skip the hop (seconds-level round trip saved). A target pool
+/// with no declared instances needs no gate here: the Context candidate
+/// set is empty and the caller counts it as no_target.
+pub enum Stage2Gate {
+    /// Proceed with stage2 (no proof of futility).
+    Proceed,
+    /// Skip stage2 — the target cannot possibly fit the request.
+    /// `requested` / `best` are carried for the stats event.
+    Skip { requested: u64, best: u64 },
+}
+
+pub fn stage2_gate(dispatch: &ErrorDispatch, target_pool: &[Arc<dyn Provider>]) -> Stage2Gate {
+    if dispatch.class != ErrorClass::Context {
+        return Stage2Gate::Proceed;
+    }
+    let Some(requested) = dispatch.requested_tokens else {
+        return Stage2Gate::Proceed; // unparsed → no numeric comparison, try
+    };
+    let best = target_pool
+        .iter()
+        .filter_map(|c| c.max_context_tokens())
+        .max();
+    match best {
+        Some(b) if b < requested => Stage2Gate::Skip {
+            requested,
+            best: b,
+        },
+        _ => Stage2Gate::Proceed, // undeclared target (best=None) → 未知≠不可能，放行尝试一次
     }
 }
 
+/// Clone-cost gate (design §3.3): the handler keeps a request clone only
+/// when the chain could fire on this pool. stage1 needs ≥2 online
+/// instances; stage2 needs a configured rollback target. Declarations
+/// alone never warrant a clone (they only matter when there is a second
+/// instance to retry, or a target — both covered).
+pub fn chain_capable(pool_len: usize, target_configured: bool) -> bool {
+    pool_len >= 2 || target_configured
+}
 
-/// Cheap pre-check: can a rollback possibly happen for this pool? Used by
-/// the handlers to decide whether to keep a request clone for the retry
-/// (the only per-request cost of the feature when it can't fire).
-/// Everything is re-checked by [`select_fallback`] after the actual error
-/// arrives — this is purely the clone-cost gate.
-pub fn capable(patterns: &[String], candidates: &[Arc<dyn Provider>]) -> bool {
-    if patterns.is_empty() {
-        return false;
-    }
-    // Declaration is the sole participation signal (pool toggle removed).
-    // A pool can roll back SOMETHING when either:
-    //   - a declared instance can fall up (≥2 distinct declared tiers), or
-    //   - an undeclared instance exists whose failures can be rescued by
-    //     the declared subset (even a single declared tier suffices).
-    // All-undeclared pools and all-declared-single-tier pools can't.
-    let mut tiers = std::collections::BTreeSet::new();
-    let mut undeclared = false;
-    for c in candidates {
-        match c.max_context_tokens() {
-            Some(v) => {
-                tiers.insert(v);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_candidates_by_class() {
+        use async_trait::async_trait;
+        use boom_core::types::{ChatCompletionRequest, ChatCompletionResponse, ChatStream};
+        struct Fake {
+            dep: &'static str,
+            declared: Option<u64>,
+        }
+        #[async_trait]
+        impl Provider for Fake {
+            async fn chat(
+                &self,
+                _r: ChatCompletionRequest,
+            ) -> Result<ChatCompletionResponse, GatewayError> {
+                unimplemented!()
             }
-            None => {
-                undeclared = true;
+            async fn chat_stream(
+                &self,
+                _r: ChatCompletionRequest,
+            ) -> Result<ChatStream, GatewayError> {
+                unimplemented!()
+            }
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn models(&self) -> &[String] {
+                &[]
+            }
+            fn deployment_id(&self) -> Option<&str> {
+                Some(self.dep)
+            }
+            fn max_context_tokens(&self) -> Option<u64> {
+                self.declared
             }
         }
-    }
-    !tiers.is_empty() && (tiers.len() >= 2 || undeclared)
-}
+        let a1: Arc<dyn Provider> = Arc::new(Fake { dep: "a1", declared: Some(200_000) });
+        let a2: Arc<dyn Provider> = Arc::new(Fake { dep: "a2", declared: Some(1_000_000) });
+        let u1: Arc<dyn Provider> = Arc::new(Fake { dep: "u1", declared: None });
+        let pool = vec![a1.clone(), a2.clone(), u1.clone()];
 
+        // Availability error: all instances minus the failed one.
+        let cands = stage_candidates(&pool, Some(&a1), ErrorClass::Availability);
+        assert_eq!(cands.len(), 2);
+        assert!(cands.iter().all(|c| c.deployment_id() != Some("a1")));
+
+        // Context error: declared only, minus the failed one.
+        let cands = stage_candidates(&pool, Some(&a2), ErrorClass::Context);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].deployment_id(), Some("a1"));
+
+        // Context error on an undeclared instance: rescued by the declared
+        // subset (the "救" scheme).
+        let cands = stage_candidates(&pool, Some(&u1), ErrorClass::Context);
+        assert_eq!(cands.len(), 2);
+
+        // Cross-model hop: no failed-instance exclusion in the target pool.
+        let cands = stage_candidates(&pool, None, ErrorClass::Availability);
+        assert_eq!(cands.len(), 3);
+    }
+
+    #[test]
+    fn gate_only_for_context_with_proof() {
+        use async_trait::async_trait;
+        use boom_core::types::{ChatCompletionRequest, ChatCompletionResponse, ChatStream};
+        struct Fake {
+            dep: &'static str,
+            declared: Option<u64>,
+        }
+        #[async_trait]
+        impl Provider for Fake {
+            async fn chat(
+                &self,
+                _r: ChatCompletionRequest,
+            ) -> Result<ChatCompletionResponse, GatewayError> {
+                unimplemented!()
+            }
+            async fn chat_stream(
+                &self,
+                _r: ChatCompletionRequest,
+            ) -> Result<ChatStream, GatewayError> {
+                unimplemented!()
+            }
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn models(&self) -> &[String] {
+                &[]
+            }
+            fn deployment_id(&self) -> Option<&str> {
+                Some(self.dep)
+            }
+            fn max_context_tokens(&self) -> Option<u64> {
+                self.declared
+            }
+        }
+        let small: Arc<dyn Provider> = Arc::new(Fake { dep: "t1", declared: Some(200_000) });
+        let big: Arc<dyn Provider> = Arc::new(Fake { dep: "t2", declared: Some(1_000_000) });
+        let undeclared: Arc<dyn Provider> = Arc::new(Fake { dep: "t3", declared: None });
+
+        let ctx = |req: Option<u64>| ErrorDispatch {
+            class: ErrorClass::Context,
+            requested_tokens: req,
+        };
+        let avail = ErrorDispatch {
+            class: ErrorClass::Availability,
+            requested_tokens: None,
+        };
+
+        // Context, requested parsed, target too small → skip.
+        assert!(matches!(
+            stage2_gate(&ctx(Some(210_000)), &[small.clone()]),
+            Stage2Gate::Skip { .. }
+        ));
+        // Context, target fits → proceed.
+        assert!(matches!(stage2_gate(&ctx(Some(210_000)), &[big.clone()]), Stage2Gate::Proceed));
+        // Context, target undeclared (best=None) → proceed (unknown ≠ impossible).
+        assert!(matches!(
+            stage2_gate(&ctx(Some(210_000)), &[undeclared.clone()]),
+            Stage2Gate::Proceed
+        ));
+        // Context, requested unparsed → proceed.
+        assert!(matches!(stage2_gate(&ctx(None), &[small.clone()]), Stage2Gate::Proceed));
+        // Availability → never gated.
+        assert!(matches!(stage2_gate(&avail, &[small.clone()]), Stage2Gate::Proceed));
+    }
+}
