@@ -122,6 +122,11 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     // model_name structurally guarantees one target per model.
     run_ddl_on_conn(&mut conn, boom_routing::migrations::migration_create_rollback_target())
         .await?;
+    // Upgrade existing single-target table to multi-target (add priority,
+    // swap PK). No-op on fresh DBs (CREATE TABLE already has the new shape).
+    if let Err(e) = boom_routing::migrations::migration_upgrade_rollback_target_multi(&mut conn).await {
+        tracing::warn!("rollback target multi upgrade failed (continuing): {}", e);
+    }
     // Backfill deployment_id for legacy rows written before insert-path
     // auto-generation (NULL/''): gives them a stable persisted identity for
     // flow-control slots and kv affinity. Idempotent — fires at most once

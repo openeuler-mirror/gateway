@@ -144,7 +144,11 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
         let targets: Vec<(String, String)> = config
             .rollback_targets
             .iter()
-            .map(|(m, t)| (m.clone(), t.clone()))
+            .flat_map(|(m, list)| {
+                list.iter()
+                    .map(move |t| (m.clone(), t.clone()))
+                    .collect::<Vec<_>>()
+            })
             .collect();
         let n = DeploymentStore::seed_rollback_targets_db(&mut tx, &targets)
             .await

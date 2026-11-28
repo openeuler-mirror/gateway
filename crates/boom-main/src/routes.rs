@@ -1488,28 +1488,32 @@ async fn chat_completions_inner(
         prefix_bytes: &prefix_bytes,
         candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
     };
-        let rb_target = state.deployment_store.rollback_target_of(&resolved_model);
-    // Cross-model permission gate (design U9 revised 2026-11-28): stage2
-    // requires the key to have access to the target model — the existing
-    // check_model_access covers public/private/team-ACL/wildcard/alias.
-    // Denied → stage2 blocked, chain runs stage1 only. The client sees the
-    // stage1 error (permission is an internal routing decision).
-    let rb_target = match rb_target {
-        Some(t) => {
-            if check_model_access(&identity, &t, &state.router).is_ok() {
-                Some(t)
+        let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
+    // Cross-model permission filter (design U9, multi-target 2026-11-28):
+    // take the INTERSECTION of configured targets and key-authorized models.
+    // Each target passes check_model_access (public/private/team-ACL/
+    // wildcard/alias). All denied → record + empty list (stage2 blocked).
+    // The client sees the stage1 error (permission is internal routing).
+    let rb_target: Option<String> = {
+        let mut valid: Vec<String> = Vec::new();
+        let mut all_denied = !rb_targets_all.is_empty();
+        for t in &rb_targets_all {
+            if check_model_access(&identity, t, &state.router).is_ok() {
+                valid.push(t.clone());
+                all_denied = false;
             } else {
                 tracing::warn!(
                     key = ?identity.key_name,
                     model = %resolved_model,
                     target = %t,
-                    "stage2 blocked: key lacks access to rollback target model"
+                    "stage2 target filtered: key lacks access to rollback target model"
                 );
-                state.rollback_stats.record_s2_permission_denied(&resolved_model);
-                None
             }
         }
-        None => None,
+        if all_denied {
+            state.rollback_stats.record_s2_permission_denied(&resolved_model);
+        }
+        valid.into_iter().next()
     };
     let rb_capable = boom_rollback::chain_capable(rb_route.candidates.len(), rb_target.is_some());
     let mut provider = provider;
@@ -4343,28 +4347,32 @@ pub async fn messages(
         prefix_bytes: &prefix_bytes,
         candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
     };
-        let rb_target = state.deployment_store.rollback_target_of(&resolved_model);
-    // Cross-model permission gate (design U9 revised 2026-11-28): stage2
-    // requires the key to have access to the target model — the existing
-    // check_model_access covers public/private/team-ACL/wildcard/alias.
-    // Denied → stage2 blocked, chain runs stage1 only. The client sees the
-    // stage1 error (permission is an internal routing decision).
-    let rb_target = match rb_target {
-        Some(t) => {
-            if check_model_access(&identity, &t, &state.router).is_ok() {
-                Some(t)
+        let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
+    // Cross-model permission filter (design U9, multi-target 2026-11-28):
+    // take the INTERSECTION of configured targets and key-authorized models.
+    // Each target passes check_model_access (public/private/team-ACL/
+    // wildcard/alias). All denied → record + empty list (stage2 blocked).
+    // The client sees the stage1 error (permission is internal routing).
+    let rb_target: Option<String> = {
+        let mut valid: Vec<String> = Vec::new();
+        let mut all_denied = !rb_targets_all.is_empty();
+        for t in &rb_targets_all {
+            if check_model_access(&identity, t, &state.router).is_ok() {
+                valid.push(t.clone());
+                all_denied = false;
             } else {
                 tracing::warn!(
                     key = ?identity.key_name,
                     model = %resolved_model,
                     target = %t,
-                    "stage2 blocked: key lacks access to rollback target model"
+                    "stage2 target filtered: key lacks access to rollback target model"
                 );
-                state.rollback_stats.record_s2_permission_denied(&resolved_model);
-                None
             }
         }
-        None => None,
+        if all_denied {
+            state.rollback_stats.record_s2_permission_denied(&resolved_model);
+        }
+        valid.into_iter().next()
     };
     let rb_capable = boom_rollback::chain_capable(rb_route.candidates.len(), rb_target.is_some());
     let mut provider = provider;
@@ -5454,28 +5462,32 @@ pub async fn responses(
         prefix_bytes: &prefix_bytes,
         candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
     };
-        let rb_target = state.deployment_store.rollback_target_of(&resolved_model);
-    // Cross-model permission gate (design U9 revised 2026-11-28): stage2
-    // requires the key to have access to the target model — the existing
-    // check_model_access covers public/private/team-ACL/wildcard/alias.
-    // Denied → stage2 blocked, chain runs stage1 only. The client sees the
-    // stage1 error (permission is an internal routing decision).
-    let rb_target = match rb_target {
-        Some(t) => {
-            if check_model_access(&identity, &t, &state.router).is_ok() {
-                Some(t)
+        let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
+    // Cross-model permission filter (design U9, multi-target 2026-11-28):
+    // take the INTERSECTION of configured targets and key-authorized models.
+    // Each target passes check_model_access (public/private/team-ACL/
+    // wildcard/alias). All denied → record + empty list (stage2 blocked).
+    // The client sees the stage1 error (permission is internal routing).
+    let rb_target: Option<String> = {
+        let mut valid: Vec<String> = Vec::new();
+        let mut all_denied = !rb_targets_all.is_empty();
+        for t in &rb_targets_all {
+            if check_model_access(&identity, t, &state.router).is_ok() {
+                valid.push(t.clone());
+                all_denied = false;
             } else {
                 tracing::warn!(
                     key = ?identity.key_name,
                     model = %resolved_model,
                     target = %t,
-                    "stage2 blocked: key lacks access to rollback target model"
+                    "stage2 target filtered: key lacks access to rollback target model"
                 );
-                state.rollback_stats.record_s2_permission_denied(&resolved_model);
-                None
             }
         }
-        None => None,
+        if all_denied {
+            state.rollback_stats.record_s2_permission_denied(&resolved_model);
+        }
+        valid.into_iter().next()
     };
     let rb_capable = boom_rollback::chain_capable(rb_route.candidates.len(), rb_target.is_some());
     let mut provider = provider;

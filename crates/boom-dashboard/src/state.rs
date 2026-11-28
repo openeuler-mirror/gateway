@@ -51,8 +51,9 @@ pub enum AdminCommand {
     /// differ from the source model, and not be the "*" catch-all.
     SetModelRollbackTarget {
         model_name: String,
-        /// None = clear the target.
-        target: Option<String>,
+        /// Full target list (empty = clear all). Backward compat: a single
+        /// target is a Vec of one; None is normalized to empty.
+        targets: Option<Vec<String>>,
         reply: oneshot::Sender<Result<Value, String>>,
     },
     /// Explicit "import from YAML" pass: import model deployments present in

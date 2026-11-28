@@ -29,10 +29,10 @@ pub async fn admin_command_handler(mut rx: tokio::sync::mpsc::Receiver<AdminComm
             }
             AdminCommand::SetModelRollbackTarget {
                 model_name,
-                target,
+                targets,
                 reply,
             } => {
-                let result = handle_set_rollback_target(&state, &model_name, target.as_deref()).await;
+                let result = handle_set_rollback_targets(&state, &model_name, targets).await;
                 let _ = reply.send(result);
             }
             AdminCommand::ImportModelsFromYaml { reply } => {
@@ -732,21 +732,26 @@ async fn handle_delete_model(
 /// model, and not be the "*" catch-all. The write bumps CATEGORY_ROUTING
 /// (peers reconcile within 5s); no provider rebuild — targets never
 /// participate in provider construction.
-async fn handle_set_rollback_target(
+async fn handle_set_rollback_targets(
     state: &AppState,
     model_name: &str,
-    target: Option<&str>,
+    targets: Option<Vec<String>>,
 ) -> Result<Value, String> {
     let pool = state.db_pool.as_ref().ok_or("Database not available")?;
-    // Normalize: None or empty string = clear (mirrors the UI's clear option).
-    let target = target.filter(|t| !t.is_empty());
+    // Normalize: None = clear; filter empty strings and deduplicate.
+    let mut targets: Vec<String> = targets
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect();
+    targets.dedup();
 
     if model_name.is_empty() || model_name == "*" {
         return Err("model_name must be a real configured model (not \"*\")".into());
     }
-    if let Some(t) = target {
+    for t in &targets {
         if t == model_name {
-            return Err("rollback target must differ from the model itself".into());
+            return Err(format!("rollback target '{t}' must differ from the model itself"));
         }
         if t == "*" {
             return Err("\"*\" (catch-all) cannot be a rollback target".into());
@@ -760,18 +765,18 @@ async fn handle_set_rollback_target(
 
     state
         .deployment_store
-        .set_rollback_target_db(pool, model_name, target)
+        .set_rollback_targets_db(pool, model_name, &targets)
         .await
         .map_err(|e| format!("DB write failed: {e}"))?;
     tracing::info!(
         model = model_name,
-        target = target.unwrap_or("-"),
-        "rollback target set"
+        targets = targets.join(","),
+        "rollback targets set"
     );
     Ok(json!({
         "ok": true,
         "model_name": model_name,
-        "target": target,
+        "targets": targets,
     }))
 }
 

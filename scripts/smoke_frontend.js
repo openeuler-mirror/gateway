@@ -147,9 +147,14 @@ const rbSnapshot = {
         { deployment_id: "d-undecl2", max_context_tokens: null, enabled: true },
       ] },
     { model: "qwen3-8b", stage1: {ok: false, reason: "single"}, context: {ok: false, reason: "single", pool_rescue: "none", cross_ok: true},
-      stage2: {ok: true, reason: "", plain: true}, rollback_target: "glm-5.3",
+      stage2: {ok: true, reason: "", plain: true}, rollback_targets: ["glm-5.3"], rollback_target: "glm-5.3",
       deployments: [
         { deployment_id: "d-undecl", max_context_tokens: null, enabled: false },
+      ] },
+    { model: "rb-multi", stage1: {ok: true, reason: ""}, context: {ok: true, reason: "", pool_rescue: "fallback", cross_ok: true},
+      stage2: {ok: true, reason: "", plain: false}, rollback_targets: ["rb-t1", "rb-t2", "rb-t3", "rb-t4", "rb-t5"],
+      deployments: [
+        { deployment_id: "d-multi-f", max_context_tokens: null, enabled: true },
       ] },
   ],
 };
@@ -192,13 +197,17 @@ if (!rbHtml.includes('debug.rb.s2_plain')) fail('stage2 plain-ordering label ren
 if (!rbHtml.includes('debug.rb.ctx_ok')) fail('ctx full label rendered');
 if (!rbHtml.includes('debug.rb.ctx_fallback')) fail('ctx fallback label rendered');
 if (!rbHtml.includes('debug.rb.ctx_cross')) fail('ctx cross-only label rendered');
+// multi-target: 树头前2+N（5 targets → "rb-t1|rb-t2 +3"），实例行全量逗号
+// Stub t() returns key, not template — check the joined value directly
+// (targetsText produces "rb-t1|rb-t2 +3" which gets esc()'d into the label)
+if (!rbHtml.includes('rollback_targets</span> rb-t1, rb-t2, rb-t3, rb-t4, rb-t5')) fail('multi-target full list in instance rows');
 // 目标名内联走 {target} 插值——桩 t() 只回键名，无法断言渲染文本；
 // 该路径由真 i18n（手工/e2e）覆盖。
 // tooltip（title 属性）带状态推导
 if (!rbHtml.includes('title="')) fail('ctx tooltip title rendered');
 if (!rbHtml.includes('debug.rollback.disabled')) fail('disabled marker rendered');
-if (!rbHtml.includes('rollback_target</span> glm-5.3')) fail('rollback_target rendered on instance rows');
-if (!rbHtml.includes('rollback_target</span> <span class="muted">—')) fail('unset rollback_target rendered as dash');
+if (!rbHtml.includes('rollback_targets</span> glm-5.3')) fail('rollback_targets rendered on instance rows');
+if (!rbHtml.includes('rollback_targets</span> <span class="muted">—')) fail('unset rollback_targets rendered as dash');
 // 紧凑值 + 未声明 —
 if (!rbHtml.includes('205K') && !rbHtml.includes('200K')) fail('compact 200K value rendered');
 if (!rbHtml.includes('1M') && !rbHtml.includes('1049K')) fail('compact 1M value rendered');

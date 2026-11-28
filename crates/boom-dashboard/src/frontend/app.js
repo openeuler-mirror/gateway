@@ -3869,17 +3869,32 @@
         if (rescue === "full") return { label: t("debug.rb.ctx_ok"), tip: t("debug.rb.ctx_tip_ok") };
         if (rescue === "fallback") return { label: t("debug.rb.ctx_fallback"), tip: t("debug.rb.ctx_tip_fallback") };
         if (c.cross_ok) {
-          const target = p.rollback_target || "?";
+          const target = targetsText(p);
           return {
             label: t("debug.rb.ctx_cross", { target }),
-            tip: t("debug.rb.ctx_tip_cross", { target }),
+            tip: t("debug.rb.ctx_tip_cross", { target }) + "\n" + targetsTip(p),
           };
         }
         return { label: t("debug.rb.ctx_single"), tip: t("debug.rb.ctx_tip_single") };
       };
+      // Tiered target display: ≤2 → all inline; >2 → first 2 + "+N"
+      // (tree head stays compact; tooltip carries the full list).
+      const targetsText = (p) => {
+        const list = p.rollback_targets || (p.rollback_target ? [p.rollback_target] : []);
+        if (list.length === 0) return "?";
+        if (list.length <= 2) return list.join("|");
+        return list.slice(0, 2).join("|") + " +" + (list.length - 2);
+      };
+      // Tooltip: full list with index numbers (one per line).
+      const targetsTip = (p) => {
+        const list = p.rollback_targets || (p.rollback_target ? [p.rollback_target] : []);
+        if (list.length === 0) return t("debug.rb.ctx_tip_none");
+        return t("debug.rb.targets_tip", { n: list.length }) + "\n" +
+          list.map((t, i) => (i + 1) + ". " + t).join("\n");
+      };
       const s2Text = (p) => {
         if (!p.stage2) return "stage2 —";
-        const target = p.rollback_target || "?";
+        const target = targetsText(p);
         if (p.stage2.ok) {
           return p.stage2.plain
             ? t("debug.rb.s2_plain", { target })
@@ -3898,7 +3913,8 @@
       for (const p of pools) {
         const ctx = ctxText(p);
         const deps = p.deployments || [];
-        const target = p.rollback_target || null;
+        const targetsList = p.rollback_targets || (p.rollback_target ? [p.rollback_target] : []);
+        const target = targetsList.length ? targetsList.join(", ") : null;
         const cls = (p.stage1 && p.stage1.ok) ? "rb-state-on" : "rb-state-dim";
         html += '<div class="rb-tree-node">' +
           '<div class="rb-tree-head" onclick="this.parentElement.classList.toggle(\'rb-open\')">' +
@@ -3920,8 +3936,8 @@
                 ? '<span class="rb-field-name">max_context_tokens</span> ' + esc(val)
                 : '<span class="muted">max_context_tokens —</span>') +
               (target != null
-                ? ' · <span class="rb-field-name">rollback_target</span> ' + esc(target)
-                : ' · <span class="rb-field-name">rollback_target</span> <span class="muted">—</span>') +
+                ? ' · <span class="rb-field-name">rollback_targets</span> ' + esc(target)
+                : ' · <span class="rb-field-name">rollback_targets</span> <span class="muted">—</span>') +
             '</span>' +
           '</div>';
         }
@@ -6835,12 +6851,16 @@
     // this model — validated server-side too). Searchable single-select
     // (team-picker visual family): model lists get long — filtering beats
     // scrolling a native select.
-    let rbTargetValue = p.rollback_target || null;
+    // Multi-select (team-picker toggle style): click to toggle a target in
+    // or out of the selected set. Display shows comma-separated targets.
+    let rbTargetValues = new Set(p.rollback_targets || (p.rollback_target ? [p.rollback_target] : []));
     const rbTargetSel = document.getElementById("m-model-rollback-target");
     if (rbTargetSel) {
       rbTargetSel.classList.add("team-picker");
+      const displayText = () =>
+        Array.from(rbTargetValues).join(", ") || t("form.model.rollback_target_none");
       rbTargetSel.innerHTML = `
-        <div class="tp-display">${esc(rbTargetValue || t("form.model.rollback_target_none"))}</div>
+        <div class="tp-display">${esc(displayText())}</div>
         <div class="tp-list rbt-list hidden">
           <input class="rbt-search" type="text" placeholder="${esc(t("form.model.rollback_target_search"))}">
           <div class="rbt-items"></div>
@@ -6854,13 +6874,15 @@
         const needle = (q || "").trim().toLowerCase();
         const shown = allNames.filter((n) => !needle || n.toLowerCase().includes(needle));
         items.innerHTML = shown.map((n) =>
-          `<span class="rbt-item${rbTargetValue === n ? " selected" : ""}" data-value="${esc(n)}" title="${esc(n)}">${esc(n)}</span>`
+          `<span class="rbt-item${rbTargetValues.has(n) ? " selected" : ""}" data-value="${esc(n)}" title="${esc(n)}">${esc(n)}</span>`
         ).join("") || `<span class="muted" style="display:block;padding:4px 8px">${esc(t("form.model.rollback_target_no_match"))}</span>`;
         items.querySelectorAll(".rbt-item").forEach((el) => {
           el.addEventListener("click", () => {
-            rbTargetValue = el.dataset.value || null;
-            display.textContent = rbTargetValue || t("form.model.rollback_target_none");
-            list.classList.add("hidden");
+            const v = el.dataset.value;
+            if (rbTargetValues.has(v)) rbTargetValues.delete(v);
+            else rbTargetValues.add(v);
+            el.classList.toggle("selected");
+            display.textContent = displayText();
           });
         });
       };
@@ -6968,13 +6990,15 @@
         // renamed (rename moves the target to the new name — the form is
         // the operator's explicit confirmation of that link, U14).
         if (rbTargetSel) {
-          const newTarget = rbTargetValue || null;
-          const oldTarget = p.rollback_target || null;
+          const newTargets = Array.from(rbTargetValues);
+          const oldTargets = p.rollback_targets || (p.rollback_target ? [p.rollback_target] : []);
           const renamed = p.model_name && p.model_name !== body.model_name;
-          if (newTarget !== oldTarget || (renamed && newTarget)) {
+          const changed = newTargets.length !== oldTargets.length ||
+            newTargets.some((t, i) => t !== oldTargets[i]);
+          if (changed || renamed) {
             await api("/admin/models/rollback-target", {
               method: "PUT",
-              body: JSON.stringify({ model_name: body.model_name, target: newTarget }),
+              body: JSON.stringify({ model_name: body.model_name, targets: newTargets }),
             });
           }
         }

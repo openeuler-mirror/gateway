@@ -458,13 +458,34 @@ async fn start_group_env(
     api_base: {mock_url}
     api_key: sk-e2e-mock
     headers:
-      x-e2e-instance: e"#
+      x-e2e-instance: e
+- model_name: rb-multi
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: f
+- model_name: rb-t1
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: g
+- model_name: rb-t2
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: h"#
                 .to_string(),
             ),
             _ => None,
         },
         rollback_targets_yaml: match group {
-            EnvGroup::GRollback => Some("rb-a: rb-b".to_string()),
+            EnvGroup::GRollback => Some("rb-a: rb-b\nrb-multi:\n  - rb-t1\n  - rb-t2".to_string()),
             _ => None,
         },
     };

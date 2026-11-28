@@ -439,6 +439,49 @@ fn rb008<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<Str
     })
 }
 
+/// RB-009：多目标回退权限交集——配了 [rb-t1, rb-t2]，受限 key 只有权
+/// rb-t1 → 交集=[rb-t1] → 在 rb-t1 上救回（rb-t2 被权限过滤不试）。
+fn rb009<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        use e2e_tools::keys::key_hash;
+
+        // ① 验证 multi seed：DB 有两条目标行
+        let n = env
+            .db
+            .scalar_i64(
+                "SELECT COUNT(*) FROM boom_model_rollback_target WHERE model_name = 'rb-multi'",
+                &[],
+            )
+            .await?;
+        anyhow::ensure!(n == 2, "expected 2 targets for rb-multi, got {}", n);
+
+        // ② 创建受限 key：只含 rb-multi 和 rb-t1（不含 rb-t2）
+        let restricted_raw = "sk-e2e-key-rb-multi";
+        let restricted_hash = key_hash(restricted_raw);
+        sqlx::query(
+            "INSERT INTO boom_verification_token (token, key_name, user_id, models, spend) \
+             VALUES ($1, 'e2e-rb-multi', 'e2e-user', ARRAY['rb-multi', 'rb-t1'], 0.0) \
+             ON CONFLICT (token) DO NOTHING",
+        )
+        .bind(&restricted_hash)
+        .execute(env.db.pool())
+        .await?;
+
+        // ③ 注入 rb-multi 持续 500
+        AdminClient::inject_fail(&env.mock.base_url, "f", 10, 500, "boom").await?;
+
+        // ④ 受限 key 请求 → 200（在 rb-t1 上救回，rb-t2 被权限过滤）
+        let client = env.gateway("gw-a").client_with(restricted_raw);
+        let out = client.chat("rb-multi", "rb009-multi-target").await?;
+        anyhow::ensure!(out.status == 200, "multi-target must rescue via rb-t1, got {}", out.status);
+
+        Ok(vec![
+            format!("DB has {} target rows for rb-multi", n),
+            "restricted key (rb-multi + rb-t1) got 200 via permission intersection".into(),
+        ])
+    })
+}
+
 pub const ALL: &[CaseEntry] = &[
     CaseEntry {
         id: "RB-001",
@@ -455,6 +498,14 @@ pub const ALL: &[CaseEntry] = &[
         severity: "P1",
         decision_base_shared: false,
         run: rb002,
+    },
+    CaseEntry {
+        id: "RB-009",
+        title: "多目标回退权限交集：配了 [rb-t1, rb-t2]，受限 key 只有权 rb-t1 → 在 rb-t1 上救回",
+        env_group: EnvGroup::GRollback,
+        severity: "P1",
+        decision_base_shared: false,
+        run: rb009,
     },
     CaseEntry {
         id: "RB-007",

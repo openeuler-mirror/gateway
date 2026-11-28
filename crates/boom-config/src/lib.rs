@@ -79,8 +79,8 @@ pub struct Config {
     /// with a DB the table is authoritative and this section is inert
     /// (reload ignores it). Carried by the config export/write-back so a
     /// disaster-recovery restart keeps the targets.
-    #[serde(default)]
-    pub rollback_targets: std::collections::BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_rollback_targets")]
+    pub rollback_targets: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// Top-level hook configuration. Each entry corresponds to one hook point
@@ -3211,4 +3211,39 @@ prompt_log:
             .to_string();
         assert!(err.contains("max_blocks"), "{err}");
     }
+
+/// YAML compatibility: `rollback_targets` accepts both a single string and
+/// a list of strings per model — a single value is wrapped into a Vec.
+/// ```yaml
+/// rollback_targets:
+///   model-a: model-b                  # single (legacy)
+///   model-b: [model-c, model-d]      # list
+/// ```
+fn deserialize_rollback_targets<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let mut result = std::collections::BTreeMap::new();
+    if let serde_json::Value::Object(map) = value {
+        for (k, v) in map {
+            let targets = match v {
+                serde_json::Value::String(s) => vec![s],
+                serde_json::Value::Array(arr) => arr
+                    .into_iter()
+                    .filter_map(|item| item.as_str().map(String::from))
+                    .collect(),
+                _ => {
+                    return Err(D::Error::custom(format!(
+                        "rollback_targets[{k}]: expected string or array"
+                    )))
+                }
+            };
+            result.insert(k, targets);
+        }
+    }
+    Ok(result)
 }

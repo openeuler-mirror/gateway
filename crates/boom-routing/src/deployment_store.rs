@@ -121,10 +121,9 @@ pub struct DeploymentStore {
     /// columns at model_name granularity: the newest row carrying a non-normal
     /// visibility wins, and removal of a model's deployments clears the entry.
     model_visibility: DashMap<String, VisibilityState>,
-    /// model_name → cross-model rollback target (docs/rollback-design.md §3.2).
-    /// Model-level single value loaded from `boom_model_rollback_target`;
-    /// the PK on model_name is the structural one-target-per-model guarantee.
-    rollback_targets: DashMap<String, String>,
+    /// model_name → ordered rollback target list (docs/rollback-design.md §3.2).
+    /// Multiple targets per model; ordered by priority then name.
+    rollback_targets: DashMap<String, Vec<String>>,
 }
 
 /// Full deployment row from boom_model_deployment table.
@@ -454,9 +453,18 @@ impl DeploymentStore {
     // The structural single-target guarantee lives in the DB (PK on
     // model_name), not in conventions here.
 
-    /// The model's cross-model rollback target, if configured.
+    /// The model's cross-model rollback targets (ordered by priority then
+    /// name). Empty = no targets configured.
+    pub fn rollback_targets_of(&self, model: &str) -> Vec<String> {
+        self.rollback_targets
+            .get(model)
+            .map(|e| e.value().clone())
+            .unwrap_or_default()
+    }
+
+    /// Backward compat: first target (single-target callers).
     pub fn rollback_target_of(&self, model: &str) -> Option<String> {
-        self.rollback_targets.get(model).map(|e| e.value().clone())
+        self.rollback_targets_of(model).into_iter().next()
     }
 
     /// In-memory target upsert WITHOUT a DB write — the no-DB bootstrap /
@@ -467,11 +475,20 @@ impl DeploymentStore {
         match target {
             Some(t) => {
                 self.rollback_targets
-                    .insert(model.to_string(), t.to_string());
+                    .insert(model.to_string(), vec![t.to_string()]);
             }
             None => {
                 self.rollback_targets.remove(model);
             }
+        }
+    }
+
+    /// Multi-target in-memory set (test / no-DB bootstrap path).
+    pub fn set_rollback_targets_mem(&self, model: &str, targets: &[String]) {
+        if targets.is_empty() {
+            self.rollback_targets.remove(model);
+        } else {
+            self.rollback_targets.insert(model.to_string(), targets.to_vec());
         }
     }
 
@@ -486,7 +503,8 @@ impl DeploymentStore {
         pool: &PgPool,
     ) -> Result<Vec<(String, String)>, sqlx::Error> {
         sqlx::query_as(
-            r#"SELECT model_name, target_model FROM boom_model_rollback_target ORDER BY model_name"#,
+            r#"SELECT model_name, target_model FROM boom_model_rollback_target
+               ORDER BY model_name, priority, target_model"#,
         )
         .fetch_all(pool)
         .await
@@ -500,17 +518,33 @@ impl DeploymentStore {
         targets: &[(String, String)],
     ) -> Result<usize, sqlx::Error> {
         let mut n = 0;
-        for (model, target) in targets {
-            let res = sqlx::query(
-                r#"INSERT INTO boom_model_rollback_target (model_name, target_model)
-                   VALUES ($1, $2)
-                   ON CONFLICT (model_name) DO NOTHING"#,
+        for (i, (model, target)) in targets.iter().enumerate() {
+            // No ON CONFLICT (GaussDB): UPDATE first, INSERT if 0 rows.
+            let updated = sqlx::query(
+                "UPDATE boom_model_rollback_target \
+                 SET priority = $3, updated_at = NOW() \
+                 WHERE model_name = $1 AND target_model = $2",
             )
             .bind(model)
             .bind(target)
+            .bind(i as i32)
             .execute(&mut *conn)
             .await?;
-            n += res.rows_affected() as usize;
+            let n_rows = if updated.rows_affected() > 0 {
+                updated.rows_affected() as usize
+            } else {
+                let res = sqlx::query(
+                    "INSERT INTO boom_model_rollback_target (model_name, target_model, priority) \
+                     VALUES ($1, $2, $3)",
+                )
+                .bind(model)
+                .bind(target)
+                .bind(i as i32)
+                .execute(&mut *conn)
+                .await?;
+                res.rows_affected() as usize
+            };
+            n += n_rows;
         }
         Ok(n)
     }
@@ -536,14 +570,18 @@ impl DeploymentStore {
     /// boot/reload reconciler and the CATEGORY_ROUTING watcher branch after a
     /// peer writes a target. Replaces the map wholesale: DB is the authority.
     pub async fn reload_rollback_targets_db(&self, pool: &PgPool) -> Result<(), sqlx::Error> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            r#"SELECT model_name, target_model FROM boom_model_rollback_target"#,
+        let rows: Vec<(String, String, i32)> = sqlx::query_as(
+            r#"SELECT model_name, target_model, priority FROM boom_model_rollback_target
+               ORDER BY model_name, priority, target_model"#,
         )
         .fetch_all(pool)
         .await?;
         self.rollback_targets.clear();
-        for (model, target) in rows {
-            self.rollback_targets.insert(model, target);
+        for (model, target, _prio) in rows {
+            self.rollback_targets
+                .entry(model)
+                .or_default()
+                .push(target);
         }
         Ok(())
     }
@@ -552,39 +590,72 @@ impl DeploymentStore {
     /// clear) + bump CATEGORY_ROUTING (config-class broadcast — peers
     /// reconcile within 5s) + memory update. No provider rebuild: targets
     /// never participate in provider construction.
+    /// Set the full target list for a model (replaces all existing rows).
+    /// Empty list = clear all targets. Single target convenience wrapper
+    /// delegates to this.
     pub async fn set_rollback_target_db(
         &self,
         pool: &PgPool,
         model_name: &str,
         target: Option<&str>,
     ) -> Result<(), sqlx::Error> {
-        match target {
-            Some(t) => {
-                boom_core::gaussdb_upsert!(
-                    pool,
-                    || sqlx::query(
-                        r#"UPDATE boom_model_rollback_target
-                           SET target_model = $2, updated_at = NOW()
-                           WHERE model_name = $1"#,
-                    )
-                    .bind(model_name)
-                    .bind(t),
-                    || sqlx::query(
-                        r#"INSERT INTO boom_model_rollback_target (model_name, target_model)
-                           VALUES ($1, $2)"#,
-                    )
-                    .bind(model_name)
-                    .bind(t)
-                )?;
-                self.rollback_targets.insert(model_name.to_string(), t.to_string());
+        let targets: Vec<String> = match target {
+            Some(t) => vec![t.to_string()],
+            None => vec![],
+        };
+        self.set_rollback_targets_db(pool, model_name, &targets).await
+    }
+
+    /// Multi-target write: DELETE existing rows for the model, then INSERT
+    /// the new list with sequential priorities. Single transaction.
+    pub async fn set_rollback_targets_db(
+        &self,
+        pool: &PgPool,
+        model_name: &str,
+        targets: &[String],
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| sqlx::Error::Configuration(Box::new(e)))?;
+        sqlx::query("DELETE FROM boom_model_rollback_target WHERE model_name = $1")
+            .bind(model_name)
+            .execute(&mut *tx)
+            .await?;
+        for (i, t) in targets.iter().enumerate() {
+            // No ON CONFLICT (GaussDB, same as router_policy.rs): UPDATE
+            // first, INSERT if 0 rows. We already DELETEd all rows for this
+            // model, so the INSERT only races with a concurrent writer.
+            let updated = sqlx::query(
+                "UPDATE boom_model_rollback_target \
+                 SET priority = $3, updated_at = NOW() \
+                 WHERE model_name = $1 AND target_model = $2",
+            )
+            .bind(model_name)
+            .bind(t)
+            .bind(i as i32)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() == 0 {
+                sqlx::query(
+                    "INSERT INTO boom_model_rollback_target (model_name, target_model, priority) \
+                     VALUES ($1, $2, $3)",
+                )
+                .bind(model_name)
+                .bind(t)
+                .bind(i as i32)
+                .execute(&mut *tx)
+                .await?;
             }
-            None => {
-                sqlx::query(r#"DELETE FROM boom_model_rollback_target WHERE model_name = $1"#)
-                    .bind(model_name)
-                    .execute(pool)
-                    .await?;
-                self.rollback_targets.remove(model_name);
-            }
+        }
+        tx.commit()
+            .await
+            .map_err(|e| sqlx::Error::Configuration(Box::new(e)))?;
+        if targets.is_empty() {
+            self.rollback_targets.remove(model_name);
+        } else {
+            self.rollback_targets
+                .insert(model_name.to_string(), targets.to_vec());
         }
         boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING)
             .await;
@@ -621,7 +692,7 @@ impl DeploymentStore {
         if res.rows_affected() > 0 {
             // Memory: drop the gone model's own entry + every referrer entry.
             self.rollback_targets.remove(gone_model);
-            self.rollback_targets.retain(|_k, v| v.as_str() != gone_model);
+            self.rollback_targets.retain(|_k, v| !v.iter().any(|t| t.as_str() == gone_model));
             boom_state::revision::bump_best_effort(
                 pool,
                 boom_state::revision::CATEGORY_ROUTING,

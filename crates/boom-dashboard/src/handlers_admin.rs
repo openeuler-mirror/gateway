@@ -708,8 +708,31 @@ pub async fn set_rate_limit_fallback(
 #[derive(Debug, Deserialize)]
 pub struct SetModelRollbackTargetRequest {
     pub model_name: String,
-    /// None or empty string clears the target.
-    pub target: Option<String>,
+    /// Full target list. Empty array or null clears all targets.
+    /// Backward compat: a single string is also accepted.
+    #[serde(default, deserialize_with = "deserialize_target_list")]
+    pub targets: Option<Vec<String>>,
+}
+
+/// Accept both a single string and an array of strings.
+fn deserialize_target_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let v = serde_json::Value::deserialize(deserializer)?;
+    match v {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => Ok(Some(vec![s])),
+        serde_json::Value::Array(arr) => {
+            let list = arr
+                .into_iter()
+                .filter_map(|item| item.as_str().map(String::from))
+                .collect();
+            Ok(Some(list))
+        }
+        _ => Err(D::Error::custom("targets: expected string, array, or null")),
+    }
 }
 
 pub async fn set_model_rollback_target(
@@ -732,7 +755,7 @@ pub async fn set_model_rollback_target(
         .admin_tx
         .send(crate::state::AdminCommand::SetModelRollbackTarget {
             model_name: req.model_name,
-            target: req.target,
+            targets: req.targets,
             reply: reply_tx,
         })
         .await
@@ -3029,9 +3052,9 @@ pub async fn list_models(
                 "serve_not_match": r.serve_not_match,
                 "allowed_teams": r.allowed_teams,
                 "visibility": r.visibility.clone().unwrap_or_else(|| "normal".to_string()),
-                // Model-level cross-model rollback target (same value for every
-                // row of the group — boom_model_rollback_target is one row per
-                // model). The edit modal renders it per-instance row.
+                // Model-level cross-model rollback targets (ordered list).
+                // Backward compat: `rollback_target` = first target (single).
+                "rollback_targets": state.deployment_store.rollback_targets_of(&r.model_name),
                 "rollback_target": state.deployment_store.rollback_target_of(&r.model_name),
                 "model_info": r.model_info,
                 "cost_per_million": {
@@ -4892,7 +4915,8 @@ fn pool_json(
         "none"
     };
     let context_ok = stage1_ok;
-    let target = state.deployment_store.rollback_target_of(model);
+    let targets = state.deployment_store.rollback_targets_of(model);
+    let target = targets.first().cloned(); // backward compat: first target for single-target checks
     let (stage2_ok, stage2_reason, stage2_plain) = match &target {
         None => (false, "unset", false),
         Some(t) => {
@@ -4937,6 +4961,8 @@ fn pool_json(
             "reason": stage2_reason,
             "plain": stage2_plain,
         },
+        "rollback_targets": targets,
+        // Backward compat: first target (for single-target rendering paths).
         "rollback_target": target,
         "deployments": deployments,
     })

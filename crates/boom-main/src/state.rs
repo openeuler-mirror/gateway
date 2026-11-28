@@ -510,8 +510,8 @@ impl AppState {
             build_aliases_from_config(&config, &alias_store, &deployment_store);
             // No-DB mode: YAML is the rollback-target runtime source (the
             // DB table is the authority only where a DB exists).
-            for (m, t) in &config.rollback_targets {
-                deployment_store.set_rollback_target_mem(m, Some(t));
+            for (m, targets) in &config.rollback_targets {
+                deployment_store.set_rollback_targets_mem(m, targets);
             }
             build_block_rules_from_config(&config, &block_rule_store);
             load_plans_from_config(&plan_store, &config);
@@ -891,8 +891,8 @@ impl AppState {
             self.alias_store.clear();
             build_aliases_from_config(&new_config, &self.alias_store, &self.deployment_store);
             self.deployment_store.clear_rollback_targets_mem();
-            for (m, t) in &new_config.rollback_targets {
-                self.deployment_store.set_rollback_target_mem(m, Some(t));
+            for (m, targets) in &new_config.rollback_targets {
+                self.deployment_store.set_rollback_targets_mem(m, targets);
             }
             build_block_rules_from_config(&new_config, &self.block_rule_store);
 
@@ -3172,8 +3172,17 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
         DeploymentStore::rollback_targets_db(pool)
             .await?
             .into_iter()
-            .map(|(m, t)| (m, serde_json::Value::String(t)))
-            .collect();
+            .fold(
+                serde_json::Map::new(),
+                |mut acc: serde_json::Map<String, serde_json::Value>, (m, t)| {
+                    acc.entry(m)
+                        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::Value::String(t));
+                    acc
+                },
+            );
 
     Ok(serde_json::json!({
         "model_list": model_list,
