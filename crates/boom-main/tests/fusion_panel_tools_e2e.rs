@@ -108,6 +108,10 @@ impl GatewayProcess {
             .arg("--port")
             .arg(port.to_string())
             .env("RUST_LOG", "warn")
+            .env(
+                "BOOM_TEST_PROMPT_EXPORT_DIR",
+                config_path.with_file_name("prompt-export"),
+            )
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
@@ -805,6 +809,170 @@ async fn wait_for_disconnect(upstream: &MockUpstream) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("Gateway did not close the mock upstream response body");
+}
+
+#[tokio::test]
+async fn saving_prompt_log_retention_preserves_yaml_jsonl_export() {
+    let unused_upstream = "127.0.0.1:9".parse().unwrap();
+    let config = TempConfig::create_with_options(
+        unused_upstream,
+        unused_upstream,
+        unused_upstream,
+        None,
+        true,
+        false,
+        true,
+    );
+    let mut yaml: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(&config.path).unwrap()).unwrap();
+    // Seed unexposed fields, env references, and OTLP auth headers across
+    // multiple process-scoped YAML sections.
+    let export: serde_yaml::Value = serde_yaml::from_str(
+        "enabled: true\ndir: os.environ/BOOM_TEST_PROMPT_EXPORT_DIR\nmax_file_mb: 128\nmax_files: 9\nmax_file_age_secs: 900",
+    )
+    .unwrap();
+    yaml["prompt_log"]["jsonl_export"] = export.clone();
+    yaml["prompt_log"]["otlp"] = serde_yaml::from_str(
+        "enabled: false\nenvironment: staging\nheaders:\n  Authorization: Bearer real-otlp-secret\n  X-Remove: legacy",
+    )
+    .unwrap();
+    yaml["server"]["instance_id"] = serde_yaml::Value::String("gw-node-test".to_owned());
+    yaml["general_settings"]["responses_store"] = serde_yaml::from_str(
+        "enabled: true\nttl_secs: 7200\nmax_history_items: 200\nforce_persist: true",
+    )
+    .unwrap();
+    yaml["trace"] = serde_yaml::from_str("enabled: false\ncapture_tool_details: true").unwrap();
+    yaml["router_settings"]["rollback"] =
+        serde_yaml::from_str("context:\n  patterns:\n    - code:CustomCtxOverflow").unwrap();
+
+    fs::write(&config.path, serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    let gateway = TestGateway::start_with_config(config).await;
+    let cookie = admin_session_cookie(&gateway.client, &gateway.base_url).await;
+    let endpoint = format!("{}/dashboard/api/admin/config", gateway.base_url);
+
+    // 1. Legacy whole-section PUT (omitting jsonl_export & otlp.environment,
+    // echoing masked Authorization, dropping X-Remove) preserves unexposed
+    // fields and real secrets while deleting removed header keys.
+    let replace_section = |value: Value| {
+        gateway
+            .client
+            .put(&endpoint)
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&json!({"path": "prompt_log", "value": value}))
+    };
+    let response = replace_section(json!({
+        "enabled": true,
+        "dir": gateway.config.prompt_log_dir,
+        "retention": {"enabled": true, "max_age_days": 7},
+        "otlp": {
+            "enabled": false,
+            "headers": {
+                "Authorization": "****",
+                "X-Keep": "added"
+            }
+        }
+    }))
+    .send()
+    .await
+    .unwrap();
+    response.error_for_status().unwrap();
+    let saved: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(&gateway.config.path).unwrap()).unwrap();
+    assert_eq!(saved["prompt_log"]["jsonl_export"], export);
+    assert_eq!(
+        saved["prompt_log"]["retention"]["enabled"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        saved["prompt_log"]["otlp"]["environment"].as_str(),
+        Some("staging")
+    );
+    assert_eq!(
+        saved["prompt_log"]["otlp"]["headers"]["Authorization"].as_str(),
+        Some("Bearer real-otlp-secret")
+    );
+    assert_eq!(
+        saved["prompt_log"]["otlp"]["headers"]["X-Keep"].as_str(),
+        Some("added")
+    );
+    assert!(saved["prompt_log"]["otlp"]["headers"]
+        .get("X-Remove")
+        .is_none());
+
+    // 2. Partial nested update (`jsonl_export: {enabled: false}`) flips only
+    // `enabled` without wiping `dir` (with its os.environ/ reference) or size caps.
+    let response = replace_section(json!({
+        "enabled": true,
+        "dir": gateway.config.prompt_log_dir,
+        "retention": {"enabled": true, "max_age_days": 7},
+        "jsonl_export": {"enabled": false}
+    }))
+    .send()
+    .await
+    .unwrap();
+    response.error_for_status().unwrap();
+    let saved: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(&gateway.config.path).unwrap()).unwrap();
+    let mut expected_disabled = export.clone();
+    expected_disabled["enabled"] = serde_yaml::Value::Bool(false);
+    assert_eq!(saved["prompt_log"]["jsonl_export"], expected_disabled);
+
+    // 3. Batched leaf-path PUT (used by Dashboard cards) updates targeted
+    // leaves in one reload while preserving unexposed siblings across sections.
+    let response = gateway
+        .client
+        .put(&endpoint)
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&json!({
+            "patches": [
+                {"path": "server.workers", "value": 8},
+                {"path": "general_settings.responses_store.ttl_secs", "value": 3600},
+                {"path": "trace.enabled", "value": true},
+                {"path": "router_settings.flow_control_queue_timeout_secs", "value": 600}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    response.error_for_status().unwrap();
+    let saved_str = fs::read_to_string(&gateway.config.path).unwrap();
+    let saved: serde_yaml::Value = serde_yaml::from_str(&saved_str).unwrap();
+    assert_eq!(saved["server"]["workers"].as_u64(), Some(8));
+    assert_eq!(
+        saved["server"]["instance_id"].as_str(),
+        Some("gw-node-test")
+    );
+    assert_eq!(
+        saved["general_settings"]["responses_store"]["ttl_secs"].as_u64(),
+        Some(3600)
+    );
+    assert_eq!(
+        saved["general_settings"]["responses_store"]["force_persist"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        saved["trace"]["capture_tool_details"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        saved["router_settings"]["rollback"]["context"]["patterns"][0].as_str(),
+        Some("code:CustomCtxOverflow")
+    );
+
+    // 4. Invalid config patch is rejected (400) before touching config.yaml.
+    let response = gateway
+        .client
+        .put(&endpoint)
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&json!({
+            "path": "router_settings.kvc_aware.max_blocks",
+            "value": 0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(fs::read_to_string(&gateway.config.path).unwrap(), saved_str);
 }
 
 #[tokio::test]

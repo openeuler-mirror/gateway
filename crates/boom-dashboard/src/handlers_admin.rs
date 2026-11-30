@@ -5695,26 +5695,42 @@ pub async fn writeback_config(
     }
 }
 
-/// PUT /admin/config — surgical section update.
-/// Body: `{ "path": "dotted.path", "value": <json value> }`.
-/// Triggers reload after writing.
-#[derive(Debug, serde::Deserialize)]
-pub struct UpdateConfigBody {
+/// PUT /admin/config — surgical or batched config path update.
+/// Accepts either `{ "path": "dotted.path", "value": <json> }` or
+/// `{ "patches": [{ "path": "dotted.path", "value": <json> }, ...] }`.
+/// Validates in memory before writing, then triggers a single reload.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ConfigPatchEntry {
     pub path: String,
     pub value: serde_json::Value,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+pub enum UpdateConfigBody {
+    Single(ConfigPatchEntry),
+    Batch { patches: Vec<ConfigPatchEntry> },
+}
+
+impl UpdateConfigBody {
+    fn into_patches(self) -> Vec<(String, serde_json::Value)> {
+        match self {
+            Self::Single(entry) => vec![(entry.path, entry.value)],
+            Self::Batch { patches } => patches.into_iter().map(|e| (e.path, e.value)).collect(),
+        }
+    }
 }
 
 pub async fn update_config(
     _session: AdminSession,
     Extension(state): Extension<Arc<DashboardState>>,
-    body: axum::Json<UpdateConfigBody>,
+    axum::Json(body): axum::Json<UpdateConfigBody>,
 ) -> Response {
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     if state
         .admin_tx
-        .send(crate::state::AdminCommand::UpdateConfigSection {
-            path: body.path.clone(),
-            value: body.value.clone(),
+        .send(crate::state::AdminCommand::UpdateConfigSections {
+            patches: body.into_patches(),
             reply: reply_tx,
         })
         .await
@@ -5722,16 +5738,26 @@ pub async fn update_config(
     {
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "Admin command handler unavailable",
+            Json(json!({"error": "Admin command handler unavailable"})),
         )
             .into_response();
     }
     match reply_rx.await {
         Ok(Ok(msg)) => Json(json!({"ok": true, "message": msg})).into_response(),
-        Ok(Err(msg)) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
+        Ok(Err(msg)) => {
+            let status = if msg.starts_with("Failed to read config:")
+                || msg.starts_with("Failed to write config:")
+                || msg.starts_with("Saved but reload failed:")
+            {
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                axum::http::StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({"error": msg}))).into_response()
+        }
         Err(_) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "Admin command handler dropped reply",
+            Json(json!({"error": "Admin command handler dropped reply"})),
         )
             .into_response(),
     }
