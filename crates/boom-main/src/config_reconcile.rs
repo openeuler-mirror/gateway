@@ -291,6 +291,12 @@ pub struct ReconcileDeps<'a> {
     pub request_rate: &'a Arc<RequestRateTracker>,
     pub cost_template_store: &'a Arc<CostTemplateStore>,
     pub workflow_store: &'a Arc<WorkflowStore>,
+    /// Permission-denied warn dedup (routes.rs). Cleared whenever rollback
+    /// targets reconcile: a new target or grant must re-warn on the next
+    /// denial instead of being silently swallowed by a stale dedup entry —
+    /// and the map stays bounded (one entry per observed denial triple,
+    /// reset on every routing config change).
+    pub rb_perm_dedup: &'a dashmap::DashMap<String, ()>,
 }
 
 /// Incrementally reconcile the live stores with DB state. Never clears a
@@ -316,6 +322,10 @@ async fn reconcile_rollback_targets(deps: &ReconcileDeps<'_>) -> anyhow::Result<
     deps.deployment_store
         .reload_rollback_targets_db(deps.pool)
         .await?;
+    // Clear permission dedup cache: a new target or grant should trigger
+    // a fresh warn on the next denial instead of being silently swallowed.
+    deps.rb_perm_dedup.clear();
+
     Ok(())
 }
 

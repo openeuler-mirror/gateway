@@ -103,6 +103,12 @@ pub struct AppState {
     /// Rollback observability counters (debug page). Top-level Arc:
     /// survives reloads; the rollback module's functions are stateless.
     pub rollback_stats: Arc<boom_rollback::RollbackStats>,
+    /// Permission denial dedup: (key_hash, model, target) triples already
+    /// warned. Prevents log flood on persistent misconfiguration — the
+    /// first denial warns, subsequent silent until process restart.
+    /// Cleared on rollback_targets config change (reconcile clears stale
+    /// dedup entries so a new grant triggers a fresh check).
+    pub rb_perm_dedup: Arc<dashmap::DashMap<String, ()>>,
     /// Current rollback patterns — injected into DashboardState (self-test).
     /// Refreshed on reload.
     pub rollback_patterns: Arc<std::sync::RwLock<Vec<String>>>,
@@ -334,6 +340,7 @@ impl AppState {
         // recreated on every reload — per-policy counters would reset).
         let kvc_stats = Arc::new(KvcSchedulerStats::new());
         let rollback_stats = Arc::new(boom_rollback::RollbackStats::new());
+        let rb_perm_dedup = Arc::new(dashmap::DashMap::new());
         let rollback_patterns = Arc::new(std::sync::RwLock::new(
             config.router_settings.rollback.effective_patterns().to_vec(),
         ));
@@ -435,6 +442,7 @@ impl AppState {
                     request_rate: &request_rate,
                     cost_template_store: &cost_template_store,
                     workflow_store: &workflow_store,
+                    rb_perm_dedup: &rb_perm_dedup,
                 },
             )
             .await?;
@@ -708,6 +716,7 @@ impl AppState {
             rebalance_move_tracker,
             kvc_stats,
             rollback_stats,
+        rb_perm_dedup,
             rollback_patterns,
             request_rate,
             agent_stats,
@@ -1017,6 +1026,7 @@ impl AppState {
                         request_rate: &self.request_rate,
                         cost_template_store: &self.cost_template_store,
                         workflow_store: &self.workflow_store,
+                        rb_perm_dedup: &self.rb_perm_dedup,
                     },
                 ),
             )
@@ -1690,20 +1700,12 @@ impl AppState {
             );
         };
 
-<<<<<<< HEAD
-        // Business config is DB-owned. Writing these sections (or any sub-path
-        // beneath them) to YAML would create a second authority that the
-        // reconcile path deliberately ignores — reject with a pointer to the
-        // right surface instead of silently doing the wrong thing on reload.
-        const DB_OWNED_PATHS: [&str; 9] = [
-=======
         // Business config is DB-owned. Writing these sections to YAML would
         // create a second authority that the reconcile path deliberately
         // ignores (or, pre-M4, partially consumes for workflow/cost) — reject
         // with a pointer to the right surface instead of silently doing the
         // wrong thing on the next reload.
         const DB_OWNED_PATHS: [&str; 10] = [
->>>>>>> f2a89b9 (feat(rollback): 后续事项落地——dt-test 集成用例 + 回退目标 YAML seed/导出)
             "model_list",
             "plan_settings",
             "client_blocklist",

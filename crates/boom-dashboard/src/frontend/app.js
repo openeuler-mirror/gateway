@@ -3695,8 +3695,8 @@
     // ── 全局概览:触发/成功/失败 大数字 + 明细两跳 + 页脚自检 ──
     const chainOk = s1Ok + s2Ok;
     const chainFail = triggers - chainOk;
-    const p400fail = p400; // 上下文模式命中,客户端收到语义明确的 400
-    const otherFail = Math.max(0, chainFail - p400fail); // 其余:连接/超时/5xx 等
+    const ctxFail = p400; // 上下文模式命中 → 400（请求超出模型上下文限制）
+    const otherFail = Math.max(0, chainFail - ctxFail); // 其余:超时/连接/5xx/非上下文4xx
     const s2Entered = s2Sel + s2Unset + s2Perm + s2NoT + s2Gate;
     const inv1ok = triggers === s1Sel + s1NoCand;
     const inv2ok = s1Err + s1NoCand === s2Entered;
@@ -3705,6 +3705,7 @@
       cell(t("debug.rollback.triggers"), triggers.toLocaleString()) +
       cell(t("debug.rollback.chain_ok"), chainOk.toLocaleString(), "kcs-highlight") +
       cell(t("debug.rollback.chain_fail"), chainFail.toLocaleString(), "kcs-dim") +
+      cell(t("debug.rollback.flowctl_total"), s1Guard.toLocaleString(), "kcs-dim") +
     '</div>';
 
     html += '<div class="rb-tree-section">' + t("debug.rollback.card_title") + '</div>';
@@ -3714,9 +3715,9 @@
       '<span class="rb-chain-label">' + esc(t("debug.rollback.s1_label")) + '</span>' +
       '<span class="rb-chain-vals">' +
         '<span class="rb-chain-ok">' + esc(t("debug.rollback.rescued", { n: s1Ok.toLocaleString() })) + '</span>' +
-        (s1Err > 0 ? ' · <span class="rb-chain-warn">' + esc(t("debug.rollback.retry_failed", { n: s1Err.toLocaleString() })) + '</span>' : '') +
-        (s1Guard > 0 ? ' · <span class="rb-chain-warn">' + esc(t("debug.rollback.flowctl_blocked", { n: s1Guard.toLocaleString() })) + '</span>' : '') +
-        (s1NoCand > 0 ? ' · <span class="rb-chain-dim">' + esc(t("debug.rollback.no_peer", { n: s1NoCand.toLocaleString() })) + '</span>' : '') +
+        (s1Err > 0 ? ' · <span class="rb-chain-fail">' + esc(t("debug.rollback.retry_failed", { n: s1Err.toLocaleString() })) + '</span>' : '') +
+        (s1Guard > 0 ? ' · <span class="rb-chain-fail">' + esc(t("debug.rollback.flowctl_blocked", { n: s1Guard.toLocaleString() })) + '</span>' : '') +
+        (s1NoCand > 0 ? ' · <span class="rb-chain-skip">' + esc(t("debug.rollback.no_peer", { n: s1NoCand.toLocaleString() })) + '</span>' : '') +
       '</span>' +
     '</div>';
     // stage2 row
@@ -3724,12 +3725,12 @@
       '<span class="rb-chain-label">' + esc(t("debug.rollback.s2_label")) + '</span>' +
       '<span class="rb-chain-vals">' +
         '<span class="rb-chain-ok">' + esc(t("debug.rollback.rescued", { n: s2Ok.toLocaleString() })) + '</span>' +
-        (s2Err > 0 ? ' · <span class="rb-chain-warn">' + esc(t("debug.rollback.retry_failed", { n: s2Err.toLocaleString() })) + '</span>' : '') +
-        (s2Guard > 0 ? ' · <span class="rb-chain-warn">' + esc(t("debug.rollback.flowctl_blocked", { n: s2Guard.toLocaleString() })) + '</span>' : '') +
-        (s2Unset > 0 ? ' · <span class="rb-chain-dim">' + esc(t("debug.rollback.target_unset", { n: s2Unset.toLocaleString() })) + '</span>' : '') +
-        (s2Perm > 0 ? ' · <span class="rb-chain-warn">' + esc(t("debug.rollback.perm_denied", { n: s2Perm.toLocaleString() })) + '</span>' : '') +
-        (s2NoT > 0 ? ' · <span class="rb-chain-dim">' + esc(t("debug.rollback.target_empty", { n: s2NoT.toLocaleString() })) + '</span>' : '') +
-        (s2Gate > 0 ? ' · <span class="rb-chain-dim">' + esc(t("debug.rollback.gate_skipped", { n: s2Gate.toLocaleString() })) + '</span>' : '') +
+        (s2Err > 0 ? ' · <span class="rb-chain-fail">' + esc(t("debug.rollback.retry_failed", { n: s2Err.toLocaleString() })) + '</span>' : '') +
+        (s2Guard > 0 ? ' · <span class="rb-chain-fail">' + esc(t("debug.rollback.flowctl_blocked", { n: s2Guard.toLocaleString() })) + '</span>' : '') +
+        (s2Unset > 0 ? ' · <span class="rb-chain-skip">' + esc(t("debug.rollback.target_unset", { n: s2Unset.toLocaleString() })) + '</span>' : '') +
+        (s2Perm > 0 ? ' · <span class="rb-chain-fail">' + esc(t("debug.rollback.perm_denied", { n: s2Perm.toLocaleString() })) + '</span>' : '') +
+        (s2NoT > 0 ? ' · <span class="rb-chain-skip">' + esc(t("debug.rollback.target_empty", { n: s2NoT.toLocaleString() })) + '</span>' : '') +
+        (s2Gate > 0 ? ' · <span class="rb-chain-skip">' + esc(t("debug.rollback.gate_skipped", { n: s2Gate.toLocaleString() })) + '</span>' : '') +
       '</span>' +
     '</div>';
     // failure breakdown row (only when there are failures)
@@ -3737,9 +3738,9 @@
       html += '<div class="rb-chain-row">' +
         '<span class="rb-chain-label">' + esc(t("debug.rollback.fail_label")) + '</span>' +
         '<span class="rb-chain-vals">' +
-          (p400fail > 0 ? '<span class="rb-chain-warn">' + esc(t("debug.rollback.ctx_rejected", { n: p400fail.toLocaleString() })) + '</span>' : '') +
-          (p400fail > 0 && otherFail > 0 ? ' · ' : '') +
-          (otherFail > 0 ? '<span class="rb-chain-warn">' + esc(t("debug.rollback.svc_unavail", { n: otherFail.toLocaleString() })) + '</span>' : '') +
+          (ctxFail > 0 ? '<span class="rb-chain-fail">' + esc(t("debug.rollback.ctx_exceeded", { n: ctxFail.toLocaleString() })) + '</span>' : '') +
+          (ctxFail > 0 && otherFail > 0 ? ' · ' : '') +
+          (otherFail > 0 ? '<span class="rb-chain-fail">' + esc(t("debug.rollback.upstream_error", { n: otherFail.toLocaleString() })) + '</span>' : '') +
         '</span>' +
       '</div>';
     }
@@ -3748,31 +3749,30 @@
     // 页脚自检(数字可信标记,不是业务指标)
     html += '<p class="kcs-breakdown">' + (inv1ok ? "✓" : "✗") + " " + t("debug.rollback.inv1") + '</p>';
     html += '<p class="kcs-breakdown">' + (inv2ok ? "✓" : "✗") + " " + t("debug.rollback.inv2") + '</p>';
-    const denom = direct + chainOk;
-    if (denom > 0) {
-      const conv = Math.round(direct * 100 / denom);
-      html += '<p class="kcs-breakdown">' + esc(t("debug.rollback.conv_detail", {
-        direct: direct.toLocaleString(), success: chainOk.toLocaleString(), pct: conv,
-      })) + '</p>';
-    }
 
     // ── per-model 树:模型为节点,事件为子行,错误码/部署边嵌套(同原机制) ──
     html += '<div class="rb-tree-section">' + t("debug.rollback.decision_tree") + '</div>';
     html += '<div class="rb-tree">';
-    const EVENT_ORDER = [
-      "trigger", "s1_no_candidate", "s1_selected", "s1_success", "s1_error",
-      "s1_guard_error", "s2_unset", "s2_no_target", "s2_gate_skipped",
-      "s2_selected", "s2_success", "s2_error", "s2_guard_error",
-      "passthrough_400", "affinity_direct",
+    // Grouped event structure: 4 stages (入口 → 同模型 → 跨模型 → 结果).
+    // Group headers are always visible (NOT collapsible); individual events
+    // are collapsible (click to expand error codes + deploy edges).
+    const EVENT_GROUPS = [
+      { key: "entry",   events: ["trigger"] },
+      { key: "same",    events: ["s1_no_candidate", "s1_selected", "s1_success", "s1_error", "s1_guard_error"] },
+      { key: "cross",   events: ["s2_unset", "s2_permission_denied", "s2_no_target", "s2_gate_skipped", "s2_selected", "s2_success", "s2_error", "s2_guard_error"] },
+      { key: "outcome", events: ["passthrough_400", "affinity_direct"] },
     ];
+    const groupLabel = (g) => t("debug.rb.group." + g);
     const eventLabel = (ev) => t("debug.rb.event." + ev);
     const modelEntries = Object.entries(models)
       .map(([m, st]) => {
         const events = st.events || {};
         const total = Number(events.trigger || 0);
         const ok = Number(events.s1_success || 0) + Number(events.s2_success || 0);
+        const guard = Number(events.s1_guard_error || 0) + Number(events.s2_guard_error || 0);
+        const fail = total - ok;
         const cross = Number(events.s2_selected || 0);
-        return { m, st, total, ok, cross, avg: st.avg_retry_ms };
+        return { m, st, total, ok, guard, fail, cross, avg: st.avg_retry_ms };
       })
       .filter(e => e.total > 0 || e.ok > 0)
       .sort((a, b) => b.total - a.total);
@@ -3792,17 +3792,25 @@
             '<span class="rb-tree-label">' + esc(e.m) + headSuffix + '</span>' +
             '<span class="rb-tree-count">' + esc(t("debug.rollback.model_summary", {
               n: e.total.toLocaleString(), ok: e.ok.toLocaleString(),
+              fail: e.fail.toLocaleString(), guard: e.guard.toLocaleString(),
             })) + '</span>' +
           '</div><div class="rb-tree-children">';
-        // 事件子行 + 错误码/部署边嵌套(error_codes 键 "{event}:{code}",
-        // deploys 键 "{event}:{code}|{edge}" — 前缀匹配同原机制)
-        for (const ev of EVENT_ORDER) {
+        // Grouped events: group header (not collapsible) → collapsible event rows
+        for (const grp of EVENT_GROUPS) {
+          // Check if any event in this group has data
+          const grpEvents = grp.events.filter(ev => Number(events[ev] || 0) > 0);
+          if (grpEvents.length === 0) continue;
+          // Group header (always visible)
+          html += '<div class="rb-tree-group-label">' + esc(groupLabel(grp.key)) + '</div>';
+          // Event rows (collapsible — click to expand codes/edges)
+          for (const ev of grp.events) {
           const v = Number(events[ev] || 0);
           if (v <= 0) continue;
-          html += '<div class="rb-tree-child">' +
+          html += '<div class="rb-tree-child rb-tree-evt">' +
+            '<span class="rb-tree-arrow">' + '▸' + '</span>' +
             '<span class="rb-tree-model">' + esc(eventLabel(ev)) + '</span>' +
             '<span class="rb-tree-val">' + v.toLocaleString() + '</span>' +
-          '</div>';
+          '</div><div class="rb-tree-evt-children">';
           const prefix = ev + ':';
           const parseDeploys = () => Object.entries(e.st.deploys || {})
             .filter(([k, dv]) => k.startsWith(prefix) && dv > 0)
@@ -3836,6 +3844,9 @@
               '<span class="rb-tree-model mono rb-tree-deploy">' + esc(edge) + '</span>' +
               '<span class="rb-tree-val">' + dv + '</span>' +
             '</div>';
+          }
+          // Close event children
+          html += '</div>';
           }
         }
         html += '</div></div>';
@@ -3947,6 +3958,21 @@
     }
 
     wrap.innerHTML = html;
+
+    // Delegated click handler for collapsible event rows in the decision tree.
+    // Each .rb-tree-evt row toggles its sibling .rb-tree-evt-children.
+    if (typeof wrap.querySelectorAll === 'function') {
+      wrap.querySelectorAll('.rb-tree-evt').forEach((el) => {
+        el.addEventListener('click', () => {
+          el.classList.toggle('rb-evt-open');
+          const children = el.nextElementSibling;
+          if (children && children.classList.contains('rb-tree-evt-children')) {
+            children.classList.toggle('rb-evt-children-open');
+          }
+        });
+      });
+    }
+
   }
 
   // 维测④的后端调用:POST /admin/stats/rollback/self-test(零副作用)。

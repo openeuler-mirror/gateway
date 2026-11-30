@@ -226,6 +226,33 @@ impl AdminClient {
         Ok((status, body))
     }
 
+    /// POST 一个 admin JSON 端点（如创建模型）。
+    pub async fn post_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        let resp = self
+            .client
+            .post(format!("{}{}", self.base, path))
+            .json(body)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let v: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        Ok((status, v))
+    }
+
+    /// DELETE 一个 admin 端点（如删除模型；响应可能无 JSON body）。
+    pub async fn delete(&self, path: &str) -> anyhow::Result<u16> {
+        let resp = self
+            .client
+            .delete(format!("{}{}", self.base, path))
+            .send()
+            .await?;
+        Ok(resp.status().as_u16())
+    }
+
     /// PUT 一个 admin JSON 端点。
     pub async fn put_json(
         &self,

@@ -1489,28 +1489,40 @@ async fn chat_completions_inner(
         candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
     };
         let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
-    // Cross-model permission filter (design U9, multi-target 2026-11-28):
+    // Cross-model permission filter (design U9 revised 2026-11-28):
     // take the INTERSECTION of configured targets and key-authorized models.
-    // Each target passes check_model_access (public/private/team-ACL/
-    // wildcard/alias). All denied → record + empty list (stage2 blocked).
+    // EVERY target passes check_model_access (public/private/team-ACL/
+    // wildcard/alias/master) — including unrestricted keys (a private-model
+    // target must still pass team ACL even for an unrestricted key).
+    // All denied → record + empty list (stage2 blocked).
     // The client sees the stage1 error (permission is internal routing).
+    // Permission-denied targets are deduplicated: warn once per unique
+    // (key_hash, model, target) triple — repeated rejections are silently
+    // counted (not logged), preventing log flood on persistent misconfig.
     let rb_target: Option<String> = {
         let mut valid: Vec<String> = Vec::new();
-        let mut all_denied = !rb_targets_all.is_empty();
+        let mut any_denied = false;
         for t in &rb_targets_all {
             if check_model_access(&identity, t, &state.router).is_ok() {
                 valid.push(t.clone());
-                all_denied = false;
             } else {
-                tracing::warn!(
-                    key = ?identity.key_name,
-                    model = %resolved_model,
-                    target = %t,
-                    "stage2 target filtered: key lacks access to rollback target model"
-                );
+                any_denied = true;
+                // Deduplicated warn: only log when the (key, model, target)
+                // triple changes. Persistent misconfiguration doesn't flood.
+                let dedup_key = format!("{}:{}:{}", identity.key_hash, resolved_model, t);
+                state.rb_perm_dedup.entry(dedup_key).or_insert_with(|| {
+                    tracing::warn!(
+                        key = ?identity.key_name,
+                        model = %resolved_model,
+                        target = %t,
+                        "stage2 target filtered: key lacks access to rollback target model"
+                    );
+                    ()
+                });
             }
         }
-        if all_denied {
+        if any_denied && valid.is_empty() {
+            // ALL targets denied — one permission_denied count per chain.
             state.rollback_stats.record_s2_permission_denied(&resolved_model);
         }
         valid.into_iter().next()
@@ -4348,28 +4360,40 @@ pub async fn messages(
         candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
     };
         let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
-    // Cross-model permission filter (design U9, multi-target 2026-11-28):
+    // Cross-model permission filter (design U9 revised 2026-11-28):
     // take the INTERSECTION of configured targets and key-authorized models.
-    // Each target passes check_model_access (public/private/team-ACL/
-    // wildcard/alias). All denied → record + empty list (stage2 blocked).
+    // EVERY target passes check_model_access (public/private/team-ACL/
+    // wildcard/alias/master) — including unrestricted keys (a private-model
+    // target must still pass team ACL even for an unrestricted key).
+    // All denied → record + empty list (stage2 blocked).
     // The client sees the stage1 error (permission is internal routing).
+    // Permission-denied targets are deduplicated: warn once per unique
+    // (key_hash, model, target) triple — repeated rejections are silently
+    // counted (not logged), preventing log flood on persistent misconfig.
     let rb_target: Option<String> = {
         let mut valid: Vec<String> = Vec::new();
-        let mut all_denied = !rb_targets_all.is_empty();
+        let mut any_denied = false;
         for t in &rb_targets_all {
             if check_model_access(&identity, t, &state.router).is_ok() {
                 valid.push(t.clone());
-                all_denied = false;
             } else {
-                tracing::warn!(
-                    key = ?identity.key_name,
-                    model = %resolved_model,
-                    target = %t,
-                    "stage2 target filtered: key lacks access to rollback target model"
-                );
+                any_denied = true;
+                // Deduplicated warn: only log when the (key, model, target)
+                // triple changes. Persistent misconfiguration doesn't flood.
+                let dedup_key = format!("{}:{}:{}", identity.key_hash, resolved_model, t);
+                state.rb_perm_dedup.entry(dedup_key).or_insert_with(|| {
+                    tracing::warn!(
+                        key = ?identity.key_name,
+                        model = %resolved_model,
+                        target = %t,
+                        "stage2 target filtered: key lacks access to rollback target model"
+                    );
+                    ()
+                });
             }
         }
-        if all_denied {
+        if any_denied && valid.is_empty() {
+            // ALL targets denied — one permission_denied count per chain.
             state.rollback_stats.record_s2_permission_denied(&resolved_model);
         }
         valid.into_iter().next()
@@ -5463,28 +5487,40 @@ pub async fn responses(
         candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
     };
         let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
-    // Cross-model permission filter (design U9, multi-target 2026-11-28):
+    // Cross-model permission filter (design U9 revised 2026-11-28):
     // take the INTERSECTION of configured targets and key-authorized models.
-    // Each target passes check_model_access (public/private/team-ACL/
-    // wildcard/alias). All denied → record + empty list (stage2 blocked).
+    // EVERY target passes check_model_access (public/private/team-ACL/
+    // wildcard/alias/master) — including unrestricted keys (a private-model
+    // target must still pass team ACL even for an unrestricted key).
+    // All denied → record + empty list (stage2 blocked).
     // The client sees the stage1 error (permission is internal routing).
+    // Permission-denied targets are deduplicated: warn once per unique
+    // (key_hash, model, target) triple — repeated rejections are silently
+    // counted (not logged), preventing log flood on persistent misconfig.
     let rb_target: Option<String> = {
         let mut valid: Vec<String> = Vec::new();
-        let mut all_denied = !rb_targets_all.is_empty();
+        let mut any_denied = false;
         for t in &rb_targets_all {
             if check_model_access(&identity, t, &state.router).is_ok() {
                 valid.push(t.clone());
-                all_denied = false;
             } else {
-                tracing::warn!(
-                    key = ?identity.key_name,
-                    model = %resolved_model,
-                    target = %t,
-                    "stage2 target filtered: key lacks access to rollback target model"
-                );
+                any_denied = true;
+                // Deduplicated warn: only log when the (key, model, target)
+                // triple changes. Persistent misconfiguration doesn't flood.
+                let dedup_key = format!("{}:{}:{}", identity.key_hash, resolved_model, t);
+                state.rb_perm_dedup.entry(dedup_key).or_insert_with(|| {
+                    tracing::warn!(
+                        key = ?identity.key_name,
+                        model = %resolved_model,
+                        target = %t,
+                        "stage2 target filtered: key lacks access to rollback target model"
+                    );
+                    ()
+                });
             }
         }
-        if all_denied {
+        if any_denied && valid.is_empty() {
+            // ALL targets denied — one permission_denied count per chain.
             state.rollback_stats.record_s2_permission_denied(&resolved_model);
         }
         valid.into_iter().next()

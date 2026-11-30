@@ -3212,6 +3212,7 @@ prompt_log:
         assert!(err.contains("max_blocks"), "{err}");
     }
 
+}
 /// YAML compatibility: `rollback_targets` accepts both a single string and
 /// a list of strings per model — a single value is wrapped into a Vec.
 /// ```yaml

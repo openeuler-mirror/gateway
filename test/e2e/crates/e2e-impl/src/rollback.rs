@@ -482,6 +482,108 @@ fn rb009<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<Str
     })
 }
 
+/// RB-010：无限制 key 的私有目标拦截——unrestricted key（models=[]）配私有
+/// 目标模型（visibility=private + team ACL）→ check_model_access 拒绝，
+/// stage2 被拦截。安全回归：ACL 不被无限制 key 借 stage2 绕过（私有模型
+/// 的 ACL 完全替代白名单规则，空 models 不放行）；公共目标 rb-b 同 key
+/// 对照即 200（RB-005 已覆盖，RB-010 只钉私有分支）。
+fn rb010<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let admin = AdminClient::login(&env.gateway("gw-a").base_url, &env.master_key).await?;
+
+        // 计数器自 boot 累积——断言增量而非绝对值
+        let (_, before) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+        let before_denied = before["s2_permission_denied"].as_u64().unwrap_or(0);
+
+        // ① 创建私有目标模型 rb-priv（黑盒 admin API：visibility=private + team ACL，
+        //    KEY_MAIN 的 team_id 为 NULL，不在 ACL）
+        let (st, created) = admin
+            .post_json(
+                "/dashboard/api/admin/models",
+                &serde_json::json!({
+                    "model_name": "rb-priv",
+                    "litellm_model": "openai/gpt-4o-mini",
+                    "api_base": format!("{}/v1", env.mock.base_url),
+                    "api_key": "sk-e2e-mock",
+                    "headers": {"x-e2e-instance": "p"},
+                    "visibility": "private",
+                    "allowed_teams": ["team-x"],
+                }),
+            )
+            .await?;
+        anyhow::ensure!(st == 200, "create rb-priv failed: {} {}", st, created);
+        let priv_id = created["id"]
+            .as_str()
+            .expect("create_model returns id")
+            .to_string();
+
+        // ①b 健康基线：master key 绕过 ACL 直连 rb-priv 必须 200——证明目标
+        //    本身可用，③的失败只能归因于权限拦截而非目标故障
+        let health = env
+            .gateway("gw-a")
+            .client_with(&env.master_key)
+            .chat("rb-priv", "rb010-health")
+            .await?;
+        anyhow::ensure!(
+            health.status == 200,
+            "rb-priv must serve 200 for master key (health baseline), got {} body={}",
+            health.status,
+            health.body_snippet
+        );
+
+        // ② rb-a 的跨模型回退目标指到私有模型
+        let (st, body) = admin
+            .put_json(
+                "/dashboard/api/admin/models/rollback-target",
+                &serde_json::json!({"model_name": "rb-a", "targets": ["rb-priv"]}),
+            )
+            .await?;
+        anyhow::ensure!(st == 200, "set rb-a target failed: {} {}", st, body);
+
+        // ③ 注入 rb-a 持续 500 → KEY_MAIN（无限制 key）请求 → stage2 必须被拦截，
+        //    客户端收到 stage1 原始错误（5xx），绝不能 200
+        AdminClient::inject_fail(&env.mock.base_url, "a", 10, 500, "boom").await?;
+        let c = client(env);
+        let out = c.chat("rb-a", "rb010-priv-target").await?;
+        anyhow::ensure!(
+            out.status >= 500,
+            "unrestricted key must NOT reach private target (expect stage1 5xx), got {} body={}",
+            out.status,
+            out.body_snippet
+        );
+
+        // ④ stats：s2_permission_denied 增量 ≥1
+        let (_, after) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+        let after_denied = after["s2_permission_denied"].as_u64().unwrap_or(0);
+        anyhow::ensure!(
+            after_denied > before_denied,
+            "s2_permission_denied did not increase: before={} after={}",
+            before_denied,
+            after_denied
+        );
+
+        // ⑤ 清理：恢复 rb-a→rb-b（YAML seed 语义），删除 rb-priv（级联清目标引用）
+        let _ = admin
+            .put_json(
+                "/dashboard/api/admin/models/rollback-target",
+                &serde_json::json!({"model_name": "rb-a", "targets": ["rb-b"]}),
+            )
+            .await?;
+        let _ = admin
+            .delete(&format!("/dashboard/api/admin/models/{}", priv_id))
+            .await?;
+
+        Ok(vec![
+            format!(
+                "unrestricted key got {} (private target blocked at stage2)",
+                out.status
+            ),
+            format!("s2_permission_denied {} -> {}", before_denied, after_denied),
+            "cleanup: rb-a target restored to rb-b, rb-priv deleted".into(),
+        ])
+    })
+}
+
 pub const ALL: &[CaseEntry] = &[
     CaseEntry {
         id: "RB-001",
@@ -554,5 +656,13 @@ pub const ALL: &[CaseEntry] = &[
         severity: "P2",
         decision_base_shared: false,
         run: rb003,
+    },
+    CaseEntry {
+        id: "RB-010",
+        title: "无限制 key 私有目标拦截：stage2 ACL 不被 models=[] 绕过",
+        env_group: EnvGroup::GRollback,
+        severity: "P1",
+        decision_base_shared: false,
+        run: rb010,
     },
 ];
