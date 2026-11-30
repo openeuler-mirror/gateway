@@ -316,6 +316,12 @@
   // their own, and existing per-call confirms should be removed to avoid
   // double-prompting. Caller can pass `skipConfirm: true` to bypass (used
   // by internal batch sequences where the user already confirmed once).
+  // Default deadline for api() requests. Without one, a wedged backend
+  // (serial admin channel / statement without timeout) shows up as an
+  // eternal spinner; long-running calls (export, writeback, imports, logs)
+  // opt out via opts.timeoutMs.
+  const API_TIMEOUT_MS = 30000;
+
   async function api(path, opts = {}) {
     const method = (opts.method || "GET").toUpperCase();
     const isWrite = ["POST", "PUT", "PATCH", "DELETE"].includes(method);
@@ -324,10 +330,34 @@
         throw new Error(t("common.canceled"));
       }
     }
-    const res = await fetch(API + path, {
-      headers: { "Content-Type": "application/json", ...opts.headers },
-      ...opts,
-    });
+    const { timeoutMs = API_TIMEOUT_MS, ...fetchOpts } = opts;
+    // Bridge a caller-provided signal (logs Cancel button) into the timeout
+    // controller so both paths abort the same fetch.
+    const callerSignal = fetchOpts.signal;
+    const controller = new AbortController();
+    const forwardAbort = () => controller.abort();
+    if (callerSignal) {
+      if (callerSignal.aborted) controller.abort();
+      else callerSignal.addEventListener("abort", forwardAbort);
+    }
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+    let res;
+    try {
+      res = await fetch(API + path, {
+        headers: { "Content-Type": "application/json", ...fetchOpts.headers },
+        ...fetchOpts,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError" && timedOut) {
+        throw new Error(t("common.timeout", { seconds: Math.round(timeoutMs / 1000) }));
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (callerSignal) callerSignal.removeEventListener("abort", forwardAbort);
+    }
     if (res.status === 401) { showLogin(); throw new Error("unauthorized"); }
     if (res.status === 204) return null;
     const data = await res.json().catch(() => ({}));
@@ -361,6 +391,11 @@
     currentUser = null;
     clearUsageRefresh();
     stopTopbarInstancesPoll();
+    // Drop admin-section polls along with the session — they'd otherwise
+    // keep firing against a 401-ing API behind the login screen.
+    stopTracePanePoll();
+    stopOtlpStatusPoll();
+    stopTraceOtlpStatusPoll();
     document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
     document.getElementById("page-login").classList.add("active");
   }
@@ -559,6 +594,11 @@
       if (activePane && activePane.dataset.pane === "rollback") loadRollbackStats();
     }
     else if (section === "admin-config") loadConfigPage();
+    // The trace-pane poll only means anything while its pane is visible.
+    // Leaving the debug section used to leak a 2s snapshot+otlp-status
+    // poll that kept firing on every page (sections are static DOM, the
+    // pane guard can't detect section switches).
+    if (section !== "admin-debug") stopTracePanePoll();
   }
 
   function sectionFromHash(hash) {
@@ -7173,7 +7213,15 @@
       wrap.innerHTML = renderConfigPage(cfg, liveRetention);
       wireConfigPage(cfg);
     } catch (err) {
-      wrap.innerHTML = '<p style="color:var(--danger)">' + esc(err.message) + "</p>";
+      // Fail visibly with a retry path — the old plain-error markup offered
+      // no way to recover without a full page reload.
+      wrap.innerHTML =
+        '<div style="text-align:center;padding:32px 16px">' +
+        '<p style="color:var(--danger);margin:0 0 12px">' + esc(err.message) + "</p>" +
+        '<button id="btn-cfg-retry" class="btn-small btn-primary">' +
+        esc(t("action.refresh")) + "</button></div>";
+      const retryBtn = document.getElementById("btn-cfg-retry");
+      if (retryBtn) retryBtn.addEventListener("click", () => loadConfigPage());
     }
   }
 
@@ -7653,7 +7701,7 @@
     if (exportBtn) exportBtn.addEventListener("click", async () => {
       exportBtn.disabled = true;
       try {
-        const dl = await api("/admin/config/export");
+        const dl = await api("/admin/config/export", { timeoutMs: 120000 });
         if (dl && dl.content) {
           const blob = new Blob([dl.content], { type: dl.mime || "text/plain" });
           const url = URL.createObjectURL(blob);
@@ -7672,7 +7720,7 @@
     if (writebackBtn) writebackBtn.addEventListener("click", async () => {
       writebackBtn.disabled = true;
       try {
-        const data = await api("/admin/config/writeback", { method: "POST" });
+        const data = await api("/admin/config/writeback", { method: "POST", timeoutMs: 120000 });
         alert(data.message || t("alert.writeback_done"));
       } catch (err) {
         alert(t("alert.writeback_failed", { message: err.message }));
@@ -8548,7 +8596,7 @@
       if (!confirm(t("models.import_yaml_confirm"))) return;
       btnImportYamlModels.disabled = true;
       try {
-        const data = await api("/admin/models/import-from-yaml", { method: "POST", skipConfirm: true });
+        const data = await api("/admin/models/import-from-yaml", { method: "POST", skipConfirm: true, timeoutMs: 120000 });
         // api() only throws on non-2xx; the admin-command reply carries
         // errors as 200 {"error": ...} — surface them explicitly.
         if (data && data.error) { alert(t("common.error_prefix", { message: data.error })); return; }
@@ -10291,7 +10339,7 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
       for (const [k, v] of Object.entries(logsFilters)) {
         url += `&${encodeURIComponent(k)}=${encodeURIComponent(v)}`;
       }
-      const data = await api(url, { signal: logsAbort.signal });
+      const data = await api(url, { signal: logsAbort.signal, timeoutMs: 120000 });
       if (myToken !== logsLoadToken) return;
       renderLogsTable(data.logs || []);
       renderLogsPagination(data);

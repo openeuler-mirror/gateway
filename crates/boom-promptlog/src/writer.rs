@@ -427,6 +427,14 @@ impl PromptLogWriter {
         self.config.clone()
     }
 
+    /// Read-only exporter-slot handle, for use by query paths (the dashboard
+    /// status poll). Same ArcSwap the flush task hot-swaps through, so
+    /// reloads are visible without rebuilding the query handle.
+    #[cfg(feature = "otlp")]
+    pub fn otlp_handle(&self) -> Arc<ArcSwap<Option<Arc<crate::OtelExporter>>>> {
+        self.otlp.clone()
+    }
+
     /// Drain the channel, flush and fsync the active segment, flush the
     /// OTLP batch. Bounded by `SHUTDOWN_TIMEOUT` so a wedged disk cannot
     /// block the gateway exit. Called once during shutdown.

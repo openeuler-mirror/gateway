@@ -1,6 +1,7 @@
 pub mod alert;
 pub mod anthropic;
 pub mod context_error;
+pub mod config_view;
 pub mod db_util;
 pub mod debug_store;
 pub mod error;
@@ -17,6 +18,7 @@ pub mod trace;
 pub mod types;
 
 pub use alert::{Alert, AlertApi, AlertKind, AlertNotifier, AlertSnapshot, AlertStatus};
+pub use config_view::ConfigViewApi;
 pub use debug_store::{DebugErrorEntry, DebugErrorStore};
 pub use error::GatewayError;
 pub use key_format::is_valid_prefix;

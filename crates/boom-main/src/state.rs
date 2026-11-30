@@ -214,13 +214,18 @@ impl AppState {
         let db_pool = match &config.general_settings.database_url {
             Some(url) => {
                 tracing::info!("Connecting to database...");
-                let pool = sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(30)
-                    .acquire_timeout(std::time::Duration::from_secs(10))
-                    .idle_timeout(std::time::Duration::from_secs(600))
-                    .max_lifetime(std::time::Duration::from_secs(1800))
-                    .connect(url)
-                    .await?;
+                let pool = pool_with_timeout_guards(
+                    sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(30)
+                        .acquire_timeout(std::time::Duration::from_secs(10))
+                        .idle_timeout(std::time::Duration::from_secs(600))
+                        .max_lifetime(std::time::Duration::from_secs(1800)),
+                    "15s",   // statement_timeout
+                    "5s",    // lock_timeout
+                    Some(60), // idle_in_transaction_session_timeout (secs)
+                )
+                .connect(url)
+                .await?;
                 tracing::info!("Database connected");
                 Some(pool)
             }
@@ -235,13 +240,18 @@ impl AppState {
         // connection set; the forwarding path never touches this pool.
         let dashboard_db_pool = match &config.general_settings.database_url {
             Some(url) => Some(
-                sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(3)
-                    .acquire_timeout(std::time::Duration::from_secs(10))
-                    .idle_timeout(std::time::Duration::from_secs(600))
-                    .max_lifetime(std::time::Duration::from_secs(1800))
-                    .connect(url)
-                    .await?,
+                pool_with_timeout_guards(
+                    sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(3)
+                        .acquire_timeout(std::time::Duration::from_secs(10))
+                        .idle_timeout(std::time::Duration::from_secs(600))
+                        .max_lifetime(std::time::Duration::from_secs(1800)),
+                    "60s", // statement_timeout — analytics aggregations are legitimately slow
+                    "5s",  // lock_timeout
+                    None,
+                )
+                .connect(url)
+                .await?,
             ),
             None => None,
         };
@@ -278,13 +288,18 @@ impl AppState {
         // dropped logs at high QPS (5s timeout fired more than warn! revealed).
         let log_writer = match &config.general_settings.database_url {
             Some(url) => {
-                let log_pool = sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(8)
-                    .acquire_timeout(std::time::Duration::from_secs(10))
-                    .idle_timeout(std::time::Duration::from_secs(600))
-                    .max_lifetime(std::time::Duration::from_secs(1800))
-                    .connect(url)
-                    .await?;
+                let log_pool = pool_with_timeout_guards(
+                    sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(8)
+                        .acquire_timeout(std::time::Duration::from_secs(10))
+                        .idle_timeout(std::time::Duration::from_secs(600))
+                        .max_lifetime(std::time::Duration::from_secs(1800)),
+                    "10s", // statement_timeout — batch INSERTs only
+                    "5s",  // lock_timeout
+                    None,
+                )
+                .connect(url)
+                .await?;
                 Some(crate::request_log::start_log_writer(
                     log_pool,
                     instance_id.clone(),
@@ -605,16 +620,28 @@ impl AppState {
 
         // Read-only query handle: the segment store (present) or the
         // disabled impl (degraded boot). Both share the writer's
-        // `Arc<ArcSwap<config>>`, so dashboard sees hot-reloads.
+        // `Arc<ArcSwap<config>>`, so dashboard sees hot-reloads; both carry
+        // the exporter slot for the 5s OTLP status poll (off the
+        // AdminCommand channel by design — a serialized write lane).
         let prompt_log_query: Arc<dyn boom_promptlog::PromptLogQueryApi> =
             match prompt_log_writer.store() {
-                Some(store) => Arc::new(boom_promptlog::SegmentPromptLogQuery::new(
-                    store,
-                    prompt_log_writer.config_handle(),
-                )),
-                None => Arc::new(boom_promptlog::DisabledPromptLogQuery::new(
-                    prompt_log_writer.config_handle(),
-                )),
+                Some(store) => {
+                    let q = boom_promptlog::SegmentPromptLogQuery::new(
+                        store,
+                        prompt_log_writer.config_handle(),
+                    );
+                    #[cfg(feature = "otlp")]
+                    let q = q.with_otlp(prompt_log_writer.otlp_handle());
+                    Arc::new(q)
+                }
+                None => {
+                    let q = boom_promptlog::DisabledPromptLogQuery::new(
+                        prompt_log_writer.config_handle(),
+                    );
+                    #[cfg(feature = "otlp")]
+                    let q = q.with_otlp(prompt_log_writer.otlp_handle());
+                    Arc::new(q)
+                }
             };
 
         // Trace registry — top-level Arc, survives reloads (CLAUDE.md §4).
@@ -859,13 +886,18 @@ impl AppState {
             tracing::info!("Database URL changed, reconnecting...");
             match &new_config.general_settings.database_url {
                 Some(url) => Some(
-                    sqlx::postgres::PgPoolOptions::new()
-                        .max_connections(30)
-                        .acquire_timeout(std::time::Duration::from_secs(10))
-                        .idle_timeout(std::time::Duration::from_secs(600))
-                        .max_lifetime(std::time::Duration::from_secs(1800))
-                        .connect(url)
-                        .await?,
+                    pool_with_timeout_guards(
+                        sqlx::postgres::PgPoolOptions::new()
+                            .max_connections(30)
+                            .acquire_timeout(std::time::Duration::from_secs(10))
+                            .idle_timeout(std::time::Duration::from_secs(600))
+                            .max_lifetime(std::time::Duration::from_secs(1800)),
+                        "15s",   // statement_timeout
+                        "5s",    // lock_timeout
+                        Some(60), // idle_in_transaction_session_timeout (secs)
+                    )
+                    .connect(url)
+                    .await?,
                 ),
                 None => None,
             }
@@ -2723,6 +2755,92 @@ fn normalize_window_limits(raw: &serde_json::Value) -> Vec<serde_json::Value> {
             .filter_map(|wl| serde_json::to_value(wl).ok())
             .collect(),
         Err(_) => Vec::new(),
+    }
+}
+
+/// Apply per-connection timeout guards to a pool builder (every pool this
+/// process opens goes through here).
+///
+/// Root-cause fix for the "config page loading forever" class: pools had
+/// `acquire_timeout` (bounded checkout) but NO statement/lock timeout, so a
+/// GaussDB row-lock wait or a wedged statement held its caller forever —
+/// and with the (formerly) all-commands AdminCommand lane, one such command
+/// froze the whole control plane.
+///
+/// - `statement_timeout` bounds any single query AFTER a connection is
+///   acquired; the error surfaces to the caller instead of hanging.
+/// - `lock_timeout` turns "wait forever for another transaction's row lock"
+///   (multi-instance hotspot rows: `boom_router_policy`, `boom_config` KV)
+///   into a fast failure the dashboard can show.
+/// - `idle_in_transaction_session_timeout` (main pool only) releases locks
+///   held by an in-process zombie transaction.
+///
+/// Lenient on unsupported parameters: GaussDB compat mode may reject the
+/// newer GUCs; the SET failure warns once (first connection) and the
+/// connection still comes up — same downgrade posture as the seed advisory
+/// lock. Without the guard, that deployment simply keeps the old
+/// hang-unbounded behavior.
+fn pool_with_timeout_guards(
+    opts: sqlx::postgres::PgPoolOptions,
+    statement_timeout: &str,
+    lock_timeout: &str,
+    idle_in_transaction_secs: Option<u64>,
+) -> sqlx::postgres::PgPoolOptions {
+    let statement_timeout = statement_timeout.to_string();
+    let lock_timeout = lock_timeout.to_string();
+    opts.after_connect(move |conn, _meta| {
+        let statement_timeout = statement_timeout.clone();
+        let lock_timeout = lock_timeout.clone();
+        let idle_in_transaction_secs = idle_in_transaction_secs;
+        Box::pin(async move {
+            if let Err(e) = sqlx::query("SELECT set_config('statement_timeout', $1, false)")
+                .bind(&statement_timeout)
+                .execute(&mut *conn)
+                .await
+            {
+                warn_timeout_guard_rejected("statement_timeout", &statement_timeout, &e);
+            }
+            if let Err(e) = sqlx::query("SELECT set_config('lock_timeout', $1, false)")
+                .bind(&lock_timeout)
+                .execute(&mut *conn)
+                .await
+            {
+                warn_timeout_guard_rejected("lock_timeout", &lock_timeout, &e);
+            }
+            if let Some(secs) = idle_in_transaction_secs {
+                let v = format!("{secs}s");
+                if let Err(e) = sqlx::query(
+                    "SELECT set_config('idle_in_transaction_session_timeout', $1, false)",
+                )
+                .bind(&v)
+                .execute(&mut *conn)
+                .await
+                {
+                    warn_timeout_guard_rejected(
+                        "idle_in_transaction_session_timeout",
+                        &v,
+                        &e,
+                    );
+                }
+            }
+            Ok(())
+        })
+    })
+}
+
+/// Warn once per process when the DB rejects a timeout guard — per-connection
+/// spam would hide the first, actionable occurrence.
+fn warn_timeout_guard_rejected(name: &str, value: &str, e: &sqlx::Error) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ANY_WARNED: AtomicBool = AtomicBool::new(false);
+    if !ANY_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            param = name,
+            value = value,
+            error = %e,
+            "database rejected a pool timeout guard — statements on this \
+             deployment can hang unbounded (GaussDB compat mode?)"
+        );
     }
 }
 

@@ -5568,63 +5568,28 @@ pub async fn reload_config(
 /// GET /admin/config — return the live in-memory config as JSON.
 /// Sensitive fields (`master_key`, `database_url`, `api_key`, `aws_*_key`)
 /// are masked to null by boom-main before serialization.
+///
+/// Reads through `ConfigViewApi` (direct, NOT the AdminCommand channel):
+/// the serialized channel let one stuck write wedge every config-page
+/// load — reads have no ordering requirement against writes.
 pub async fn get_config(
     _session: AdminSession,
     Extension(state): Extension<Arc<DashboardState>>,
 ) -> Response {
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    if state
-        .admin_tx
-        .send(crate::state::AdminCommand::GetConfig { reply: reply_tx })
-        .await
-        .is_err()
-    {
-        return (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "Admin command handler unavailable",
-        )
-            .into_response();
-    }
-    match reply_rx.await {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(msg)) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
-        Err(_) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "Admin command handler dropped reply",
-        )
-            .into_response(),
+    match state.config_view.config_json().await {
+        Ok(value) => Json(value).into_response(),
+        Err(msg) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
     }
 }
 
 /// GET /admin/config/schema — return the field manifest (declarative UI schema).
-/// Transparent passthrough: boom-main serializes `boom_config::manifest::*`
-/// and forwards. See CLAUDE.md §9.
+/// Transparent passthrough of `boom_config::manifest::*`. See CLAUDE.md §9.
+/// Direct read, same rationale as `get_config`.
 pub async fn get_config_schema(
     _session: AdminSession,
     Extension(state): Extension<Arc<DashboardState>>,
 ) -> Response {
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    if state
-        .admin_tx
-        .send(crate::state::AdminCommand::GetConfigSchema { reply: reply_tx })
-        .await
-        .is_err()
-    {
-        return (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "Admin command handler unavailable",
-        )
-            .into_response();
-    }
-    match reply_rx.await {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(msg)) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
-        Err(_) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "Admin command handler dropped reply",
-        )
-            .into_response(),
-    }
+    Json(state.config_view.config_schema_json()).into_response()
 }
 
 /// GET /admin/config/export — download the full current config as YAML.
@@ -5889,25 +5854,18 @@ pub async fn ping_otlp_endpoint(
 /// an exporter is configured, or `{ok:true, status:"disabled"}` when OTLP is
 /// not configured (None from the writer). The dashboard polls this every 5s
 /// to drive the connectivity indicator.
+///
+/// Direct read via `PromptLogQueryApi::otlp_status()` (cheap atomic
+/// snapshot) — NOT the AdminCommand channel. The 5s poll used to queue
+/// behind every serialized write; a stuck command piled these up as
+/// pending requests until the browser's per-origin connection limit
+/// froze the whole dashboard.
 pub async fn otlp_status(
     _session: AdminSession,
     Extension(state): Extension<Arc<DashboardState>>,
 ) -> Response {
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    if state
-        .admin_tx
-        .send(crate::state::AdminCommand::GetOtlpStatus { reply: reply_tx })
-        .await
-        .is_err()
-    {
-        return (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "Admin command handler unavailable",
-        )
-            .into_response();
-    }
-    match reply_rx.await {
-        Ok(Some(snap)) => Json(json!({
+    match state.prompt_log_query.otlp_status() {
+        Some(snap) => Json(json!({
             "ok": true,
             "status": snap.status,
             "endpoint": snap.endpoint,
@@ -5919,17 +5877,12 @@ pub async fn otlp_status(
             "dropped_count": snap.dropped_count,
         }))
         .into_response(),
-        Ok(None) => Json(json!({
+        None => Json(json!({
             "ok": true,
             "status": "disabled",
             "endpoint": "",
         }))
         .into_response(),
-        Err(_) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "Admin command handler dropped reply",
-        )
-            .into_response(),
     }
 }
 
