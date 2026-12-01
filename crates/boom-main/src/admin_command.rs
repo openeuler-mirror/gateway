@@ -263,22 +263,31 @@ async fn process_command(state: &AppState, cmd: AdminCommand) {
         } => {
             // Single attempt — no retry. The dashboard polls every 5s and
             // would compound backoff if we retried internally.
-            let probe_config = boom_promptlog::OtlpConfig {
-                enabled: true,
-                endpoint,
-                service_name: "boom-gateway".to_string(),
-                service_version: None,
-                environment: None,
-                timeout_secs,
-                batch_size: 512,
-                flush_interval_secs: 5,
-                max_attribute_bytes: 4096,
-                headers,
-                max_queue_size: 10000,
-                max_queue_bytes: 0,
-            };
-            let result = boom_promptlog::ping_endpoint(&probe_config).await;
-            let _ = reply.send(result);
+            #[cfg(feature = "otlp")]
+            {
+                let probe_config = boom_core::OtlpConfig {
+                    enabled: true,
+                    endpoint,
+                    service_name: "boom-gateway".to_string(),
+                    service_version: None,
+                    environment: None,
+                    timeout_secs,
+                    batch_size: 512,
+                    flush_interval_secs: 5,
+                    max_attribute_bytes: 4096,
+                    headers,
+                    max_queue_size: 10000,
+                    max_queue_bytes: 0,
+                };
+                let result =
+                    boom_otlp::ping_endpoint(&probe_config, boom_otlp::SignalPath::Logs).await;
+                let _ = reply.send(result);
+            }
+            #[cfg(not(feature = "otlp"))]
+            {
+                let _ = (endpoint, headers, timeout_secs);
+                let _ = reply.send(Err("OTLP support not compiled in this build".to_string()));
+            }
         }
         AdminCommand::PingTraceOtlpEndpoint {
             endpoint,
@@ -290,22 +299,31 @@ async fn process_command(state: &AppState, cmd: AdminCommand) {
             // sends an empty ExportTraceServiceRequest to validate
             // collector connectivity before saving config. Single attempt,
             // no retry.
-            let probe_config = boom_core::OtlpConfig {
-                enabled: true,
-                endpoint,
-                service_name: "boom-gateway".to_string(),
-                service_version: None,
-                environment: None,
-                timeout_secs,
-                batch_size: 512,
-                flush_interval_secs: 5,
-                max_attribute_bytes: 4096,
-                headers,
-                max_queue_size: 10000,
-                max_queue_bytes: 0,
-            };
-            let result = boom_trace::ping_endpoint(&probe_config).await;
-            let _ = reply.send(result);
+            #[cfg(feature = "otlp")]
+            {
+                let probe_config = boom_core::OtlpConfig {
+                    enabled: true,
+                    endpoint,
+                    service_name: "boom-gateway".to_string(),
+                    service_version: None,
+                    environment: None,
+                    timeout_secs,
+                    batch_size: 512,
+                    flush_interval_secs: 5,
+                    max_attribute_bytes: 4096,
+                    headers,
+                    max_queue_size: 10000,
+                    max_queue_bytes: 0,
+                };
+                let result =
+                    boom_otlp::ping_endpoint(&probe_config, boom_otlp::SignalPath::Traces).await;
+                let _ = reply.send(result);
+            }
+            #[cfg(not(feature = "otlp"))]
+            {
+                let _ = (endpoint, headers, timeout_secs);
+                let _ = reply.send(Err("OTLP support not compiled in this build".to_string()));
+            }
         }
         AdminCommand::ProbeOtlp { reply } => {
             // Manual probe — drives Offline → Online on success.

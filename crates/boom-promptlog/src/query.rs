@@ -84,11 +84,12 @@ pub trait PromptLogQueryApi: Send + Sync {
 pub struct SegmentPromptLogQuery {
     store: Arc<SegmentStore>,
     config: Arc<arc_swap::ArcSwap<PromptLogConfig>>,
-    /// The writer's exporter slot, shared by ArcSwap — read-only here. The
-    /// status snapshot is pure atomics on the exporter, so this never blocks
-    /// and is safe to call from a 5s dashboard poll.
+    /// The writer's transport — read-only here. The status snapshot is
+    /// pure atomics, so this never blocks and is safe to call from a 5s
+    /// dashboard poll. The transport hot-swaps its config internally, so
+    /// the Arc stays valid across reloads.
     #[cfg(feature = "otlp")]
-    otlp: Option<Arc<arc_swap::ArcSwap<Option<Arc<crate::OtelExporter>>>>>,
+    otlp: Option<Arc<boom_otlp::OtlpTransport>>,
 }
 
 impl SegmentPromptLogQuery {
@@ -101,15 +102,12 @@ impl SegmentPromptLogQuery {
         }
     }
 
-    /// Attach the writer's OTLP exporter slot (boom-main calls this at
-    /// assembly). Builder-style so the base constructor signature stays
-    /// stable for no-otlp builds.
+    /// Attach the writer's OTLP transport (boom-main calls this at
+    /// assembly, passing `writer.otlp_handle()`). Builder-style so the
+    /// base constructor signature stays stable for no-otlp builds.
     #[cfg(feature = "otlp")]
-    pub fn with_otlp(
-        mut self,
-        otlp: Arc<arc_swap::ArcSwap<Option<Arc<crate::OtelExporter>>>>,
-    ) -> Self {
-        self.otlp = Some(otlp);
+    pub fn with_otlp(mut self, transport: Option<Arc<boom_otlp::OtlpTransport>>) -> Self {
+        self.otlp = transport;
         self
     }
 }
@@ -129,9 +127,7 @@ impl PromptLogQueryApi for SegmentPromptLogQuery {
 
     #[cfg(feature = "otlp")]
     fn otlp_status(&self) -> Option<crate::ExporterStatusSnapshot> {
-        let slot = self.otlp.as_ref()?;
-        let g = slot.load();
-        g.as_deref().map(|e| e.status_snapshot())
+        Some(self.otlp.as_ref()?.status_snapshot())
     }
 }
 
@@ -141,11 +137,11 @@ impl PromptLogQueryApi for SegmentPromptLogQuery {
 /// dashboard renders the committed YAML state and shows the retention form.
 pub struct DisabledPromptLogQuery {
     config: Arc<arc_swap::ArcSwap<PromptLogConfig>>,
-    /// Same exporter slot as the segment variant — a degraded store (bad dir,
-    /// full disk) does not mean the OTLP channel is dead; the indicator must
-    /// still show the truth.
+    /// Same transport as the segment variant — a degraded store does not
+    /// hide the collector's health; the indicator must still show the
+    /// truth (nothing exports, but Online/Offline is observable).
     #[cfg(feature = "otlp")]
-    otlp: Option<Arc<arc_swap::ArcSwap<Option<Arc<crate::OtelExporter>>>>>,
+    otlp: Option<Arc<boom_otlp::OtlpTransport>>,
 }
 
 impl DisabledPromptLogQuery {
@@ -158,11 +154,8 @@ impl DisabledPromptLogQuery {
     }
 
     #[cfg(feature = "otlp")]
-    pub fn with_otlp(
-        mut self,
-        otlp: Arc<arc_swap::ArcSwap<Option<Arc<crate::OtelExporter>>>>,
-    ) -> Self {
-        self.otlp = Some(otlp);
+    pub fn with_otlp(mut self, transport: Option<Arc<boom_otlp::OtlpTransport>>) -> Self {
+        self.otlp = transport;
         self
     }
 }
@@ -182,9 +175,7 @@ impl PromptLogQueryApi for DisabledPromptLogQuery {
 
     #[cfg(feature = "otlp")]
     fn otlp_status(&self) -> Option<crate::ExporterStatusSnapshot> {
-        let slot = self.otlp.as_ref()?;
-        let g = slot.load();
-        g.as_deref().map(|e| e.status_snapshot())
+        Some(self.otlp.as_ref()?.status_snapshot())
     }
 }
 

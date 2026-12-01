@@ -1,0 +1,569 @@
+//! boom-otlp — the OTLP/HTTP export mechanism leaf.
+//!
+//! One crate owns the wire-and-state machinery that the logs channel
+//! (boom-promptlog) and the traces channel (boom-trace) share:
+//!
+//! - **HTTP transport**: POST `{endpoint}/v1/{logs|traces}` with
+//!   `application/x-protobuf`, 3 attempts with exponential backoff,
+//!   per-request timeout, and the configured extra headers on every push.
+//! - **Result-oriented Online/Offline state machine**: three failed
+//!   attempts drive the transport Offline; a successful probe (empty
+//!   export request) drives it back Online. All state is atomic —
+//!   `is_offline()` is a lock-free hot-path read.
+//! - **Hot-swappable config**: the `OtlpConfig` lives in an `ArcSwap`
+//!   inside the transport. Endpoint / headers / timeout / batch knobs
+//!   change on the next send or probe — no exporter rebuild, no task
+//!   restart, no queued-data loss on reload.
+//! - **Uniform `Resource`**: service.name / service.version /
+//!   service.instance.id (+ optional deployment.environment.name) for
+//!   both channels, built from the live config.
+//!
+//! This crate is mechanism only (boom-state pattern): it knows nothing
+//! about prompt log entries or request spans — the signal crates own
+//! conversion and decide *what* and *when* to push. Loss accounting is
+//! caller-side (`record_dropped`), surfaced here via `status_snapshot`.
+//!
+//! The dashboard consumes the status through boom-core's
+//! `ExporterStatusSnapshot` / `ProbeResult` (re-exported below), so
+//! boom-dashboard never depends on this crate.
+
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use bytes::Bytes;
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::common::v1::{any_value::Value as OtlpAnyValue, AnyValue, KeyValue as OtlpKeyValue};
+use opentelemetry_proto::tonic::logs::v1::ResourceLogs;
+use opentelemetry_proto::tonic::resource::v1::Resource;
+use opentelemetry_proto::tonic::trace::v1::ResourceSpans;
+use prost::Message as ProstMessage;
+
+use boom_core::trace::{ExporterStatusSnapshot, ProbeResult};
+use boom_core::OtlpConfig;
+
+const STATUS_ONLINE: u8 = 0;
+const STATUS_OFFLINE: u8 = 1;
+
+/// Send attempts before the transport goes Offline. Backoff is
+/// 100ms × 2^attempt between attempts.
+const MAX_SEND_ATTEMPTS: u32 = 3;
+
+/// Which OTLP signal this transport pushes. A transport is bound to one
+/// signal at construction — the two channels never share a transport
+/// (their state machines age independently).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalPath {
+    Logs,
+    Traces,
+}
+
+impl SignalPath {
+    fn url_segment(&self) -> &'static str {
+        match self {
+            SignalPath::Logs => "logs",
+            SignalPath::Traces => "traces",
+        }
+    }
+
+    /// An empty export request for this signal — the probe body. A real
+    /// collector answers 200 for an empty batch, which is what separates
+    /// "collector up and speaking OTLP" from "network unreachable".
+    fn empty_request(&self) -> Vec<u8> {
+        match self {
+            SignalPath::Logs => ExportLogsServiceRequest { resource_logs: Vec::new() }.encode_to_vec(),
+            SignalPath::Traces => {
+                ExportTraceServiceRequest { resource_spans: Vec::new() }.encode_to_vec()
+            }
+        }
+    }
+}
+
+/// Shared HTTP transport with an Online/Offline state machine and a
+/// hot-swappable config. Always held as `Arc`; the signal crates keep one
+/// per channel for the process lifetime.
+///
+/// Loss semantics are the caller's: this type never drops data (it only
+/// sends what it's handed), but it doesn't buffer either — callers decide
+/// what happens between a failed send and the next attempt. The traces
+/// channel re-queues; the logs channel re-reads from its segment store.
+pub struct OtlpTransport {
+    /// Built once with no global timeout — the per-request timeout comes
+    /// from the live config, so a timeout change hot-applies without a
+    /// client rebuild (connection pool survives reloads).
+    client: reqwest::Client,
+    config: Arc<ArcSwap<OtlpConfig>>,
+    signal: SignalPath,
+    status: AtomicU8,
+    consecutive_probe_failures: AtomicU64,
+    /// Unix epoch secs of the last failure (flush or probe). 0 = never.
+    last_failure_ts: AtomicU64,
+    /// Unix epoch secs of the last Offline → Online recovery. 0 = never.
+    last_recovery_ts: AtomicU64,
+    total_offline_episodes: AtomicU64,
+    /// Records deliberately discarded by the caller (queue eviction on the
+    /// traces channel, retention-outran-export on the logs channel).
+    dropped_count: AtomicU64,
+}
+
+impl OtlpTransport {
+    /// Build a transport. Fails only if the HTTP client cannot initialize
+    /// (TLS backend issue) — callers log-and-degrade, never panic.
+    pub fn new(config: OtlpConfig, signal: SignalPath) -> Result<Arc<Self>, String> {
+        let client = reqwest::Client::builder()
+            .build()
+            .map_err(|e| format!("build OTLP http client: {e}"))?;
+        Ok(Arc::new(Self {
+            client,
+            config: Arc::new(ArcSwap::from_pointee(config)),
+            signal,
+            status: AtomicU8::new(STATUS_ONLINE),
+            consecutive_probe_failures: AtomicU64::new(0),
+            last_failure_ts: AtomicU64::new(0),
+            last_recovery_ts: AtomicU64::new(0),
+            total_offline_episodes: AtomicU64::new(0),
+            dropped_count: AtomicU64::new(0),
+        }))
+    }
+
+    /// Hot-swap the config. Takes effect at the next send / probe /
+    /// status snapshot — no task restart, no data loss.
+    pub fn update_config(&self, config: OtlpConfig) {
+        self.config.store(Arc::new(config));
+    }
+
+    pub fn config(&self) -> OtlpConfig {
+        self.config.load().as_ref().clone()
+    }
+
+    /// The OTLP `Resource` for this gateway — service.name / version /
+    /// instance.id plus the optional deployment environment. Both channels
+    /// emit the same identity, so backend JOINs and per-instance
+    /// attribution work uniformly.
+    pub fn resource(&self) -> Resource {
+        let cfg = self.config.load();
+        let service_version = cfg
+            .service_version
+            .clone()
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        let mut attributes = vec![
+            kv_string("service.name", &cfg.service_name),
+            kv_string("service.version", &service_version),
+            kv_string("service.instance.id", &service_instance_id()),
+        ];
+        if let Some(environment) = cfg
+            .environment
+            .as_deref()
+            .map(str::trim)
+            .filter(|environment| !environment.is_empty())
+        {
+            attributes.push(kv_string("deployment.environment.name", environment));
+        }
+        Resource {
+            attributes,
+            ..Default::default()
+        }
+    }
+
+    /// `true` while the transport is in Offline status. Lock-free atomic
+    /// read — safe on any hot path.
+    pub fn is_offline(&self) -> bool {
+        self.status.load(Ordering::Relaxed) == STATUS_OFFLINE
+    }
+
+    /// Account records the caller discarded. Surfaced via
+    /// `status_snapshot` so the dashboard can distinguish "pushing fine"
+    /// from "pushing, but shedding".
+    pub fn record_dropped(&self, n: u64) {
+        if n > 0 {
+            self.dropped_count.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Read-only runtime state. Cheap (atomic loads only) — the dashboard
+    /// polls this every 5s.
+    pub fn status_snapshot(&self) -> ExporterStatusSnapshot {
+        let endpoint = self.config.load().endpoint.clone();
+        ExporterStatusSnapshot {
+            status: if self.is_offline() { "offline".into() } else { "online".into() },
+            endpoint,
+            last_failure_ts: read_atomic_opt(&self.last_failure_ts),
+            last_recovery_ts: read_atomic_opt(&self.last_recovery_ts),
+            consecutive_probe_failures: self.consecutive_probe_failures.load(Ordering::Relaxed),
+            total_offline_episodes: self.total_offline_episodes.load(Ordering::Relaxed),
+            total_dropped_during_offline: 0,
+            dropped_count: self.dropped_count.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Push one batch of converted log records. Encodes, then sends with
+    /// retries; all attempts failing drives the transport Offline and
+    /// returns `Err(())` — the caller keeps ownership of the data (the
+    /// logs channel re-reads it from disk on the next cycle).
+    pub async fn send_logs(&self, resource_logs: Vec<ResourceLogs>) -> Result<(), ()> {
+        let req = ExportLogsServiceRequest { resource_logs };
+        self.send_body(Bytes::from(req.encode_to_vec())).await
+    }
+
+    /// Push one batch of converted spans. Same contract as
+    /// [`send_logs`].
+    pub async fn send_traces(&self, resource_spans: Vec<ResourceSpans>) -> Result<(), ()> {
+        let req = ExportTraceServiceRequest { resource_spans };
+        self.send_body(Bytes::from(req.encode_to_vec())).await
+    }
+
+    /// Probe with the transport's own client and the live config: an empty
+    /// export request, single attempt. Success transitions Offline →
+    /// Online; failure records a probe failure but never drives Online →
+    /// Offline (only send failures do that).
+    ///
+    /// This is both the periodic-tick probe and the dashboard's manual
+    /// "Probe now" action.
+    pub async fn probe(&self) -> ProbeResult {
+        match self.probe_once().await {
+            Ok(latency_ms) => {
+                self.transition_to_online();
+                ProbeResult::Ok { latency_ms }
+            }
+            Err(e) => {
+                self.record_probe_failure();
+                ProbeResult::Fail { error: e }
+            }
+        }
+    }
+
+    async fn probe_once(&self) -> Result<u64, String> {
+        let (url, timeout, headers) = self.request_params();
+        let mut builder = self
+            .client
+            .post(&url)
+            .header("Content-Type", "application/x-protobuf")
+            .timeout(timeout)
+            .body(self.signal.empty_request());
+        for (k, v) in &headers {
+            builder = builder.header(k, v);
+        }
+        let started = std::time::Instant::now();
+        match builder.send().await {
+            Ok(resp) if resp.status().is_success() => Ok(started.elapsed().as_millis() as u64),
+            Ok(resp) => Err(format!("HTTP {}", resp.status())),
+            Err(e) => Err(format!("{e}")),
+        }
+    }
+
+    /// Endpoint URL, per-request timeout and extra headers off the LIVE
+    /// config — a reload that changes any of them applies to the very
+    /// next push, and the headers ride on real pushes (not just probes).
+    fn request_params(&self) -> (String, Duration, Vec<(String, String)>) {
+        let cfg = self.config.load();
+        let url = format!(
+            "{}/v1/{}",
+            cfg.endpoint.trim_end_matches('/'),
+            self.signal.url_segment()
+        );
+        let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
+        let headers = cfg
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        (url, timeout, headers)
+    }
+
+    async fn send_body(&self, body: Bytes) -> Result<(), ()> {
+        let (url, timeout, headers) = self.request_params();
+        let mut attempt = 0u32;
+        loop {
+            let mut builder = self
+                .client
+                .post(&url)
+                .header("Content-Type", "application/x-protobuf")
+                .timeout(timeout)
+                .body(body.clone());
+            for (k, v) in &headers {
+                builder = builder.header(k, v);
+            }
+            match builder.send().await {
+                Ok(resp) if resp.status().is_success() => return Ok(()),
+                Ok(resp) => tracing::warn!(
+                    attempt = attempt + 1,
+                    status = %resp.status(),
+                    signal = self.signal.url_segment(),
+                    "OTLP push returned non-success status"
+                ),
+                Err(e) => tracing::warn!(
+                    attempt = attempt + 1,
+                    error = %e,
+                    signal = self.signal.url_segment(),
+                    "OTLP push failed"
+                ),
+            }
+            attempt += 1;
+            if attempt >= MAX_SEND_ATTEMPTS {
+                self.transition_to_offline();
+                return Err(());
+            }
+            tokio::time::sleep(Duration::from_millis(100u64 * (1 << attempt))).await;
+        }
+    }
+
+    fn transition_to_offline(&self) {
+        let prev = self.status.swap(STATUS_OFFLINE, Ordering::Relaxed);
+        self.last_failure_ts.store(now_epoch_secs(), Ordering::Relaxed);
+        if prev == STATUS_ONLINE {
+            self.total_offline_episodes.fetch_add(1, Ordering::Relaxed);
+        }
+        tracing::warn!(
+            endpoint = %self.config.load().endpoint,
+            episodes = self.total_offline_episodes.load(Ordering::Relaxed),
+            "OTLP offline — sends suspended until a probe succeeds"
+        );
+    }
+
+    fn transition_to_online(&self) {
+        let prev = self.status.swap(STATUS_ONLINE, Ordering::Relaxed);
+        if prev == STATUS_OFFLINE {
+            self.last_recovery_ts.store(now_epoch_secs(), Ordering::Relaxed);
+            self.consecutive_probe_failures.store(0, Ordering::Relaxed);
+            tracing::info!(
+                endpoint = %self.config.load().endpoint,
+                "OTLP recovered — resuming push"
+            );
+        }
+    }
+
+    fn record_probe_failure(&self) {
+        self.consecutive_probe_failures
+            .fetch_add(1, Ordering::Relaxed);
+        self.last_failure_ts.store(now_epoch_secs(), Ordering::Relaxed);
+    }
+}
+
+/// Standalone one-shot probe of a NOT-yet-saved endpoint (the dashboard
+/// "Test" button): builds its own client, sends an empty export request
+/// for the signal, single attempt, returns round-trip latency in ms.
+/// Doesn't touch any transport's state machine.
+pub async fn ping_endpoint(config: &OtlpConfig, signal: SignalPath) -> Result<u64, String> {
+    if config.endpoint.trim().is_empty() {
+        return Err("endpoint not configured".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(config.timeout_secs.max(1)))
+        .build()
+        .map_err(|e| format!("build client: {e}"))?;
+    let url = format!(
+        "{}/v1/{}",
+        config.endpoint.trim_end_matches('/'),
+        signal.url_segment()
+    );
+    let mut builder = client
+        .post(&url)
+        .header("Content-Type", "application/x-protobuf")
+        .body(signal.empty_request());
+    for (k, v) in &config.headers {
+        builder = builder.header(k, v);
+    }
+    let started = std::time::Instant::now();
+    match builder.send().await {
+        Ok(resp) if resp.status().is_success() => Ok(started.elapsed().as_millis() as u64),
+        Ok(resp) => Err(format!("HTTP {}", resp.status())),
+        Err(e) => Err(format!("{e}")),
+    }
+}
+
+/// Stable per-process instance identity emitted as
+/// `service.instance.id`. HOSTNAME is set in most container runtimes;
+/// /etc/hostname covers bare Linux; the pid suffix guarantees uniqueness
+/// even when both are absent.
+pub fn service_instance_id() -> String {
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    format!("{host}-{}", std::process::id())
+}
+
+/// Serialize a JSON value to a string bounded at `cap` bytes (0 =
+/// unlimited). Work is O(cap), not O(document): a multi-MB captured body
+/// never materializes as a full string only to be truncated afterwards.
+/// The result is cut on a UTF-8 boundary when the cap fires; the returned
+/// flag says whether truncation happened (callers surface it as
+/// `dropped_attributes_count`).
+pub fn bounded_json_string(value: &serde_json::Value, cap: usize) -> (String, bool) {
+    if cap == 0 {
+        return (serde_json::to_string(value).unwrap_or_default(), false);
+    }
+    let mut writer = CappedWriter::new(cap);
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => (writer.finish(), false),
+        // Writer refused more bytes past the cap — serde_json surfaces it
+        // as an error; what was written so far is the truncated payload.
+        Err(_) => (writer.finish(), true),
+    }
+}
+
+/// io::Write sink that accepts at most `cap` bytes, then errors to make
+/// serde_json abort — shared with the truncation-at-boundary finish.
+struct CappedWriter {
+    buf: Vec<u8>,
+    cap: usize,
+}
+
+impl CappedWriter {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap.min(64 * 1024)),
+            cap,
+        }
+    }
+
+    fn finish(mut self) -> String {
+        // Cut back to a char boundary — the cap can land mid-UTF-8.
+        while !self.buf.is_empty() && std::str::from_utf8(&self.buf).is_err() {
+            self.buf.pop();
+        }
+        String::from_utf8(self.buf).unwrap_or_default()
+    }
+}
+
+impl std::io::Write for CappedWriter {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        let room = self.cap - self.buf.len();
+        if room == 0 {
+            return Err(std::io::Error::other("cap reached"));
+        }
+        let take = chunk.len().min(room);
+        self.buf.extend_from_slice(&chunk[..take]);
+        if self.buf.len() == self.cap {
+            return Err(std::io::Error::other("cap reached"));
+        }
+        Ok(take)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn kv_string(key: &str, value: &str) -> OtlpKeyValue {
+    OtlpKeyValue {
+        key: key.to_string(),
+        value: Some(AnyValue {
+            value: Some(OtlpAnyValue::StringValue(value.to_string())),
+        }),
+        ..Default::default()
+    }
+}
+
+fn read_atomic_opt(a: &AtomicU64) -> Option<u64> {
+    let v = a.load(Ordering::Relaxed);
+    if v == 0 { None } else { Some(v) }
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_instance_id_is_stable_within_process() {
+        assert_eq!(service_instance_id(), service_instance_id());
+        assert!(service_instance_id().contains('-'));
+    }
+
+    #[test]
+    fn bounded_json_string_caps_without_full_serialization() {
+        let big = serde_json::json!({"data": "x".repeat(10 * 1024 * 1024)});
+        let (s, truncated) = bounded_json_string(&big, 1024);
+        assert!(truncated);
+        assert!(s.len() <= 1024);
+        assert!(s.starts_with("{\"data\":"));
+
+        let small = serde_json::json!({"a": 1});
+        let (s, truncated) = bounded_json_string(&small, 4096);
+        assert!(!truncated);
+        assert_eq!(s, "{\"a\":1}");
+        // cap 0 = unlimited
+        let (s, truncated) = bounded_json_string(&small, 0);
+        assert!(!truncated);
+        assert_eq!(s, "{\"a\":1}");
+    }
+
+    #[test]
+    fn config_hot_swap_visible_to_snapshot_and_params() {
+        let t = OtlpTransport::new(
+            OtlpConfig {
+                endpoint: "http://first".into(),
+                ..Default::default()
+            },
+            SignalPath::Logs,
+        )
+        .unwrap();
+        assert_eq!(t.status_snapshot().endpoint, "http://first");
+        assert_eq!(t.request_params().0, "http://first/v1/logs");
+
+        t.update_config(OtlpConfig {
+            endpoint: "http://second".into(),
+            ..Default::default()
+        });
+        assert_eq!(t.status_snapshot().endpoint, "http://second");
+        assert_eq!(t.request_params().0, "http://second/v1/logs");
+    }
+
+    #[test]
+    fn resource_carries_uniform_identity() {
+        let t = OtlpTransport::new(
+            OtlpConfig {
+                service_name: "boom-gateway".into(),
+                environment: Some(" prod ".into()),
+                ..Default::default()
+            },
+            SignalPath::Traces,
+        )
+        .unwrap();
+        let r = t.resource();
+        let get = |k: &str| {
+            r.attributes
+                .iter()
+                .find(|a| a.key == k)
+                .and_then(|a| a.value.as_ref())
+                .and_then(|v| v.value.as_ref())
+                .map(|v| match v {
+                    OtlpAnyValue::StringValue(s) => s.clone(),
+                    _ => String::new(),
+                })
+        };
+        assert_eq!(get("service.name").as_deref(), Some("boom-gateway"));
+        assert_eq!(
+            get("deployment.environment.name").as_deref(),
+            Some("prod"),
+            "environment must be trimmed"
+        );
+        assert!(get("service.instance.id").unwrap().contains('-'));
+    }
+
+    #[test]
+    fn empty_requests_encode_per_signal() {
+        // Empty export requests encode to zero bytes (protobuf omits empty
+        // repeated fields) — still a valid body collectors answer 200, and
+        // what the old per-crate senders emitted too.
+        let logs = SignalPath::Logs.empty_request();
+        let traces = SignalPath::Traces.empty_request();
+        ExportLogsServiceRequest::decode(logs.as_ref()).unwrap();
+        ExportTraceServiceRequest::decode(traces.as_ref()).unwrap();
+    }
+}

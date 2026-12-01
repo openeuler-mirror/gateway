@@ -26,6 +26,8 @@ boom-fusion = { path = "../crates/boom-fusion" }
 boom-kvindex = { path = "../crates/boom-kvindex" }
 boom-promptlog = { path = "../crates/boom-promptlog" }
 boom-trace = { path = "../crates/boom-trace" }
+# 共享 OTLP 传输层（ping_endpoint / SignalPath 直接驱动）
+boom-otlp = { path = "../crates/boom-otlp" }
 boom-stressmon = { path = "../crates/boom-stressmon" }
 boom-alert = { path = "../crates/boom-alert" }
 # boom-hooks-sdk 暂不纳入：其 FFI raw-pointer API 在 clippy 1.95 有 6 个存量

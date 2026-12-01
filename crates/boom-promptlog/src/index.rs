@@ -145,6 +145,12 @@ pub struct IdxEntry {
 pub struct SegmentIndex {
     pub entries: Vec<IdxEntry>,
     pub bloom: BloomFilter,
+    /// The segment's block table in append order (file positions ascending,
+    /// `abs_start` cumulative). Every block carries at least one indexed
+    /// record, so this view is complete. The ordered export walk
+    /// (`SegmentStore::walk_entries`) reads frames straight off these
+    /// blocks; the entries above are only used to derive the table here.
+    pub blocks: Vec<BlockLoc>,
 }
 
 impl SegmentIndex {
@@ -173,7 +179,11 @@ impl SegmentIndex {
             }
         }
         entries.sort_unstable_by_key(|e| (e.id_hash, e.phase));
-        Self { entries, bloom }
+        Self {
+            entries,
+            bloom,
+            blocks: blocks.to_vec(),
+        }
     }
 
     /// Persist as `{seg}.idx` (temp file + atomic rename — a torn .idx is
@@ -241,7 +251,12 @@ impl SegmentIndex {
             entries.push(e);
             off += IDX_ENTRY_SIZE;
         }
-        Ok(Some(Self { entries, bloom }))
+        let blocks = blocks_from_entries(&entries);
+        Ok(Some(Self {
+            entries,
+            bloom,
+            blocks,
+        }))
     }
 
     /// All index entries for a hash (empty slice = not in this segment).
@@ -256,6 +271,34 @@ impl SegmentIndex {
         }
         &self.entries[start..end]
     }
+}
+
+/// Rebuild the ordered block table from index entries: unique block file
+/// positions ascending, `abs_start` = cumulative uncompressed length. Every
+/// block carries at least one indexed record (appends always index), so the
+/// table is complete. `count` is left 0 — only the write path knows it.
+fn blocks_from_entries(entries: &[IdxEntry]) -> Vec<BlockLoc> {
+    let mut by_pos = std::collections::BTreeMap::new();
+    for e in entries {
+        by_pos
+            .entry(e.block_file_pos)
+            .or_insert((e.comp_len, e.uncomp_len));
+    }
+    let mut abs_start = 0u64;
+    by_pos
+        .into_iter()
+        .map(|(file_pos, (comp_len, uncomp_len))| {
+            let b = BlockLoc {
+                file_pos,
+                comp_len,
+                uncomp_len,
+                abs_start,
+                count: 0,
+            };
+            abs_start += uncomp_len as u64;
+            b
+        })
+        .collect()
 }
 
 /// Find the block containing absolute stream offset `abs_off` (the last

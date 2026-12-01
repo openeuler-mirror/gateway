@@ -10,8 +10,6 @@ pub mod stream;
 pub mod writer;
 #[cfg(feature = "otlp")]
 pub mod otlp;
-#[cfg(feature = "otlp")]
-pub mod replay;
 
 pub use aging::AgingReport;
 pub use config::{OtlpConfig, PromptLogConfig, RetentionConfig};
@@ -25,7 +23,6 @@ pub use store::{EntryPair, SealedMeta, SegmentStore, StoreStats};
 pub use stream::{ChunkDelta, PromptLogStream};
 pub use writer::{PromptLogSender, PromptLogWriter};
 
-#[cfg(feature = "otlp")]
-pub use otlp::{ping_endpoint, ExporterStatusSnapshot, OtelExporter, ProbeResult};
-#[cfg(feature = "otlp")]
-pub use replay::OtelReplayer;
+// Dashboard-facing status types for both OTLP channels — canonical home
+// is boom-core so the traces channel shares them without a dependency.
+pub use boom_core::trace::{ExporterStatusSnapshot, ProbeResult};

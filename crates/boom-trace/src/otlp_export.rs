@@ -1,22 +1,27 @@
-//! OTLP/HTTP exporter for trace spans.
+//! OTLP traces exporter — a thin adapter over the shared `boom_otlp`
+//! transport.
 //!
-//! Mirrors `boom_promptlog::otlp::OtelExporter`'s state machine (Online/Offline
-//! + probe cycle, result-oriented transitions). The differences:
+//! The transport (boom-otlp) owns the wire (POST `{endpoint}/v1/traces`,
+//! 3 attempts with backoff), the Online/Offline state machine and the
+//! hot-swappable config. This module owns the signal semantics:
 //!
-//! - Drains a queue of `RequestSpan` (not `PromptLogEntry`).
-//! - Emits `ExportTraceServiceRequest` to `{endpoint}/v1/traces` (not `/v1/logs`).
-//! - Each `RequestSpan` → one OTel `Span` with start_time / end_time / status +
-//!   attributes from the span's attribute bag (including `boom-gateway.llm_request`
-//!   / `llm_response` bodies, shared via Arc with `PromptLogEntry`).
+//! - Converts finalized `RequestSpan`s into OTel `Span`s (dual-written
+//!   legacy `boom-gateway.*` + semconv `gen_ai.*` / `http.*` /
+//!   `ai.gateway.*` attributes, per-attempt events, wire caps).
+//! - Queues spans in a bounded batch (count + byte caps — the ONLY loss
+//!   point on this channel; evictions are accounted to the transport's
+//!   `dropped_count`).
+//! - On send failure the drained batch is re-queued at the front —
+//!   offline never drops, it only delays.
 //!
-//! The exporter is `Option`-wrapped in `TraceRegistry` — when `trace.otlp.enabled=false`
-//! the registry returns `None` from `otlp_status` / `probe_otlp`, the dashboard
-//! surfaces "disabled", and `enqueue` is a no-op.
+//! `enqueue` is sync (std Mutex): the finalize path calls it directly,
+//! no per-finalize task spawn.
 
-use crate::metrics::{operation_name, service_instance_id};
+use crate::metrics::operation_name;
 use crate::span::{truncate_at_byte_boundary, RequestSpan};
+use arc_swap::ArcSwap;
 use boom_core::trace::{ExporterStatusSnapshot, ProbeResult};
-use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use boom_core::OtlpConfig;
 use opentelemetry_proto::tonic::common::v1::{
     any_value::Value as OtlpAnyValue, AnyValue, ArrayValue, InstrumentationScope,
     KeyValue as OtlpKeyValue, KeyValueList,
@@ -26,18 +31,11 @@ use opentelemetry_proto::tonic::trace::v1::span::Event as OtlpEvent;
 use opentelemetry_proto::tonic::trace::v1::{
     ResourceSpans, ScopeSpans, Span as OtlpSpan, Status as OtlpStatus,
 };
-use prost::Message as ProstMessage;
+use boom_core::trace::SpanAttributeValue;
+use boom_otlp::{OtlpTransport, SignalPath};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, Semaphore};
-use tokio::time::{interval_at, Instant};
-
-use boom_core::trace::SpanAttributeValue;
-
-const STATUS_ONLINE: u8 = 0;
-const STATUS_OFFLINE: u8 = 1;
 
 /// Status code values per OTLP trace spec.
 /// 0 = Unset, 1 = Ok, 2 = Error.
@@ -59,39 +57,18 @@ const WIRE_CAP_EXEMPT_JSON_KEYS: &[&str] = &["gen_ai.input.messages", "gen_ai.ou
 /// excess is reported in the span's `dropped_events_count`.
 const MAX_UPSTREAM_ATTEMPT_EVENTS: usize = 16;
 
-/// OTLP traces exporter. State machine identical to promptlog's
-/// `OtelExporter` (Online → push → tick → flush; Offline → skip + probe).
-/// Always wrapped in `Arc` and held by `TraceRegistry` behind an
-/// `Arc<ArcSwap<Option<Arc<...>>>>` so reloads can hot-swap it.
+/// OTLP traces exporter: shared transport + bounded span queue + the
+/// consumer-side knobs (batch size, queue caps, wire cap) read off the
+/// live config handle so reloads hot-apply.
 pub struct TraceExporter {
-    client: reqwest::Client,
-    endpoint: String,
-    extra_headers: Vec<(String, String)>,
-    resource: Resource,
-    batch: Arc<Mutex<BatchQueue>>,
-    batch_size: usize,
-    flush_interval: Duration,
-    max_queue_size: usize,
-    /// 0 = count-only cap. Non-zero bounds the queue's in-memory bytes via
-    /// `RequestSpan::estimated_bytes` — with bodies captured, a count cap
-    /// alone can't bound memory (10000 × MB-scale spans ≈ GBs).
-    max_queue_bytes: usize,
-    /// Per-attribute wire cap applied at export time (on top of the
-    /// capture-time `max_body_bytes` retention cap). 0 = unlimited.
-    max_attribute_bytes: usize,
-    dropped_count: Arc<AtomicU64>,
-    status: AtomicU8,
-    consecutive_probe_failures: AtomicU64,
-    last_failure_ts: AtomicU64,
-    last_recovery_ts: AtomicU64,
-    total_offline_episodes: AtomicU64,
-    total_dropped_during_offline: AtomicU64,
-    flush_permit: Arc<Semaphore>,
+    transport: Arc<OtlpTransport>,
+    config: Arc<ArcSwap<OtlpConfig>>,
+    batch: std::sync::Mutex<BatchQueue>,
 }
 
 /// Pending spans with byte accounting. Push evicts from the front while
-/// either cap (count or bytes) would be exceeded — oldest-first drop, same
-/// policy as the historical count-only cap.
+/// either cap (count or bytes) would be exceeded — oldest-first drop,
+/// accounted to the transport's `dropped_count`.
 #[derive(Default)]
 struct BatchQueue {
     spans: VecDeque<RequestSpan>,
@@ -99,14 +76,10 @@ struct BatchQueue {
 }
 
 impl BatchQueue {
-    fn push(
-        &mut self,
-        span: RequestSpan,
-        max_size: usize,
-        max_bytes: usize,
-        dropped: &AtomicU64,
-    ) {
+    /// Returns the number of spans evicted to make room.
+    fn push(&mut self, span: RequestSpan, max_size: usize, max_bytes: usize) -> usize {
         let incoming = span.estimated_bytes();
+        let mut evicted = 0;
         while !self.spans.is_empty()
             && (self.spans.len() >= max_size
                 || (max_bytes > 0 && self.bytes + incoming > max_bytes))
@@ -114,13 +87,14 @@ impl BatchQueue {
             match self.spans.pop_front() {
                 Some(old) => {
                     self.bytes -= old.estimated_bytes();
-                    dropped.fetch_add(1, Ordering::Relaxed);
+                    evicted += 1;
                 }
                 None => break,
             }
         }
         self.bytes += incoming;
         self.spans.push_back(span);
+        evicted
     }
 
     /// Pop up to `n` spans from the front, keeping `bytes` consistent.
@@ -131,333 +105,150 @@ impl BatchQueue {
         drained
     }
 
+    /// Restore a failed-send batch at the FRONT (oldest-first order must
+    /// survive), then enforce the caps by evicting from the BACK — the
+    /// newest arrivals give way to spans that have already waited. Returns
+    /// the number evicted.
+    fn requeue_front(
+        &mut self,
+        drained: VecDeque<RequestSpan>,
+        max_size: usize,
+        max_bytes: usize,
+    ) -> usize {
+        let mut evicted = 0;
+        self.bytes += drained.iter().map(|s| s.estimated_bytes()).sum::<usize>();
+        for span in drained.into_iter().rev() {
+            self.spans.push_front(span);
+        }
+        while self.spans.len() > max_size
+            || (max_bytes > 0 && self.bytes > max_bytes)
+        {
+            match self.spans.pop_back() {
+                Some(newest) => {
+                    self.bytes -= newest.estimated_bytes();
+                    evicted += 1;
+                }
+                None => break,
+            }
+        }
+        evicted
+    }
+
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.spans.len()
     }
 }
 
 impl TraceExporter {
-    pub fn new(config: &OtlpConfig) -> Arc<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.timeout_secs.max(1)))
-            .build()
-            .expect("reqwest client build");
-        let extra_headers: Vec<(String, String)> = config
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let resource = build_resource(config);
-        Arc::new(Self {
-            client,
-            endpoint: config.endpoint.clone(),
-            extra_headers,
-            resource,
-            batch: Arc::new(Mutex::new(BatchQueue::default())),
-            batch_size: config.batch_size,
-            flush_interval: Duration::from_secs(config.flush_interval_secs.max(1)),
-            max_queue_size: config.max_queue_size,
-            max_queue_bytes: config.max_queue_bytes,
-            max_attribute_bytes: config.max_attribute_bytes,
-            dropped_count: Arc::new(AtomicU64::new(0)),
-            status: AtomicU8::new(STATUS_ONLINE),
-            consecutive_probe_failures: AtomicU64::new(0),
-            last_failure_ts: AtomicU64::new(0),
-            last_recovery_ts: AtomicU64::new(0),
-            total_offline_episodes: AtomicU64::new(0),
-            total_dropped_during_offline: AtomicU64::new(0),
-            flush_permit: Arc::new(Semaphore::new(1)),
-        })
-    }
-
-    pub fn dropped_count_handle(&self) -> Arc<AtomicU64> {
-        self.dropped_count.clone()
-    }
-
-    #[inline]
-    pub fn is_offline(&self) -> bool {
-        self.status.load(Ordering::Relaxed) == STATUS_OFFLINE
-    }
-
-    pub fn status_snapshot(&self) -> ExporterStatusSnapshot {
-        ExporterStatusSnapshot {
-            status: if self.is_offline() {
-                "offline".to_string()
-            } else {
-                "online".to_string()
-            },
-            endpoint: self.endpoint.clone(),
-            last_failure_ts: read_atomic_opt(&self.last_failure_ts),
-            last_recovery_ts: read_atomic_opt(&self.last_recovery_ts),
-            consecutive_probe_failures: self.consecutive_probe_failures.load(Ordering::Relaxed),
-            total_offline_episodes: self.total_offline_episodes.load(Ordering::Relaxed),
-            total_dropped_during_offline: self.total_dropped_during_offline.load(Ordering::Relaxed),
-            dropped_count: self.dropped_count.load(Ordering::Relaxed),
-        }
-    }
-
-    pub async fn enqueue(self: &Arc<Self>, span: RequestSpan) {
-        if self.is_offline() {
-            self.dropped_count.fetch_add(1, Ordering::Relaxed);
-            self.total_dropped_during_offline
-                .fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let should_flush = {
-            let mut batch = self.batch.lock().await;
-            batch.push(
-                span,
-                self.max_queue_size,
-                self.max_queue_bytes,
-                &self.dropped_count,
-            );
-            batch.len() >= self.batch_size
-        };
-        if should_flush {
-            if let Ok(permit) = self.flush_permit.clone().try_acquire_owned() {
-                let me = self.clone();
-                tokio::spawn(async move {
-                    me.flush().await;
-                    drop(permit);
-                });
+    /// Build the exporter on the shared traces transport. `None` (warned)
+    /// only when the HTTP client cannot be built — an empty endpoint still
+    /// constructs; the flush task idles until the config changes.
+    pub fn new(config: OtlpConfig) -> Option<Arc<Self>> {
+        match OtlpTransport::new(config.clone(), SignalPath::Traces) {
+            Ok(transport) => Some(Arc::new(Self {
+                transport,
+                config: Arc::new(ArcSwap::from_pointee(config)),
+                batch: std::sync::Mutex::new(BatchQueue::default()),
+            })),
+            Err(e) => {
+                tracing::warn!(error = %e, "OTLP traces transport unavailable; export off until restart");
+                None
             }
         }
     }
 
-    /// Flush at most `batch_size` spans per POST. Draining the whole queue
-    /// in one shot builds a request body proportional to the backlog —
-    /// with bodies captured that transient alone was a 3-4× memory spike
-    /// on top of the queue. Backlog beyond one chunk flushes on the next
-    /// tick (or the next enqueue that re-triggers).
+    /// Hot-apply a new config. The transport picks up endpoint / headers /
+    /// timeout at the next send; the queue caps and wire cap apply at the
+    /// next enqueue / flush. No task restart, no queued-data loss.
+    pub fn update_config(&self, config: OtlpConfig) {
+        self.transport.update_config(config.clone());
+        self.config.store(Arc::new(config));
+    }
+
+    /// Sync enqueue — called directly on the finalize path. Never checks
+    /// Online/Offline: offline delays (the flush task probes and drains
+    /// on recovery), only queue eviction loses, and that is accounted.
+    pub fn enqueue(&self, span: RequestSpan) {
+        let cfg = self.config.load();
+        let evicted = {
+            let mut batch = self.batch.lock().unwrap();
+            batch.push(span, cfg.max_queue_size, cfg.max_queue_bytes)
+        };
+        if evicted > 0 {
+            self.transport.record_dropped(evicted as u64);
+        }
+    }
+
+    /// Flush in `batch_size` chunks until the queue is empty. On send
+    /// failure the drained chunk re-queues at the front and the loop
+    /// stops — the next tick (or a recovered probe) retries.
     pub async fn flush(&self) {
         loop {
             let drained: VecDeque<RequestSpan> = {
-                let mut batch = self.batch.lock().await;
+                let mut batch = self.batch.lock().unwrap();
                 if batch.spans.is_empty() {
                     return;
                 }
-                batch.drain_up_to(self.batch_size)
+                let batch_size = self.config.load().batch_size;
+                batch.drain_up_to(batch_size)
             };
-            match self.send_with_retry(&drained).await {
+            let cfg = self.config.load();
+            let resource = self.transport.resource();
+            let resource_spans: Vec<ResourceSpans> = drained
+                .iter()
+                .map(|s| convert_span_to_resource_spans(s, &resource, cfg.max_attribute_bytes))
+                .collect();
+            match self.transport.send_traces(resource_spans).await {
                 Ok(()) => {}
                 Err(()) => {
-                    self.transition_to_offline(drained.len() as u64);
+                    let evicted = {
+                        let mut batch = self.batch.lock().unwrap();
+                        batch.requeue_front(drained, cfg.max_queue_size, cfg.max_queue_bytes)
+                    };
+                    if evicted > 0 {
+                        self.transport.record_dropped(evicted as u64);
+                    }
                     return;
                 }
             }
-            let more = {
-                let batch = self.batch.lock().await;
-                batch.len() >= self.batch_size
-            };
-            if !more {
-                return;
-            }
         }
     }
 
-    async fn send_with_retry(&self, drained: &VecDeque<RequestSpan>) -> Result<(), ()> {
-        let resource_spans: Vec<ResourceSpans> = drained
-            .iter()
-            .map(|s| convert_span_to_resource_spans(s, &self.resource, self.max_attribute_bytes))
-            .collect();
-        let req = ExportTraceServiceRequest { resource_spans };
-        // Bytes clone is a refcount bump, not a memcpy of a potentially
-        // MB-scale payload — one encode, cheap clones per retry attempt.
-        let body: bytes::Bytes = req.encode_to_vec().into();
-        let url = format!("{}/v1/traces", self.endpoint.trim_end_matches('/'));
-
-        let mut attempt = 0u32;
-        loop {
-            let mut req_builder = self
-                .client
-                .post(&url)
-                .header("Content-Type", "application/x-protobuf")
-                .body(body.clone());
-            for (k, v) in &self.extra_headers {
-                req_builder = req_builder.header(k, v);
-            }
-            match req_builder.send().await {
-                Ok(resp) if resp.status().is_success() => return Ok(()),
-                Ok(resp) => {
-                    let status = resp.status();
-                    tracing::warn!(
-                        attempt = attempt + 1,
-                        status = %status,
-                        "OTLP traces push returned non-success"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        attempt = attempt + 1,
-                        error = %e,
-                        "OTLP traces push failed"
-                    );
-                }
-            }
-            attempt += 1;
-            if attempt >= 3 {
-                return Err(());
-            }
-            tokio::time::sleep(Duration::from_millis(100u64 * (1 << attempt))).await;
-        }
+    pub fn status_snapshot(&self) -> ExporterStatusSnapshot {
+        self.transport.status_snapshot()
     }
 
-    pub async fn probe(self: &Arc<Self>) -> ProbeResult {
-        match self.probe_internal().await {
-            Ok(latency_ms) => {
-                self.transition_to_online();
-                ProbeResult::Ok { latency_ms }
-            }
-            Err(e) => {
-                self.record_probe_failure();
-                ProbeResult::Fail { error: e }
-            }
-        }
+    /// Manual probe via the transport's own client and live config.
+    pub async fn probe(&self) -> ProbeResult {
+        self.transport.probe().await
     }
 
-    async fn probe_internal(&self) -> Result<u64, String> {
-        let req = ExportTraceServiceRequest { resource_spans: Vec::new() };
-        let body = req.encode_to_vec();
-        let url = format!("{}/v1/traces", self.endpoint.trim_end_matches('/'));
-        let mut req_builder = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/x-protobuf")
-            .body(body);
-        for (k, v) in &self.extra_headers {
-            req_builder = req_builder.header(k, v);
-        }
-        let started = std::time::Instant::now();
-        match req_builder.send().await {
-            Ok(resp) if resp.status().is_success() => Ok(started.elapsed().as_millis() as u64),
-            Ok(resp) => Err(format!("HTTP {}", resp.status())),
-            Err(e) => Err(format!("{e}")),
-        }
-    }
-
-    async fn run_probe_cycle(&self) {
-        match self.probe_internal().await {
-            Ok(latency_ms) => {
-                self.transition_to_online();
-                tracing::info!(latency_ms, "OTLP traces probe succeeded — back online");
-                self.flush().await;
-            }
-            Err(e) => {
-                self.record_probe_failure();
-                tracing::debug!(error = %e, "OTLP traces probe still failing");
-            }
-        }
-    }
-
-    fn transition_to_offline(&self, dropped_in_batch: u64) {
-        let prev = self.status.swap(STATUS_OFFLINE, Ordering::Relaxed);
-        let now = now_epoch_secs();
-        self.last_failure_ts.store(now, Ordering::Relaxed);
-        if prev == STATUS_ONLINE {
-            self.total_offline_episodes.fetch_add(1, Ordering::Relaxed);
-        }
-        if dropped_in_batch > 0 {
-            self.dropped_count
-                .fetch_add(dropped_in_batch, Ordering::Relaxed);
-        }
-        tracing::warn!(
-            endpoint = %self.endpoint,
-            entries_dropped = dropped_in_batch,
-            episodes = self.total_offline_episodes.load(Ordering::Relaxed),
-            "OTLP traces offline — entering skip-push mode"
-        );
-    }
-
-    fn transition_to_online(&self) {
-        let prev = self.status.swap(STATUS_ONLINE, Ordering::Relaxed);
-        if prev == STATUS_OFFLINE {
-            let now = now_epoch_secs();
-            self.last_recovery_ts.store(now, Ordering::Relaxed);
-            self.consecutive_probe_failures.store(0, Ordering::Relaxed);
-            tracing::info!(endpoint = %self.endpoint, "OTLP traces recovered — resuming push");
-        }
-    }
-
-    fn record_probe_failure(&self) {
-        self.consecutive_probe_failures
-            .fetch_add(1, Ordering::Relaxed);
-        self.last_failure_ts.store(now_epoch_secs(), Ordering::Relaxed);
-    }
-
+    /// Periodic flush loop. The interval is re-read from the live config
+    /// every iteration — a `flush_interval_secs` change hot-applies without
+    /// a task restart. While Offline, the tick probes instead of flushing;
+    /// a successful probe transitions Online and drains the backlog.
     pub fn spawn_flush_task(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let me = self.clone();
-        let start = Instant::now();
-        let mut ticker = interval_at(start, me.flush_interval);
         tokio::spawn(async move {
             loop {
-                ticker.tick().await;
-                if me.is_offline() {
-                    me.run_probe_cycle().await;
+                let secs = me.config.load().flush_interval_secs.max(1);
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                if me.transport.is_offline() {
+                    match me.transport.probe().await {
+                        ProbeResult::Ok { latency_ms } => {
+                            tracing::info!(latency_ms, "OTLP traces probe succeeded — back online");
+                            me.flush().await;
+                        }
+                        ProbeResult::Fail { error } => {
+                            tracing::debug!(error, "OTLP traces probe still failing");
+                        }
+                    }
                 } else {
                     me.flush().await;
                 }
             }
         })
-    }
-
-    pub fn spawn_flush_task_to_handle(
-        self: &Arc<Self>,
-        handle: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    ) {
-        let me = self.clone();
-        let start = Instant::now();
-        let mut ticker = interval_at(start, me.flush_interval);
-        let h = tokio::spawn(async move {
-            loop {
-                ticker.tick().await;
-                if me.is_offline() {
-                    me.run_probe_cycle().await;
-                } else {
-                    me.flush().await;
-                }
-            }
-        });
-        *handle.lock().unwrap() = Some(h);
-    }
-}
-
-fn read_atomic_opt(a: &AtomicU64) -> Option<u64> {
-    let v = a.load(Ordering::Relaxed);
-    if v == 0 { None } else { Some(v) }
-}
-
-fn now_epoch_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// Build the OTLP `Resource` (service.name + service.version +
-/// service.instance.id) attached to every span pushed from this gateway.
-/// Same shape as promptlog's, plus the instance identity shared with the
-/// metrics channel.
-fn build_resource(config: &OtlpConfig) -> Resource {
-    let service_version = config
-        .service_version
-        .clone()
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-    let mut attributes = vec![
-        otlp_kv_string("service.name", &config.service_name),
-        otlp_kv_string("service.version", &service_version),
-        otlp_kv_string("service.instance.id", &service_instance_id()),
-    ];
-    if let Some(environment) = config
-        .environment
-        .as_deref()
-        .map(str::trim)
-        .filter(|environment| !environment.is_empty())
-    {
-        attributes.push(otlp_kv_string("deployment.environment.name", environment));
-    }
-    Resource {
-        attributes,
-        ..Default::default()
     }
 }
 
@@ -752,7 +543,6 @@ pub fn convert_span_to_resource_spans(
         status: Some(OtlpStatus {
             code: status_code,
             message: status_msg,
-            ..Default::default()
         }),
     };
 
@@ -771,45 +561,11 @@ pub fn convert_span_to_resource_spans(
     }
 }
 
-/// Standalone probe for a one-shot endpoint check (used by the dashboard's
-/// "Test" button on a not-yet-saved endpoint). Same shape as promptlog's
-/// `ping_endpoint`.
-pub async fn ping_endpoint(config: &OtlpConfig) -> Result<u64, String> {
-    if config.endpoint.trim().is_empty() {
-        return Err("endpoint not configured".to_string());
-    }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(config.timeout_secs.max(1)))
-        .build()
-        .map_err(|e| format!("build client: {e}"))?;
-    let req = ExportTraceServiceRequest { resource_spans: Vec::new() };
-    let body = req.encode_to_vec();
-    let url = format!("{}/v1/traces", config.endpoint.trim_end_matches('/'));
-    let mut req_builder = client
-        .post(&url)
-        .header("Content-Type", "application/x-protobuf")
-        .body(body);
-    for (k, v) in &config.headers {
-        req_builder = req_builder.header(k, v);
-    }
-    let started = std::time::Instant::now();
-    match req_builder.send().await {
-        Ok(resp) if resp.status().is_success() => Ok(started.elapsed().as_millis() as u64),
-        Ok(resp) => Err(format!("HTTP {}", resp.status())),
-        Err(e) => Err(format!("{e}")),
-    }
-}
-
-// Re-export boom-core's OtlpConfig so boom-trace consumers don't need to
-// import boom-core directly for the config type. Shared between promptlog
-// (logs) and boom-trace (traces) — both channels read from the same shape.
-pub use boom_core::OtlpConfig;
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::context::parse_traceparent;
-    use crate::span::{RequestSpan, UpstreamAttempt};
+    use crate::span::UpstreamAttempt;
 
     fn make_span(req_id: &str) -> RequestSpan {
         let w3c = parse_traceparent(
@@ -832,9 +588,7 @@ mod tests {
     #[test]
     fn convert_span_emits_correct_trace_and_span_ids() {
         let span = make_span("r-1");
-        let cfg = OtlpConfig::default();
-        let resource = build_resource(&cfg);
-        let rs = convert_span_to_resource_spans(&span, &resource, 0);
+        let rs = convert_span_to_resource_spans(&span, &Resource::default(), 0);
         let scope = &rs.scope_spans[0];
         let otlp_span = &scope.spans[0];
         assert_eq!(otlp_span.trace_id.len(), 16);
@@ -862,9 +616,7 @@ mod tests {
             true,
         );
         span.finalize_error(2_000, "boom".to_string());
-        let cfg = OtlpConfig::default();
-        let resource = build_resource(&cfg);
-        let rs = convert_span_to_resource_spans(&span, &resource, 0);
+        let rs = convert_span_to_resource_spans(&span, &Resource::default(), 0);
         let otlp_span = &rs.scope_spans[0].spans[0];
         assert_eq!(otlp_span.status.as_ref().unwrap().code, STATUS_CODE_ERROR);
         assert_eq!(otlp_span.status.as_ref().unwrap().message, "boom");
@@ -887,9 +639,7 @@ mod tests {
         );
         span.set_llm_request(Arc::new(serde_json::json!({"messages": []})), 0, false);
         span.finalize_ok(1);
-        let cfg = OtlpConfig::default();
-        let resource = build_resource(&cfg);
-        let rs = convert_span_to_resource_spans(&span, &resource, 0);
+        let rs = convert_span_to_resource_spans(&span, &Resource::default(), 0);
         let otlp_span = &rs.scope_spans[0].spans[0];
         let req_attr = otlp_span
             .attributes
@@ -929,9 +679,8 @@ mod tests {
         span.set_attribute("gen_ai.usage.reasoning.output_tokens", SpanAttributeValue::Int(12));
         span.set_llm_request(Arc::new(serde_json::json!({"messages": [], "max_tokens": 4096})), 0, false);
         span.finalize_ok(3_000_000_000);
-        let cfg = OtlpConfig::default();
-        let resource = build_resource(&cfg);
-        let rs = convert_span_to_resource_spans(&span, &resource, 0);
+        let exp = TraceExporter::new(OtlpConfig::default()).unwrap();
+        let rs = convert_span_to_resource_spans(&span, &exp.transport.resource(), 0);
         let otlp_span = &rs.scope_spans[0].spans[0];
         let keys: Vec<&str> = otlp_span.attributes.iter().map(|a| a.key.as_str()).collect();
         for expected in [
@@ -967,7 +716,7 @@ mod tests {
             temp.value.as_ref().unwrap().value.as_ref().unwrap(),
             OtlpAnyValue::DoubleValue(d) if (*d - 0.7).abs() < f64::EPSILON
         ));
-        // Resource carries the instance identity shared with the metrics channel.
+        // Resource carries the shared transport identity (service.instance.id).
         let res_keys: Vec<&str> = rs
             .resource
             .as_ref()
@@ -1001,9 +750,7 @@ mod tests {
         );
         span.set_error_type("upstream_error".to_string());
         span.finalize_error(2_000, "x".repeat(64));
-        let cfg = OtlpConfig::default();
-        let resource = build_resource(&cfg);
-        let rs = convert_span_to_resource_spans(&span, &resource, 0);
+        let rs = convert_span_to_resource_spans(&span, &Resource::default(), 0);
         let otlp_span = &rs.scope_spans[0].spans[0];
         let error_type = otlp_span
             .attributes
@@ -1035,26 +782,23 @@ mod tests {
 
     #[test]
     fn new_exporter_starts_online() {
-        let cfg = OtlpConfig::default();
-        let exp = TraceExporter::new(&cfg);
-        assert!(!exp.is_offline());
+        let exp = TraceExporter::new(OtlpConfig::default()).unwrap();
         let snap = exp.status_snapshot();
         assert_eq!(snap.status, "online");
     }
 
-    #[tokio::test]
-    async fn enqueue_while_offline_drops_immediately() {
-        let cfg = OtlpConfig::default();
-        let exp = TraceExporter::new(&cfg);
-        // Manually push Offline.
-        exp.transition_to_offline(0);
+    #[test]
+    fn enqueue_never_drops_while_queue_has_room() {
+        // Structural no-loss check: enqueue doesn't consult the Online/
+        // Offline state at all — offline only delays (re-queue on send
+        // failure), so a fresh exporter with queue room keeps every span.
+        let exp = TraceExporter::new(OtlpConfig::default()).unwrap();
         for i in 0..3 {
-            exp.enqueue(make_span(&format!("r-{i}"))).await;
+            exp.enqueue(make_span(&format!("r-{i}")));
         }
-        let batch_len = exp.batch.lock().await.len();
-        assert_eq!(batch_len, 0);
-        let snap = exp.status_snapshot();
-        assert_eq!(snap.total_dropped_during_offline, 3);
+        let len = exp.batch.lock().unwrap().len();
+        assert_eq!(len, 3);
+        assert_eq!(exp.status_snapshot().dropped_count, 0);
     }
 
     #[test]
@@ -1067,9 +811,7 @@ mod tests {
             0,
             false,
         );
-        let cfg = OtlpConfig::default();
-        let resource = build_resource(&cfg);
-        let rs = convert_span_to_resource_spans(&span, &resource, 64);
+        let rs = convert_span_to_resource_spans(&span, &Resource::default(), 64);
         let otlp_span = &rs.scope_spans[0].spans[0];
         let req_attr = otlp_span
             .attributes
@@ -1217,7 +959,6 @@ mod tests {
     #[test]
     fn batch_queue_byte_budget_drops_oldest() {
         let mut q = BatchQueue::default();
-        let dropped = AtomicU64::new(0);
         // Each span ≈ 950 estimated bytes; budget 1000 → the second push
         // must evict the first.
         for i in 0..2 {
@@ -1227,27 +968,26 @@ mod tests {
                 0,
                 false,
             );
-            q.push(s, 10_000, 1_000, &dropped);
+            let evicted = q.push(s, 10_000, 1_000);
+            assert_eq!(evicted, usize::from(i > 0));
         }
         assert_eq!(q.len(), 1);
         assert!(q.bytes <= 1_000);
-        assert_eq!(dropped.load(Ordering::Relaxed), 1);
         // Count cap still enforced independently of the byte cap.
         let mut q2 = BatchQueue::default();
-        let dropped2 = AtomicU64::new(0);
+        let mut total = 0;
         for i in 0..3 {
-            q2.push(make_span(&format!("c-{i}")), 2, 0, &dropped2);
+            total += q2.push(make_span(&format!("c-{i}")), 2, 0);
         }
         assert_eq!(q2.len(), 2);
-        assert_eq!(dropped2.load(Ordering::Relaxed), 1);
+        assert_eq!(total, 1);
     }
 
     #[test]
     fn batch_queue_drain_up_to_chunks_and_keeps_bytes_consistent() {
         let mut q = BatchQueue::default();
-        let dropped = AtomicU64::new(0);
         for i in 0..5 {
-            q.push(make_span(&format!("r-{i}")), 100, 0, &dropped);
+            q.push(make_span(&format!("r-{i}")), 100, 0);
         }
         let first = q.drain_up_to(2);
         assert_eq!(first.len(), 2);
@@ -1262,8 +1002,44 @@ mod tests {
         assert_eq!(q.bytes, 0);
         assert!(q.spans.is_empty());
     }
-}
 
+    #[test]
+    fn batch_queue_requeue_front_preserves_order_and_evicts_newest() {
+        // Failed-send batch re-queues at the FRONT; with caps over-run, the
+        // NEWEST arrivals (back) give way, oldest-first order survives.
+        let mut q = BatchQueue::default();
+        for i in 0..3 {
+            q.push(make_span(&format!("new-{i}")), 100, 0);
+        }
+        let drained: VecDeque<RequestSpan> =
+            (0..3).map(|i| make_span(&format!("old-{i}"))).collect();
+        let evicted = q.requeue_front(drained, 4, 0);
+        assert_eq!(evicted, 2); // cap 4 → the 2 newest arrivals evicted
+        let ids: Vec<&str> = q.spans.iter().map(|s| s.request_id.as_str()).collect();
+        assert_eq!(ids, vec!["old-0", "old-1", "old-2", "new-0"]);
+        assert_eq!(
+            q.bytes,
+            q.spans.iter().map(|s| s.estimated_bytes()).sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn exporter_config_hot_swap_updates_transport() {
+        let exp = TraceExporter::new(OtlpConfig {
+            endpoint: "http://first".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(exp.status_snapshot().endpoint, "http://first");
+        exp.update_config(OtlpConfig {
+            endpoint: "http://second".into(),
+            max_queue_size: 5,
+            ..Default::default()
+        });
+        assert_eq!(exp.status_snapshot().endpoint, "http://second");
+        assert_eq!(exp.config.load().max_queue_size, 5);
+    }
+}
 
 #[cfg(test)]
 mod genai_export_tests {
@@ -1334,15 +1110,20 @@ mod genai_export_tests {
     #[test]
     fn resource_environment_is_trimmed_and_optional() {
         for environment in [None, Some("".to_string()), Some(" \t\n".to_string())] {
-            let config = OtlpConfig { environment, ..OtlpConfig::default() };
-            let resource = build_resource(&config);
+            let exp = TraceExporter::new(OtlpConfig {
+                environment,
+                ..OtlpConfig::default()
+            })
+            .unwrap();
+            let resource = exp.transport.resource();
             assert!(!resource.attributes.iter().any(|attribute| attribute.key == "deployment.environment.name"));
         }
-        let config = OtlpConfig {
+        let exp = TraceExporter::new(OtlpConfig {
             environment: Some(" test ".to_string()),
             ..OtlpConfig::default()
-        };
-        let resource = build_resource(&config);
+        })
+        .unwrap();
+        let resource = exp.transport.resource();
         let environment = resource
             .attributes
             .iter()

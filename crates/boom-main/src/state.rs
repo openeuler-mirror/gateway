@@ -141,7 +141,8 @@ pub struct AppState {
     pub stressmon: Arc<boom_stressmon::StressmonCollector>,
     /// OTel traces registry — active span table + slow ring + OTLP traces
     /// exporter. Survives reloads (top-level Arc, CLAUDE.md §4). The exporter
-    /// is hot-swapped via `replace_otlp` when `trace.otlp` config changes.
+    /// config is hot-applied in place via `replace_otlp` (constructs/tears
+    /// down only on the enabled/disabled edge).
     /// Dashboard reads through the `TraceApi` trait (boom-core) so
     /// boom-dashboard doesn't depend on boom-trace.
     pub trace: Arc<boom_trace::TraceRegistry>,
@@ -571,38 +572,16 @@ impl AppState {
                 .await?;
         }
 
-        // Wire the OTLP exporter when the feature is on. The exporter is
-        // always constructed at startup (cheap: just an HTTP client + queue),
-        // and the runtime `otlp.enabled` toggle in YAML is consulted on every
-        // entry in the background writer — so flipping the dashboard switch
-        // off→on (or on→off) takes effect immediately without a restart.
+        // Build the prompt log writer. Under the `otlp` feature the writer
+        // itself owns the logs transport and spawns the export cursor task
+        // (a disk consumer — reads flushed records back off the segment
+        // store and pushes them; see boom-promptlog::otlp). The runtime
+        // `otlp.enabled` toggle is consulted on every cursor tick, so
+        // flipping the dashboard switch takes effect without a restart.
         //
         // A store-open failure (bad `dir`, full disk) degrades instead of
         // failing the boot: prompt logging is auxiliary, the gateway keeps
         // routing. Capture is hard-off until a restart re-opens the store.
-        #[cfg(feature = "otlp")]
-        let prompt_log_writer = {
-            let exporter = boom_promptlog::OtelExporter::new(&prompt_log_config.otlp);
-            let otlp_handle: std::sync::Arc<
-                arc_swap::ArcSwap<Option<std::sync::Arc<boom_promptlog::OtelExporter>>>,
-            > = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(Some(exporter.clone())));
-            match PromptLogWriter::spawn_with_otlp(
-                prompt_log_config.clone(),
-                &instance_id,
-                exporter,
-            ) {
-                Ok(w) => w,
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        dir = %prompt_log_config.dir,
-                        "prompt log store failed to open — prompt logging disabled until restart"
-                    );
-                    PromptLogWriter::degraded(prompt_log_config.clone(), otlp_handle)
-                }
-            }
-        };
-        #[cfg(not(feature = "otlp"))]
         let prompt_log_writer = match PromptLogWriter::spawn(
             prompt_log_config.clone(),
             &instance_id,
@@ -1094,13 +1073,13 @@ impl AppState {
         // Clean up assignments pointing to plans that no longer exist.
         self.plan_store.cleanup_assignments();
 
-        // 5. Update prompt log config (hot-reload) + hot-swap OTLP exporter
-        //    when its sub-config changes. update_config covers the runtime
-        //    fields read per-entry by the background writer (dir, max_size,
-        //    enabled toggle, excluded_*, record_headers). replace_otlp
-        //    rebuilds the exporter when endpoint/headers/batch/timeout/etc.
-        //    differ — those are frozen in OtelExporter at construction time
-        //    and only take effect via rebuild.
+        // 5. Update prompt log config (hot-reload). update_config covers
+        //    everything: the runtime fields read per-entry by the background
+        //    writer (dir, max_size, enabled toggle, excluded_*,
+        //    record_headers) AND the OTLP sub-config — the transport and
+        //    the export cursor task read off the shared config handle, so
+        //    endpoint/headers/batch/timeout changes hot-apply without any
+        //    rebuild step.
         //    Retention is the §7 global exception: in DB mode the KV row
         //    overlays whatever the YAML section said (or defaulted to), so a
         //    YAML edit can never clobber the cluster-wide aging policy. In
@@ -1111,11 +1090,7 @@ impl AppState {
                 if let Some(ref pool) = self.db_pool {
                     crate::config_reconcile::adopt_prompt_log_retention_db(pool, &mut pc).await?;
                 }
-                let old_otlp = self.prompt_log_writer.config().otlp;
                 self.prompt_log_writer.update_config(pc.clone());
-                if old_otlp != pc.otlp {
-                    self.prompt_log_writer.replace_otlp(&pc.otlp).await;
-                }
             }
         } else {
             let mut pc = boom_promptlog::PromptLogConfig::default();
@@ -1125,18 +1100,14 @@ impl AppState {
             self.prompt_log_writer.update_config(pc);
         }
 
-        // 5b. Hot-reload trace config — same pattern as prompt_log. Rebuilds
-        //     the OTLP traces exporter when its sub-config changes. The
-        //     registry itself (active table + recent ring) is untouched —
-        //     only the exporter + enabled flag swap.
+        // 5b. Hot-reload trace config. `replace_otlp` hot-applies the OTLP
+        //     sub-config in place when the exporter exists (buffered spans
+        //     carry over), and constructs/tears down only on the
+        //     enabled/disabled edge. The registry itself (active table +
+        //     recent ring) is untouched.
         let new_trace_config = new_config.trace.clone().unwrap_or_default();
         #[cfg(feature = "otlp")]
         {
-            // `replace_otlp` is the canonical hot-swap entry: aborts the old
-            // flush task, runs a best-effort final flush, constructs a new
-            // exporter (or None if disabled). Calling it unconditionally on
-            // reload is correct (idempotent for "no change") — the flush on an
-            // unchanged config is typically a no-op (queue empty).
             self.trace
                 .replace_otlp(&new_trace_config.otlp, new_trace_config.enabled)
                 .await;

@@ -14,6 +14,11 @@
 //! 3. **Drop + count + warn** — only when the spill itself cannot take
 //!    more (disk full / IO error / budget exhausted).
 //!
+//! OTLP export is a *consumer* of this store (see `otlp.rs`): a cursor
+//! task reads flushed records back off disk and pushes them, so the
+//! writer below never forks entries into a second in-memory pipeline —
+//! whatever lands here is the export source of truth.
+//!
 //! Durability: group commit — the tick fsyncs at most once per
 //! [`BUILTIN_FSYNC_INTERVAL_MS`], so power loss costs at most the last
 //! interval. Sealing always fsyncs.
@@ -29,7 +34,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{
     BUILTIN_CHANNEL_MAX_BYTES, BUILTIN_FSYNC_INTERVAL_MS, BUILTIN_RETENTION_SCAN_SECS,
-    BUILTIN_SPILL_MAX_BYTES, OtlpConfig, PromptLogConfig,
+    BUILTIN_SPILL_MAX_BYTES, PromptLogConfig,
 };
 use crate::entry::PromptLogEntry;
 use crate::index::id_hash;
@@ -38,7 +43,9 @@ use crate::spill::SpillStore;
 use crate::store::SegmentStore;
 
 #[cfg(feature = "otlp")]
-use crate::otlp::{ExporterStatusSnapshot, OtelExporter, ProbeResult};
+use boom_core::trace::ProbeResult;
+#[cfg(feature = "otlp")]
+use boom_otlp::OtlpTransport;
 
 /// Entry-count cap on the channel. The real bound is the byte budget;
 /// this only stops unbounded metadata when producers send tiny entries
@@ -150,10 +157,11 @@ pub struct PromptLogWriter {
     /// dashboard renders the committed state. A restart re-opens the store.
     store: Option<Arc<SegmentStore>>,
     shutdown_tx: mpsc::Sender<oneshot::Sender<()>>,
+    /// Shared logs-channel transport. `None` only when the HTTP client
+    /// cannot be built — OTLP config changes hot-apply through
+    /// [`update_config`](Self::update_config), no rebuild, no restart.
     #[cfg(feature = "otlp")]
-    otlp: Arc<ArcSwap<Option<Arc<OtelExporter>>>>,
-    #[cfg(feature = "otlp")]
-    flush_handle: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    transport: Option<Arc<OtlpTransport>>,
 }
 
 /// Everything the background task owns.
@@ -164,22 +172,16 @@ struct WriterTask {
     spill: Arc<SpillStore>,
     budget: Arc<AtomicI64>,
     shutdown_rx: mpsc::Receiver<oneshot::Sender<()>>,
-    #[cfg(feature = "otlp")]
-    otlp: Arc<ArcSwap<Option<Arc<OtelExporter>>>>,
 }
 
 impl PromptLogWriter {
-    /// Spawn the background writer with no OTLP exporter — local
-    /// segments only. Recovers or creates the segment store under
-    /// `{cfg.dir}/segments/`; opening the store is fatal to bubble
+    /// Spawn the background writer. Recovers or creates the segment store
+    /// under `{cfg.dir}/segments/`; opening the store is fatal to bubble
     /// (silently dropping every entry would defeat the no-loss goal —
-    /// boom-main logs and continues without prompt logging).
+    /// boom-main logs and continues without prompt logging). With the
+    /// `otlp` feature on, this also starts the disk-cursor export loop.
     pub fn spawn(config: PromptLogConfig, instance_id: &str) -> std::io::Result<Self> {
-        #[cfg(feature = "otlp")]
-        let otlp: Arc<ArcSwap<Option<Arc<OtelExporter>>>> = Arc::new(ArcSwap::from_pointee(None));
-        #[cfg(not(feature = "otlp"))]
-        let otlp = ();
-        let (writer, task) = Self::build(config, instance_id, otlp, BUILTIN_CHANNEL_MAX_BYTES)?;
+        let (writer, task) = Self::build(config, instance_id, BUILTIN_CHANNEL_MAX_BYTES)?;
         tokio::spawn(background_writer(task));
         Ok(writer)
     }
@@ -192,27 +194,7 @@ impl PromptLogWriter {
         instance_id: &str,
         channel_bytes: u64,
     ) -> std::io::Result<Self> {
-        #[cfg(feature = "otlp")]
-        let otlp: Arc<ArcSwap<Option<Arc<OtelExporter>>>> = Arc::new(ArcSwap::from_pointee(None));
-        #[cfg(not(feature = "otlp"))]
-        let otlp = ();
-        let (writer, task) = Self::build(config, instance_id, otlp, channel_bytes)?;
-        tokio::spawn(background_writer(task));
-        Ok(writer)
-    }
-
-    /// Spawn with an OTLP exporter; also starts its periodic flush task.
-    #[cfg(feature = "otlp")]
-    pub fn spawn_with_otlp(
-        config: PromptLogConfig,
-        instance_id: &str,
-        exporter: Arc<OtelExporter>,
-    ) -> std::io::Result<Self> {
-        let otlp: Arc<ArcSwap<Option<Arc<OtelExporter>>>> =
-            Arc::new(ArcSwap::from_pointee(Some(exporter.clone())));
-        let (writer, task) =
-            Self::build(config, instance_id, otlp.clone(), BUILTIN_CHANNEL_MAX_BYTES)?;
-        exporter.spawn_flush_task_to_handle(writer.flush_handle.clone());
+        let (writer, task) = Self::build(config, instance_id, channel_bytes)?;
         tokio::spawn(background_writer(task));
         Ok(writer)
     }
@@ -220,7 +202,6 @@ impl PromptLogWriter {
     fn build(
         config: PromptLogConfig,
         instance_id: &str,
-        #[cfg(feature = "otlp")] otlp: Arc<ArcSwap<Option<Arc<OtelExporter>>>>,
         channel_bytes: u64,
     ) -> std::io::Result<(Self, WriterTask)> {
         let config = Arc::new(ArcSwap::from_pointee(config));
@@ -240,6 +221,8 @@ impl PromptLogWriter {
             dropped_on_full: dropped_on_full.clone(),
             spill: spill.clone(),
         };
+        #[cfg(feature = "otlp")]
+        let transport = spawn_logs_channel(&store, &config);
         let writer = Self {
             config: config.clone(),
             sender,
@@ -247,9 +230,7 @@ impl PromptLogWriter {
             store: Some(store.clone()),
             shutdown_tx,
             #[cfg(feature = "otlp")]
-            otlp: otlp.clone(),
-            #[cfg(feature = "otlp")]
-            flush_handle: Arc::new(std::sync::Mutex::new(None)),
+            transport,
         };
         let task = WriterTask {
             receiver: rx,
@@ -258,8 +239,6 @@ impl PromptLogWriter {
             spill,
             budget,
             shutdown_rx,
-            #[cfg(feature = "otlp")]
-            otlp,
         };
         Ok((writer, task))
     }
@@ -268,12 +247,9 @@ impl PromptLogWriter {
     /// unreadable recovery). Capture is hard-disabled — `should_capture`
     /// returns false regardless of config — no background task runs, and
     /// the config handles stay live so the dashboard renders the committed
-    /// YAML state (and the OTLP exporter still answers status/probes).
-    #[allow(unused_variables)]
-    pub fn degraded(
-        config: PromptLogConfig,
-        #[cfg(feature = "otlp")] otlp: Arc<ArcSwap<Option<Arc<OtelExporter>>>>,
-    ) -> Self {
+    /// YAML state. The transport is still built so status and probes
+    /// answer truthfully — there is just nothing on disk to export.
+    pub fn degraded(config: PromptLogConfig) -> Self {
         let config = Arc::new(ArcSwap::from_pointee(config));
         let (tx, _rx) = mpsc::channel(1); // receiver dropped — Closed if ever sent to
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
@@ -290,6 +266,8 @@ impl PromptLogWriter {
             "prompt log writer degraded: the segment store is unavailable; \
              prompt logging is off until a restart re-opens it"
         );
+        #[cfg(feature = "otlp")]
+        let transport = build_transport(&config);
         Self {
             config,
             sender,
@@ -297,9 +275,7 @@ impl PromptLogWriter {
             store: None,
             shutdown_tx,
             #[cfg(feature = "otlp")]
-            otlp,
-            #[cfg(feature = "otlp")]
-            flush_handle: Arc::new(std::sync::Mutex::new(None)),
+            transport,
         }
     }
 
@@ -342,9 +318,14 @@ impl PromptLogWriter {
 
     /// Update config at runtime (hot-reload). The writer picks up segment
     /// thresholds, retention, durability, spill budget and `dir` changes
-    /// on its next tick; capture toggles apply immediately. Does NOT touch
-    /// the running exporter — use `replace_otlp` for those.
+    /// on its next tick; capture toggles apply immediately. OTLP endpoint /
+    /// headers / timeout / batch knobs hot-apply to the transport and the
+    /// cursor loop reads the rest off this same handle — no rebuild.
     pub fn update_config(&self, new_config: PromptLogConfig) {
+        #[cfg(feature = "otlp")]
+        if let Some(t) = &self.transport {
+            t.update_config(new_config.otlp.clone());
+        }
         self.config.store(Arc::new(new_config));
     }
 
@@ -361,55 +342,12 @@ impl PromptLogWriter {
         }
     }
 
-    /// Hot-swap the OTLP exporter. Aborts the old flush task, runs a
-    /// best-effort final flush on the old exporter to drain its queue,
-    /// constructs a new exporter from `new_otlp`, stores it, and spawns a
-    /// fresh flush task.
-    #[cfg(feature = "otlp")]
-    pub async fn replace_otlp(&self, new_otlp: &OtlpConfig) {
-        if let Some(h) = self.flush_handle.lock().unwrap().take() {
-            h.abort();
-        }
-        if let Some(old) = self.otlp.load().as_ref() {
-            let bound = std::time::Duration::from_secs(new_otlp.timeout_secs.max(1) + 2);
-            let _ = tokio::time::timeout(bound, old.flush()).await;
-        }
-        let new = OtelExporter::new(new_otlp);
-        new.spawn_flush_task_to_handle(self.flush_handle.clone());
-        self.otlp.store(Arc::new(Some(new)));
-        tracing::info!(
-            endpoint = %new_otlp.endpoint,
-            batch_size = new_otlp.batch_size,
-            flush_interval_secs = new_otlp.flush_interval_secs,
-            "OTLP exporter hot-swapped via reload"
-        );
-    }
-
-    /// Read-only snapshot of the live OTLP exporter's state machine.
+    /// Manual probe of the live logs transport (dashboard "Probe now").
     /// `None` = OTLP not configured (the dashboard renders that as
     /// "disabled").
     #[cfg(feature = "otlp")]
-    pub async fn otlp_status(&self) -> Option<ExporterStatusSnapshot> {
-        let g = self.otlp.load();
-        let Some(exporter) = g.as_ref() else {
-            return None;
-        };
-        Some(exporter.clone().status_snapshot())
-    }
-
-    #[cfg(not(feature = "otlp"))]
-    pub async fn otlp_status(&self) -> Option<()> {
-        None
-    }
-
-    /// Manual probe of the live OTLP exporter (dashboard "Probe now").
-    #[cfg(feature = "otlp")]
     pub async fn probe_otlp(&self) -> Option<ProbeResult> {
-        let g = self.otlp.load();
-        let Some(exporter) = g.as_ref() else {
-            return None;
-        };
-        Some(exporter.clone().probe().await)
+        Some(self.transport.as_ref()?.probe().await)
     }
 
     #[cfg(not(feature = "otlp"))]
@@ -427,27 +365,21 @@ impl PromptLogWriter {
         self.config.clone()
     }
 
-    /// Read-only exporter-slot handle, for use by query paths (the dashboard
-    /// status poll). Same ArcSwap the flush task hot-swaps through, so
-    /// reloads are visible without rebuilding the query handle.
+    /// Read-only transport handle, for use by query paths (the dashboard
+    /// status poll). The transport config hot-swaps internally, so this Arc
+    /// stays valid for the process lifetime — reloads are visible without
+    /// rebuilding the query handle.
     #[cfg(feature = "otlp")]
-    pub fn otlp_handle(&self) -> Arc<ArcSwap<Option<Arc<crate::OtelExporter>>>> {
-        self.otlp.clone()
+    pub fn otlp_handle(&self) -> Option<Arc<OtlpTransport>> {
+        self.transport.clone()
     }
 
-    /// Drain the channel, flush and fsync the active segment, flush the
-    /// OTLP batch. Bounded by `SHUTDOWN_TIMEOUT` so a wedged disk cannot
-    /// block the gateway exit. Called once during shutdown.
+    /// Drain the channel, flush and fsync the active segment. Bounded by
+    /// `SHUTDOWN_TIMEOUT` so a wedged disk cannot block the gateway exit.
+    /// OTLP needs nothing here: the export cursor is durable on disk and
+    /// resumes on the next boot (at-least-once — at most one batch
+    /// re-exports). Called once during shutdown.
     pub async fn shutdown_flush(&self) {
-        #[cfg(feature = "otlp")]
-        if let Some(exporter) = self.otlp.load().as_ref() {
-            let bound = std::time::Duration::from_secs(exporter_timeout_secs(exporter));
-            let _ = tokio::time::timeout(bound, exporter.flush()).await;
-        }
-        #[cfg(feature = "otlp")]
-        if let Some(h) = self.flush_handle.lock().unwrap().take() {
-            h.abort();
-        }
         if self.store.is_none() {
             return; // degraded: no writer task, no store to flush
         }
@@ -466,12 +398,32 @@ impl PromptLogWriter {
     }
 }
 
+/// Build the logs transport from the live config. `None` (warned) only
+/// when the HTTP client cannot be built — an empty endpoint still
+/// constructs; the cursor loop idles while `otlp.enabled` is false.
 #[cfg(feature = "otlp")]
-fn exporter_timeout_secs(exporter: &OtelExporter) -> u64 {
-    // Best-effort bound for the final OTLP flush; the exporter's own
-    // timeout config is private, so use a generous fixed cap.
-    let _ = exporter;
-    30
+fn build_transport(config: &Arc<ArcSwap<PromptLogConfig>>) -> Option<Arc<OtlpTransport>> {
+    match OtlpTransport::new(config.load().otlp.clone(), boom_otlp::SignalPath::Logs) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            tracing::warn!(error = %e, "OTLP logs transport unavailable; export off until restart");
+            None
+        }
+    }
+}
+
+/// Build the transport and start the disk-cursor export loop that feeds
+/// it. Failure is graceful: prompt logging itself is local-disk-first.
+#[cfg(feature = "otlp")]
+fn spawn_logs_channel(
+    store: &Arc<SegmentStore>,
+    config: &Arc<ArcSwap<PromptLogConfig>>,
+) -> Option<Arc<OtlpTransport>> {
+    let transport = build_transport(config);
+    if let Some(t) = &transport {
+        crate::otlp::spawn_otlp_cursor(store.clone(), config.clone(), t.clone());
+    }
+    transport
 }
 
 /// The background loop. Exactly one task runs this: it is the sole
@@ -488,15 +440,7 @@ async fn background_writer(mut task: WriterTask) {
                 let Some(entry) = entry else {
                     break; // all senders dropped — normal exit path
                 };
-                process_entry(
-                    entry,
-                    &task.config,
-                    &task.store,
-                    &task.budget,
-                    #[cfg(feature = "otlp")]
-                    &task.otlp,
-                )
-                .await;
+                process_entry(entry, &task.config, &task.store, &task.budget).await;
             }
             _ = interval.tick() => {
                 maintain(
@@ -514,15 +458,7 @@ async fn background_writer(mut task: WriterTask) {
                         // Drain what is already queued, then the loop's
                         // exit path does the final flush + fsync.
                         while let Ok(entry) = task.receiver.try_recv() {
-                            process_entry(
-                                entry,
-                                &task.config,
-                                &task.store,
-                                &task.budget,
-                                #[cfg(feature = "otlp")]
-                                &task.otlp,
-                            )
-                            .await;
+                            process_entry(entry, &task.config, &task.store, &task.budget).await;
                         }
                         let _ = done.send(());
                         break;
@@ -545,33 +481,15 @@ async fn background_writer(mut task: WriterTask) {
     tracing::info!("Prompt log writer exiting");
 }
 
-/// Append one entry: OTLP fork first (local store is the source of truth
-/// and must never be skipped by an exporter failure), then the segment
-/// append with block cutting and seal checks.
-#[allow(unused_variables)]
+/// Append one entry to the segment store, with block cutting and seal
+/// checks. The OTLP cursor task reads it back off disk later — this is the
+/// single persistence path.
 async fn process_entry(
     entry: PromptLogEntry,
     config: &Arc<ArcSwap<PromptLogConfig>>,
     store: &Arc<SegmentStore>,
     budget: &Arc<AtomicI64>,
-    #[cfg(feature = "otlp")] otlp: &Arc<ArcSwap<Option<Arc<OtelExporter>>>>,
-    #[cfg(not(feature = "otlp"))] _otlp: &(),
 ) {
-    #[cfg(feature = "otlp")]
-    {
-        let (otlp_enabled, exporter) = {
-            let cfg = config.load();
-            let enabled = cfg.otlp.enabled;
-            let exporter = otlp.load().clone();
-            (enabled, exporter)
-        };
-        if otlp_enabled {
-            if let Some(exporter) = exporter.as_ref() {
-                exporter.enqueue(entry.clone()).await;
-            }
-        }
-    }
-
     let bytes = entry.estimated_bytes() as i64;
     let frame = match segment::encode_record_frame(&entry) {
         Ok(f) => f,

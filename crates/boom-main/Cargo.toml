@@ -9,17 +9,15 @@ path = "src/main.rs"
 
 [features]
 # OTLP is default-on so `cargo build --release` produces a binary that
-# actually pushes prompt logs to a remote collector when the YAML flips
-# `prompt_log.otlp.enabled=true`. Without this, `#[cfg(feature = "otlp")]`
-# in state.rs strips the `OtelExporter::new` call entirely — the exporter
-# is never constructed, and `background_writer` sees `otlp.load() == None`
-# forever, silently dropping every entry on the floor. 482086f promised
-# default-on but only edited the comment, not the `default` array.
+# actually pushes prompt logs / traces to a remote collector when the YAML
+# flips `prompt_log.otlp.enabled=true` / `trace.otlp.enabled=true`. Without
+# this, the shared transport is never constructed and both channels stay
+# dark (status surfaces answer None) — silently, on every request.
 default = ["otlp"]
 debug-tools = ["boom-dashboard/debug-tools"]
-# OTLP push for prompt log entries. The exporter only activates at runtime
-# when `prompt_log.otlp.enabled` is true in YAML.
-otlp = ["boom-promptlog/otlp", "boom-trace/otlp"]
+# OTLP push for both signal channels (logs + traces). The exporters only
+# activate at runtime when the matching YAML `otlp.enabled` flags are set.
+otlp = ["boom-promptlog/otlp", "boom-trace/otlp", "dep:boom-otlp"]
 
 [dependencies]
 boom-core = { path = "../boom-core" }
@@ -35,6 +33,9 @@ boom-ctxaware = { path = "../boom-ctxaware" }
 boom-flowcontrol = { path = "../boom-flowcontrol" }
 boom-promptlog = { path = "../boom-promptlog" }
 boom-trace = { path = "../boom-trace" }
+# Shared OTLP transport (HTTP wire + Online/Offline state machine). Optional
+# like the channel crates so `--no-default-features` builds stay OTel-free.
+boom-otlp = { path = "../boom-otlp", optional = true }
 boom-gatekeeper = { path = "../boom-gatekeeper" }
 boom-responses = { path = "../boom-responses" }
 boom-state = { path = "../boom-state" }

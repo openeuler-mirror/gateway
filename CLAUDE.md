@@ -40,6 +40,7 @@ Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
 ```
 boom-core ← boom-auth, boom-provider, boom-config, boom-limiter, boom-audit, boom-trace
 boom-state ← boom-gatekeeper, boom-dashboard, boom-limiter, boom-routing, boom-audit, boom-main（第二机制叶子）
+boom-otlp ← boom-promptlog, boom-trace, boom-main（第三机制叶子）
 boom-routing → boom-core, boom-config, boom-ctxaware, boom-flowcontrol, boom-fusion
 boom-main → 依赖所有 boom-* 模块（组装层）
 boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依赖 boom-provider, boom-config）
@@ -47,9 +48,10 @@ boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依
 
 - **boom-core 是唯一的业务/机制叶子之外的存在**——所有功能模块只依赖 boom-core，不互相依赖。
 - **boom-state 是第二机制叶子**（只依赖 boom-core）：跨实例机制原语——实例心跳注册表 + 配置 revision 广播。机制 only、无业务语义；功能 crate 可依赖它收发信号，业务反应归各模块（见 §12）。
+- **boom-otlp 是第三机制叶子**（只依赖 boom-core）：OTLP/HTTP 共享传输——reqwest 客户端 + 重试（3 次指数退避驱动 Offline）+ Online/Offline 状态机 + 配置热更（ArcSwap，无客户端重建）+ 统一 Resource（service.instance.id）+ ping。两渠道各持一个 transport（状态机独立老化）；**丢数据语义归调用方**——traces 渠道失败 requeue、logs 渠道从段存储重读，transport 本身不缓存。信号语义（Span/LogRecord 转换、攒批、游标）归各信号 crate。
 - **boom-main 是唯一的根**。它负责组装所有模块、管理生命周期、处理路由。其他模块之间不直接通信。
 - **boom-dashboard 不依赖 boom-provider 和 boom-config**。Dashboard 需要操作模型/配置时，通过 AdminCommand channel 异步通知 boom-main 处理。
-- **boom-trace 是 leaf crate**（与 boom-stressmon 同款），只依赖 boom-core。`TraceApi` trait 定义在 boom-core（§5 trait-over-concrete-type 模式），让 boom-dashboard 用 `Arc<dyn TraceApi>` 消费而不依赖本 crate。
+- **boom-trace 是 leaf crate**（与 boom-stressmon 同款），只依赖 boom-core + boom-otlp（otlp feature，机制叶子不算横向依赖）。`TraceApi` trait 定义在 boom-core（§5 trait-over-concrete-type 模式），让 boom-dashboard 用 `Arc<dyn TraceApi>` 消费而不依赖本 crate。
 
 ### 2. 每个模块有清晰的职责边界
 
@@ -67,6 +69,7 @@ boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依
 | boom-stressmon | 系统压力打点：1Hz 采样聚合为 10s 峰值点，24h ring + `boom_stress_sample` 持久化（多实例各写各行，看板读全集群） | 采样编排归 boom-main（保持叶子 crate，不依赖 boom-routing） |
 | boom-dashboard | Web UI + REST API + JWT 认证 | 不直接操作 Provider/Config |
 | boom-state | 跨实例机制原语：心跳注册表（实例活性）、revision changelog（配置变更广播） | 无业务语义；不持有热路径请求状态 |
+| boom-otlp | OTLP/HTTP 共享传输机制：wire + 重试 + Online/Offline 状态机 + 配置热更 + ping（机制叶子，两渠道各持一份） | 不做信号转换、不缓存/不丢数据（丢数据语义归调用方）、不写 DB |
 | boom-main | 路由处理、状态组装、热加载、后台任务 | 不在 handler 里写业务逻辑 |
 
 ### 3. DB 表所有权（DDL Ownership）
@@ -236,6 +239,7 @@ crates/                 — 全部 workspace 成员 crate
   boom-routing/         — DeploymentStore + AliasStore
   boom-audit/           — 请求日志读写
   boom-trace/           — 请求级 trace 链路 + 延迟分布
+  boom-otlp/            — OTLP/HTTP 共享传输层（机制叶子，logs/traces 两渠道共用）
   boom-dashboard/       — Web 管理 UI + REST API
   boom-main/            — 主程序入口、路由、状态组装
 test/                   — 压测与测试工具（独立于主 workspace 的子项目）

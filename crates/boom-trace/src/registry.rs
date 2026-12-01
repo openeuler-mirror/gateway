@@ -2,12 +2,14 @@
 //! producer-side `TraceApi` impl surfaced to the dashboard.
 //!
 //! Lives on `AppState`'s top-level Arc (CLAUDE.md §4) so the active span
-//! table + slow ring survive hot reloads. The OTLP exporter is held behind
-//! `Arc<ArcSwap<Option<Arc<TraceExporter>>>>` so reload can hot-swap it
-//! (mirrors `PromptLogWriter::replace_otlp`).
+//! table + slow ring survive hot reloads. The OTLP exporter (behind the
+//! `otlp` feature) is a thin batching adapter over the shared
+//! `boom_otlp::OtlpTransport`; reload pushes new config into it in place —
+//! the queue carries over, so a config edit never loses buffered spans.
 
 use crate::context::W3cContext;
 use crate::metrics::MetricsRecorder;
+#[cfg(feature = "otlp")]
 use crate::otlp_export::TraceExporter;
 use crate::span::{RequestSpan, UpstreamAttempt};
 use arc_swap::ArcSwap;
@@ -70,11 +72,13 @@ impl SlowRing {
 pub struct TraceRegistry {
     active: DashMap<String, RequestSpan>,
     recent_ring: std::sync::Mutex<SlowRing>,
+    #[cfg(feature = "otlp")]
     otlp: Arc<ArcSwap<Option<Arc<TraceExporter>>>>,
     /// Self-aggregating metrics recorder (issue #49, Prometheus pull via
     /// `GET /metrics`). Presence == enabled; swapped by
     /// `set_metrics_enabled` from `trace.metrics.enabled`.
     metrics: Arc<ArcSwap<Option<Arc<MetricsRecorder>>>>,
+    #[cfg(feature = "otlp")]
     flush_handle: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// When true, the OTLP exporter is configured and `enqueue_finalized`
     /// forwards the span to OTLP traces. Driven by `TraceConfig.enabled`.
@@ -98,8 +102,10 @@ impl TraceRegistry {
         Arc::new(Self {
             active: DashMap::with_capacity(1024),
             recent_ring: std::sync::Mutex::new(SlowRing::new(DEFAULT_RECENT_CAP)),
+            #[cfg(feature = "otlp")]
             otlp: Arc::new(ArcSwap::from_pointee(None)),
             metrics: Arc::new(ArcSwap::from_pointee(None)),
+            #[cfg(feature = "otlp")]
             flush_handle: Arc::new(std::sync::Mutex::new(None)),
             enabled: std::sync::atomic::AtomicBool::new(false),
             metrics_switch: std::sync::atomic::AtomicBool::new(false),
@@ -110,29 +116,46 @@ impl TraceRegistry {
         })
     }
 
-    /// Install (or hot-swap) the OTLP traces exporter. Mirrors
-    /// `PromptLogWriter::replace_otlp`: abort the old flush task, run a
-    /// best-effort final flush, construct a new exporter from the config,
-    /// store it, spawn the new flush task into the shared handle slot.
+    /// Install (or update) the OTLP traces exporter. When an exporter
+    /// already exists, the new config is pushed into it in place — the
+    /// buffered queue carries over, so a config edit never loses spans.
+    /// Only the disabled→enabled edge constructs one (and spawns its flush
+    /// task); the enabled→disabled edge aborts the flush task, runs a
+    /// best-effort final flush, and drops the exporter.
+    #[cfg(feature = "otlp")]
     pub async fn replace_otlp(&self, config: &boom_core::OtlpConfig, enabled: bool) {
-        // 1. Abort old flush task.
-        if let Some(h) = self.flush_handle.lock().unwrap().take() {
-            h.abort();
-        }
-        // 2. Best-effort final flush on the old exporter.
-        if let Some(old) = self.otlp.load().as_ref() {
-            let bound = std::time::Duration::from_secs(config.timeout_secs.max(1) + 2);
-            let _ = tokio::time::timeout(bound, old.flush()).await;
-        }
-        // 3. Construct new exporter (or None if disabled).
-        let new_exporter = if enabled && config.enabled {
-            let exp = TraceExporter::new(config);
-            exp.spawn_flush_task_to_handle(self.flush_handle.clone());
-            Some(exp)
+        let effective = enabled && config.enabled;
+        if effective {
+            let g = self.otlp.load();
+            if let Some(exp) = g.as_ref() {
+                exp.update_config(config.clone());
+            } else {
+                match TraceExporter::new(config.clone()) {
+                    Some(exp) => {
+                        let handle = exp.spawn_flush_task();
+                        *self.flush_handle.lock().unwrap() = Some(handle);
+                        self.otlp.store(Arc::new(Some(exp)));
+                    }
+                    None => {
+                        tracing::warn!(
+                            endpoint = %config.endpoint,
+                            "OTLP traces transport unavailable; traces export off until restart"
+                        );
+                    }
+                }
+            }
         } else {
-            None
-        };
-        self.otlp.store(Arc::new(new_exporter));
+            if let Some(h) = self.flush_handle.lock().unwrap().take() {
+                h.abort();
+            }
+            let g = self.otlp.load();
+            if let Some(old) = g.as_ref() {
+                let bound =
+                    std::time::Duration::from_secs(config.timeout_secs.max(1) + 2);
+                let _ = tokio::time::timeout(bound, old.flush()).await;
+            }
+            self.otlp.store(Arc::new(None));
+        }
         self.enabled.store(enabled, Ordering::Relaxed);
         // The trace master switch gates the metrics channel too — recompute
         // the effective state so a YAML trace.enabled toggle on reload
@@ -147,7 +170,7 @@ impl TraceRegistry {
         tracing::info!(
             enabled,
             endpoint = %config.endpoint,
-            "Trace exporter hot-swapped"
+            "Trace exporter config applied"
         );
     }
 
@@ -321,13 +344,10 @@ impl TraceRegistry {
         if let Ok(mut ring) = self.recent_ring.lock() {
             ring.push(span.clone());
         }
+        #[cfg(feature = "otlp")]
         if span.export_eligible {
             if let Some(exp) = self.otlp.load().as_ref() {
-                let exp = exp.clone();
-                let span = span;
-                tokio::spawn(async move {
-                    exp.enqueue(span).await;
-                });
+                exp.enqueue(span);
             }
         }
     }
@@ -351,12 +371,10 @@ impl TraceRegistry {
         if let Ok(mut ring) = self.recent_ring.lock() {
             ring.push(span.clone());
         }
+        #[cfg(feature = "otlp")]
         if span.export_eligible {
             if let Some(exp) = self.otlp.load().as_ref() {
-                let exp = exp.clone();
-                tokio::spawn(async move {
-                    exp.enqueue(span).await;
-                });
+                exp.enqueue(span);
             }
         }
     }
@@ -425,6 +443,7 @@ impl TraceApi for TraceRegistry {
         }
     }
 
+    #[cfg(feature = "otlp")]
     async fn otlp_status(&self) -> Option<ExporterStatusSnapshot> {
         let g = self.otlp.load();
         let Some(exporter) = g.as_ref() else {
@@ -433,12 +452,23 @@ impl TraceApi for TraceRegistry {
         Some(exporter.clone().status_snapshot())
     }
 
+    #[cfg(not(feature = "otlp"))]
+    async fn otlp_status(&self) -> Option<ExporterStatusSnapshot> {
+        None
+    }
+
+    #[cfg(feature = "otlp")]
     async fn probe_otlp(&self) -> Option<ProbeResult> {
         let g = self.otlp.load();
         let Some(exporter) = g.as_ref() else {
             return None;
         };
         Some(exporter.clone().probe().await)
+    }
+
+    #[cfg(not(feature = "otlp"))]
+    async fn probe_otlp(&self) -> Option<ProbeResult> {
+        None
     }
 
     async fn set_metrics_enabled(&self, enabled: bool) {
@@ -560,6 +590,7 @@ mod tests {
         assert!(reg.prometheus_text().is_none());
     }
 
+    #[cfg(feature = "otlp")]
     #[tokio::test]
     async fn replace_otlp_master_toggle_recomputes_metrics() {
         // A trace master switch flip (reload path) must turn the metrics
