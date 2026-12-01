@@ -104,6 +104,10 @@ pub struct ExportWalk {
     pub cursor: ExportCursor,
     /// Records handed to the callback this walk.
     pub consumed: usize,
+    /// Records skipped by the backfill-window filter (`min_ts_ms`) —
+    /// older than the cutoff and deliberately not exported. The cursor
+    /// still advances past them.
+    pub skipped_old: usize,
     /// The cursor's segment had vanished (retention deleted data before
     /// it was exported). The walk jumped to the oldest surviving position;
     /// the number of records skipped is unknowable post-deletion, so it is
@@ -676,6 +680,12 @@ impl SegmentStore {
     /// segment's in-flight tail appears after the writer's next flush
     /// (≤250ms), so export lag is bounded by the flush cadence.
     ///
+    /// `min_ts_ms` (backfill window) skips records whose entry timestamp
+    /// is older than the cutoff: they advance the cursor but are neither
+    /// exported nor counted against `max_entries`. Unparseable timestamps
+    /// (foreign/corrupt records) are kept — the window drops data by
+    /// policy, not by parse accident.
+    ///
     /// The cursor's segment missing from the registry (retention deleted
     /// it before export caught up) jumps the walk to the oldest surviving
     /// position and reports `jumped_from`.
@@ -683,7 +693,13 @@ impl SegmentStore {
     /// Sync — disk I/O inside (own read fds; readers never race the
     /// writer's append-mode handle); async callers wrap in
     /// `spawn_blocking`.
-    pub fn walk_entries<F>(&self, cursor: &ExportCursor, max_entries: usize, mut f: F) -> ExportWalk
+    pub fn walk_entries<F>(
+        &self,
+        cursor: &ExportCursor,
+        max_entries: usize,
+        min_ts_ms: Option<i64>,
+        mut f: F,
+    ) -> ExportWalk
     where
         F: FnMut(&PromptLogEntry) -> bool,
     {
@@ -708,6 +724,8 @@ impl SegmentStore {
             cursor: cursor.clone(),
             budget: max_entries,
             consumed: 0,
+            min_ts_ms,
+            skipped_old: 0,
             jumped_from: None,
         };
 
@@ -797,7 +815,53 @@ impl SegmentStore {
         ExportWalk {
             cursor: state.cursor,
             consumed: state.consumed,
+            skipped_old: state.skipped_old,
             jumped_from: state.jumped_from,
+        }
+    }
+
+    /// Backfill-window clamp: when everything between `cursor` and the
+    /// first data at/after `min_ts_ms` sits in sealed segments whose newest
+    /// entry is older than the cutoff, jump the cursor there wholesale —
+    /// whole segments are skipped via registry time ranges, zero decoding.
+    /// `None` = no clamp (cursor already inside the window, or inside the
+    /// active segment, whose old prefix is filtered frame-by-frame by
+    /// [`walk_entries`]).
+    pub fn clamp_cursor_to_window(
+        &self,
+        cursor: &ExportCursor,
+        min_ts_ms: i64,
+    ) -> Option<ExportCursor> {
+        let inner = self.inner.read().unwrap();
+        let start_idx = inner
+            .sealed
+            .iter()
+            .position(|m| stem_of(&m.path) == cursor.stem)?;
+        let mut i = start_idx;
+        while i < inner.sealed.len() && inner.sealed[i].last_ts_ms < min_ts_ms {
+            i += 1;
+        }
+        if i == start_idx {
+            return None;
+        }
+        if i < inner.sealed.len() {
+            Some(ExportCursor {
+                stem: stem_of(&inner.sealed[i].path),
+                offset: 0,
+            })
+        } else {
+            // Every sealed segment is older than the window. Resume at the
+            // active segment (its old prefix is frame-filtered); with no
+            // active segment, hold at the tail — future data is in-window.
+            inner.active.as_ref().map(|a| ExportCursor {
+                stem: stem_of(&a.path),
+                offset: 0,
+            }).or_else(|| {
+                inner.sealed.last().map(|m| ExportCursor {
+                    stem: stem_of(&m.path),
+                    offset: m.uncomp_bytes,
+                })
+            })
         }
     }
 
@@ -989,6 +1053,10 @@ struct WalkState {
     /// Records remaining before the walk stops.
     budget: usize,
     consumed: usize,
+    /// Backfill-window cutoff (`entry_ts_ms < cutoff` is skipped, not
+    /// exported, and does not consume budget). `None` = export everything.
+    min_ts_ms: Option<i64>,
+    skipped_old: usize,
     jumped_from: Option<String>,
 }
 
@@ -1059,10 +1127,18 @@ where
             }
             match segment::decode_record(&payload[off + 4..off + 4 + len]) {
                 Ok(entry) => {
-                    state.budget -= 1;
-                    state.consumed += 1;
-                    if !f(&entry) {
-                        return true; // cursor already at this frame's start
+                    let too_old = matches!(state.min_ts_ms, Some(cutoff)
+                        if segment::entry_ts_ms(&entry).is_some_and(|ts| ts < cutoff));
+                    if too_old {
+                        // Backfill window: advance past without exporting
+                        // and without spending batch budget.
+                        state.skipped_old += 1;
+                    } else {
+                        state.budget -= 1;
+                        state.consumed += 1;
+                        if !f(&entry) {
+                            return true; // cursor already at this frame's start
+                        }
                     }
                 }
                 Err(e) => {
@@ -1312,6 +1388,15 @@ mod tests {
         e
     }
 
+    /// Entry stamped `millis_ago` in the past — the walk's window filter
+    /// decides on this timestamp, never on wall-clock write order.
+    fn req_entry_aged(id: &str, millis_ago: i64) -> PromptLogEntry {
+        let mut e = req_entry(id);
+        let t = chrono::Utc::now() - chrono::Duration::milliseconds(millis_ago);
+        e.timestamp = t.to_rfc3339();
+        e
+    }
+
     #[tokio::test]
     async fn find_in_active_before_and_after_flush() {
         let dir = tempfile::tempdir().unwrap();
@@ -1367,6 +1452,124 @@ mod tests {
         let st = store.stats();
         assert_eq!(st.sealed_records, 1);
         assert_eq!(st.active_records, 1);
+    }
+
+    #[tokio::test]
+    async fn backfill_window_clamp_jumps_old_sealed_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentStore::open_sync(test_config(dir.path()), "gw-test").unwrap();
+        store.append_entry(&req_entry_aged("old-1", 2 * 3_600_000)).unwrap();
+        store.seal_active().await.unwrap();
+        store.append_entry(&req_entry_aged("new-1", 5 * 60_000)).unwrap();
+        store.seal_active().await.unwrap();
+
+        let metas = store.sealed_metas();
+        let cutoff = chrono::Utc::now().timestamp_millis() - 3_600_000;
+
+        // Segment-level clamp: whole old segments skipped via registry
+        // time ranges, cursor lands at the recent segment's start.
+        let old_cursor = ExportCursor {
+            stem: stem_of(&metas[0].path),
+            offset: 0,
+        };
+        let clamped = store.clamp_cursor_to_window(&old_cursor, cutoff).unwrap();
+        assert_eq!(clamped.stem, stem_of(&metas[1].path));
+        assert_eq!(clamped.offset, 0);
+
+        // Cursor already inside the window → no clamp.
+        assert!(store
+            .clamp_cursor_to_window(
+                &ExportCursor {
+                    stem: stem_of(&metas[1].path),
+                    offset: 0
+                },
+                cutoff
+            )
+            .is_none());
+
+        // Walking from the OLD cursor with the window filter also yields
+        // only recent data (frame filter inside the skipped segment).
+        let mut exported = Vec::new();
+        let walk = store.walk_entries(&old_cursor, 10, Some(cutoff), |e| {
+            exported.push(e.request_id.clone());
+            true
+        });
+        assert_eq!(exported, vec!["new-1".to_string()]);
+        assert_eq!(walk.skipped_old, 1);
+        assert_eq!(walk.consumed, 1);
+        // Exhausting the last in-window sealed segment parks the cursor at
+        // the active segment's start (ready to tail live appends), not on
+        // the sealed segment itself.
+        let origin = store.export_origin();
+        assert_eq!(walk.cursor.stem, origin.stem);
+        assert_eq!(walk.cursor.offset, 0);
+    }
+
+    #[tokio::test]
+    async fn backfill_window_frame_filter_skips_within_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentStore::open_sync(test_config(dir.path()), "gw-test").unwrap();
+        // One segment straddling the cutoff: two old entries, one recent,
+        // plus a corrupt-timestamp entry that must be KEPT (the window
+        // drops by policy, not by parse accident).
+        store.append_entry(&req_entry_aged("o1", 2 * 3_600_000)).unwrap();
+        let mut foreign = req_entry_aged("odd", 2 * 3_600_000);
+        foreign.timestamp = "not-a-date".to_string();
+        store.append_entry(&foreign).unwrap();
+        store.append_entry(&req_entry_aged("o2", 2 * 3_600_000)).unwrap();
+        store.append_entry(&req_entry_aged("r1", 5 * 60_000)).unwrap();
+        store.seal_active().await.unwrap();
+
+        let meta = store.sealed_metas().remove(0);
+        let cursor = ExportCursor {
+            stem: stem_of(&meta.path),
+            offset: 0,
+        };
+        let cutoff = chrono::Utc::now().timestamp_millis() - 3_600_000;
+
+        let mut exported = Vec::new();
+        let walk = store.walk_entries(&cursor, 10, Some(cutoff), |e| {
+            exported.push(e.request_id.clone());
+            true
+        });
+        assert_eq!(exported, vec!["odd".to_string(), "r1".to_string()]);
+        assert_eq!(walk.skipped_old, 2);
+        assert_eq!(walk.consumed, 2);
+        // No window → everything walks (filter off).
+        let mut all = Vec::new();
+        store.walk_entries(&cursor, 10, None, |e| {
+            all.push(e.request_id.clone());
+            true
+        });
+        assert_eq!(all.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn backfill_window_filters_active_segment_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentStore::open_sync(test_config(dir.path()), "gw-test").unwrap();
+        // Cursor inside the ACTIVE segment (never sealed): the clamp
+        // returns None and the frame filter trims the old prefix.
+        store.append_entry(&req_entry_aged("o1", 2 * 3_600_000)).unwrap();
+        store.append_entry(&req_entry_aged("r1", 5 * 60_000)).unwrap();
+        store.flush_active_block().await.unwrap();
+
+        let origin = store.export_origin();
+        let cursor = ExportCursor {
+            stem: origin.stem,
+            offset: 0,
+        };
+        let cutoff = chrono::Utc::now().timestamp_millis() - 3_600_000;
+        assert!(store.clamp_cursor_to_window(&cursor, cutoff).is_none());
+
+        let mut exported = Vec::new();
+        let walk = store.walk_entries(&cursor, 10, Some(cutoff), |e| {
+            exported.push(e.request_id.clone());
+            true
+        });
+        assert_eq!(exported, vec!["r1".to_string()]);
+        assert_eq!(walk.skipped_old, 1);
+        assert!(walk.cursor.offset > 0);
     }
 
     #[tokio::test]

@@ -20,9 +20,10 @@
 //!
 //! - **No-loss by construction**: a slow or offline collector pauses the
 //!   cursor instead of discarding data. Nothing is held in memory ahead
-//!   of export — the only loss bound is the retention policy aging a
+//!   of export — the loss bounds are the retention policy aging a
 //!   segment before the cursor reached it (retention-outran-export,
-//!   logged as a cursor jump).
+//!   logged as a cursor jump) and the backfill window below (a policy
+//!   drop, also logged).
 //! - **Constant memory**: peak = one decoded entry + one converted
 //!   batch (entry counts bounded by `batch_size`, attribute bytes by
 //!   `max_attribute_bytes`). No 64MB queue; nothing proportional to the
@@ -46,6 +47,18 @@
 //! everything from now on"). Pre-existing history is not replayed on
 //! first enable — the deleted `replay.rs` tool did explicit backfills;
 //! resuming from the persisted cursor is the steady-state contract.
+//!
+//! # Backfill window
+//!
+//! The cursor never trails more than `BUILTIN_BACKFILL_WINDOW_SECS` (1h)
+//! behind live time. One rule bounds every gap shape — switch-off,
+//! transport-offline, process downtime: on resume the cursor is clamped
+//! forward to the window edge (whole sealed segments skipped via
+//! registry time ranges, the boundary/active segment's old prefix
+//! frame-filtered), so a re-enable after days of disconnection exports
+//! at most the last hour instead of flooding the collector with the full
+//! backlog. Gaps shorter than the window backfill completely — that is
+//! the point of the window: flap-tolerance without an unbounded replay.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -64,7 +77,7 @@ use sha2::{Digest, Sha256};
 use boom_core::trace::{trace_id_from_traceparent, synthetic_trace_id, ProbeResult};
 use boom_otlp::OtlpTransport;
 
-use crate::config::{OtlpConfig, PromptLogConfig};
+use crate::config::{OtlpConfig, PromptLogConfig, BUILTIN_BACKFILL_WINDOW_SECS};
 use crate::entry::{LogPhase, PromptLogEntry};
 use crate::store::{ExportCursor, ExportWalk, SegmentStore};
 
@@ -383,6 +396,27 @@ async fn cursor_loop(
             }
         }
 
+        // Backfill window: the cursor never trails more than the window
+        // behind live time. One rule bounds every gap shape — switch-off,
+        // transport-offline, process downtime — so a re-enable after days
+        // of disconnection exports at most the last window of data instead
+        // of flooding the collector with the full backlog. Whole sealed
+        // segments are skipped via registry time ranges (no decoding); the
+        // boundary/active segment's old prefix is frame-filtered by the
+        // walk below.
+        let cutoff_ms =
+            chrono::Utc::now().timestamp_millis() - (BUILTIN_BACKFILL_WINDOW_SECS as i64) * 1000;
+        if let Some(jumped_to) = store.clamp_cursor_to_window(&cursor, cutoff_ms) {
+            tracing::warn!(
+                from_segment = %cursor.stem,
+                to_segment = %jumped_to.stem,
+                window_secs = BUILTIN_BACKFILL_WINDOW_SECS,
+                "OTLP logs backfill window clamp — skipping backlog older than the window"
+            );
+            cursor = jumped_to;
+            persist_cursor(&cursor_path, &cursor);
+        }
+
         // Read + convert off the async runtime. Peak memory = one decoded
         // entry (walk decodes frame-by-frame and drops each entry after
         // conversion) + the bounded converted batch.
@@ -394,14 +428,15 @@ async fn cursor_loop(
             let max_attribute_bytes = otlp.max_attribute_bytes;
             tokio::task::spawn_blocking(move || {
                 let mut records = Vec::new();
-                let walk: ExportWalk = store.walk_entries(&cursor, batch_size, |entry| {
-                    records.push(convert_entry_to_log_records(
-                        entry,
-                        &resource,
-                        max_attribute_bytes,
-                    ));
-                    true
-                });
+                let walk: ExportWalk =
+                    store.walk_entries(&cursor, batch_size, Some(cutoff_ms), |entry| {
+                        records.push(convert_entry_to_log_records(
+                            entry,
+                            &resource,
+                            max_attribute_bytes,
+                        ));
+                        true
+                    });
                 (records, walk)
             })
             .await
@@ -415,7 +450,22 @@ async fn cursor_loop(
             }
         };
 
+        if walk.skipped_old > 0 {
+            tracing::info!(
+                skipped = walk.skipped_old,
+                window_secs = BUILTIN_BACKFILL_WINDOW_SECS,
+                "OTLP logs backfill window: skipped records older than the window"
+            );
+        }
+
         if records.is_empty() {
+            // The window filter may still have advanced the cursor past
+            // skipped-old frames — persist it or every iteration would
+            // re-decode the same old prefix.
+            if walk.cursor != cursor {
+                cursor = walk.cursor;
+                persist_cursor(&cursor_path, &cursor);
+            }
             // Caught up — hold position and wait for the writer's next
             // flush. Export lag behind capture is bounded by the writer's
             // 250ms flush tick plus this interval.

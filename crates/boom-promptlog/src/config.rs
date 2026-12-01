@@ -21,6 +21,13 @@ pub(crate) const BUILTIN_ZSTD_LEVEL: i32 = 1;
 pub(crate) const BUILTIN_CHANNEL_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const BUILTIN_SPILL_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub(crate) const BUILTIN_RETENTION_SCAN_SECS: u64 = 600;
+/// OTLP logs backfill window: entries older than this before "now" are
+/// never (re-)exported. One rule bounds every gap shape — switch off,
+/// transport offline, process downtime — so a re-enable after days of
+/// disconnection exports at most the last window of data instead of
+/// flooding the collector with the full backlog. Short flaps (< window)
+/// still backfill completely.
+pub(crate) const BUILTIN_BACKFILL_WINDOW_SECS: u64 = 3600;
 
 /// Prompt logging configuration.
 ///
