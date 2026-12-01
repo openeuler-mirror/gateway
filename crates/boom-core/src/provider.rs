@@ -274,18 +274,25 @@ pub struct ProviderCallContext {
 #[async_trait]
 pub trait Provider: Send + Sync + 'static {
     /// Non-streaming chat completion.
-    async fn chat(&self, request: ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError>;
+    ///
+    /// The request is BORROWED by design: the caller (route handler) keeps
+    /// ownership so the rollback chain can retry the same body verbatim
+    /// without a steady-state deep copy (docs/rollback-design.md — the
+    /// chain's only body-level cost is the stage2 model rewrite, paid on
+    /// the error path only). Providers must not mutate the request; all
+    /// wire-shape transformations happen at serialization time.
+    async fn chat(&self, request: &ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError>;
 
     /// Streaming chat completion. Returns an SSE byte stream from the upstream provider,
     /// already transformed into OpenAI-compatible chunks.
-    async fn chat_stream(&self, request: ChatCompletionRequest) -> Result<ChatStream, GatewayError>;
+    async fn chat_stream(&self, request: &ChatCompletionRequest) -> Result<ChatStream, GatewayError>;
 
     /// Context-aware entry point used by the gateway route. Ordinary providers
     /// use the direct implementation; virtual providers can override it to
     /// perform nested routing while retaining key-affinity and priority context.
     async fn chat_with_context(
         &self,
-        request: ChatCompletionRequest,
+        request: &ChatCompletionRequest,
         _context: ProviderCallContext,
     ) -> Result<ChatCompletionResponse, GatewayError> {
         self.chat(request).await
@@ -294,7 +301,7 @@ pub trait Provider: Send + Sync + 'static {
     /// Streaming counterpart of [`Provider::chat_with_context`].
     async fn chat_stream_with_context(
         &self,
-        request: ChatCompletionRequest,
+        request: &ChatCompletionRequest,
         _context: ProviderCallContext,
     ) -> Result<ChatStream, GatewayError> {
         self.chat_stream(request).await
@@ -521,11 +528,11 @@ mod provider_type_tests {
 
     #[async_trait]
     impl Provider for FakeProvider {
-        async fn chat(&self, _request: ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
+        async fn chat(&self, _request: &ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
             unimplemented!()
         }
 
-        async fn chat_stream(&self, _request: ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
+        async fn chat_stream(&self, _request: &ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
             unimplemented!()
         }
 

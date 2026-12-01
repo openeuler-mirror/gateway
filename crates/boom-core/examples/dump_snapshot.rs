@@ -3,10 +3,10 @@
 //! dump the snapshot JSON. All invariants must hold (rollback-design.md
 //! §6.1):
 //!   ① triggers = s1_selected + s1_no_candidate
-//!   ② s1_error + s1_no_candidate = s2_selected + s2_unset + s2_no_target
-//!      + s2_gate_skipped
-//!   ③ s1_selected = s1_success + s1_error + s1_guard_error
-//!     s2_selected = s2_success + s2_error + s2_guard_error
+//!   ② s1_error + s1_no_candidate = s2_selected + s2_unset
+//!      + s2_permission_denied + s2_no_target + s2_gate_skipped
+//!   ③ s1_selected = s1_success + s1_error + s1_guard_error + s1_cancelled
+//!     s2_selected = s2_success + s2_error + s2_guard_error + s2_cancelled
 //! Output is the fixture for scripts/smoke_frontend.js — regenerate there
 //! after any change:
 //!   cargo run -p boom-core --example dump_snapshot

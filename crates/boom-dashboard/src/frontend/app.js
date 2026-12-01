@@ -3683,7 +3683,13 @@
     const s1Ok = n("s1_success"), s1Err = n("s1_error"), s1Guard = n("s1_guard_error");
     const s2Sel = n("s2_selected"), s2Unset = n("s2_unset"), s2Perm = n("s2_permission_denied"), s2NoT = n("s2_no_target"), s2Gate = n("s2_gate_skipped");
     const s2Ok = n("s2_success"), s2Err = n("s2_error"), s2Guard = n("s2_guard_error");
+    // 取消终态（客户端断开 drop 链 future，Drop 兜底计数）——不变式③的
+    // 第四个终态桶（2026-12-01）。
+    const s1Canc = n("s1_cancelled"), s2Canc = n("s2_cancelled");
     const p400 = n("passthrough_400"), direct = n("affinity_direct");
+    // 链外 400 透传：inert 池（链未武装）上的直拒——不计入未救回分类
+    // （那是链失败的拆分），单列一行（review 2026-12-01）。
+    const p400Inert = n("passthrough_400_inert");
     const models = data.models || {};
 
     const cell = (label, val, cls) =>
@@ -3718,6 +3724,7 @@
         (s1Err > 0 ? ' · <span class="rb-chain-fail">' + esc(t("debug.rollback.retry_failed", { n: s1Err.toLocaleString() })) + '</span>' : '') +
         (s1Guard > 0 ? ' · <span class="rb-chain-fail">' + esc(t("debug.rollback.flowctl_blocked", { n: s1Guard.toLocaleString() })) + '</span>' : '') +
         (s1NoCand > 0 ? ' · <span class="rb-chain-skip">' + esc(t("debug.rollback.no_peer", { n: s1NoCand.toLocaleString() })) + '</span>' : '') +
+        (s1Canc > 0 ? ' · <span class="rb-chain-skip">' + esc(t("debug.rollback.cancelled", { n: s1Canc.toLocaleString() })) + '</span>' : '') +
       '</span>' +
     '</div>';
     // stage2 row
@@ -3731,9 +3738,12 @@
         (s2Perm > 0 ? ' · <span class="rb-chain-fail">' + esc(t("debug.rollback.perm_denied", { n: s2Perm.toLocaleString() })) + '</span>' : '') +
         (s2NoT > 0 ? ' · <span class="rb-chain-skip">' + esc(t("debug.rollback.target_empty", { n: s2NoT.toLocaleString() })) + '</span>' : '') +
         (s2Gate > 0 ? ' · <span class="rb-chain-skip">' + esc(t("debug.rollback.gate_skipped", { n: s2Gate.toLocaleString() })) + '</span>' : '') +
+        (s2Canc > 0 ? ' · <span class="rb-chain-skip">' + esc(t("debug.rollback.cancelled", { n: s2Canc.toLocaleString() })) + '</span>' : '') +
       '</span>' +
     '</div>';
-    // failure breakdown row (only when there are failures)
+    // failure breakdown row (only when there are failures) — now a true
+    // partition of CHAIN failures: ctxFail = passthrough_400 (chain-only
+    // counter), otherFail = the rest.
     if (chainFail > 0) {
       html += '<div class="rb-chain-row">' +
         '<span class="rb-chain-label">' + esc(t("debug.rollback.fail_label")) + '</span>' +
@@ -3741,6 +3751,15 @@
           (ctxFail > 0 ? '<span class="rb-chain-fail">' + esc(t("debug.rollback.ctx_exceeded", { n: ctxFail.toLocaleString() })) + '</span>' : '') +
           (ctxFail > 0 && otherFail > 0 ? ' · ' : '') +
           (otherFail > 0 ? '<span class="rb-chain-fail">' + esc(t("debug.rollback.upstream_error", { n: otherFail.toLocaleString() })) + '</span>' : '') +
+        '</span>' +
+      '</div>';
+    }
+    // 链外直拒 400 透传（inert 池，不经链）——单列，避免被读成链失败的一部分
+    if (p400Inert > 0) {
+      html += '<div class="rb-chain-row">' +
+        '<span class="rb-chain-label">' + esc(t("debug.rollback.inert_label")) + '</span>' +
+        '<span class="rb-chain-vals">' +
+          '<span class="rb-chain-skip">' + esc(t("debug.rollback.inert_passthrough", { n: p400Inert.toLocaleString() })) + '</span>' +
         '</span>' +
       '</div>';
     }
@@ -3758,9 +3777,9 @@
     // are collapsible (click to expand error codes + deploy edges).
     const EVENT_GROUPS = [
       { key: "entry",   events: ["trigger"] },
-      { key: "same",    events: ["s1_no_candidate", "s1_selected", "s1_success", "s1_error", "s1_guard_error"] },
-      { key: "cross",   events: ["s2_unset", "s2_permission_denied", "s2_no_target", "s2_gate_skipped", "s2_selected", "s2_success", "s2_error", "s2_guard_error"] },
-      { key: "outcome", events: ["passthrough_400", "affinity_direct"] },
+      { key: "same",    events: ["s1_no_candidate", "s1_selected", "s1_success", "s1_error", "s1_guard_error", "s1_cancelled"] },
+      { key: "cross",   events: ["s2_unset", "s2_permission_denied", "s2_no_target", "s2_gate_skipped", "s2_selected", "s2_success", "s2_error", "s2_guard_error", "s2_cancelled"] },
+      { key: "outcome", events: ["passthrough_400", "passthrough_400_inert", "affinity_direct"] },
     ];
     const groupLabel = (g) => t("debug.rb.group." + g);
     const eventLabel = (ev) => t("debug.rb.event." + ev);
@@ -3772,9 +3791,13 @@
         const guard = Number(events.s1_guard_error || 0) + Number(events.s2_guard_error || 0);
         const fail = total - ok;
         const cross = Number(events.s2_selected || 0);
-        return { m, st, total, ok, guard, fail, cross, avg: st.avg_retry_ms };
+        // 链外直拒事件（inert 池的 400 透传）——没有 trigger/救回，但必须在
+        // 树里可见：模型节点过滤原只看链事件，链外-only 模型被整个滤掉
+        // （全局卡片有数、决策分解找不到——2026-12-01 修正）。
+        const inert = Number(events.passthrough_400_inert || 0);
+        return { m, st, total, ok, guard, fail, cross, inert, avg: st.avg_retry_ms };
       })
-      .filter(e => e.total > 0 || e.ok > 0)
+      .filter(e => e.total > 0 || e.ok > 0 || e.inert > 0)
       .sort((a, b) => b.total - a.total);
     if (modelEntries.length) {
       for (const e of modelEntries) {
@@ -3785,6 +3808,9 @@
         }
         if (e.cross > 0) {
           headSuffix += ' <span class="rb-tree-avg">' + esc(t("debug.rollback.cross_tag", { n: e.cross })) + '</span>';
+        }
+        if (e.inert > 0) {
+          headSuffix += ' <span class="rb-tree-avg">' + esc(t("debug.rollback.inert_tag", { n: e.inert })) + '</span>';
         }
         html += '<div class="rb-tree-node">' +
           '<div class="rb-tree-head" onclick="this.parentElement.classList.toggle(\'rb-open\')">' +
@@ -6847,9 +6873,8 @@
         e.stopPropagation();
         list.classList.toggle("hidden");
       });
-      document.addEventListener("click", (e) => {
-        if (!container.contains(e.target)) list.classList.add("hidden");
-      });
+      // Outside-click close: document-level singleton (see the install site
+      // near the rollback target picker).
       container.querySelectorAll(".team-pick").forEach((el) => {
         el.addEventListener("click", () => {
           el.classList.toggle("selected");
@@ -6923,9 +6948,10 @@
       });
       search.addEventListener("input", () => renderItems(search.value));
       search.addEventListener("click", (e) => e.stopPropagation());
-      document.addEventListener("click", (e) => {
-        if (!rbTargetSel.contains(e.target)) list.classList.add("hidden");
-      });
+      // Outside-click close is handled by the document-level singleton
+      // installed once below — a per-open document listener would
+      // accumulate for the page lifetime, each closure pinning its
+      // detached form DOM (review 2026-11-30).
       (async () => {
         try {
           const data = await api("/admin/models");
@@ -7016,8 +7042,17 @@
         // renamed (rename moves the target to the new name — the form is
         // the operator's explicit confirmation of that link, U14).
         if (rbTargetSel) {
-          const newTargets = Array.from(rbTargetValues);
+          const newSet = rbTargetValues;
           const oldTargets = p.rollback_targets || (p.rollback_target ? [p.rollback_target] : []);
+          // Priority order follows operator intent: retained targets keep
+          // their existing order — Set insertion order would silently
+          // reorder the server-side priority list when a target is
+          // unchecked and rechecked (review 2026-11-30). Newly added
+          // targets append in check order.
+          const newTargets = [
+            ...oldTargets.filter((t) => newSet.has(t)),
+            ...Array.from(newSet).filter((t) => !oldTargets.includes(t)),
+          ];
           const renamed = p.model_name && p.model_name !== body.model_name;
           const changed = newTargets.length !== oldTargets.length ||
             newTargets.some((t, i) => t !== oldTargets[i]);
@@ -8750,6 +8785,17 @@
     });
     // ▸/▾ toggles re-create the table on every render — delegation at the
     // document level is the only place a single binding survives them all.
+    // Also carries the outside-click closer for the model-form dropdowns
+    // (team picker + rollback target picker): the form is rebuilt on every
+    // open, so per-open document listeners would accumulate for the page
+    // lifetime, each closure pinning its detached DOM (review 2026-11-30).
+    document.addEventListener("click", (e) => {
+      document.querySelectorAll(".tp-list:not(.hidden)").forEach((l) => {
+        if (!(l.parentElement && l.parentElement.contains(e.target))) {
+          l.classList.add("hidden");
+        }
+      });
+    });
     document.addEventListener("click", (e) => {
       const tg = e.target.closest ? e.target.closest(".peer-toggle") : null;
       if (!tg || !tg.dataset.dep || !lastInflightData) return;

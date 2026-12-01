@@ -56,13 +56,13 @@ mod tests {
     impl Provider for FakeProvider {
         async fn chat(
             &self,
-            _request: ChatCompletionRequest,
+            _request: &ChatCompletionRequest,
         ) -> Result<ChatCompletionResponse, GatewayError> {
             unimplemented!("rollback tests only inspect identity/selection")
         }
         async fn chat_stream(
             &self,
-            _request: ChatCompletionRequest,
+            _request: &ChatCompletionRequest,
         ) -> Result<ChatStream, GatewayError> {
             unimplemented!()
         }
@@ -140,7 +140,7 @@ mod tests {
     fn select_best_excludes_failed_and_undeclared_last() {
         // Availability class over a mixed pool minus the failed instance:
         // best bucket = 1M; undeclared instances are the LAST resort.
-        let mut cands = vec![
+        let cands = vec![
             declared("d200a", 200_000),
             declared("d1m", 1_000_000),
             undeclared("dx"),
@@ -200,12 +200,12 @@ mod tests {
     #[test]
     fn finalize_converts_identified_context_error() {
         let e = ctx_error(Some(250_000));
-        assert_eq!(finalize_error(e, &patterns(), None, None, None).status_code(), 400);
+        assert_eq!(finalize_error(e, &patterns(), None, None, None, false).status_code(), 400);
     }
 
     #[test]
     fn finalize_passthrough_non_context() {
         let e3 = GatewayError::UpstreamError { status: 400, message: "other".into() };
-        assert_eq!(finalize_error(e3, &patterns(), None, None, None).status_code(), 502);
+        assert_eq!(finalize_error(e3, &patterns(), None, None, None, false).status_code(), 502);
     }
 }

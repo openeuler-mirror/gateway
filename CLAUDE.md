@@ -75,7 +75,7 @@ boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依
 每个模块拥有且只操作自己的表。**跨模块直接操作他人的表是禁止的**。
 
 - boom-audit: `boom_request_log`, `boom_user_tag_config`
-- boom-routing: `boom_model_deployment`, `boom_model_alias`, `boom_model_rollback_target`（模型级跨模型回退目标，PK=model_name 单目标结构保证）, `boom_workflow_definition`, `boom_workflow_model`, `boom_cost_template`
+- boom-routing: `boom_model_deployment`, `boom_model_alias`, `boom_model_rollback_target`（模型级跨模型回退目标，复合 PK `model_name+target_model` 多目标）, `boom_workflow_definition`, `boom_workflow_model`, `boom_cost_template`
 - boom-limiter: `boom_rate_limit_state`（复合主键 cache_key+window_start，窗口代次共存）, `boom_rate_limit_cumulative`, `boom_quota_delta`（增量水位）, `boom_key_plan_assignment`, `boom_rate_limit_plan`, `boom_team_plan_assignment`
 - boom-gatekeeper: `boom_client_block_rule`, `boom_client_blocklist_state`
 - boom-state: `boom_instance_state`（心跳）, `boom_config_revision`（category 计数器）

@@ -1099,8 +1099,9 @@ fn rb_success_bookkeeping(
     rb_capable: bool,
     kv_hit_blocks: Option<i64>,
     trace_guard: Option<&boom_trace::TraceGuard>,
+    rollback_serving_model: &str,
 ) {
-    if let Some(ref rb_from) = rollback_from {
+    if rollback_from.is_some() {
         // Audit suffix carries the stage (design §4.1): stage1 keeps the
         // legacy `+rollback`, stage2 uses `+rollback-cross` which contains
         // the `+rollback` substring — existing ILIKE filters match both.
@@ -1108,9 +1109,17 @@ fn rb_success_bookkeeping(
             .map(|s| s.audit_suffix())
             .unwrap_or("+rollback");
         *schedule_policy = schedule_policy.take().map(|p| format!("{}{}", p, suffix));
+        // Key-affinity binding must land in the model domain the request was
+        // actually SERVED under (review 2026-11-30): on a stage2 cross-model
+        // hop the deployment belongs to the TARGET pool — binding it under
+        // the source model name would create a preferred_id that no source
+        // candidate ever matches (dead entry, affinity count inflated until
+        // TTL sweep). rollback_serving_model == resolved_model except on the
+        // stage2 hop, where attempt returns the target model — same
+        // rationale as the kvc trie's serving_model distinction.
         state
             .router
-            .notify_outcome(Some(&identity.key_hash), resolved_model, deployment_id, true);
+            .notify_outcome(Some(&identity.key_hash), rollback_serving_model, deployment_id, true);
         if let Some(g) = trace_guard {
             // Per-hop rendering (design §4.1): an A1→A2→B1 chain records
             // BOTH hops — the middle hop must not be lost. One attribute
@@ -1127,7 +1136,6 @@ fn rb_success_bookkeeping(
                 })
                 .collect::<Vec<_>>()
                 .join(" | ");
-            let _ = rb_from;
             g.set_attribute(
                 "boom-gateway.rollback",
                 boom_core::trace::SpanAttributeValue::String(line),
@@ -1478,8 +1486,12 @@ async fn chat_completions_inner(
 
     // 4. Route to provider (streaming or non-streaming).
     // ── Rollback setup (docs/rollback-design.md §4): identities rebind on
-    // a successful retry; a request clone is kept only when the chain
-    // could fire (the feature's only steady-state cost). ──
+    // a successful retry. The success path pays two cheap lookups
+    // (rollback_targets_of + capability arithmetic) and ZERO body copies —
+    // the request is passed by reference to the first call and the chain
+    // borrows it again on the error path (PR #184 review: the old
+    // per-request clone was the feature's only steady-state cost).
+    // Permission filtering moved INTO the chain (stage2, at trigger time). ──
     let rb_patterns = inner.config.router_settings.rollback.effective_patterns();
     let rb_route = boom_rollback::RollbackRoute {
         model: &resolved_model,
@@ -1488,46 +1500,9 @@ async fn chat_completions_inner(
         prefix_bytes: &prefix_bytes,
         candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
     };
-        let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
-    // Cross-model permission filter (design U9 revised 2026-11-28):
-    // take the INTERSECTION of configured targets and key-authorized models.
-    // EVERY target passes check_model_access (public/private/team-ACL/
-    // wildcard/alias/master) — including unrestricted keys (a private-model
-    // target must still pass team ACL even for an unrestricted key).
-    // All denied → record + empty list (stage2 blocked).
-    // The client sees the stage1 error (permission is internal routing).
-    // Permission-denied targets are deduplicated: warn once per unique
-    // (key_hash, model, target) triple — repeated rejections are silently
-    // counted (not logged), preventing log flood on persistent misconfig.
-    let rb_target: Option<String> = {
-        let mut valid: Vec<String> = Vec::new();
-        let mut any_denied = false;
-        for t in &rb_targets_all {
-            if check_model_access(&identity, t, &state.router).is_ok() {
-                valid.push(t.clone());
-            } else {
-                any_denied = true;
-                // Deduplicated warn: only log when the (key, model, target)
-                // triple changes. Persistent misconfiguration doesn't flood.
-                let dedup_key = format!("{}:{}:{}", identity.key_hash, resolved_model, t);
-                state.rb_perm_dedup.entry(dedup_key).or_insert_with(|| {
-                    tracing::warn!(
-                        key = ?identity.key_name,
-                        model = %resolved_model,
-                        target = %t,
-                        "stage2 target filtered: key lacks access to rollback target model"
-                    );
-                    ()
-                });
-            }
-        }
-        if any_denied && valid.is_empty() {
-            // ALL targets denied — one permission_denied count per chain.
-            state.rollback_stats.record_s2_permission_denied(&resolved_model);
-        }
-        valid.into_iter().next()
-    };
-    let rb_capable = boom_rollback::chain_capable(rb_route.candidates.len(), rb_target.is_some());
+    let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
+    let rb_capable =
+        boom_rollback::chain_capable(rb_route.candidates.len(), !rb_targets_all.is_empty());
     let mut provider = provider;
     let mut deployment_id = deployment_id;
     let mut fc_guard = fc_guard;
@@ -1536,17 +1511,19 @@ async fn chat_completions_inner(
     let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
     let mut rollback_hops: Vec<boom_rollback::RollbackHop> = Vec::new();
     let mut rollback_serving_model: String = resolved_model.clone();
+    let rb_perm_gate = rb_permission_gate(&state, &identity, &resolved_model);
     let rb_ctx = boom_rollback::RollbackCtx {
         router: &state.router,
         flow_controller: &state.flow_controller,
         stats: &state.rollback_stats,
         patterns: rb_patterns,
         fc_queue_timeout_secs: inner.config.router_settings.flow_control_queue_timeout_secs(),
+        perm_gate: Some(&rb_perm_gate),
     };
-    macro_rules! rb_fail { ($err:expr, $stream:expr) => {{
+    macro_rules! rb_fail { ($err:expr, $stream:expr, $inert:expr) => {{
         // Finalize FIRST so the audit row records the client-visible status
         // (400 passthrough for context errors), not the masked 502.
-        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref());
+        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref(), $inert);
         let partial_usage = provider_billing.actual_usage();
         settle_partial_provider_accounting(&mut plan_charge, &provider_billing);
         log_error_with_usage(&state, &identity, &model, api_path, $stream, start, &rb_final, Some(request_id.clone()), deployment_id.clone(), debug_req_body.clone(), Some(client_ip.clone()), user_tags.clone(), partial_usage.as_ref(), None, schedule_policy.clone());
@@ -1576,7 +1553,7 @@ async fn chat_completions_inner(
     // 引用的都是此时已声明的局部)。
     macro_rules! rb_rebind { ($outcome:expr, $orig:expr, $stream:expr) => {{
         match ($outcome) {
-            boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream),
+            boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream, false),
             boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id, stage: rb_hop_stage, hops: rb_hop_list, serving_model: rb_serving_model } => {
                 provider = p2;
                 deployment_id = d2;
@@ -1587,7 +1564,7 @@ async fn chat_completions_inner(
                 rollback_serving_model = rb_serving_model;
                 match result {
                     Ok(s) => s,
-                    Err(e2) => rb_fail!(e2, $stream),
+                    Err(e2) => rb_fail!(e2, $stream, false),
                 }
             }
         }
@@ -1601,19 +1578,19 @@ async fn chat_completions_inner(
             // reserved verbatim for the potential retry (the feature's only
             // steady-state cost — paid per request on rollback-capable
             // pools, never on inert pools).
-            match provider.chat_stream_with_context(req.clone(), provider_context.clone()).await {
+            match provider.chat_stream_with_context(&req, provider_context.clone()).await {
                 Ok(s) => s,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_stream(&rb_ctx, &e, req, Some(provider_context), provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, rb_target.as_deref()).await,
+                    boom_rollback::attempt_rollback_stream(&rb_ctx, &e, &req, Some(provider_context), provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
                     e, true
                 )
             }
         } else {
             // Inert pool (single instance, no target): zero rollback cost,
             // zero counters — the chain never runs (design §3.3).
-            match provider.chat_stream_with_context(req, provider_context).await {
+            match provider.chat_stream_with_context(&req, provider_context).await {
                 Ok(s) => s,
-                Err(e) => rb_fail!(e, true)
+                Err(e) => rb_fail!(e, true, true)
             }
         };
         // Provider accepted the request — commit the plan charge now.
@@ -1623,7 +1600,7 @@ async fn chat_completions_inner(
         // only on the Ok path (Err prefixes must never learn, design §7).
         state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref());
+        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
         if let Some(g) = trace_guard.as_ref() {
             stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
         }
@@ -1804,19 +1781,19 @@ async fn chat_completions_inner(
         };
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
         let response = if rb_capable {
-            match provider.chat_with_context(req.clone(), provider_context.clone()).await {
+            match provider.chat_with_context(&req, provider_context.clone()).await {
                 Ok(r) => r,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_call(&rb_ctx, &e, req, Some(provider_context), provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, rb_target.as_deref()).await,
+                    boom_rollback::attempt_rollback_call(&rb_ctx, &e, &req, Some(provider_context), provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
                     e, false
                 )
             }
         } else {
             // Inert pool (single instance, no target): zero rollback cost,
             // zero counters — the chain never runs (design §3.3).
-            match provider.chat_with_context(req, provider_context).await {
+            match provider.chat_with_context(&req, provider_context).await {
                 Ok(r) => r,
-                Err(e) => rb_fail!(e, false)
+                Err(e) => rb_fail!(e, false, true)
             }
         };
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_end(); }
@@ -1830,7 +1807,7 @@ async fn chat_completions_inner(
         // only on the Ok path (Err prefixes must never learn, design §7).
         state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref());
+        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
         if let Some(g) = trace_guard.as_ref() {
             stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
         }
@@ -2687,6 +2664,48 @@ fn snapshot_prompt_log_headers(
         }
     }
     if map.is_empty() { None } else { Some(map) }
+}
+
+/// Cross-model permission gate for stage2 (PR #184 review, S2): returns a
+/// closure deciding target-model accessibility for this key. Invoked ONLY
+/// inside the rollback chain (attempt stage2) — the request's success path
+/// never pays a permission check. Denials are warn-logged once per unique
+/// (key_hash, model, target) triple (rb_perm_dedup; the map resets on
+/// rollback-target reconcile so a new target or grant re-warns) and
+/// silently counted otherwise. The gate covers EVERY key class —
+/// public/private/team-ACL/wildcard/alias/master — and unrestricted keys
+/// do NOT bypass private-model team ACL (security fix 2026-11-30).
+fn rb_permission_gate<'a>(
+    state: &'a AppState,
+    identity: &'a AuthIdentity,
+    model: &'a str,
+) -> impl Fn(&str) -> bool + 'a {
+    move |target: &str| {
+        if check_model_access(identity, target, &state.router).is_ok() {
+            return true;
+        }
+        // Deduplicated warn: only log when the (key, model, target) triple
+        // is new. Persistent misconfiguration doesn't flood. The map is
+        // cleared on every rollback-target reconcile; between reconciles it
+        // is capped — churny keys against a misconfigured target must not
+        // grow AppState without bound. Clearing only affects warn frequency
+        // (the deny decision and the s2 counter are unaffected).
+        let dedup_key = format!("{}:{}:{}", identity.key_hash, model, target);
+        const RB_PERM_DEDUP_CAP: usize = 4096;
+        if state.rb_perm_dedup.len() >= RB_PERM_DEDUP_CAP {
+            state.rb_perm_dedup.clear();
+        }
+        state.rb_perm_dedup.entry(dedup_key).or_insert_with(|| {
+            tracing::warn!(
+                key = ?identity.key_name,
+                model = %model,
+                target = %target,
+                "stage2 target filtered: key lacks access to rollback target model"
+            );
+            ()
+        });
+        false
+    }
 }
 
 /// Check if an identity can access the given model, considering the gateway's
@@ -4360,45 +4379,11 @@ pub async fn messages(
         candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
     };
         let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
-    // Cross-model permission filter (design U9 revised 2026-11-28):
-    // take the INTERSECTION of configured targets and key-authorized models.
-    // EVERY target passes check_model_access (public/private/team-ACL/
-    // wildcard/alias/master) — including unrestricted keys (a private-model
-    // target must still pass team ACL even for an unrestricted key).
-    // All denied → record + empty list (stage2 blocked).
-    // The client sees the stage1 error (permission is internal routing).
-    // Permission-denied targets are deduplicated: warn once per unique
-    // (key_hash, model, target) triple — repeated rejections are silently
-    // counted (not logged), preventing log flood on persistent misconfig.
-    let rb_target: Option<String> = {
-        let mut valid: Vec<String> = Vec::new();
-        let mut any_denied = false;
-        for t in &rb_targets_all {
-            if check_model_access(&identity, t, &state.router).is_ok() {
-                valid.push(t.clone());
-            } else {
-                any_denied = true;
-                // Deduplicated warn: only log when the (key, model, target)
-                // triple changes. Persistent misconfiguration doesn't flood.
-                let dedup_key = format!("{}:{}:{}", identity.key_hash, resolved_model, t);
-                state.rb_perm_dedup.entry(dedup_key).or_insert_with(|| {
-                    tracing::warn!(
-                        key = ?identity.key_name,
-                        model = %resolved_model,
-                        target = %t,
-                        "stage2 target filtered: key lacks access to rollback target model"
-                    );
-                    ()
-                });
-            }
-        }
-        if any_denied && valid.is_empty() {
-            // ALL targets denied — one permission_denied count per chain.
-            state.rollback_stats.record_s2_permission_denied(&resolved_model);
-        }
-        valid.into_iter().next()
-    };
-    let rb_capable = boom_rollback::chain_capable(rb_route.candidates.len(), rb_target.is_some());
+    // Permission filtering moved INTO the chain (stage2, at trigger time —
+    // rb_permission_gate): the success path pays no per-target
+    // check_model_access and records no counters (PR #184 review).
+    let rb_capable =
+        boom_rollback::chain_capable(rb_route.candidates.len(), !rb_targets_all.is_empty());
     let mut provider = provider;
     let mut deployment_id = deployment_id;
     let mut fc_guard = fc_guard;
@@ -4407,16 +4392,18 @@ pub async fn messages(
     let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
     let mut rollback_hops: Vec<boom_rollback::RollbackHop> = Vec::new();
     let mut rollback_serving_model: String = resolved_model.clone();
+    let rb_perm_gate = rb_permission_gate(&state, &identity, &resolved_model);
     let rb_ctx = boom_rollback::RollbackCtx {
         router: &state.router,
         flow_controller: &state.flow_controller,
         stats: &state.rollback_stats,
         patterns: rb_patterns,
         fc_queue_timeout_secs: inner.config.router_settings.flow_control_queue_timeout_secs(),
+        perm_gate: Some(&rb_perm_gate),
     };
-    macro_rules! rb_fail { ($err:expr, $stream:expr) => {{
+    macro_rules! rb_fail { ($err:expr, $stream:expr, $inert:expr) => {{
         // Finalize FIRST so the audit row records the client-visible status.
-        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref());
+        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref(), $inert);
         crate::request_log::log_error_with_policy(&state, &identity, &model, "/v1/messages", $stream, start, &rb_final, Some(request_id.clone()), deployment_id.clone(), debug_req_body.clone(), Some(client_ip.clone()), user_tags.clone(), schedule_policy.clone());
         write_prompt_log_error(
             &state,
@@ -4445,7 +4432,7 @@ pub async fn messages(
     // 引用的都是此时已声明的局部)。
     macro_rules! rb_rebind { ($outcome:expr, $orig:expr, $stream:expr) => {{
         match ($outcome) {
-            boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream),
+            boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream, false),
             boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id, stage: rb_hop_stage, hops: rb_hop_list, serving_model: rb_serving_model } => {
                 provider = p2;
                 deployment_id = d2;
@@ -4456,7 +4443,7 @@ pub async fn messages(
                 rollback_serving_model = rb_serving_model;
                 match result {
                     Ok(s) => s,
-                    Err(e2) => rb_fail!(e2, $stream),
+                    Err(e2) => rb_fail!(e2, $stream, false),
                 }
             }
         }
@@ -4466,19 +4453,19 @@ pub async fn messages(
     if is_stream {
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
         let stream = if rb_capable {
-            match provider.chat_stream(openai_req.clone()).await {
+            match provider.chat_stream(&openai_req).await {
                 Ok(s) => s,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_stream(&rb_ctx, &e, openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, rb_target.as_deref()).await,
+                    boom_rollback::attempt_rollback_stream(&rb_ctx, &e, &openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
                     e, true
                 )
             }
         } else {
-            match provider.chat_stream(openai_req).await {
+            match provider.chat_stream(&openai_req).await {
                 Ok(s) => s,
                 // Inert pool (single instance, no target): zero rollback
                 // cost, zero counters — the chain never runs (design §3.3).
-                Err(e) => rb_fail!(e, true)
+                Err(e) => rb_fail!(e, true, true)
             }
         };
         // Provider accepted the request — commit the plan charge now.
@@ -4488,7 +4475,7 @@ pub async fn messages(
         // only on the Ok path (Err prefixes must never learn, design §7).
         state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref());
+        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
         if let Some(g) = trace_guard.as_ref() {
             stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
         }
@@ -4634,19 +4621,19 @@ pub async fn messages(
         };
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
         let response = if rb_capable {
-            match provider.chat(openai_req.clone()).await {
+            match provider.chat(&openai_req).await {
                 Ok(r) => r,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_call(&rb_ctx, &e, openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, rb_target.as_deref()).await,
+                    boom_rollback::attempt_rollback_call(&rb_ctx, &e, &openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
                     e, false
                 )
             }
         } else {
-            match provider.chat(openai_req).await {
+            match provider.chat(&openai_req).await {
                 Ok(r) => r,
                 // Inert pool (single instance, no target): zero rollback
                 // cost, zero counters — the chain never runs (design §3.3).
-                Err(e) => rb_fail!(e, false)
+                Err(e) => rb_fail!(e, false, true)
             }
         };
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_end(); }
@@ -4659,7 +4646,7 @@ pub async fn messages(
         // only on the Ok path (Err prefixes must never learn, design §7).
         state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref());
+        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
         if let Some(g) = trace_guard.as_ref() {
             stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
         }
@@ -5487,45 +5474,11 @@ pub async fn responses(
         candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
     };
         let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
-    // Cross-model permission filter (design U9 revised 2026-11-28):
-    // take the INTERSECTION of configured targets and key-authorized models.
-    // EVERY target passes check_model_access (public/private/team-ACL/
-    // wildcard/alias/master) — including unrestricted keys (a private-model
-    // target must still pass team ACL even for an unrestricted key).
-    // All denied → record + empty list (stage2 blocked).
-    // The client sees the stage1 error (permission is internal routing).
-    // Permission-denied targets are deduplicated: warn once per unique
-    // (key_hash, model, target) triple — repeated rejections are silently
-    // counted (not logged), preventing log flood on persistent misconfig.
-    let rb_target: Option<String> = {
-        let mut valid: Vec<String> = Vec::new();
-        let mut any_denied = false;
-        for t in &rb_targets_all {
-            if check_model_access(&identity, t, &state.router).is_ok() {
-                valid.push(t.clone());
-            } else {
-                any_denied = true;
-                // Deduplicated warn: only log when the (key, model, target)
-                // triple changes. Persistent misconfiguration doesn't flood.
-                let dedup_key = format!("{}:{}:{}", identity.key_hash, resolved_model, t);
-                state.rb_perm_dedup.entry(dedup_key).or_insert_with(|| {
-                    tracing::warn!(
-                        key = ?identity.key_name,
-                        model = %resolved_model,
-                        target = %t,
-                        "stage2 target filtered: key lacks access to rollback target model"
-                    );
-                    ()
-                });
-            }
-        }
-        if any_denied && valid.is_empty() {
-            // ALL targets denied — one permission_denied count per chain.
-            state.rollback_stats.record_s2_permission_denied(&resolved_model);
-        }
-        valid.into_iter().next()
-    };
-    let rb_capable = boom_rollback::chain_capable(rb_route.candidates.len(), rb_target.is_some());
+    // Permission filtering moved INTO the chain (stage2, at trigger time —
+    // rb_permission_gate): the success path pays no per-target
+    // check_model_access and records no counters (PR #184 review).
+    let rb_capable =
+        boom_rollback::chain_capable(rb_route.candidates.len(), !rb_targets_all.is_empty());
     let mut provider = provider;
     let mut deployment_id = deployment_id;
     let mut fc_guard = fc_guard;
@@ -5534,19 +5487,21 @@ pub async fn responses(
     let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
     let mut rollback_hops: Vec<boom_rollback::RollbackHop> = Vec::new();
     let mut rollback_serving_model: String = resolved_model.clone();
+    let rb_perm_gate = rb_permission_gate(&state, &identity, &resolved_model);
     let rb_ctx = boom_rollback::RollbackCtx {
         router: &state.router,
         flow_controller: &state.flow_controller,
         stats: &state.rollback_stats,
         patterns: rb_patterns,
         fc_queue_timeout_secs: inner.config.router_settings.flow_control_queue_timeout_secs(),
+        perm_gate: Some(&rb_perm_gate),
     };
     // Streaming failure is delivered IN-STREAM (responses_failed_sse);
     // non-streaming is a plain error return. persist_ctx uses take() so
     // the macro can expand on both the first-error and retry-error paths.
-    macro_rules! rb_fail { ($err:expr, $stream:expr) => {{
+    macro_rules! rb_fail { ($err:expr, $stream:expr, $inert:expr) => {{
         // Finalize FIRST so the audit row records the client-visible status.
-        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref());
+        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref(), $inert);
         crate::request_log::log_error_with_policy(&state, &identity, &model, "/v1/responses", $stream, start, &rb_final, Some(request_id.clone()), deployment_id.clone(), debug_req_body.clone(), Some(client_ip.clone()), user_tags.clone(), schedule_policy.clone());
         write_prompt_log_error(
             &state,
@@ -5597,7 +5552,7 @@ pub async fn responses(
     // 引用的都是此时已声明的局部)。
     macro_rules! rb_rebind { ($outcome:expr, $orig:expr, $stream:expr) => {{
         match ($outcome) {
-            boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream),
+            boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream, false),
             boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id, stage: rb_hop_stage, hops: rb_hop_list, serving_model: rb_serving_model } => {
                 provider = p2;
                 deployment_id = d2;
@@ -5608,7 +5563,7 @@ pub async fn responses(
                 rollback_serving_model = rb_serving_model;
                 match result {
                     Ok(s) => s,
-                    Err(e2) => rb_fail!(e2, $stream),
+                    Err(e2) => rb_fail!(e2, $stream, false),
                 }
             }
         }
@@ -5618,19 +5573,19 @@ pub async fn responses(
     if is_stream {
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
         let stream = if rb_capable {
-            match provider.chat_stream(openai_req.clone()).await {
+            match provider.chat_stream(&openai_req).await {
                 Ok(s) => s,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_stream(&rb_ctx, &e, openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, rb_target.as_deref()).await,
+                    boom_rollback::attempt_rollback_stream(&rb_ctx, &e, &openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
                     e, true
                 )
             }
         } else {
-            match provider.chat_stream(openai_req).await {
+            match provider.chat_stream(&openai_req).await {
                 Ok(s) => s,
                 // Inert pool (single instance, no target): zero rollback
                 // cost, zero counters — the chain never runs (design §3.3).
-                Err(e) => rb_fail!(e, true)
+                Err(e) => rb_fail!(e, true, true)
             }
         };
         let _decision = plan_charge.commit();
@@ -5639,7 +5594,7 @@ pub async fn responses(
         // only on the Ok path (Err prefixes must never learn, design §7).
         state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref());
+        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
         if let Some(g) = trace_guard.as_ref() {
             stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
         }
@@ -5800,19 +5755,19 @@ pub async fn responses(
         };
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
         let response = if rb_capable {
-            match provider.chat(openai_req.clone()).await {
+            match provider.chat(&openai_req).await {
                 Ok(r) => r,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_call(&rb_ctx, &e, openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, rb_target.as_deref()).await,
+                    boom_rollback::attempt_rollback_call(&rb_ctx, &e, &openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
                     e, false
                 )
             }
         } else {
-            match provider.chat(openai_req).await {
+            match provider.chat(&openai_req).await {
                 Ok(r) => r,
                 // Inert pool (single instance, no target): zero rollback
                 // cost, zero counters — the chain never runs (design §3.3).
-                Err(e) => rb_fail!(e, false)
+                Err(e) => rb_fail!(e, false, true)
             }
         };
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_end(); }
@@ -5823,7 +5778,7 @@ pub async fn responses(
         // only on the Ok path (Err prefixes must never learn, design §7).
         state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref());
+        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
         if let Some(g) = trace_guard.as_ref() {
             stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
         }

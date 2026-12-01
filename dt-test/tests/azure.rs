@@ -134,7 +134,7 @@ async fn azure_chat_success() {
     chat_mock().mount(&server).await;
     let p = provider(&server.uri());
 
-    let resp = p.chat(request()).await.expect("chat ok");
+    let resp = p.chat(&request()).await.expect("chat ok");
     assert_eq!(resp.model, DEP);
     assert_eq!(resp.usage.unwrap().total_tokens, 3);
     assert!(matches!(&resp.choices[0].message.content, MessageContent::Text(t) if t == "hey"));
@@ -164,7 +164,7 @@ async fn azure_chat_custom_api_version() {
         None,
         false,
     );
-    assert!(p.chat(request()).await.is_ok());
+    assert!(p.chat(&request()).await.is_ok());
     let reqs = server.received_requests().await.unwrap();
     assert!(reqs[0].url.query().unwrap().contains("api-version=2025-01-01"));
 }
@@ -179,7 +179,7 @@ async fn azure_chat_gateway_headers_forwarded() {
     req.gateway_headers.insert("X-Gateway-Priority".to_string(), "100".to_string());
     req.gateway_headers.insert("bad header".to_string(), "x".to_string()); // 非法名 → 丢弃
 
-    assert!(p.chat(req).await.is_ok());
+    assert!(p.chat(&req).await.is_ok());
     let reqs = server.received_requests().await.unwrap();
     assert!(reqs[0].headers.keys().any(|k| k.as_str() == "x-gateway-priority"));
     assert!(!reqs[0].headers.keys().any(|k| k.as_str().contains("bad")));
@@ -193,7 +193,7 @@ async fn azure_chat_non_2xx_error() {
         .respond_with(ResponseTemplate::new(429).set_body_string("quota exceeded"))
         .mount(&server).await;
     let p = provider(&server.uri());
-    let err = p.chat(request()).await.err().expect("429 fails");
+    let err = p.chat(&request()).await.err().expect("429 fails");
     match err {
         boom_core::GatewayError::UpstreamError { status, message } => {
             assert_eq!(status, 429);
@@ -207,7 +207,7 @@ async fn azure_chat_non_2xx_error() {
 #[tokio::test]
 async fn azure_chat_connection_refused() {
     let p = provider("http://127.0.0.1:1");
-    let err = p.chat(request()).await.err().expect("refused");
+    let err = p.chat(&request()).await.err().expect("refused");
     assert!(matches!(err, boom_core::GatewayError::ProviderError(m) if m.contains("unavailable")));
 }
 
@@ -232,7 +232,7 @@ async fn azure_stream_success() {
     sse_mock(sse.to_string()).mount(&server).await;
     let p = provider(&server.uri());
 
-    let stream = p.chat_stream(request()).await.expect("stream starts");
+    let stream = p.chat_stream(&request()).await.expect("stream starts");
     let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
     // content chunk + usage chunk（坏行被跳过）
     assert_eq!(chunks.len(), 2);
@@ -253,7 +253,7 @@ async fn azure_stream_non_2xx_error() {
         .respond_with(ResponseTemplate::new(503).set_body_string("overloaded"))
         .mount(&server).await;
     let p = provider(&server.uri());
-    let err = p.chat_stream(request()).await.err().expect("503 fails");
+    let err = p.chat_stream(&request()).await.err().expect("503 fails");
     match err {
         boom_core::GatewayError::UpstreamError { status, message } => {
             assert_eq!(status, 503);
@@ -267,7 +267,7 @@ async fn azure_stream_non_2xx_error() {
 #[tokio::test]
 async fn azure_stream_connection_refused() {
     let p = provider("http://127.0.0.1:1");
-    let err = p.chat_stream(request()).await.err().expect("refused");
+    let err = p.chat_stream(&request()).await.err().expect("refused");
     assert!(matches!(err, boom_core::GatewayError::ProviderError(m) if m.contains("unavailable")));
 }
 
@@ -279,7 +279,7 @@ async fn azure_stream_dropped_early_terminates_pump() {
     sse_mock(sse.to_string()).mount(&server).await;
     let p = provider(&server.uri());
 
-    let mut stream = p.chat_stream(request()).await.expect("stream starts");
+    let mut stream = p.chat_stream(&request()).await.expect("stream starts");
     let _first = stream.next().await;
     drop(stream);
     // 给后台 pump 一点时间观察到关闭并退出（无需断言，不挂起即通过）

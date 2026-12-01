@@ -3233,10 +3233,23 @@ where
         for (k, v) in map {
             let targets = match v {
                 serde_json::Value::String(s) => vec![s],
-                serde_json::Value::Array(arr) => arr
-                    .into_iter()
-                    .filter_map(|item| item.as_str().map(String::from))
-                    .collect(),
+                serde_json::Value::Array(arr) => {
+                    // Strict: a non-string entry is an authoring mistake —
+                    // reject instead of silently dropping it (a dropped
+                    // entry turns a typo'd target into "no target").
+                    let mut list = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        match item.as_str() {
+                            Some(s) => list.push(s.to_string()),
+                            None => {
+                                return Err(D::Error::custom(format!(
+                                    "rollback_targets[{k}]: array entries must all be strings"
+                                )))
+                            }
+                        }
+                    }
+                    list
+                }
                 _ => {
                     return Err(D::Error::custom(format!(
                         "rollback_targets[{k}]: expected string or array"

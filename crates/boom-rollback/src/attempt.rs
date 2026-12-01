@@ -25,6 +25,11 @@ pub struct RollbackCtx<'a> {
     pub patterns: &'a [String],
     /// Flow-control queue timeout in seconds.
     pub fc_queue_timeout_secs: u64,
+    /// Cross-model permission gate (PR #184 review, S2): decides whether a
+    /// stage2 target model is accessible for this key. Runs at CHAIN time —
+    /// never on the request's success path. `None` = no gate (allow all;
+    /// dt-test direct calls without an auth context).
+    pub perm_gate: Option<&'a (dyn Fn(&str) -> bool + Send + Sync)>,
 }
 
 use boom_core::error::GatewayError;
@@ -151,6 +156,35 @@ struct HopOutcome<T> {
     stage: FallbackStage,
 }
 
+/// Terminal-settlement guard (2026-12-01, invariant ③ closure): a client
+/// disconnect drops the WHOLE request future; when that lands between the
+/// selection counter and the terminal record, the terminal bucket is lost
+/// forever — `s1_selected` stays ahead of its terminals and the invariant
+/// never reconciles (production 触发4/失败3; stress runs produced
+/// thousands under client-timeout overload). The guard arms at selection
+/// and records a `*_cancelled` terminal on Drop unless the real terminal
+/// was recorded first (`settled`).
+struct TerminalGuard<'a> {
+    stats: &'a boom_core::context_error::RollbackStats,
+    model: &'a str,
+    cross: bool,
+    from: Option<&'a str>,
+    to: Option<&'a str>,
+    settled: bool,
+}
+
+impl Drop for TerminalGuard<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            if self.cross {
+                self.stats.record_s2_cancelled(self.model, self.from, self.to);
+            } else {
+                self.stats.record_s1_cancelled(self.model, self.from, self.to);
+            }
+        }
+    }
+}
+
 /// Retry core (design §2.1): classify → stage1 (same-model best candidate)
 /// → on failure, stage2 (cross-model target best candidate). One guard
 /// swap + one verbatim re-call per hop; the caller passes the request it
@@ -164,15 +198,19 @@ struct HopOutcome<T> {
 /// — the two flavors used to duplicate ~110 lines that drifted apart once
 /// (an invariant-comment divergence silently broke a patch).
 ///
-/// `target_model` is the model-level rollback target (None = stage2 can
-/// never fire). The ORIGINAL error class dispatches BOTH hops' candidate
-/// sets (design U3: no mid-chain re-classification — a too-large request
-/// stays a too-large request whichever instance reports it).
+/// `target_models` is the model-level rollback target list in priority
+/// order (empty = stage2 can never fire). The permission gate filters it
+/// HERE, at chain time; a non-empty list whose every entry is gated out
+/// records `s2_permission_denied` (invariant ② stays exact: the counter
+/// only ever increments with a chain trigger on the LHS). The ORIGINAL
+/// error class dispatches BOTH hops' candidate sets (design U3: no
+/// mid-chain re-classification — a too-large request stays a too-large
+/// request whichever instance reports it).
 #[allow(clippy::too_many_arguments)]
 async fn rollback<T, F>(
     ctx: &RollbackCtx<'_>,
     first_error: &GatewayError,
-    req: ChatCompletionRequest,
+    req: &ChatCompletionRequest,
     call_ctx: Option<ProviderCallContext>,
     failed_provider: Arc<dyn Provider>,
     failed_deployment_id: Option<String>,
@@ -180,16 +218,16 @@ async fn rollback<T, F>(
     is_vip: bool,
     key_alias: Option<String>,
     route: &RollbackRoute<'_>,
-    target_model: Option<&str>,
+    target_models: &[String],
     call: F,
 ) -> RollbackOutcome<T>
 where
-    F: Fn(
+    F: for<'a> Fn(
             Arc<dyn Provider>,
-            ChatCompletionRequest,
+            &'a ChatCompletionRequest,
             Option<ProviderCallContext>,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<T, GatewayError>> + Send>,
+            Box<dyn std::future::Future<Output = Result<T, GatewayError>> + Send + 'a>,
         >,
 {
     let dispatch = ErrorDispatch::of(first_error, ctx.patterns);
@@ -283,6 +321,17 @@ where
     let mut last: Option<HopOutcome<T>> = None;
     if let Some(target) = s1_target {
         let new_id = target.deployment_id().map(str::to_string);
+        // Cancellation backstop: armed from selection until the terminal
+        // record below (see TerminalGuard). Covers the guard-swap await and
+        // the retry call itself.
+        let mut s1_terminal = TerminalGuard {
+            stats: ctx.stats,
+            model: route.model,
+            cross: false,
+            from: failed_deployment_id.as_deref(),
+            to: new_id.as_deref(),
+            settled: false,
+        };
         let (new_guard, guard_err) = swap_fc_guard(
             ctx,
             guard_owned.take(),
@@ -303,9 +352,13 @@ where
         let result = match guard_err {
             Err(e) => Err(e),
             Ok(()) => {
+                // Error-path body copy: the retry needs rebound upstream
+                // headers (RB-002), and the borrowed original must survive
+                // for a possible stage2. The steady-state (success) path
+                // never reaches this clone.
                 let mut retry_req = req.clone();
                 rebind_custom_headers(&mut retry_req, &failed_provider, &target);
-                call(target.clone(), retry_req, call_ctx.clone()).await
+                call(target.clone(), &retry_req, call_ctx.clone()).await
             }
         };
         let ms = retry_start.elapsed().as_millis() as u64;
@@ -333,6 +386,10 @@ where
             }
             Err(_) => {}
         }
+        // Real terminal recorded — disarm the cancellation backstop and
+        // release its borrow before `new_id` moves into the outcome.
+        s1_terminal.settled = true;
+        drop(s1_terminal);
         last = Some(HopOutcome {
             result,
             provider: target,
@@ -366,17 +423,27 @@ where
     };
     let from_id = from_id.as_deref();
 
-    // Target configured?
-    let Some(target_model) = target_model.filter(|t| !t.is_empty()) else {
-        ctx.stats.record_s2_unset(route.model);
-        return finish(last, failed_deployment_id, hops, serving_model);
-    };
-    // Defensive: a self-referencing target can't be followed (validation
-    // rejects it at write time).
-    if target_model == route.model {
+    // Target configured? The permission gate (ctx.perm_gate) filters the
+    // list HERE — at chain time, never on the request's success path
+    // (PR #184 review: the eager per-request check paid N check_model_access
+    // calls on every request and inflated s2_permission_denied without a
+    // chain trigger, breaking invariant ②). Empty/invalid entries → unset;
+    // a non-empty list whose every usable entry is gated out →
+    // permission_denied (client still sees the stage1 error).
+    let usable: Vec<&str> = target_models
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !t.is_empty() && *t != route.model)
+        .collect();
+    if usable.is_empty() {
         ctx.stats.record_s2_unset(route.model);
         return finish(last, failed_deployment_id, hops, serving_model);
     }
+    let gate = |t: &str| ctx.perm_gate.map(|g| g(t)).unwrap_or(true);
+    let Some(target_model) = usable.into_iter().find(|t| gate(t)) else {
+        ctx.stats.record_s2_permission_denied(route.model);
+        return finish(last, failed_deployment_id, hops, serving_model);
+    };
 
     // Target pool candidates.
     let t_pool = ctx.router.candidates_for(target_model).unwrap_or_default();
@@ -435,6 +502,15 @@ where
     ctx.stats.record_s2_selected(route.model, from_id, p2.deployment_id());
 
     let new_id = p2.deployment_id().map(str::to_string);
+    // Cancellation backstop for the stage2 hop (same rationale as stage1).
+    let mut s2_terminal = TerminalGuard {
+        stats: ctx.stats,
+        model: route.model,
+        cross: true,
+        from: from_id,
+        to: new_id.as_deref(),
+        settled: false,
+    };
     // Guard swap: release the currently-held slot — the ORIGINAL failed
     // deployment's (stage1 never fired) or stage1's retry deployment's.
     let carry_guard = guard_owned
@@ -461,13 +537,13 @@ where
         Err(e) => Err(e),
         Ok(()) => {
             let prev = last.as_ref().map(|h| h.provider.clone());
-            let mut retry_req = req;
+            let mut retry_req = req.clone();
             if let Some(prev_provider) = prev {
                 rebind_custom_headers(&mut retry_req, &prev_provider, &p2);
             } else {
                 rebind_custom_headers(&mut retry_req, &failed_provider, &p2);
             }
-            call(p2.clone(), retry_req, call_ctx).await
+            call(p2.clone(), &retry_req, call_ctx).await
         }
     };
     let ms = retry_start.elapsed().as_millis() as u64;
@@ -493,6 +569,10 @@ where
         }
         Err(_) => {}
     }
+    // Real terminal recorded — disarm the cancellation backstop and
+    // release its borrow before `new_id` moves into the outcome.
+    s2_terminal.settled = true;
+    drop(s2_terminal);
     // The stage2 outcome replaces `last` — it is the chain's final word.
     last = Some(HopOutcome {
         result,
@@ -566,11 +646,14 @@ fn finish<T>(
     }
 }
 
-/// Streaming retry — same contract as [`rollback`].
+/// Streaming retry — same contract as [`rollback`]. The request is
+/// borrowed: the caller (handler) keeps ownership, so the success path
+/// carries zero body copies; each fired hop pays one body copy for the
+/// upstream-header rebind (RB-002) on the error path only.
 pub async fn attempt_rollback_stream(
     ctx: &RollbackCtx<'_>,
     first_error: &GatewayError,
-    req: ChatCompletionRequest,
+    req: &ChatCompletionRequest,
     call_ctx: Option<ProviderCallContext>,
     failed_provider: Arc<dyn Provider>,
     failed_deployment_id: Option<String>,
@@ -578,7 +661,7 @@ pub async fn attempt_rollback_stream(
     is_vip: bool,
     key_alias: Option<String>,
     route: &RollbackRoute<'_>,
-    target_model: Option<&str>,
+    target_models: &[String],
 ) -> RollbackOutcome<ChatStream> {
     rollback(
         ctx,
@@ -591,7 +674,7 @@ pub async fn attempt_rollback_stream(
         is_vip,
         key_alias,
         route,
-        target_model,
+        target_models,
         |p, r, cc| {
             Box::pin(async move {
                 match cc {
@@ -608,7 +691,7 @@ pub async fn attempt_rollback_stream(
 pub async fn attempt_rollback_call(
     ctx: &RollbackCtx<'_>,
     first_error: &GatewayError,
-    req: ChatCompletionRequest,
+    req: &ChatCompletionRequest,
     call_ctx: Option<ProviderCallContext>,
     failed_provider: Arc<dyn Provider>,
     failed_deployment_id: Option<String>,
@@ -616,7 +699,7 @@ pub async fn attempt_rollback_call(
     is_vip: bool,
     key_alias: Option<String>,
     route: &RollbackRoute<'_>,
-    target_model: Option<&str>,
+    target_models: &[String],
 ) -> RollbackOutcome<ChatCompletionResponse> {
     rollback(
         ctx,
@@ -629,7 +712,7 @@ pub async fn attempt_rollback_call(
         is_vip,
         key_alias,
         route,
-        target_model,
+        target_models,
         |p, r, cc| {
             Box::pin(async move {
                 match cc {

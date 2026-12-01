@@ -445,11 +445,15 @@ mod tests {
 /// construction (the debug pane displays them):
 ///   ① triggers == s1_selected + s1_no_candidate
 ///   ② s1_error + s1_no_candidate ==
-///     s2_selected + s2_unset + s2_no_target + s2_gate_skipped
-///   ③ s1_selected == s1_success + s1_error + s1_guard_error
-///     s2_selected == s2_success + s2_error + s2_guard_error
-/// (guard errors are terminal — a guard-swap failure made no provider
-/// call, so it does not flow into stage2 on either side of ②.)
+///     s2_selected + s2_unset + s2_permission_denied + s2_no_target
+///       + s2_gate_skipped
+///   ③ s1_selected == s1_success + s1_error + s1_guard_error + s1_cancelled
+///     s2_selected == s2_success + s2_error + s2_guard_error + s2_cancelled
+/// (guard errors, the permission gate, and cancellation are terminal — a
+/// guard-swap failure made no provider call, a gated-out stage2 makes none,
+/// and a cancelled hop (request future dropped mid-retry, client
+/// disconnect) lost its real terminal — the Drop backstop records the
+/// cancelled bucket so ③ closes; none of the three flows into stage2.)
 ///
 /// Pools the chain never runs on (chain_capable == false — handler's
 /// non-clone path) produce NO records at all: "不生效不可怕，不可见才
@@ -471,6 +475,10 @@ pub struct RollbackStats {
     s1_error: std::sync::atomic::AtomicU64,
     /// Stage1 guard swap failed — terminal (no call made).
     s1_guard_error: std::sync::atomic::AtomicU64,
+    /// Stage1 retry cancelled mid-flight (request future dropped between
+    /// selection and terminal — client disconnect). Closes invariant ③
+    /// under cancellation; see record_s1_cancelled.
+    s1_cancelled: std::sync::atomic::AtomicU64,
     // ── stage2 (cross-model retry) ──
     /// Stage2 evaluated, no rollback target configured.
     s2_unset: std::sync::atomic::AtomicU64,
@@ -487,10 +495,17 @@ pub struct RollbackStats {
     s2_success: std::sync::atomic::AtomicU64,
     s2_error: std::sync::atomic::AtomicU64,
     s2_guard_error: std::sync::atomic::AtomicU64,
+    s2_cancelled: std::sync::atomic::AtomicU64,
     // ── final disposition ──
     /// Final error matched the context patterns → the client got a 400
-    /// passthrough (agents stop retrying; design U10).
+    /// passthrough (agents stop retrying; design U10). CHAIN failures only
+    /// — feeds the 未救回 breakdown's context bucket.
     passthrough_400: std::sync::atomic::AtomicU64,
+    /// Same pattern match but on a chain-UNARMED pool (inert branch: single
+    /// instance / no target — rb_fail! runs finalize without any chain
+    /// events). Kept separate so the 未救回 breakdown never attributes
+    /// non-chain passthroughs to chain failures (review 2026-12-01).
+    passthrough_400_inert: std::sync::atomic::AtomicU64,
     /// First-try affinity direct hit on a rollback-capable pool
     /// (convergence-rate numerator — memory-follow is working).
     affinity_direct: std::sync::atomic::AtomicU64,
@@ -509,6 +524,7 @@ pub struct RollbackStatsSnapshot {
     pub s1_success: u64,
     pub s1_error: u64,
     pub s1_guard_error: u64,
+    pub s1_cancelled: u64,
     pub s2_unset: u64,
     pub s2_permission_denied: u64,
     pub s2_no_target: u64,
@@ -517,7 +533,9 @@ pub struct RollbackStatsSnapshot {
     pub s2_success: u64,
     pub s2_error: u64,
     pub s2_guard_error: u64,
+    pub s2_cancelled: u64,
     pub passthrough_400: u64,
+    pub passthrough_400_inert: u64,
     pub affinity_direct: u64,
     /// Per-model tree breakdown (keyed by model_name).
     pub models: std::collections::BTreeMap<String, PerModelRollbackSnapshot>,
@@ -628,12 +646,12 @@ impl PerModelRollback {
     }
 
     /// Record a successful retry with its duration (ms) for avg computation.
-    pub fn record_success_ms(&self, event: &str, ms: u64) {
+    /// The event label itself is recorded by the caller via `record()`.
+    pub fn record_success_ms(&self, ms: u64) {
         self.retry_success_n
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.retry_ms_sum
             .fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
-        let _ = event; // success events recorded via record() by the caller
     }
 
     pub fn snapshot(&self) -> PerModelRollbackSnapshot {
@@ -704,11 +722,11 @@ impl RollbackStats {
             .record_deploy(event, code, from, to);
     }
 
-    fn record_model_success_ms(&self, model: &str, event: &str, ms: u64) {
+    fn record_model_success_ms(&self, model: &str, ms: u64) {
         self.models
             .entry(model.to_string())
             .or_default()
-            .record_success_ms(event, ms);
+            .record_success_ms(ms);
     }
 
     /// Snapshot of per-model counters, sorted by model name.
@@ -795,7 +813,7 @@ impl RollbackStats {
     ) {
         Self::rb_bump(&self.s1_success);
         self.record_model(model, "s1_success");
-        self.record_model_success_ms(model, "s1_success", ms);
+        self.record_model_success_ms(model, ms);
         let code = error_code_of(fixed_error);
         self.record_model_error_code(model, "s1_success", &code);
         self.record_model_deploys(model, "s1_success", &code, from, to);
@@ -830,6 +848,27 @@ impl RollbackStats {
         let code = error_code_of(error);
         self.record_model_error_code(model, "s1_guard_error", &code);
         self.record_model_deploys(model, "s1_guard_error", &code, from, to);
+    }
+
+    /// Stage1 retry cancelled mid-flight: the request future was dropped
+    /// (client disconnect) between selection and the terminal record. The
+    /// terminal bucket is lost forever, so the guard (attempt.rs) records
+    /// this bucket instead — invariant ③ stays closed under cancellation
+    /// (production 2026-12-01: 触发4/失败3 never reconciled; stress runs
+    /// showed thousands of these under client-timeout overload).
+    pub fn record_s1_cancelled(&self, model: &str, from: Option<&str>, to: Option<&str>) {
+        Self::rb_bump(&self.s1_cancelled);
+        self.record_model(model, "s1_cancelled");
+        // No error code: the terminal outcome is unknowable (cancelled).
+        // Empty code segment mirrors s1_selected's deploy-edge key shape.
+        self.record_model_deploys(model, "s1_cancelled", "", from, to);
+    }
+
+    /// stage2 counterpart of [`record_s1_cancelled`].
+    pub fn record_s2_cancelled(&self, model: &str, from: Option<&str>, to: Option<&str>) {
+        Self::rb_bump(&self.s2_cancelled);
+        self.record_model(model, "s2_cancelled");
+        self.record_model_deploys(model, "s2_cancelled", "", from, to);
     }
 
     /// stage2 evaluation: no rollback target configured for the model.
@@ -901,7 +940,7 @@ impl RollbackStats {
     ) {
         Self::rb_bump(&self.s2_success);
         self.record_model(model, "s2_success");
-        self.record_model_success_ms(model, "s2_success", ms);
+        self.record_model_success_ms(model, ms);
         let code = error_code_of(fixed_error);
         self.record_model_error_code(model, "s2_success", &code);
         self.record_model_deploys(model, "s2_success", &code, from, to);
@@ -956,6 +995,26 @@ impl RollbackStats {
         code
     }
 
+    /// Chain-EXTERNAL passthrough: the same pattern match on a pool the
+    /// chain never armed (inert branch). Separate counter + separate
+    /// per-model event name so the 未救回 breakdown (which partitions
+    /// CHAIN failures) cannot absorb non-chain requests.
+    pub fn record_passthrough_400_inert(
+        &self,
+        model: Option<&str>,
+        error: &GatewayError,
+        from: Option<&str>,
+    ) -> String {
+        Self::rb_bump(&self.passthrough_400_inert);
+        let code = error_code_of(error);
+        if let Some(m) = model {
+            self.record_model(m, "passthrough_400_inert");
+            self.record_model_error_code(m, "passthrough_400_inert", &code);
+            self.record_model_deploys(m, "passthrough_400_inert", &code, from, None);
+        }
+        code
+    }
+
     /// First-try affinity direct hit on a capable pool (convergence-rate
     /// numerator). Success metric — no code, not part of invariant ①.
     pub fn record_affinity_direct(&self, model: &str) {
@@ -972,6 +1031,7 @@ impl RollbackStats {
             s1_success: self.s1_success.load(Relaxed),
             s1_error: self.s1_error.load(Relaxed),
             s1_guard_error: self.s1_guard_error.load(Relaxed),
+            s1_cancelled: self.s1_cancelled.load(Relaxed),
             s2_unset: self.s2_unset.load(Relaxed),
             s2_permission_denied: self.s2_permission_denied.load(Relaxed),
             s2_no_target: self.s2_no_target.load(Relaxed),
@@ -980,7 +1040,9 @@ impl RollbackStats {
             s2_success: self.s2_success.load(Relaxed),
             s2_error: self.s2_error.load(Relaxed),
             s2_guard_error: self.s2_guard_error.load(Relaxed),
+            s2_cancelled: self.s2_cancelled.load(Relaxed),
             passthrough_400: self.passthrough_400.load(Relaxed),
+            passthrough_400_inert: self.passthrough_400_inert.load(Relaxed),
             affinity_direct: self.affinity_direct.load(Relaxed),
             models: self.model_snapshots(),
         }

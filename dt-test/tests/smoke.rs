@@ -50,7 +50,7 @@ async fn provider_chat_roundtrip_via_mock_upstream() {
     .expect("create_provider");
 
     let resp = provider
-        .chat(simple_chat_request("dt-mock-model", "hi"))
+        .chat(&simple_chat_request("dt-mock-model", "hi"))
         .await
         .expect("provider.chat");
     match &resp.choices[0].message.content {

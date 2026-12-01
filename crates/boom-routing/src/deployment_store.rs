@@ -576,38 +576,37 @@ impl DeploymentStore {
         )
         .fetch_all(pool)
         .await?;
-        self.rollback_targets.clear();
+        // Per-key incremental replace (CLAUDE.md §7 "reconciliation never clears
+        // the store"): the old clear+rebuild left a window where concurrent
+        // readers saw an empty/partial map mid-reload. Each model's entry now
+        // flips atomically (DashMap per-key insert/remove) — a reader sees the
+        // old or the new target list, never a global blank.
+        let mut desired: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
         for (model, target, _prio) in rows {
-            self.rollback_targets
-                .entry(model)
-                .or_default()
-                .push(target);
+            desired.entry(model).or_default().push(target);
+        }
+        for (model, targets) in &desired {
+            self.rollback_targets.insert(model.clone(), targets.clone());
+        }
+        let stale: Vec<String> = self
+            .rollback_targets
+            .iter()
+            .map(|e| e.key().clone())
+            .filter(|k| !desired.contains_key(k))
+            .collect();
+        for k in stale {
+            self.rollback_targets.remove(&k);
         }
         Ok(())
     }
 
-    /// Set or clear a model's rollback target: DB UPSERT / DELETE (None =
-    /// clear) + bump CATEGORY_ROUTING (config-class broadcast — peers
-    /// reconcile within 5s) + memory update. No provider rebuild: targets
-    /// never participate in provider construction.
-    /// Set the full target list for a model (replaces all existing rows).
-    /// Empty list = clear all targets. Single target convenience wrapper
-    /// delegates to this.
-    pub async fn set_rollback_target_db(
-        &self,
-        pool: &PgPool,
-        model_name: &str,
-        target: Option<&str>,
-    ) -> Result<(), sqlx::Error> {
-        let targets: Vec<String> = match target {
-            Some(t) => vec![t.to_string()],
-            None => vec![],
-        };
-        self.set_rollback_targets_db(pool, model_name, &targets).await
-    }
-
     /// Multi-target write: DELETE existing rows for the model, then INSERT
-    /// the new list with sequential priorities. Single transaction.
+    /// the new list with sequential priorities. Single transaction. The DB
+    /// write bumps CATEGORY_ROUTING (config-class broadcast — peers
+    /// reconcile within 5s) and the memory map is updated in the same call.
+    /// No provider rebuild: targets never participate in provider
+    /// construction.
     pub async fn set_rollback_targets_db(
         &self,
         pool: &PgPool,

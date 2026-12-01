@@ -744,7 +744,14 @@ async fn handle_set_rollback_targets(
         .into_iter()
         .filter(|t| !t.is_empty())
         .collect();
-    targets.dedup();
+    // First-occurrence dedup, order-preserving. Vec::dedup only collapses
+    // ADJACENT duplicates — ["t2","t1","t2"] would pass through, leaving the
+    // in-memory map holding a duplicate while the DB (PK) silently collapses
+    // it, scrambling the operator's expressed priority order.
+    {
+        let mut seen = std::collections::HashSet::new();
+        targets.retain(|t| seen.insert(t.clone()));
+    }
 
     if model_name.is_empty() || model_name == "*" {
         return Err("model_name must be a real configured model (not \"*\")".into());

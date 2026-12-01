@@ -418,7 +418,7 @@ async fn openai_chat_success() {
         .respond_with(ResponseTemplate::new(200).set_body_json(fake_completion_json()))
         .expect(1).mount(&server).await;
     let p = create("openai/test-model", Some("k".into()), server.uri());
-    let resp = p.chat(min_request()).await.expect("chat ok");
+    let resp = p.chat(&min_request()).await.expect("chat ok");
     assert_eq!(resp.id, "chatcmpl-test");
     assert_eq!(resp.usage.as_ref().unwrap().total_tokens, 6);
     assert!(resp.raw_response.is_some());
@@ -433,7 +433,7 @@ async fn openai_chat_no_usage() {
     Mock::given(method("POST")).and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(body)).expect(1).mount(&server).await;
     let p = create("openai/test-model", None, server.uri());
-    let resp = p.chat(min_request()).await.expect("parse ok");
+    let resp = p.chat(&min_request()).await.expect("parse ok");
     assert!(resp.usage.is_none());
 }
 
@@ -445,7 +445,7 @@ async fn openai_chat_parse_error_carries_raw_body() {
     Mock::given(method("POST")).and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_string(body)).expect(1).mount(&server).await;
     let p = create("openai/test-model", None, server.uri());
-    let err = p.chat(min_request()).await.unwrap_err();
+    let err = p.chat(&min_request()).await.unwrap_err();
     match err {
         GatewayError::UpstreamParseError { raw_body, .. } => assert_eq!(raw_body, body),
         other => panic!("expected UpstreamParseError, got {other:?}"),
@@ -460,7 +460,7 @@ async fn openai_chat_bom_parses() {
     Mock::given(method("POST")).and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_string(body)).expect(1).mount(&server).await;
     let p = create("openai/test-model", None, server.uri());
-    let resp = p.chat(min_request()).await.expect("BOM parses");
+    let resp = p.chat(&min_request()).await.expect("BOM parses");
     assert!(resp.usage.is_some());
 }
 
@@ -479,7 +479,7 @@ async fn openai_chat_sse_assembled() {
         .respond_with(ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(sse))
         .expect(1).mount(&server).await;
     let p = create("openai/test-model", None, server.uri());
-    let resp = p.chat(min_request()).await.expect("assembled");
+    let resp = p.chat(&min_request()).await.expect("assembled");
     assert_eq!(resp.id, "chatcmpl-1");
     assert!(matches!(&resp.choices[0].message.content, MessageContent::Text(t) if t == "Hello"));
     assert_eq!(resp.usage.as_ref().unwrap().total_tokens, 7);
@@ -497,7 +497,7 @@ async fn openai_chat_partial_usage_parses() {
     Mock::given(method("POST")).and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(body)).expect(1).mount(&server).await;
     let p = create("openai/test-model", None, server.uri());
-    let resp = p.chat(min_request()).await.expect("partial usage parses");
+    let resp = p.chat(&min_request()).await.expect("partial usage parses");
     let u = resp.usage.unwrap();
     assert_eq!(u.prompt_tokens, 5);
     assert_eq!(u.completion_tokens, 0);
@@ -514,7 +514,7 @@ async fn openai_chat_null_identity_parses() {
     Mock::given(method("POST")).and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_string(body.to_string())).expect(1).mount(&server).await;
     let p = create("openai/test-model", None, server.uri());
-    let resp = p.chat(min_request()).await.expect("null identity parses");
+    let resp = p.chat(&min_request()).await.expect("null identity parses");
     assert_eq!(resp.id, "");
 }
 
@@ -529,7 +529,7 @@ async fn openai_chat_unknown_role_parses() {
     Mock::given(method("POST")).and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(body)).expect(1).mount(&server).await;
     let p = create("openai/test-model", None, server.uri());
-    let resp = p.chat(min_request()).await.expect("unknown role parses");
+    let resp = p.chat(&min_request()).await.expect("unknown role parses");
     assert!(matches!(resp.choices[0].message.role, MessageRole::Unknown));
 }
 
@@ -545,7 +545,7 @@ async fn openai_chat_unknown_content_part_preserved() {
     Mock::given(method("POST")).and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_string(body.to_string())).expect(1).mount(&server).await;
     let p = create("openai/test-model", None, server.uri());
-    let resp = p.chat(min_request()).await.expect("unknown part parses");
+    let resp = p.chat(&min_request()).await.expect("unknown part parses");
     let MessageContent::Parts(parts) = &resp.choices[0].message.content else { panic!("expected Parts") };
     assert_eq!(parts.len(), 2);
     assert!(matches!(&parts[1], ContentPart::Unknown(_)));
@@ -559,7 +559,7 @@ async fn openai_chat_upstream_error() {
         .respond_with(ResponseTemplate::new(429).set_body_string("rate limited"))
         .expect(1).mount(&server).await;
     let p = create("openai/test-model", Some("k".into()), server.uri());
-    let err = p.chat(min_request()).await.unwrap_err();
+    let err = p.chat(&min_request()).await.unwrap_err();
     assert!(matches!(err, GatewayError::UpstreamError { status: 429, .. }), "{err:?}");
 }
 
@@ -574,7 +574,7 @@ async fn openai_chat_gateway_headers_and_bearer() {
         .expect(1).mount(&server).await;
     let p = create("openai/test-model", Some("__YOUR_API_KEY__".into()), server.uri());
     let req = request_with_gateway_headers(&[("X-Gateway-Priority", "100")]);
-    assert!(p.chat(req).await.is_ok());
+    assert!(p.chat(&req).await.is_ok());
 }
 
 /// DT-PRV-OAI-12：chat 无 gateway_headers 时不发 priority 头。
@@ -585,7 +585,7 @@ async fn openai_chat_no_priority_header_when_empty() {
         .respond_with(ResponseTemplate::new(200).set_body_json(fake_completion_json()))
         .expect(1).mount(&server).await;
     let p = create("openai/test-model", None, server.uri());
-    assert!(p.chat(min_request()).await.is_ok());
+    assert!(p.chat(&min_request()).await.is_ok());
     let reqs = server.received_requests().await.unwrap();
     assert_eq!(reqs.len(), 1);
     assert!(!reqs[0].headers.contains_key("X-Gateway-Priority"));
@@ -603,7 +603,7 @@ async fn openai_chat_extra_fields_forwarded() {
     let mut req = min_request();
     req.extra.insert("reasoning_effort".into(), serde_json::json!("high"));
     req.extra.insert("service_tier".into(), serde_json::json!("auto"));
-    assert!(p.chat(req).await.is_ok());
+    assert!(p.chat(&req).await.is_ok());
 }
 
 /// DT-PRV-OAI-14：chat_stream 成功——SSE chunk 解析 + [DONE] 结束。
@@ -615,7 +615,7 @@ async fn openai_chat_stream_success() {
         .respond_with(ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(sse))
         .expect(1).mount(&server).await;
     let p = create("openai/test-model", None, server.uri());
-    let stream = p.chat_stream(min_request()).await.expect("stream starts");
+    let stream = p.chat_stream(&min_request()).await.expect("stream starts");
     let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].choices[0].delta.content.as_deref(), Some("hi"));
@@ -630,7 +630,7 @@ async fn openai_chat_stream_crlf() {
         .respond_with(ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(sse))
         .expect(1).mount(&server).await;
     let p = create("openai/test-model", None, server.uri());
-    let stream = p.chat_stream(min_request()).await.expect("stream starts");
+    let stream = p.chat_stream(&min_request()).await.expect("stream starts");
     let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
     assert_eq!(chunks.len(), 1);
 }
@@ -644,7 +644,7 @@ async fn openai_chat_stream_data_no_space() {
         .respond_with(ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(sse))
         .expect(1).mount(&server).await;
     let p = create("openai/test-model", None, server.uri());
-    let stream = p.chat_stream(min_request()).await.expect("stream starts");
+    let stream = p.chat_stream(&min_request()).await.expect("stream starts");
     let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].choices[0].delta.content.as_deref(), Some("hi"));
@@ -659,7 +659,7 @@ async fn openai_chat_stream_unknown_role() {
         .respond_with(ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(sse))
         .expect(1).mount(&server).await;
     let p = create("openai/test-model", None, server.uri());
-    let stream = p.chat_stream(min_request()).await.expect("stream starts");
+    let stream = p.chat_stream(&min_request()).await.expect("stream starts");
     let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
     assert_eq!(chunks.len(), 1);
     assert!(matches!(chunks[0].choices[0].delta.role, Some(MessageRole::Unknown)));
@@ -674,7 +674,7 @@ async fn openai_chat_stream_tool_call_no_index() {
         .respond_with(ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(sse))
         .expect(1).mount(&server).await;
     let p = create("openai/test-model", None, server.uri());
-    let stream = p.chat_stream(min_request()).await.expect("stream starts");
+    let stream = p.chat_stream(&min_request()).await.expect("stream starts");
     let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
     assert_eq!(chunks.len(), 1);
     let calls = chunks[0].choices[0].delta.tool_calls.as_ref().unwrap();
@@ -690,7 +690,7 @@ async fn openai_chat_stream_upstream_error() {
         .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
         .expect(1).mount(&server).await;
     let p = create("openai/test-model", Some("k".into()), server.uri());
-    let err = p.chat_stream(min_request()).await.err().expect("should be Err");
+    let err = p.chat_stream(&min_request()).await.err().expect("should be Err");
     assert!(matches!(err, GatewayError::UpstreamError { status: 500, .. }), "{err:?}");
 }
 
@@ -705,7 +705,7 @@ async fn openai_chat_stream_gateway_headers() {
         .expect(1).mount(&server).await;
     let p = create("openai/test-model", None, server.uri());
     let req = request_with_gateway_headers(&[("X-Gateway-Priority", "100")]);
-    let stream = p.chat_stream(req).await.expect("stream starts");
+    let stream = p.chat_stream(&req).await.expect("stream starts");
     let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
     assert_eq!(chunks.len(), 1);
 }
@@ -722,7 +722,7 @@ async fn openai_chat_raw_capture() {
     let mut req = min_request();
     req.raw_capture = Some(cap.clone() as SharedRawCapture);
     let p = create("openai/test-model", None, server.uri());
-    assert!(p.chat(req).await.is_ok());
+    assert!(p.chat(&req).await.is_ok());
     assert!(cap.take_request_body().is_some(), "request body recorded");
     assert!(cap.take_response_body().is_some(), "response frames recorded");
 }
@@ -738,7 +738,7 @@ async fn openai_chat_kv_cache_report_full() {
     let p = create("openai/test-model", None, server.uri());
     let mut req = min_request();
     req.kv_cache_report_full = true;
-    assert!(p.chat(req).await.is_ok());
+    assert!(p.chat(&req).await.is_ok());
 }
 
 /// DT-PRV-OAI-23：chat ContentPart::Reasoning 被转为 Text（上游不拒）。
@@ -752,7 +752,7 @@ async fn openai_chat_reasoning_part_converted_to_text() {
     let p = create("openai/test-model", None, server.uri());
     let mut req = min_request();
     req.messages[0].content = MessageContent::Parts(vec![ContentPart::Reasoning { reasoning: "think".into() }]);
-    assert!(p.chat(req).await.is_ok());
+    assert!(p.chat(&req).await.is_ok());
 }
 
 // ═════════════════════════════════════════════════════════════
@@ -767,7 +767,7 @@ async fn anthropic_chat_success() {
         .respond_with(ResponseTemplate::new(200).set_body_json(fake_anthropic_response()))
         .expect(1).mount(&server).await;
     let p = create("anthropic/claude-test", Some("k".into()), server.uri());
-    let resp = p.chat(min_request()).await.expect("chat ok");
+    let resp = p.chat(&min_request()).await.expect("chat ok");
     assert_eq!(resp.id, "msg_test");
     assert!(matches!(&resp.choices[0].message.content, MessageContent::Text(t) if t == "hi"));
     assert_eq!(resp.usage.as_ref().unwrap().prompt_tokens, 5);
@@ -785,7 +785,7 @@ async fn anthropic_chat_headers() {
         .expect(1).mount(&server).await;
     let p = create("anthropic/claude-test", Some("__YOUR_API_KEY__".into()), server.uri());
     let req = request_with_gateway_headers(&[("x-gateway-priority", "100")]);
-    assert!(p.chat(req).await.is_ok());
+    assert!(p.chat(&req).await.is_ok());
 }
 
 /// DT-PRV-ANT-03：anthropic_version 通过 extra 配置 → 自定义 anthropic-version 头。
@@ -799,7 +799,7 @@ async fn anthropic_custom_api_version() {
         .respond_with(ResponseTemplate::new(200).set_body_json(fake_anthropic_response()))
         .expect(1).mount(&server).await;
     let p = create_full("anthropic/claude-test", Some("k".into()), server.uri(), &extra, &HashMap::new());
-    assert!(p.chat(min_request()).await.is_ok());
+    assert!(p.chat(&min_request()).await.is_ok());
 }
 
 /// DT-PRV-ANT-04：anthropic chat 上游错误返回 UpstreamError。
@@ -810,7 +810,7 @@ async fn anthropic_chat_upstream_error() {
         .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
         .expect(1).mount(&server).await;
     let p = create("anthropic/claude-test", Some("k".into()), server.uri());
-    let err = p.chat(min_request()).await.unwrap_err();
+    let err = p.chat(&min_request()).await.unwrap_err();
     assert!(matches!(err, GatewayError::UpstreamError { status: 401, .. }), "{err:?}");
 }
 
@@ -823,7 +823,7 @@ async fn anthropic_chat_stream_success() {
         .respond_with(ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(sse))
         .expect(1).mount(&server).await;
     let p = create("anthropic/claude-test", None, server.uri());
-    let stream = p.chat_stream(min_request()).await.expect("stream starts");
+    let stream = p.chat_stream(&min_request()).await.expect("stream starts");
     let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
     // 至少有一个 text delta chunk
     let has_text = chunks.iter().any(|c| c.choices.iter().any(|ch| ch.delta.content.as_deref() == Some("hi")));
@@ -849,7 +849,7 @@ async fn anthropic_chat_stream_crlf() {
         .respond_with(ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(sse))
         .expect(1).mount(&server).await;
     let p = create("anthropic/claude-test", None, server.uri());
-    let stream = p.chat_stream(min_request()).await.expect("stream starts");
+    let stream = p.chat_stream(&min_request()).await.expect("stream starts");
     let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
     assert!(chunks.iter().any(|c| c.choices.iter().any(|ch| ch.delta.content.as_deref() == Some("hi"))));
 }
@@ -889,7 +889,7 @@ async fn anthropic_request_system_assistant_tool_conversion() {
         },
         Message { role: MessageRole::Tool, content: MessageContent::Text("[ERROR] boom".into()), name: None, tool_calls: None, tool_call_id: Some("tc1".into()), reasoning_content: None },
     ];
-    p.chat(req).await.expect("chat ok");
+    p.chat(&req).await.expect("chat ok");
     let body = last_request_body(&server).await;
 
     // system：Text → 数组形式 text block
@@ -931,7 +931,7 @@ async fn anthropic_request_system_parts_cache_control() {
         Message { role: MessageRole::User, content: MessageContent::Text("hi".into()), name: None, tool_calls: None, tool_call_id: None, reasoning_content: None },
     ];
     req.extra.insert("system_cache_control".into(), serde_json::json!({"type": "ephemeral"}));
-    p.chat(req).await.expect("chat ok");
+    p.chat(&req).await.expect("chat ok");
     let body = last_request_body(&server).await;
     assert_eq!(body["system"].as_array().unwrap().len(), 2);
     assert_eq!(body["system"][0]["text"], "part-a");
@@ -956,7 +956,7 @@ async fn anthropic_request_user_parts_variants() {
         ]), name: None, tool_calls: None, tool_call_id: None, reasoning_content: None },
         Message { role: MessageRole::Assistant, content: MessageContent::Null, name: None, tool_calls: None, tool_call_id: None, reasoning_content: None },
     ];
-    p.chat(req).await.expect("chat ok");
+    p.chat(&req).await.expect("chat ok");
     let body = last_request_body(&server).await;
     let msgs = body["messages"].as_array().unwrap();
     // user：text + image url + reasoning 三块（Unknown 丢弃）
@@ -981,7 +981,7 @@ async fn anthropic_request_sampling_stop_sequences() {
     req.temperature = Some(0.7);
     req.top_p = Some(0.9);
     req.stop = Some(StopSequence::Single("END".into()));
-    p.chat(req).await.expect("chat 1");
+    p.chat(&req).await.expect("chat 1");
     let body = last_request_body(&server).await;
     assert_eq!(body["temperature"], 0.7);
     assert_eq!(body["top_p"], 0.9);
@@ -991,7 +991,7 @@ async fn anthropic_request_sampling_stop_sequences() {
     let mut req = min_request();
     req.max_tokens = Some(128);
     req.stop = Some(StopSequence::Multiple(vec!["A".into(), "B".into()]));
-    p.chat(req).await.expect("chat 2");
+    p.chat(&req).await.expect("chat 2");
     let body = last_request_body(&server).await;
     assert_eq!(body["max_tokens"], 128);
     assert_eq!(body["stop_sequences"], serde_json::json!(["A", "B"]));
@@ -1011,7 +1011,7 @@ async fn anthropic_request_tools_and_description() {
             parameters: serde_json::json!({"type": "object"}),
         },
     }]);
-    p.chat(req).await.expect("chat ok");
+    p.chat(&req).await.expect("chat ok");
     let body = last_request_body(&server).await;
     assert_eq!(body["tools"][0]["name"], "get_weather");
     assert_eq!(body["tools"][0]["description"], "Get weather");
@@ -1029,7 +1029,7 @@ async fn anthropic_request_response_format_synthetic_tool() {
     req.response_format = Some(serde_json::json!({
         "type": "json_schema", "json_schema": {"schema": {"type": "object", "properties": {"a": {"type": "number"}}}}
     }));
-    p.chat(req).await.expect("chat 1");
+    p.chat(&req).await.expect("chat 1");
     let body = last_request_body(&server).await;
     assert_eq!(body["tools"][0]["name"], "output_json");
     assert_eq!(body["tools"][0]["input_schema"]["properties"]["a"]["type"], "number");
@@ -1038,13 +1038,13 @@ async fn anthropic_request_response_format_synthetic_tool() {
 
     let mut req = min_request();
     req.response_format = Some(serde_json::json!({"type": "json_object"}));
-    p.chat(req).await.expect("chat 2");
+    p.chat(&req).await.expect("chat 2");
     let body = last_request_body(&server).await;
     assert_eq!(body["tools"][0]["input_schema"], serde_json::json!({"type": "object"}));
 
     let mut req = min_request();
     req.response_format = Some(serde_json::json!({"type": "text"}));
-    p.chat(req).await.expect("chat 3");
+    p.chat(&req).await.expect("chat 3");
     let body = last_request_body(&server).await;
     assert!(body.get("tools").is_none(), "text response_format 不合成工具");
 }
@@ -1060,7 +1060,7 @@ async fn anthropic_request_extra_passthrough_and_user() {
     req.extra.insert("metadata".into(), serde_json::json!({"session": "s1"}));
     req.extra.insert("top_k".into(), serde_json::json!(5));
     req.user = Some("u-123".into());
-    p.chat(req).await.expect("chat ok");
+    p.chat(&req).await.expect("chat ok");
     let reqs = server.received_requests().await.unwrap();
     // thinking extra → extended-thinking beta 头（叠加恒有的 prompt-caching beta）
     let beta = reqs.last().unwrap().headers.get("anthropic-beta")
@@ -1093,7 +1093,7 @@ async fn anthropic_response_thinking_tool_use_cache_usage() {
         })))
         .expect(1).mount(&server).await;
     let p = create("anthropic/claude-test", None, server.uri());
-    let resp = p.chat(min_request()).await.expect("chat ok");
+    let resp = p.chat(&min_request()).await.expect("chat ok");
 
     // 有 Reasoning part → Parts 内容（redacted 跳过）
     let parts = match &resp.choices[0].message.content {
@@ -1132,7 +1132,7 @@ async fn anthropic_response_output_json_max_tokens_no_id() {
         })))
         .expect(1).mount(&server).await;
     let p = create("anthropic/claude-test", None, server.uri());
-    let resp = p.chat(min_request()).await.expect("chat ok");
+    let resp = p.chat(&min_request()).await.expect("chat ok");
     // output_json → Text（JSON 序列化），非 tool_call
     assert!(resp.choices[0].message.tool_calls.is_none());
     assert!(matches!(&resp.choices[0].message.content, MessageContent::Text(t) if t == r#"{"a":1}"#));
@@ -1145,7 +1145,7 @@ async fn anthropic_response_output_json_max_tokens_no_id() {
 async fn anthropic_chat_network_and_parse_errors() {
     // 连接失败（死端口）
     let p = create("anthropic/claude-test", None, "http://127.0.0.1:1".into());
-    let err = p.chat(min_request()).await.unwrap_err();
+    let err = p.chat(&min_request()).await.unwrap_err();
     assert!(matches!(err, GatewayError::ProviderError(ref m) if m.contains("unavailable")), "{err:?}");
 
     // 200 但响应体非 JSON
@@ -1154,7 +1154,7 @@ async fn anthropic_chat_network_and_parse_errors() {
         .respond_with(ResponseTemplate::new(200).set_body_string("<html>not json</html>"))
         .expect(1).mount(&server).await;
     let p = create("anthropic/claude-test", None, server.uri());
-    let err = p.chat(min_request()).await.unwrap_err();
+    let err = p.chat(&min_request()).await.unwrap_err();
     assert!(matches!(err, GatewayError::ProviderError(ref m) if m.contains("process upstream")), "{err:?}");
 }
 
@@ -1206,7 +1206,7 @@ async fn anthropic_stream_full_event_matrix() {
         .respond_with(ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(sse))
         .expect(1).mount(&server).await;
     let p = create("anthropic/claude-test", None, server.uri());
-    let stream = p.chat_stream(min_request()).await.expect("stream starts");
+    let stream = p.chat_stream(&min_request()).await.expect("stream starts");
     let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
 
     // 首 chunk：role + input_tokens
@@ -1239,14 +1239,14 @@ async fn anthropic_stream_upstream_and_network_errors() {
         .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
         .expect(1).mount(&server).await;
     let p = create("anthropic/claude-test", None, server.uri());
-    let err = match p.chat_stream(min_request()).await {
+    let err = match p.chat_stream(&min_request()).await {
         Err(e) => e,
         Ok(_) => panic!("expected stream error"),
     };
     assert!(matches!(err, GatewayError::UpstreamError { status: 500, .. }), "{err:?}");
 
     let p = create("anthropic/claude-test", None, "http://127.0.0.1:1".into());
-    let err = match p.chat_stream(min_request()).await {
+    let err = match p.chat_stream(&min_request()).await {
         Err(e) => e,
         Ok(_) => panic!("expected stream error"),
     };
@@ -1305,7 +1305,7 @@ async fn azure_chat_success() {
     let mut extra = HashMap::new();
     extra.insert("api_version".into(), "2024-10-21".into());
     let p = create_full("azure/my-deployment", Some("k".into()), server.uri(), &extra, &HashMap::new());
-    let resp = p.chat(min_request()).await.expect("azure chat ok");
+    let resp = p.chat(&min_request()).await.expect("azure chat ok");
     assert_eq!(resp.id, "chatcmpl-test");
 }
 
@@ -1388,8 +1388,8 @@ fn gemini_provider() -> GeminiProvider {
 
 /// chat 必然失败（死地址），但 to_gemini_request 已执行——本组测试通过断言
 /// `.is_err()` 驱动请求构建各分支。
-async fn gemini_chat_err(req: ChatCompletionRequest) -> GatewayError {
-    gemini_provider().chat(req).await.err().expect("gemini chat must error with dead client")
+async fn gemini_chat_err(req: &ChatCompletionRequest) -> GatewayError {
+    gemini_provider().chat(&req).await.err().expect("gemini chat must error with dead client")
 }
 
 /// DT-PRV-GEM-10：system + user 文本 → systemInstruction + user parts。
@@ -1400,7 +1400,7 @@ async fn gemini_system_and_user_text() {
         Message { role: MessageRole::System, content: MessageContent::Text("sys".into()), name: None, tool_calls: None, tool_call_id: None, reasoning_content: None },
         Message { role: MessageRole::User, content: MessageContent::Text("hi".into()), name: None, tool_calls: None, tool_call_id: None, reasoning_content: None },
     ];
-    assert!(matches!(gemini_chat_err(req).await, GatewayError::ProviderError(_)));
+    assert!(matches!(gemini_chat_err(&req).await, GatewayError::ProviderError(_)));
 }
 
 /// DT-PRV-GEM-11：system 为 Parts → 多 text 块组装 systemInstruction。
@@ -1411,7 +1411,7 @@ async fn gemini_system_parts() {
         Message { role: MessageRole::System, content: MessageContent::Parts(vec![ContentPart::Text { text: "a".into() }, ContentPart::Text { text: "b".into() }]), name: None, tool_calls: None, tool_call_id: None, reasoning_content: None },
         Message { role: MessageRole::User, content: MessageContent::Text("hi".into()), name: None, tool_calls: None, tool_call_id: None, reasoning_content: None },
     ];
-    assert!(matches!(gemini_chat_err(req).await, GatewayError::ProviderError(_)));
+    assert!(matches!(gemini_chat_err(&req).await, GatewayError::ProviderError(_)));
 }
 
 /// DT-PRV-GEM-12：assistant 带 tool_calls → functionCall parts（role=model）。
@@ -1427,7 +1427,7 @@ async fn gemini_assistant_tool_calls() {
             tool_call_id: None, reasoning_content: None,
         },
     ];
-    assert!(matches!(gemini_chat_err(req).await, GatewayError::ProviderError(_)));
+    assert!(matches!(gemini_chat_err(&req).await, GatewayError::ProviderError(_)));
 }
 
 /// DT-PRV-GEM-13：tool 消息 → functionResponse（role=user）。
@@ -1441,7 +1441,7 @@ async fn gemini_tool_result_message() {
             name: None, tool_calls: None, tool_call_id: Some("get_weather".into()), reasoning_content: None,
         },
     ];
-    assert!(matches!(gemini_chat_err(req).await, GatewayError::ProviderError(_)));
+    assert!(matches!(gemini_chat_err(&req).await, GatewayError::ProviderError(_)));
 }
 
 /// DT-PRV-GEM-14：tool 消息 content 为 Parts（取 Text 拼接）。
@@ -1451,7 +1451,7 @@ async fn gemini_tool_result_parts() {
     req.messages = vec![
         Message { role: MessageRole::Tool, content: MessageContent::Parts(vec![ContentPart::Text { text: "r1".into() }, ContentPart::ImageUrl { image_url: ImageUrl { url: "http://x".into(), detail: None } }]), name: None, tool_calls: None, tool_call_id: Some("t".into()), reasoning_content: None },
     ];
-    assert!(matches!(gemini_chat_err(req).await, GatewayError::ProviderError(_)));
+    assert!(matches!(gemini_chat_err(&req).await, GatewayError::ProviderError(_)));
 }
 
 /// DT-PRV-GEM-15：未知 role → 当作 user。
@@ -1461,7 +1461,7 @@ async fn gemini_unknown_role_as_user() {
     req.messages = vec![
         Message { role: MessageRole::Unknown, content: MessageContent::Text("x".into()), name: None, tool_calls: None, tool_call_id: None, reasoning_content: None },
     ];
-    assert!(matches!(gemini_chat_err(req).await, GatewayError::ProviderError(_)));
+    assert!(matches!(gemini_chat_err(&req).await, GatewayError::ProviderError(_)));
 }
 
 /// DT-PRV-GEM-16：user content 为 Parts——text/image(data-uri)/image(url)/reasoning/unknown 全分支。
@@ -1480,7 +1480,7 @@ async fn gemini_user_parts_all_variants() {
         ]),
         name: None, tool_calls: None, tool_call_id: None, reasoning_content: None,
     }];
-    assert!(matches!(gemini_chat_err(req).await, GatewayError::ProviderError(_)));
+    assert!(matches!(gemini_chat_err(&req).await, GatewayError::ProviderError(_)));
 }
 
 /// DT-PRV-GEM-17：data URI 缺少 ;base64, → file_data 兜底。
@@ -1492,7 +1492,7 @@ async fn gemini_data_uri_no_base64_falls_back() {
         content: MessageContent::Parts(vec![ContentPart::ImageUrl { image_url: ImageUrl { url: "data:text/plain,hello".into(), detail: None } }]),
         name: None, tool_calls: None, tool_call_id: None, reasoning_content: None,
     }];
-    assert!(matches!(gemini_chat_err(req).await, GatewayError::ProviderError(_)));
+    assert!(matches!(gemini_chat_err(&req).await, GatewayError::ProviderError(_)));
 }
 
 /// DT-PRV-GEM-18：generationConfig——temperature/topP/maxOutputTokens/candidateCount/stopSequences。
@@ -1505,7 +1505,7 @@ async fn gemini_generation_config_all_fields() {
     req.max_completion_tokens = Some(200); // 优先 max_completion_tokens
     req.n = Some(2);
     req.stop = Some(StopSequence::Multiple(vec!["A".into(), "B".into()]));
-    assert!(matches!(gemini_chat_err(req).await, GatewayError::ProviderError(_)));
+    assert!(matches!(gemini_chat_err(&req).await, GatewayError::ProviderError(_)));
 }
 
 /// DT-PRV-GEM-19：stop 为 Single。
@@ -1513,7 +1513,7 @@ async fn gemini_generation_config_all_fields() {
 async fn gemini_stop_single() {
     let mut req = min_request();
     req.stop = Some(StopSequence::Single("END".into()));
-    assert!(matches!(gemini_chat_err(req).await, GatewayError::ProviderError(_)));
+    assert!(matches!(gemini_chat_err(&req).await, GatewayError::ProviderError(_)));
 }
 
 /// DT-PRV-GEM-20：tools → functionDeclarations（含 description）。
@@ -1521,14 +1521,14 @@ async fn gemini_stop_single() {
 async fn gemini_tools_with_description() {
     let mut req = min_request();
     req.tools = Some(vec![Tool { tool_type: "function".into(), function: ToolFunction { name: "get_weather".into(), description: Some("weather".into()), parameters: serde_json::json!({"type":"object"}) } }]);
-    assert!(matches!(gemini_chat_err(req).await, GatewayError::ProviderError(_)));
+    assert!(matches!(gemini_chat_err(&req).await, GatewayError::ProviderError(_)));
 }
 
 /// DT-PRV-GEM-21：chat_stream 也走 to_gemini_request（死地址 → ProviderError）。
 #[tokio::test]
 async fn gemini_chat_stream_builds_request() {
     let p = gemini_provider();
-    let err = p.chat_stream(min_request()).await.err().expect("stream must error with dead client");
+    let err = p.chat_stream(&min_request()).await.err().expect("stream must error with dead client");
     assert!(matches!(err, GatewayError::ProviderError(_)), "{err:?}");
 }
 
@@ -1536,7 +1536,7 @@ async fn gemini_chat_stream_builds_request() {
 #[tokio::test]
 async fn gemini_no_api_key() {
     let p = GeminiProvider::new(dead_google_client(), None, "gemini-1.5-pro", None, false);
-    assert!(p.chat(min_request()).await.is_err());
+    assert!(p.chat(&min_request()).await.is_err());
 }
 
 /// DT-PRV-GEM-23：gemini provider accessors（direct construct）。
@@ -1585,7 +1585,7 @@ async fn openai_chat_sse_assembled_tool_reasoning_multi() {
     );
     let server = openai_sse_server(sse.to_string()).await;
     let p = create("openai/test-model", None, server.uri());
-    let resp = p.chat(min_request()).await.expect("sse assembled");
+    let resp = p.chat(&min_request()).await.expect("sse assembled");
     assert_eq!(resp.id, "c1");
     assert_eq!(resp.choices.len(), 2, "both choice indexes assembled");
     let c0 = &resp.choices[0];
@@ -1614,7 +1614,7 @@ async fn openai_chat_sse_unparseable_chunks() {
     // 全坏 → 装配失败
     let server = openai_sse_server("data: not-json\n\ndata: also-bad\n\ndata: [DONE]\n\n".to_string()).await;
     let p = create("openai/test-model", None, server.uri());
-    let err = p.chat(min_request()).await.err().expect("no parseable chunks must fail");
+    let err = p.chat(&min_request()).await.err().expect("no parseable chunks must fail");
     match err {
         GatewayError::UpstreamParseError { parse_error, .. } => {
             assert!(parse_error.contains("no parseable data chunks"), "{parse_error}");
@@ -1631,7 +1631,7 @@ async fn openai_chat_sse_unparseable_chunks() {
     );
     let server2 = openai_sse_server(mixed.to_string()).await;
     let p2 = create("openai/test-model", None, server2.uri());
-    let resp = p2.chat(min_request()).await.expect("good chunks survive");
+    let resp = p2.chat(&min_request()).await.expect("good chunks survive");
     assert!(matches!(&resp.choices[0].message.content, MessageContent::Text(t) if t == "ok"));
     assert_eq!(resp.choices[0].finish_reason.as_deref(), Some("stop"));
 }
@@ -1647,7 +1647,7 @@ async fn openai_chat_stream_raw_capture_frames() {
     let cap = Arc::new(boom_core::provider::RawCaptureChannel::default());
     let mut req = min_request();
     req.raw_capture = Some(cap.clone());
-    let mut stream = p.chat_stream(req).await.expect("stream ok");
+    let mut stream = p.chat_stream(&req).await.expect("stream ok");
     let mut n = 0;
     while let Some(_) = stream.next().await { n += 1; }
     assert_eq!(n, 1, "one content chunk, [DONE] ends stream");
@@ -1674,7 +1674,7 @@ async fn openai_chat_stream_dropped_early() {
     sse.push_str("data: [DONE]\n\n");
     let server = openai_sse_server(sse).await;
     let p = create("openai/test-model", None, server.uri());
-    let mut stream = p.chat_stream(min_request()).await.expect("stream ok");
+    let mut stream = p.chat_stream(&min_request()).await.expect("stream ok");
     // 只读一个 chunk 就丢弃 —— receiver 关闭后后台任务必须终止
     let first = stream.next().await;
     assert!(first.is_some(), "first chunk arrives");
@@ -1695,7 +1695,7 @@ async fn openai_chat_raw_capture_upstream_error_body() {
     let cap = Arc::new(boom_core::provider::RawCaptureChannel::default());
     let mut req = min_request();
     req.raw_capture = Some(cap.clone());
-    let err = p.chat(req).await.err().expect("upstream error");
+    let err = p.chat(&req).await.err().expect("upstream error");
     match err {
         GatewayError::UpstreamError { status, message } => {
             assert_eq!(status, 500);
@@ -1721,7 +1721,7 @@ async fn openai_chat_translates_anthropic_thinking_to_reasoning_effort() {
     let mut req = min_request();
     req.from_anthropic_protocol = true;
     req.extra.insert("thinking".into(), serde_json::json!({"type": "enabled", "budget_tokens": 12000}));
-    assert!(p.chat(req).await.is_ok());
+    assert!(p.chat(&req).await.is_ok());
 }
 
 /// DT-PRV-OAI-31：显式 reasoning_effort 优先于 thinking 翻译 —— 客户端已设
@@ -1738,7 +1738,7 @@ async fn openai_chat_explicit_reasoning_effort_wins_over_translation() {
     req.from_anthropic_protocol = true;
     req.extra.insert("thinking".into(), serde_json::json!({"type": "enabled", "budget_tokens": 12000}));
     req.extra.insert("reasoning_effort".into(), serde_json::json!("low"));
-    assert!(p.chat(req).await.is_ok());
+    assert!(p.chat(&req).await.is_ok());
     // 上行 body：reasoning_effort 保持 "low"，thinking 已删
     let received = server.received_requests().await.expect("requests captured");
     let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
@@ -1758,7 +1758,7 @@ async fn openai_chat_native_request_skips_thinking_translation() {
     let p = create("openai/test-model", None, server.uri());
     let mut req = min_request();
     req.extra.insert("thinking".into(), serde_json::json!({"type": "enabled", "budget_tokens": 12000}));
-    assert!(p.chat(req).await.is_ok());
+    assert!(p.chat(&req).await.is_ok());
 }
 
 /// DT-PRV-OAI-33：chat_stream 走同一个 build_request —— 翻译同样生效。
@@ -1774,7 +1774,7 @@ async fn openai_chat_stream_translates_anthropic_thinking() {
     let mut req = min_request();
     req.from_anthropic_protocol = true;
     req.extra.insert("thinking".into(), serde_json::json!({"type": "enabled", "budget_tokens": 6000}));
-    let stream = p.chat_stream(req).await.expect("stream starts");
+    let stream = p.chat_stream(&req).await.expect("stream starts");
     let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
     assert_eq!(chunks.len(), 1);
 }
@@ -1788,12 +1788,12 @@ async fn bedrock_skeleton_not_implemented() {
     let p = boom_provider::bedrock::BedrockProvider::new(
         Client::new(), "anthropic.claude-3", "us-east-1", Some("dep-b".into()), true,
     );
-    let err = p.chat(min_request()).await.err().expect("chat must fail");
+    let err = p.chat(&min_request()).await.err().expect("chat must fail");
     match err {
         GatewayError::ProviderError(msg) => assert!(msg.contains("not yet implemented"), "{msg}"),
         other => panic!("expected ProviderError, got {other:?}"),
     }
-    let serr = p.chat_stream(min_request()).await.err().expect("stream must fail");
+    let serr = p.chat_stream(&min_request()).await.err().expect("stream must fail");
     match serr {
         GatewayError::ProviderError(msg) => assert!(msg.contains("not yet implemented"), "{msg}"),
         other => panic!("expected ProviderError, got {other:?}"),
@@ -1854,7 +1854,7 @@ async fn anthropic_request_deep_content_branches() {
         },
     ];
     req.tool_choice = Some("auto".into());
-    p.chat(req).await.expect("chat ok");
+    p.chat(&req).await.expect("chat ok");
     let body = last_request_body(&server).await;
     let msgs = body["messages"].as_array().unwrap();
     // [user "q", assistant(thinking+text), tool_result, tool_result, user(null→[]), user(unknown→[])]
@@ -1900,7 +1900,7 @@ async fn anthropic_response_deep_block_branches() {
         })))
         .mount(&server).await;
     let p = create("anthropic/claude-test", None, server.uri());
-    let resp = p.chat(min_request()).await.expect("chat ok");
+    let resp = p.chat(&min_request()).await.expect("chat ok");
     assert!(matches!(&resp.choices[0].message.content, MessageContent::Text(t) if t == "hi"),
         "redacted/unknown blocks dropped, text kept");
     assert_eq!(resp.choices[0].finish_reason.as_deref(), Some("length"), "max_tokens → length");
@@ -1918,7 +1918,7 @@ async fn anthropic_response_deep_block_branches() {
         })))
         .mount(&server2).await;
     let p2 = create("anthropic/claude-test", None, server2.uri());
-    let resp2 = p2.chat(min_request()).await.expect("chat ok");
+    let resp2 = p2.chat(&min_request()).await.expect("chat ok");
     assert_eq!(resp2.choices[0].finish_reason.as_deref(), Some("stop"), "missing stop_reason defaults");
     // usage 无条件构造，缺失字段降 0
     let usage2 = resp2.usage.as_ref().expect("usage always built");
@@ -1947,7 +1947,7 @@ async fn anthropic_stream_dropped_early() {
         )
         .mount(&server).await;
     let p = create("anthropic/claude-test", None, server.uri());
-    let mut stream = p.chat_stream(min_request()).await.expect("stream ok");
+    let mut stream = p.chat_stream(&min_request()).await.expect("stream ok");
     let first = stream.next().await;
     assert!(first.is_some());
     drop(stream);

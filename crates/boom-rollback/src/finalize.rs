@@ -17,6 +17,7 @@ pub fn finalize_error(
     stats: Option<&RollbackStats>,
     model: Option<&str>,
     from: Option<&str>,
+    inert: bool,
 ) -> GatewayError {
     if patterns.is_empty() {
         return e;
@@ -25,8 +26,16 @@ pub fn finalize_error(
         if boom_core::context_error::identify(*status, message, patterns).matched {
             if let Some(stats) = stats {
                 // Composite method — counters + per-model + code + deploy
-                // dimension in one call.
-                stats.record_passthrough_400(model, &e, from);
+                // dimension in one call. `inert` = the pool never armed a
+                // chain (rb_fail!'s inert branch): the passthrough did NOT
+                // come from a chain failure, so it must not be counted
+                // into the chain-side bucket the 未救回 breakdown reads
+                // (review 2026-12-01).
+                if inert {
+                    stats.record_passthrough_400_inert(model, &e, from);
+                } else {
+                    stats.record_passthrough_400(model, &e, from);
+                }
             }
             return GatewayError::ContextLengthExceeded(message.clone());
         }

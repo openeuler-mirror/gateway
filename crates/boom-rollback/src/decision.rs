@@ -231,13 +231,13 @@ mod tests {
         impl Provider for Fake {
             async fn chat(
                 &self,
-                _r: ChatCompletionRequest,
+                _r: &ChatCompletionRequest,
             ) -> Result<ChatCompletionResponse, GatewayError> {
                 unimplemented!()
             }
             async fn chat_stream(
                 &self,
-                _r: ChatCompletionRequest,
+                _r: &ChatCompletionRequest,
             ) -> Result<ChatStream, GatewayError> {
                 unimplemented!()
             }
@@ -291,13 +291,13 @@ mod tests {
         impl Provider for Fake {
             async fn chat(
                 &self,
-                _r: ChatCompletionRequest,
+                _r: &ChatCompletionRequest,
             ) -> Result<ChatCompletionResponse, GatewayError> {
                 unimplemented!()
             }
             async fn chat_stream(
                 &self,
-                _r: ChatCompletionRequest,
+                _r: &ChatCompletionRequest,
             ) -> Result<ChatStream, GatewayError> {
                 unimplemented!()
             }

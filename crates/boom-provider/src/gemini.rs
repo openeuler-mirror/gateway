@@ -322,10 +322,10 @@ impl GeminiProvider {
 
 #[async_trait]
 impl Provider for GeminiProvider {
-    async fn chat(&self, mut req: ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
+    async fn chat(&self, req: &ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
         let requested_model = req.model.clone();
-        let gateway_headers = std::mem::take(&mut req.gateway_headers);
-        let body = self.to_gemini_request(&req);
+        let gateway_headers = &req.gateway_headers;
+        let body = self.to_gemini_request(req);
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
             self.model
@@ -368,10 +368,10 @@ impl Provider for GeminiProvider {
         Ok(self.from_gemini_response(body, &requested_model))
     }
 
-    async fn chat_stream(&self, mut req: ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
+    async fn chat_stream(&self, req: &ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
         let requested_model = req.model.clone();
-        let gateway_headers = std::mem::take(&mut req.gateway_headers);
-        let body = self.to_gemini_request(&req);
+        let gateway_headers = &req.gateway_headers;
+        let body = self.to_gemini_request(req);
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
             self.model

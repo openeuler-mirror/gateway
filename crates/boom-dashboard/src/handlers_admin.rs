@@ -725,10 +725,20 @@ where
         serde_json::Value::Null => Ok(None),
         serde_json::Value::String(s) => Ok(Some(vec![s])),
         serde_json::Value::Array(arr) => {
-            let list = arr
-                .into_iter()
-                .filter_map(|item| item.as_str().map(String::from))
-                .collect();
+            // Strict: a non-string entry is an authoring mistake (a silently
+            // dropped number turns a typo'd target into "no target" with
+            // only an s2_unset trace) — reject instead of filtering.
+            let mut list = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item.as_str() {
+                    Some(s) => list.push(s.to_string()),
+                    None => {
+                        return Err(D::Error::custom(
+                            "targets: array entries must all be strings",
+                        ))
+                    }
+                }
+            }
             Ok(Some(list))
         }
         _ => Err(D::Error::custom("targets: expected string, array, or null")),
@@ -4760,9 +4770,9 @@ pub async fn get_rollback_stats(
     // (rollback-design.md §6.1, displayed on the pane):
     //   ① triggers == s1_selected + s1_no_candidate
     //   ② s1_error + s1_no_candidate == s2_selected + s2_unset
-    //      + s2_no_target + s2_gate_skipped
-    //   ③ s1_selected == s1_success + s1_error + s1_guard_error
-    //     s2_selected == s2_success + s2_error + s2_guard_error
+    //      + s2_permission_denied + s2_no_target + s2_gate_skipped
+    //   ③ s1_selected == s1_success + s1_error + s1_guard_error + s1_cancelled
+    //     s2_selected == s2_success + s2_error + s2_guard_error + s2_cancelled
     //
     // `pools` carries the per-model rollback STATE as the three capability
     // labels (design §6.2): stage1 / context / stage2 — each label shows
@@ -4917,20 +4927,33 @@ fn pool_json(
     let context_ok = stage1_ok;
     let targets = state.deployment_store.rollback_targets_of(model);
     let target = targets.first().cloned(); // backward compat: first target for single-target checks
-    let (stage2_ok, stage2_reason, stage2_plain) = match &target {
-        None => (false, "unset", false),
-        Some(t) => {
-            if !has_rows.contains(t) {
-                // No rows at all — dangling (normal write paths + cascade
-                // cleanup make this direct-DB-writes only).
-                (false, "gone", false)
-            } else {
-                let n = enabled_counts.get(t).copied().unwrap_or(0);
-                if n == 0 {
-                    (false, "no_instances", false)
-                } else {
-                    (true, "", !target_declared.get(t).copied().unwrap_or(false))
+    // Multi-target capability (review 2026-11-30): the chain tries ANY
+    // target in priority order (attempt.rs usable.find(gate)) — the label
+    // must reflect that, not just the first entry. `plain` (rescue via an
+    // all-undeclared target pool) only when EVERY usable target is
+    // undeclared; any declared target offers the declared-tier path, which
+    // is not the plain one-shot.
+    let (stage2_ok, stage2_reason, stage2_plain) = if targets.is_empty() {
+        (false, "unset", false)
+    } else {
+        let mut ok = false;
+        let mut all_undeclared = true;
+        for t in targets.iter().filter(|t| has_rows.contains(*t)) {
+            if enabled_counts.get(t).copied().unwrap_or(0) > 0 {
+                ok = true;
+                if target_declared.get(t).copied().unwrap_or(false) {
+                    all_undeclared = false;
                 }
+            }
+        }
+        if ok {
+            (true, "", all_undeclared)
+        } else {
+            let any_rows = targets.iter().any(|t| has_rows.contains(t));
+            if any_rows {
+                (false, "no_instances", false)
+            } else {
+                (false, "gone", false)
             }
         }
     };

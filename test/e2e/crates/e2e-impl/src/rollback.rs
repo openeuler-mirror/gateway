@@ -343,6 +343,32 @@ fn rb008<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<Str
     Box::pin(async move {
         let c = client(env);
 
+        // ⓪ 复位 + 冲刷（套件共享环境的确定性前提）：
+        //    a) 复位 rb-model 两实例的注入残留（前序用例的持续注入）；
+        //    b) 前序用例（RB-001/002/007…）以 KEY_MAIN 产生的配额增量可能
+        //       还没上推——发一个牺牲请求保证有待推送量，然后 poll 水位行
+        //       前进。协议保证累计 UPDATE 与水位 INSERT 同事务：水位前进
+        //       ⇒ 此前所有增量已落进累计行，基线不含窗口外噪声。
+        AdminClient::inject_fail(&env.mock.base_url, "a", 0, 500, "boom").await?;
+        AdminClient::inject_fail(&env.mock.base_url, "b", 0, 500, "boom").await?;
+        let seq0 = env
+            .db
+            .scalar_i64("SELECT COALESCE(MAX(seq), -1) FROM boom_quota_delta", &[])
+            .await?;
+        let flush = c.chat("rb-model", "rb008-flush").await?;
+        anyhow::ensure!(flush.status == 200, "flush request must be 200, got {}", flush.status);
+        // 首次推送有 60s 启动延迟（spawn_sync_task 的 settle delay）——
+        // 95s 窗口覆盖"延迟 + 首个 30s 周期"的最坏组合。
+        env.db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(95),
+                std::time::Duration::from_secs(2),
+                "SELECT COALESCE(MAX(seq), -1) FROM boom_quota_delta",
+                vec![],
+                move |v| v.as_i64().filter(move |s| *s > seq0),
+            )
+            .await?;
+
         // ① 读基线累计值（用 key-level 累计行，同 MI-001 方法）
         use e2e_tools::keys::{key_cumulative_cache_key, CumSuffix};
         use e2e_tools::Bind;
@@ -584,6 +610,180 @@ fn rb010<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<Str
     })
 }
 
+/// RB-011：成功路径零权限开销（U18 回归）——配了全被拒的目标 + 主路径健康
+/// → 请求 200，s2_permission_denied / trigger 零增量。eager 时代的实现会
+/// 在每个成功请求上执行 check_model_access 并灌水计数（不变式②被破坏）；
+/// 链内化之后权限工作只在链触发时发生。
+fn rb011<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let admin = AdminClient::login(&env.gateway("gw-a").base_url, &env.master_key).await?;
+
+        // ⓪ 复位依赖实例的注入（套件共享环境：前序用例的持续注入有残留——
+        //    注入端点 next=0 语义即清除）
+        AdminClient::inject_fail(&env.mock.base_url, "a", 0, 500, "boom").await?;
+
+        // ① stats 基线（计数器自 boot 累积——断言增量）
+        let (_, before) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+        let before_denied = before["s2_permission_denied"].as_u64().unwrap_or(0);
+        let before_triggers = before["triggers"].as_u64().unwrap_or(0);
+
+        // ② 创建私有目标 + rb-a 指向它（形态同 RB-010，但**不注入**）
+        let (st, created) = admin
+            .post_json(
+                "/dashboard/api/admin/models",
+                &serde_json::json!({
+                    "model_name": "rb-priv",
+                    "litellm_model": "openai/gpt-4o-mini",
+                    "api_base": format!("{}/v1", env.mock.base_url),
+                    "api_key": "sk-e2e-mock",
+                    "headers": {"x-e2e-instance": "p"},
+                    "visibility": "private",
+                    "allowed_teams": ["team-x"],
+                }),
+            )
+            .await?;
+        anyhow::ensure!(st == 200, "create rb-priv failed: {} {}", st, created);
+        let priv_id = created["id"].as_str().expect("create_model returns id").to_string();
+        let (st, body) = admin
+            .put_json(
+                "/dashboard/api/admin/models/rollback-target",
+                &serde_json::json!({"model_name": "rb-a", "targets": ["rb-priv"]}),
+            )
+            .await?;
+        anyhow::ensure!(st == 200, "set rb-a target failed: {} {}", st, body);
+
+        // ③ rb-a 健康（无注入）→ KEY_MAIN 请求 200：stage1 正常成功，链不触发
+        let c = client(env);
+        let out = c.chat("rb-a", "rb011-success-path").await?;
+        anyhow::ensure!(out.status == 200, "healthy request must be 200, got {} body={}", out.status, out.body_snippet);
+
+        // ④ 零计数增量：权限检查 / warn / 计数全部未发生
+        let (_, after) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+        let after_denied = after["s2_permission_denied"].as_u64().unwrap_or(0);
+        let after_triggers = after["triggers"].as_u64().unwrap_or(0);
+        anyhow::ensure!(
+            after_denied == before_denied,
+            "s2_permission_denied must not move on success path: {} -> {}",
+            before_denied,
+            after_denied
+        );
+        anyhow::ensure!(
+            after_triggers == before_triggers,
+            "trigger must not move on success path: {} -> {}",
+            before_triggers,
+            after_triggers
+        );
+
+        // ⑤ 清理：恢复 rb-a→rb-b，删除 rb-priv
+        let _ = admin
+            .put_json(
+                "/dashboard/api/admin/models/rollback-target",
+                &serde_json::json!({"model_name": "rb-a", "targets": ["rb-b"]}),
+            )
+            .await?;
+        let _ = admin.delete(&format!("/dashboard/api/admin/models/{}", priv_id)).await?;
+
+        Ok(vec![
+            "success-path request got 200 with all-denied target configured".into(),
+            format!(
+                "counters flat: s2_permission_denied {} -> {}, triggers {} -> {}",
+                before_denied, after_denied, before_triggers, after_triggers
+            ),
+            "cleanup: rb-a target restored to rb-b, rb-priv deleted".into(),
+        ])
+    })
+}
+
+/// RB-012：revision 广播 → 回退目标增量对账生效（U19 路径端到端）——
+/// DB 直插目标行 + bump routing（UPDATE→INSERT，同 boom_state::revision::bump
+/// 语义）→ watcher ≤5s 对账（reload_rollback_targets_db per-key 增量替换）
+/// → 新目标可路由：rb-ctx（单实例，stage1 无候选）在 stage2 于 rb-a 救回。
+/// 目标未经任何 API 写入——纯靠对账通道落地。
+fn rb012<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let admin = AdminClient::login(&env.gateway("gw-a").base_url, &env.master_key).await?;
+
+        // ⓪ 复位依赖实例（c = rb-ctx 触发源，a = rb-a stage2 目标）——
+        //    套件共享环境，前序用例（RB-003/005/010）的持续注入有残留
+        AdminClient::inject_fail(&env.mock.base_url, "c", 0, 500, "boom").await?;
+        AdminClient::inject_fail(&env.mock.base_url, "a", 0, 500, "boom").await?;
+
+        // ① s2_success 基线
+        let (_, before) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+        let before_s2 = before["s2_success"].as_u64().unwrap_or(0);
+
+        // ② DB 直插 rb-ctx → rb-a + bump routing
+        sqlx::query(
+            "INSERT INTO boom_model_rollback_target (model_name, target_model) \
+             VALUES ('rb-ctx', 'rb-a') ON CONFLICT (model_name, target_model) DO NOTHING",
+        )
+        .execute(env.db.pool())
+        .await?;
+        for sql in [
+            "UPDATE boom_config_revision SET revision = revision + 1 WHERE category = 'routing'",
+            "INSERT INTO boom_config_revision (category, revision) \
+             SELECT 'routing', 1 WHERE NOT EXISTS (SELECT 1 FROM boom_config_revision WHERE category = 'routing')",
+        ] {
+            sqlx::query(sql).execute(env.db.pool()).await?;
+        }
+
+        // ③ poll pools：rb-ctx 的 rollback_targets 出现 rb-a（watcher 5s 周期）
+        let admin_for_poll = admin.clone();
+        e2e_tools::poll::poll_until(
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_millis(500),
+            move || {
+                let admin = admin_for_poll.clone();
+                Box::pin(async move {
+                    let (_, stats) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+                    let pools = stats["pools"].as_array().cloned().unwrap_or_default();
+                    let hit = pools.iter().any(|p| {
+                        p["model"] == "rb-ctx"
+                            && p["rollback_targets"]
+                                .as_array()
+                                .map(|t| t.iter().any(|x| x == "rb-a"))
+                                .unwrap_or(false)
+                    });
+                    Ok::<_, anyhow::Error>(hit.then_some(()))
+                })
+            },
+        )
+        .await?;
+
+        // ④ 触发：注入 rb-ctx 实例 c 1×500 → stage1 无候选 → stage2 在 rb-a 救回
+        AdminClient::inject_fail(&env.mock.base_url, "c", 1, 500, "boom").await?;
+        let c = client(env);
+        let out = c.chat("rb-ctx", "rb012-reconciled-target").await?;
+        anyhow::ensure!(out.status == 200, "stage2 rescue via reconciled target must be 200, got {} body={}", out.status, out.body_snippet);
+        let (_, after) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+        let after_s2 = after["s2_success"].as_u64().unwrap_or(0);
+        anyhow::ensure!(
+            after_s2 > before_s2,
+            "s2_success must increase: {} -> {}",
+            before_s2,
+            after_s2
+        );
+
+        // ⑤ 清理：删目标行 + bump
+        sqlx::query(
+            "DELETE FROM boom_model_rollback_target WHERE model_name = 'rb-ctx' AND target_model = 'rb-a'",
+        )
+        .execute(env.db.pool())
+        .await?;
+        sqlx::query(
+            "UPDATE boom_config_revision SET revision = revision + 1 WHERE category = 'routing'",
+        )
+        .execute(env.db.pool())
+        .await?;
+
+        Ok(vec![
+            "reconciled target rb-ctx→rb-a became routable via routing-bump reconcile".into(),
+            format!("stage2 rescued 200 (s2_success {} -> {})", before_s2, after_s2),
+            "cleanup: target row deleted".into(),
+        ])
+    })
+}
+
 pub const ALL: &[CaseEntry] = &[
     CaseEntry {
         id: "RB-001",
@@ -664,5 +864,21 @@ pub const ALL: &[CaseEntry] = &[
         severity: "P1",
         decision_base_shared: false,
         run: rb010,
+    },
+    CaseEntry {
+        id: "RB-011",
+        title: "成功路径零权限开销：全拒目标下健康请求 200 且计数零增量",
+        env_group: EnvGroup::GRollback,
+        severity: "P1",
+        decision_base_shared: false,
+        run: rb011,
+    },
+    CaseEntry {
+        id: "RB-012",
+        title: "revision 广播目标对账：DB 直插 + bump → stage2 在新目标救回",
+        env_group: EnvGroup::GRollback,
+        severity: "P1",
+        decision_base_shared: false,
+        run: rb012,
     },
 ];

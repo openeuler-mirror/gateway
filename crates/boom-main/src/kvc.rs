@@ -374,13 +374,13 @@ mod tests {
     impl Provider for IdentityProvider {
         async fn chat(
             &self,
-            _request: ChatCompletionRequest,
+            _request: &ChatCompletionRequest,
         ) -> Result<boom_core::types::ChatCompletionResponse, boom_core::GatewayError> {
             unimplemented!("closed-loop tests only inspect identity/routing")
         }
         async fn chat_stream(
             &self,
-            _request: ChatCompletionRequest,
+            _request: &ChatCompletionRequest,
         ) -> Result<boom_core::types::ChatStream, boom_core::GatewayError> {
             unimplemented!()
         }

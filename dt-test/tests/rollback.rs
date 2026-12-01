@@ -88,7 +88,7 @@ impl Provider for RbProvider {
     }
     async fn chat(
         &self,
-        request: ChatCompletionRequest,
+        request: &ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, GatewayError> {
         self.seen.lock().unwrap().push(request.gateway_headers.clone());
         if self.ok {
@@ -103,7 +103,7 @@ impl Provider for RbProvider {
     }
     async fn chat_stream(
         &self,
-        _request: ChatCompletionRequest,
+        _request: &ChatCompletionRequest,
     ) -> Result<ChatStream, GatewayError> {
         Err(GatewayError::ConfigError("stream not used in chain tests".into()))
     }
@@ -150,6 +150,7 @@ impl Rig {
             stats: &self.stats,
             patterns: &self.pat,
             fc_queue_timeout_secs: 1,
+            perm_gate: None,
         }
     }
 }
@@ -199,10 +200,11 @@ async fn run_chain(
     };
     let failed_id = failed.deployment_id().unwrap().to_string();
     let req: ChatCompletionRequest = serde_json::from_str(r#"{"model":"m","messages":[]}"#).unwrap();
+    let targets: Vec<String> = target.map(|t| vec![t.to_string()]).unwrap_or_default();
     let out = attempt_rollback_call(
         &rig.rb_ctx(),
         first_error,
-        req,
+        &req,
         None,
         failed,
         Some(failed_id),
@@ -210,7 +212,7 @@ async fn run_chain(
         false,
         None,
         &route,
-        target,
+        &targets,
     )
     .await;
     match out {
@@ -696,5 +698,96 @@ async fn stats_invariants_after_mixed_runs() {
         s.s2_selected,
         s.s2_success + s.s2_error + s.s2_guard_error,
         "inv3b"
+    );
+}
+
+// ── 取消记账（2026-12-01 修复回归）──────────────────────────────
+
+/// 永不返回的 provider：把 stage1 重试吊在 await 点上。
+struct HangingProvider {
+    dep: &'static str,
+}
+
+#[async_trait]
+impl Provider for HangingProvider {
+    fn name(&self) -> &str {
+        "rb-hang"
+    }
+    fn models(&self) -> &[String] {
+        &[]
+    }
+    fn deployment_id(&self) -> Option<&str> {
+        Some(self.dep)
+    }
+    async fn chat(
+        &self,
+        _request: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, GatewayError> {
+        std::future::pending().await
+    }
+    async fn chat_stream(
+        &self,
+        _request: &ChatCompletionRequest,
+    ) -> Result<ChatStream, GatewayError> {
+        std::future::pending().await
+    }
+}
+
+/// 客户端断开 = 外部超时 drop 整条请求 future。链在 stage1 重试 await 点被
+/// 中止时，TerminalGuard 兜底记 `s1_cancelled`，不变式③在取消下闭合：
+/// selected == success + error + guard + cancelled。
+#[tokio::test]
+async fn cancelled_mid_retry_closes_invariant3() {
+    let failed = prov(RbProvider::failing("d1", None, 500, "boom"));
+    let hang: Arc<dyn Provider> = Arc::new(HangingProvider { dep: "d2" });
+    let (store, router) = router_with(&[("m", vec![failed.clone(), hang.clone()])]);
+    let stats = Arc::new(RollbackStats::new());
+    let rig = Rig {
+        store,
+        router,
+        fc: Arc::new(FlowController::new()),
+        stats: stats.clone(),
+        pat: patterns(),
+    };
+
+    let route = RollbackRoute {
+        model: "m",
+        key_hash: None,
+        input_chars: 10,
+        prefix_bytes: b"",
+        candidates: &[failed.clone(), hang.clone()],
+    };
+    let req: ChatCompletionRequest = serde_json::from_str(r#"{"model":"m","messages":[]}"#).unwrap();
+    let first_error = GatewayError::UpstreamError { status: 500, message: "boom".into() };
+
+    let ctx = rig.rb_ctx();
+    let fut = attempt_rollback_call(
+        &ctx,
+        &first_error,
+        &req,
+        None,
+        failed.clone(),
+        Some("d1".into()),
+        None,
+        false,
+        None,
+        &route,
+        &[],
+    );
+    // 外部超时 ≈ 客户端断开：drop 整条链 future（挂起的重试被中止）。
+    let out = tokio::time::timeout(std::time::Duration::from_millis(100), fut).await;
+    assert!(out.is_err(), "hanging retry must not resolve within the window");
+
+    let s = stats.snapshot();
+    assert_eq!(s.s1_selected, 1, "selection happened before the hang");
+    assert_eq!(
+        s.s1_cancelled, 1,
+        "dropped mid-retry must record a cancelled terminal"
+    );
+    assert_eq!(s.s1_success + s.s1_error + s.s1_guard_error, 0);
+    assert_eq!(
+        s.s1_selected,
+        s.s1_success + s.s1_error + s.s1_guard_error + s.s1_cancelled,
+        "invariant ③ closes with the cancelled bucket"
     );
 }

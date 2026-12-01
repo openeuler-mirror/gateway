@@ -106,14 +106,15 @@ const rbSnapshot = {
   s1_success: 1, s1_error: 2, s1_guard_error: 1,
   s2_unset: 1, s2_no_target: 1, s2_gate_skipped: 1,
   s2_selected: 1, s2_success: 1, s2_error: 0, s2_guard_error: 0,
-  passthrough_400: 1, affinity_direct: 1,
+  passthrough_400: 1, passthrough_400_inert: 2, affinity_direct: 1,
   models: {
     "glm-5.3": {
       events: {
         trigger: 6, s1_selected: 4, s1_no_candidate: 2,
         s1_success: 1, s1_error: 2, s1_guard_error: 1,
         s2_unset: 1, s2_no_target: 1, s2_gate_skipped: 1,
-        s2_selected: 1, s2_success: 1, passthrough_400: 1, affinity_direct: 1,
+        s2_selected: 1, s2_success: 1, passthrough_400: 1,
+        passthrough_400_inert: 2, affinity_direct: 1,
       },
       error_codes: {
         "s1_success:InputTokenExceeded": 1,
@@ -121,6 +122,7 @@ const rbSnapshot = {
         "s2_no_target:internal HTTP(500)": 1,
         "s2_gate_skipped:InputTokenExceeded": 1,
         "passthrough_400:InputTokenExceeded": 1,
+        "passthrough_400_inert:InputTokenExceeded": 2,
       },
       deploys: {
         "s1_success:InputTokenExceeded|d-small→d-big": 1,
@@ -129,8 +131,17 @@ const rbSnapshot = {
         "s2_no_target:internal HTTP(500)|d-small": 1,
         "s2_gate_skipped:InputTokenExceeded|d-mid": 1,
         "passthrough_400:InputTokenExceeded|d-small": 1,
+        "passthrough_400_inert:InputTokenExceeded|d-solo": 2,
       },
       avg_retry_ms: 42,
+    },
+    // 链外-only 模型：无链事件、只有 inert 400 透传——决策分解必须渲染
+    // 该节点（2026-12-01 修复前被 total>0||ok>0 过滤掉）。
+    "solo-ctx": {
+      events: { passthrough_400_inert: 1 },
+      error_codes: { "passthrough_400_inert:InputTokenExceeded": 1 },
+      deploys: { "passthrough_400_inert:InputTokenExceeded|d-solo": 1 },
+      avg_retry_ms: null,
     },
   },
   pools: [
@@ -163,7 +174,8 @@ const rbHtml = el.innerHTML;
 
 // ── 全局卡片:两跳行 + 链结局 + 自检 ✓(fixture 不变式成立) ──
 for (const key of ['debug.rollback.s1_label', 'debug.rollback.s2_label',
-                   'debug.rollback.rescued', 'debug.rollback.fail_label']) {
+                   'debug.rollback.rescued', 'debug.rollback.fail_label',
+                   'debug.rollback.inert_label']) {
   if (!rbHtml.includes(key)) fail(`chain card line missing: ${key}`);
 }
 if (!rbHtml.includes('✓')) fail('invariant checkmarks missing');
@@ -171,9 +183,14 @@ if (!rbHtml.includes('✓')) fail('invariant checkmarks missing');
 // ── per-model 树:模型为节点,事件子行,错误码/部署边嵌套 ──
 const statsHtml = rbHtml.split('debug.rollback.pools_title')[0];
 const nodes = statsHtml.split('<div class="rb-tree-node">').slice(1);
-if (nodes.length !== 1) fail(`1 per-model node expected, got ${nodes.length}`);
-const modelNode = nodes[0] || '';
-if (!modelNode.includes('glm-5.3')) fail('model node label missing');
+if (nodes.length !== 2) fail(`2 per-model nodes expected (glm-5.3 + 链外-only solo-ctx), got ${nodes.length}`);
+const modelNode = nodes.find(n => n.includes('glm-5.3')) || '';
+if (!modelNode) fail('model node label missing');
+// 链外-only 模型必须渲染:节点 + inert 标签 + 事件行(修复前被滤掉)
+const inertNode = nodes.find(n => n.includes('solo-ctx')) || '';
+if (!inertNode) fail('inert-only model node missing from decision tree (filter regression)');
+if (!inertNode.includes('debug.rollback.inert_tag')) fail('inert tag on node head missing');
+if (!inertNode.includes('debug.rb.event.passthrough_400_inert')) fail('inert event row missing');
 if (!modelNode.includes('▸')) fail('model node expandable arrow missing');
 // 事件行 = debug.rb.event.* 键(桩 t() 返回 key 原文)
 for (const ev of ['s1_success', 's1_error', 's2_success', 's2_gate_skipped', 'passthrough_400']) {
