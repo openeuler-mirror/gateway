@@ -8008,11 +8008,11 @@
     try {
       const $ = (id) => document.getElementById(id);
       if (kind === "server") {
-        await saveConfigSection("server", {
-          host: $("cfg-server-host").value,
-          port: numOr($("cfg-server-port"), 4000),
-          workers: numOr($("cfg-server-workers"), 4),
-        });
+        await saveConfigSections([
+          ["server.host", $("cfg-server-host").value],
+          ["server.port", numOr($("cfg-server-port"), 4000)],
+          ["server.workers", numOr($("cfg-server-workers"), 4)],
+        ]);
       } else if (kind === "general") {
         // Both channels on this card are DB-authoritative and cluster-scoped:
         // user_tag_headers (boom_user_tag_config) and the router behavior
@@ -8047,22 +8047,16 @@
           // writes below carry it. Any other failure is real and aborts.
           if (!String(e.message || "").includes("Database not available")) throw e;
         }
-        for (const [path, value] of [
+        await saveConfigSections([
           ["router_settings.enable_priority_header", behavior.enable_priority_header],
           ["router_settings.strip_claude_code_attribution", behavior.strip_claude_code_attribution],
           ["router_settings.forward_client_headers", behavior.forward_client_headers],
-        ]) {
-          await api("/admin/config", { method: "PUT", skipConfirm: true, body: JSON.stringify({ path, value }) });
-        }
-        showToast(t("config.saved"));
-        await loadConfigPage();
+        ], { skipConfirm: true });
       } else if (kind === "responses") {
         await saveConfigSections([
-          ["general_settings.responses_store", {
-            enabled: document.getElementById("cfg-resp-enabled").checked,
-            ttl_secs: numOr(document.getElementById("cfg-resp-ttl"), 2592000),
-            max_history_items: numOr(document.getElementById("cfg-resp-max-items"), 1000),
-          }],
+          ["general_settings.responses_store.enabled", $("cfg-resp-enabled").checked],
+          ["general_settings.responses_store.ttl_secs", numOr($("cfg-resp-ttl"), 2592000)],
+          ["general_settings.responses_store.max_history_items", numOr($("cfg-resp-max-items"), 1000)],
         ]);
       } else if (kind === "rate_limit") {
         // Fallback limits are DB-backed (boom_config KV, CATEGORY_PLAN
@@ -8109,26 +8103,24 @@
         showToast(t("config.saved"));
         await loadConfigPage();
       } else if (kind === "health_check") {
-        await saveConfigSection("deployment_health_check", {
-          auto_offline_enabled: $("cfg-hc-auto-off").checked,
-          auto_recovery_enabled: $("cfg-hc-auto-rec").checked,
-          path: $("cfg-hc-path").value || "/metric",
-          failure_threshold: numOr($("cfg-hc-failure-thr"), 3),
-          recovery_threshold: numOr($("cfg-hc-recovery-thr"), 2),
-          offline_check_interval_secs: numOr($("cfg-hc-offline-int"), 30),
-          recovery_check_interval_secs: numOr($("cfg-hc-recovery-int"), 60),
-          request_failure_auto_offline_enabled: $("cfg-hc-req-fail-auto").checked,
-          request_failure_threshold: numOr($("cfg-hc-req-fail-thr"), 3),
-        });
+        await saveConfigSections([
+          ["deployment_health_check.auto_offline_enabled", $("cfg-hc-auto-off").checked],
+          ["deployment_health_check.auto_recovery_enabled", $("cfg-hc-auto-rec").checked],
+          ["deployment_health_check.path", $("cfg-hc-path").value || "/metric"],
+          ["deployment_health_check.failure_threshold", numOr($("cfg-hc-failure-thr"), 3)],
+          ["deployment_health_check.recovery_threshold", numOr($("cfg-hc-recovery-thr"), 2)],
+          ["deployment_health_check.offline_check_interval_secs", numOr($("cfg-hc-offline-int"), 30)],
+          ["deployment_health_check.recovery_check_interval_secs", numOr($("cfg-hc-recovery-int"), 60)],
+          ["deployment_health_check.request_failure_auto_offline_enabled", $("cfg-hc-req-fail-auto").checked],
+          ["deployment_health_check.request_failure_threshold", numOr($("cfg-hc-req-fail-thr"), 3)],
+        ]);
       } else if (kind === "prompt_log") {
         // Retention is DB-authoritative (boom_config KV + CATEGORY_PROMPTLOG
         // broadcast) — direct PUT to the dedicated endpoint, immediate
-        // cluster-wide effect. In no-DB mode that PUT 400s and the section
-        // write below carries the values (YAML is the authority there).
-        // Storage knobs beyond max_segment_mb (seal age, block size) and the
-        // fsync/zstd/backpressure internals are built-in — hidden from the
-        // form, sourced from the loaded config cache on save so a whole-
-        // section rewrite never drops them.
+        // cluster-wide effect. In no-DB mode that PUT 400s and the batched
+        // YAML write below carries the values (YAML is the authority there).
+        // Unexposed sub-trees (jsonl_export, segment.max_segment_age_secs,
+        // segment.block_bytes, otlp.environment) remain untouched in YAML.
         if (!confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
         const retention = {
           enabled: $("cfg-pl-ret-enabled").checked,
@@ -8144,45 +8136,32 @@
         } catch (e) {
           if (!String(e.message || "").includes("Database not available")) throw e;
         }
-        const baseSeg = ((_configCache && _configCache.prompt_log) || {}).segment || {};
         await saveConfigSections([
-          ["prompt_log", {
-            enabled: $("cfg-pl-enabled").checked,
-            dir: $("cfg-pl-dir").value || "/data/prompt_logs",
-            capture_raw_upstream: $("cfg-pl-capture").checked,
-            excluded_keys: parseListInput($("cfg-pl-excluded-keys")),
-            excluded_teams: parseListInput($("cfg-pl-excluded-teams")),
-            record_headers: parseListInput($("cfg-pl-record-headers")),
-            segment: {
-              max_segment_mb: numOr($("cfg-pl-seg-max-mb"), 512),
-              max_segment_age_secs: baseSeg.max_segment_age_secs ?? 86400,
-              block_bytes: baseSeg.block_bytes ?? 10485760,
-            },
-            // Seed-only in YAML (DB mode); carrying the live values keeps the
-            // file from silently dropping the section on whole-section
-            // rewrite and feeds no-DB mode.
-            retention,
-            otlp: {
-              enabled: $("cfg-pl-otlp-enabled").checked,
-              endpoint: $("cfg-pl-otlp-endpoint").value || "",
-              service_name: $("cfg-pl-otlp-service-name").value || "boom-gateway",
-              service_version: $("cfg-pl-otlp-service-version").value || null,
-              timeout_secs: numOr($("cfg-pl-otlp-timeout-secs"), 10),
-              batch_size: numOr($("cfg-pl-otlp-batch-size"), 512),
-              flush_interval_secs: numOr($("cfg-pl-otlp-flush-interval-secs"), 5),
-              max_attribute_bytes: numOr($("cfg-pl-otlp-max-attribute-bytes"), 4096),
-              headers: parseJsonInput($("cfg-pl-otlp-headers"), {}),
-              max_queue_size: numOr($("cfg-pl-otlp-max-queue-size"), 10000),
-              max_queue_bytes: numOr($("cfg-pl-otlp-max-queue-bytes"), 67108864),
-            },
-          }],
+          ["prompt_log.enabled", $("cfg-pl-enabled").checked],
+          ["prompt_log.dir", $("cfg-pl-dir").value || "/data/prompt_logs"],
+          ["prompt_log.capture_raw_upstream", $("cfg-pl-capture").checked],
+          ["prompt_log.excluded_keys", parseListInput($("cfg-pl-excluded-keys"))],
+          ["prompt_log.excluded_teams", parseListInput($("cfg-pl-excluded-teams"))],
+          ["prompt_log.record_headers", parseListInput($("cfg-pl-record-headers"))],
+          ["prompt_log.segment.max_segment_mb", numOr($("cfg-pl-seg-max-mb"), 512)],
+          ["prompt_log.retention", retention],
+          ["prompt_log.otlp.enabled", $("cfg-pl-otlp-enabled").checked],
+          ["prompt_log.otlp.endpoint", $("cfg-pl-otlp-endpoint").value || ""],
+          ["prompt_log.otlp.service_name", $("cfg-pl-otlp-service-name").value || "boom-gateway"],
+          ["prompt_log.otlp.service_version", $("cfg-pl-otlp-service-version").value || null],
+          ["prompt_log.otlp.timeout_secs", numOr($("cfg-pl-otlp-timeout-secs"), 10)],
+          ["prompt_log.otlp.batch_size", numOr($("cfg-pl-otlp-batch-size"), 512)],
+          ["prompt_log.otlp.flush_interval_secs", numOr($("cfg-pl-otlp-flush-interval-secs"), 5)],
+          ["prompt_log.otlp.max_attribute_bytes", numOr($("cfg-pl-otlp-max-attribute-bytes"), 4096)],
+          ["prompt_log.otlp.headers", parseJsonInput($("cfg-pl-otlp-headers"), {})],
+          ["prompt_log.otlp.max_queue_size", numOr($("cfg-pl-otlp-max-queue-size"), 10000)],
+          ["prompt_log.otlp.max_queue_bytes", numOr($("cfg-pl-otlp-max-queue-bytes"), 67108864)],
         ], { skipConfirm: true });
       } else if (kind === "trace") {
         // metrics.enabled is DB-authoritative (boom_config KV) — direct PUT
         // to the dedicated endpoint, immediate effect. The rest of the trace
-        // section is process-level YAML. One confirm covers both channels —
-        // the kind-level confirm below carries the scope copy and the
-        // follow-up saveConfigSections() call skips its own.
+        // section is process-level YAML; unexposed fields such as
+        // capture_tool_details and otlp.environment remain untouched.
         if (!confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
         const metricsOn = $("cfg-tr-metrics-enabled").checked;
         try {
@@ -8191,38 +8170,30 @@
             body: JSON.stringify({ enabled: metricsOn }),
           });
         } catch (e) {
-          // No-DB mode: the switch is YAML-backed there and the section
+          // No-DB mode: the switch is YAML-backed there and the batched
           // write below carries it. Any other failure is real and aborts.
           if (!String(e.message || "").includes("Database not available")) throw e;
         }
         await saveConfigSections([
-          ["trace", {
-            enabled: $("cfg-tr-enabled").checked,
-            capture_body: $("cfg-tr-capture-body").checked,
-            max_body_bytes: numOr($("cfg-tr-max-body-bytes"), 16384),
-            propagate_only: $("cfg-tr-propagate-only").checked,
-            export_without_traceparent: $("cfg-tr-export-without-traceparent").checked,
-            // Seed-only in YAML; carrying the live DB value keeps the file
-            // from silently dropping the field on a whole-section rewrite.
-            metrics: { enabled: metricsOn },
-            report_filter: {
-              tracestate_keys: parseListInput($("cfg-tr-filter-keys")),
-              trace_id_regex: $("cfg-tr-filter-regex").value || null,
-            },
-            otlp: {
-              enabled: $("cfg-tr-otlp-enabled").checked,
-              endpoint: $("cfg-tr-otlp-endpoint").value || "",
-              service_name: $("cfg-tr-otlp-service-name").value || "boom-gateway",
-              service_version: $("cfg-tr-otlp-service-version").value || null,
-              timeout_secs: numOr($("cfg-tr-otlp-timeout-secs"), 10),
-              batch_size: numOr($("cfg-tr-otlp-batch-size"), 512),
-              flush_interval_secs: numOr($("cfg-tr-otlp-flush-interval-secs"), 5),
-              max_attribute_bytes: numOr($("cfg-tr-otlp-max-attribute-bytes"), 4096),
-              headers: parseJsonInput($("cfg-tr-otlp-headers"), {}),
-              max_queue_size: numOr($("cfg-tr-otlp-max-queue-size"), 10000),
-              max_queue_bytes: numOr($("cfg-tr-otlp-max-queue-bytes"), 67108864),
-            },
-          }],
+          ["trace.enabled", $("cfg-tr-enabled").checked],
+          ["trace.capture_body", $("cfg-tr-capture-body").checked],
+          ["trace.max_body_bytes", numOr($("cfg-tr-max-body-bytes"), 16384)],
+          ["trace.propagate_only", $("cfg-tr-propagate-only").checked],
+          ["trace.export_without_traceparent", $("cfg-tr-export-without-traceparent").checked],
+          ["trace.metrics", { enabled: metricsOn }],
+          ["trace.report_filter.tracestate_keys", parseListInput($("cfg-tr-filter-keys"))],
+          ["trace.report_filter.trace_id_regex", $("cfg-tr-filter-regex").value || null],
+          ["trace.otlp.enabled", $("cfg-tr-otlp-enabled").checked],
+          ["trace.otlp.endpoint", $("cfg-tr-otlp-endpoint").value || ""],
+          ["trace.otlp.service_name", $("cfg-tr-otlp-service-name").value || "boom-gateway"],
+          ["trace.otlp.service_version", $("cfg-tr-otlp-service-version").value || null],
+          ["trace.otlp.timeout_secs", numOr($("cfg-tr-otlp-timeout-secs"), 10)],
+          ["trace.otlp.batch_size", numOr($("cfg-tr-otlp-batch-size"), 512)],
+          ["trace.otlp.flush_interval_secs", numOr($("cfg-tr-otlp-flush-interval-secs"), 5)],
+          ["trace.otlp.max_attribute_bytes", numOr($("cfg-tr-otlp-max-attribute-bytes"), 4096)],
+          ["trace.otlp.headers", parseJsonInput($("cfg-tr-otlp-headers"), {})],
+          ["trace.otlp.max_queue_size", numOr($("cfg-tr-otlp-max-queue-size"), 10000)],
+          ["trace.otlp.max_queue_bytes", numOr($("cfg-tr-otlp-max-queue-bytes"), 67108864)],
         ], { skipConfirm: true });
       } else if (kind === "router") {
         // The scheduling-policy group (schedule_policy / key_affinity_* /
@@ -8230,9 +8201,9 @@
         // DB-authoritative (boom_router_policy single row) — direct PUT to
         // the dedicated endpoint; boom-main rebuilds the policy (+ the KV
         // trie on a policy flip, live-resizes the LRU on a max_blocks-only
-        // change) and bumps CATEGORY_ROUTER_POLICY. The rest of
-        // router_settings is process-level YAML. One confirm covers both
-        // channels.
+        // change) and bumps CATEGORY_ROUTER_POLICY. Only fields owned by this
+        // card are patched into YAML, leaving rollback, model_group_alias,
+        // auto_router, enable_workflow, and General-card switches untouched.
         if (!confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
         const dbPolicy = {
           schedule_policy: $("cfg-rs-policy").value,
@@ -8248,40 +8219,18 @@
             body: JSON.stringify(dbPolicy),
           });
         } catch (e) {
-          // No-DB mode: the group is YAML-backed there and the section
+          // No-DB mode: the group is YAML-backed there and the batched
           // write below carries it. Any other failure is real and aborts.
           if (!String(e.message || "").includes("Database not available")) throw e;
         }
         await saveConfigSections([
-          ["router_settings", {
-            // Seed-only in DB mode; carrying the live values keeps the file
-            // from silently dropping the fields on a whole-section rewrite.
-            schedule_policy: dbPolicy.schedule_policy,
-            key_affinity_context_threshold: dbPolicy.key_affinity_context_threshold,
-            key_affinity_ttl_secs: dbPolicy.key_affinity_ttl_secs,
-            rebalance_threshold: dbPolicy.rebalance_threshold,
-            flow_control_queue_timeout_secs: numOr($("cfg-rs-flow-timeout"), 1200),
-            // These three editors live on the General card; their inputs are
-            // still in the DOM when this save fires (config page renders all
-            // cards at once, hidden panels included).
-            enable_priority_header: $("cfg-gen-priority-hdr").checked,
-            strip_claude_code_attribution: $("cfg-gen-strip-cc").checked,
-            forward_client_headers: parseListInput($("cfg-gen-forward-hdrs")),
-            // model_group_alias is DB-owned (alias CRUD on the Models page);
-            // the update_config_section path rejects it. Strip the key so the
-            // whole-section replace doesn't try to write it.
-            // The backend replaces the whole router_settings section, so every
-            // sub-tree must be re-submitted. kvc_aware reads the live inputs
-            // (its card shares this save button); auto_router and
-            // enable_workflow (feature-parked switch, YAML-only) have no
-            // editor and are passed through verbatim.
-            kvc_aware: {
-              max_blocks: dbPolicy.kvc_max_blocks,
-              router_ttl_secs: dbPolicy.kvc_router_ttl_secs,
-            },
-            auto_router: cfg.router_settings.auto_router ?? null,
-            enable_workflow: cfg.router_settings.enable_workflow ?? false,
-          }],
+          ["router_settings.schedule_policy", dbPolicy.schedule_policy],
+          ["router_settings.key_affinity_context_threshold", dbPolicy.key_affinity_context_threshold],
+          ["router_settings.key_affinity_ttl_secs", dbPolicy.key_affinity_ttl_secs],
+          ["router_settings.rebalance_threshold", dbPolicy.rebalance_threshold],
+          ["router_settings.flow_control_queue_timeout_secs", numOr($("cfg-rs-flow-timeout"), 1200)],
+          ["router_settings.kvc_aware.max_blocks", dbPolicy.kvc_max_blocks],
+          ["router_settings.kvc_aware.router_ttl_secs", dbPolicy.kvc_router_ttl_secs],
         ], { skipConfirm: true });
       }
     } catch (err) { alert(t("common.error_prefix", { message: err.message })); }
@@ -8291,20 +8240,26 @@
     await saveConfigSections([[path, value]]);
   }
 
-  // Multi-section save: fires all PUTs first, then a single page reload.
-  // Reloading between writes would drop the other sections' DOM inputs
-  // before they are read. The batch is confirmed once up front; the PUTs
-  // then bypass api()'s per-call confirm via skipConfirm. `opts.skipConfirm`
-  // is for kind-level flows that already confirmed (dedicated-endpoint
-  // branches like router/trace).
+  // Multi-path save: sends a single atomic PUT (`{ patches: [...] }` when
+  // updating multiple paths, or `{ path, value }` for one) so the backend
+  // validates once, writes config.yaml once, and reloads once.
   async function saveConfigSections(pairs, opts = {}) {
     if (!opts.skipConfirm) {
       if (!confirm(t("common.confirm_write"))) {
         throw new Error(t("common.canceled"));
       }
     }
-    for (const [path, value] of pairs) {
+    if (pairs.length === 1) {
+      const [path, value] = pairs[0];
       await api("/admin/config", { method: "PUT", skipConfirm: true, body: JSON.stringify({ path, value }) });
+    } else if (pairs.length > 1) {
+      await api("/admin/config", {
+        method: "PUT",
+        skipConfirm: true,
+        body: JSON.stringify({
+          patches: pairs.map(([path, value]) => ({ path, value })),
+        }),
+      });
     }
     showToast(t("config.saved"));
     await loadConfigPage();

@@ -1271,14 +1271,13 @@ impl Config {
     }
 }
 
-/// Load config from a YAML file with env var resolution.
-/// Compatible with litellm's `proxy_server_config.yaml`.
-pub fn load_config(path: &str) -> Result<Config, GatewayError> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| GatewayError::ConfigError(format!("Failed to read config {}: {}", path, e)))?;
-
+/// Parse and validate a YAML configuration document string (with `${VAR}` and
+/// `os.environ/VAR` expansion applied). Shared by [`load_config`] and
+/// [`serialize_and_validate_raw_yaml`] so disk loads and pre-write validation
+/// enforce identical rules.
+pub fn parse_and_validate_config_str(content: &str) -> Result<Config, GatewayError> {
     // Resolve env vars in raw YAML before parsing.
-    let resolved = resolve_env_vars_in_text(&content);
+    let resolved = resolve_env_vars_in_text(content);
 
     let mut config: Config = serde_yaml::from_str(&resolved)
         .map_err(|e| GatewayError::ConfigError(format!("Failed to parse config: {}", e)))?;
@@ -1325,6 +1324,30 @@ pub fn load_config(path: &str) -> Result<Config, GatewayError> {
             )));
         }
     }
+
+    Ok(config)
+}
+
+/// Serialize a raw `serde_yaml::Value` document and validate that the rendered
+/// YAML parses and passes all [`Config`] semantic checks after environment
+/// variable expansion. Returns `(yaml_string, parsed_config)` so callers can
+/// reject invalid updates before overwriting `config.yaml` or rolling `.bak`.
+pub fn serialize_and_validate_raw_yaml(
+    value: &serde_yaml::Value,
+) -> Result<(String, Config), GatewayError> {
+    let yaml_str = serde_yaml::to_string(value)
+        .map_err(|e| GatewayError::ConfigError(format!("Failed to serialize YAML: {}", e)))?;
+    let config = parse_and_validate_config_str(&yaml_str)?;
+    Ok((yaml_str, config))
+}
+
+/// Load config from a YAML file with env var resolution.
+/// Compatible with litellm's `proxy_server_config.yaml`.
+pub fn load_config(path: &str) -> Result<Config, GatewayError> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| GatewayError::ConfigError(format!("Failed to read config {}: {}", path, e)))?;
+
+    let config = parse_and_validate_config_str(&content)?;
 
     tracing::info!(
         "Config loaded: {} model(s), policy={}",
@@ -1541,10 +1564,13 @@ pub fn write_yaml_string_atomic(path: &str, yaml_str: &str) -> Result<(), Gatewa
     Ok(())
 }
 
-/// Set a value at a nested YAML path (e.g., `["server", "host"]`).
+/// Set a value at a nested YAML path (e.g., `["server", "host"]`), replacing
+/// the target node wholesale.
 ///
-/// Creates intermediate mappings as needed. Used by the web admin path to
-/// apply surgical edits without disturbing the rest of the document.
+/// Creates intermediate mappings as needed. Used by full-section snapshot
+/// export (`merge_runtime_sections`) where exact replacement is desired. For
+/// partial dashboard/API edits that must preserve unexposed sibling fields,
+/// env-var references, and masked secrets, use [`merge_yaml_path`].
 pub fn set_yaml_path(
     root: &mut serde_yaml::Value,
     path: &[&str],
@@ -1572,6 +1598,196 @@ pub fn set_yaml_path(
         }
         if !mapping.contains_key(&key) {
             mapping.insert(key.clone(), serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+        }
+        current = mapping.get_mut(&key).unwrap();
+    }
+    Ok(())
+}
+
+/// Placeholder string written by [`mask_secrets_in_place`].
+pub const SECRET_MASK: &str = "****";
+
+/// Paths whose `Mapping` keys are user-defined dictionary entries
+/// (`HashMap<String, V>`) rather than struct fields. Updating one of these
+/// replaces the key set (so deleted entries are removed) while still preserving
+/// unedited env-var references and masked secret values on retained keys.
+fn is_freeform_map_path(path: &[&str]) -> bool {
+    matches!(
+        path,
+        ["prompt_log", "otlp", "headers"]
+            | ["trace", "otlp", "headers"]
+            | ["router_settings", "auto_router", "tiers"]
+    )
+}
+
+/// True when `text` contains a `${VAR}` or `os.environ/VAR` reference
+/// recognized by [`resolve_env_vars_in_text`].
+pub fn contains_env_reference(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (i, ch) in text.char_indices() {
+        if ch == '$' && i + 1 < text.len() && bytes[i + 1] == b'{' {
+            if let Some(end) = find_closing_brace(text, i + 2) {
+                if is_valid_env_var(&text[i + 2..end]) {
+                    return true;
+                }
+            }
+        }
+    }
+    for (i, part) in text.split("os.environ/").enumerate() {
+        if i > 0 {
+            let end = part
+                .find(|c: char| !c.is_alphanumeric() && c != '_')
+                .unwrap_or(part.len());
+            if is_valid_env_var(&part[..end]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn should_preserve_raw_string(old_raw: &str, new_val: &str) -> bool {
+    if old_raw == new_val {
+        return true;
+    }
+    if contains_env_reference(new_val) {
+        return false;
+    }
+    contains_env_reference(old_raw) && resolve_env_vars_in_text(old_raw) == new_val
+}
+
+fn merge_yaml_node(
+    full_path: &[&str],
+    field_name: Option<&str>,
+    existing: &mut serde_yaml::Value,
+    incoming: serde_yaml::Value,
+) {
+    if !existing.is_null()
+        && field_name.is_some_and(is_secret_field)
+        && incoming.as_str() == Some(SECRET_MASK)
+    {
+        return;
+    }
+
+    if let (serde_yaml::Value::String(old_s), serde_yaml::Value::String(new_s)) =
+        (&*existing, &incoming)
+    {
+        if should_preserve_raw_string(old_s, new_s) {
+            return;
+        }
+    }
+
+    if is_freeform_map_path(full_path) {
+        if let serde_yaml::Value::Mapping(new_map) = incoming {
+            let old_map = existing.as_mapping();
+            let mut merged = serde_yaml::Mapping::new();
+            for (k, new_v) in new_map {
+                let key_name = k.as_str();
+                let mut child_path: Vec<&str> = full_path.to_vec();
+                if let Some(kn) = key_name {
+                    child_path.push(kn);
+                }
+                if let Some(old_v) = old_map.and_then(|m| m.get(&k)) {
+                    let mut slot = old_v.clone();
+                    merge_yaml_node(&child_path, key_name, &mut slot, new_v);
+                    merged.insert(k, slot);
+                } else if !(key_name.is_some_and(is_secret_field)
+                    && new_v.as_str() == Some(SECRET_MASK))
+                {
+                    merged.insert(k, new_v);
+                }
+            }
+            *existing = serde_yaml::Value::Mapping(merged);
+            return;
+        }
+        *existing = incoming;
+        return;
+    }
+
+    match existing {
+        serde_yaml::Value::Mapping(old_map) if incoming.is_mapping() => {
+            let serde_yaml::Value::Mapping(new_map) = incoming else {
+                unreachable!();
+            };
+            for (k, new_v) in new_map {
+                let key_name = k.as_str();
+                let mut child_path: Vec<&str> = full_path.to_vec();
+                if let Some(kn) = key_name {
+                    child_path.push(kn);
+                }
+                if let Some(old_v) = old_map.get_mut(&k) {
+                    merge_yaml_node(&child_path, key_name, old_v, new_v);
+                } else if !(key_name.is_some_and(is_secret_field)
+                    && new_v.as_str() == Some(SECRET_MASK))
+                {
+                    old_map.insert(k, new_v);
+                }
+            }
+        }
+        slot => {
+            *slot = incoming;
+        }
+    }
+}
+
+/// Merge `new_value` into `root` at `path` (e.g. `["prompt_log"]` or
+/// `["server", "port"]`) with schema-aware preservation:
+///
+/// - Struct mappings merge recursively so omitted sibling/nested fields in
+///   `config.yaml` (e.g. `prompt_log.jsonl_export`, `server.instance_id`,
+///   `trace.capture_tool_details`, `router_settings.rollback`) survive partial
+///   form saves.
+/// - Free-form dictionary leaves (`*.otlp.headers`, `auto_router.tiers`)
+///   replace their key set so deleted entries are removed.
+/// - Unedited `${VAR}` / `os.environ/VAR` references survive when the caller
+///   echoes back the resolved runtime value from `GET /admin/config`.
+/// - Secret fields (`Authorization`, `master_key`, `api_key`, etc.) keep their
+///   stored value when the caller echoes back the `"****"` mask.
+pub fn merge_yaml_path(
+    root: &mut serde_yaml::Value,
+    path: &[&str],
+    new_value: serde_yaml::Value,
+) -> Result<(), GatewayError> {
+    if path.is_empty() {
+        merge_yaml_node(&[], None, root, new_value);
+        return Ok(());
+    }
+
+    if root.is_null() {
+        *root = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+    }
+
+    let mut current = root;
+    for (i, segment) in path.iter().enumerate() {
+        let is_last = i == path.len() - 1;
+        if !current.is_mapping() {
+            return Err(GatewayError::ConfigError(format!(
+                "YAML path segment '{}' expects a mapping",
+                segment
+            )));
+        }
+        let mapping = current.as_mapping_mut().unwrap();
+        let key = serde_yaml::Value::String((*segment).to_string());
+        if is_last {
+            if let Some(existing) = mapping.get_mut(&key) {
+                merge_yaml_node(path, Some(segment), existing, new_value);
+            } else {
+                let mut slot = serde_yaml::Value::Null;
+                merge_yaml_node(path, Some(segment), &mut slot, new_value);
+                if !slot.is_null() || mapping.contains_key(&key) {
+                    mapping.insert(key, slot);
+                } else {
+                    mapping.insert(key, serde_yaml::Value::Null);
+                }
+            }
+            return Ok(());
+        }
+        let needs_map = mapping.get(&key).map_or(true, |v| v.is_null());
+        if needs_map {
+            mapping.insert(
+                key.clone(),
+                serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+            );
         }
         current = mapping.get_mut(&key).unwrap();
     }
@@ -2693,5 +2909,273 @@ responses_ws:
         assert_eq!(cfg.outbound_buffer, 32);
         assert_eq!(cfg.send_timeout_ms, 5_000);
         assert_eq!(cfg.max_connections_per_key, 2);
+    }
+}
+
+#[cfg(test)]
+mod merge_yaml_path_tests {
+    use super::*;
+
+    fn yaml(src: &str) -> serde_yaml::Value {
+        serde_yaml::from_str(src).expect("valid yaml")
+    }
+
+    #[test]
+    fn preserves_unexposed_siblings_and_nested_fields_across_sections() {
+        let mut root = yaml(
+            r#"
+server:
+  host: 0.0.0.0
+  port: 4000
+  workers: 4
+  instance_id: gw-node-a
+general_settings:
+  responses_store:
+    enabled: true
+    ttl_secs: 2592000
+    max_history_items: 1000
+    force_persist: true
+prompt_log:
+  enabled: false
+  dir: /data/prompt_logs
+  segment:
+    max_segment_mb: 512
+    max_segment_age_secs: 86400
+    block_bytes: 10485760
+  jsonl_export:
+    enabled: true
+    dir: os.environ/BOOM_TEST_MERGE_EXPORT_DIR
+    max_file_mb: 128
+    max_files: 9
+    max_file_age_secs: 900
+  otlp:
+    enabled: false
+    environment: prod
+trace:
+  enabled: false
+  capture_tool_details: true
+  otlp:
+    enabled: false
+    environment: prod
+router_settings:
+  schedule_policy: round_robin
+  enable_workflow: true
+  model_group_alias:
+    gpt-4: gpt-4o
+  rollback:
+    context:
+      patterns:
+        - code:CustomOverflow
+"#,
+        );
+
+        // Partial section updates omit unexposed fields across all 5 cards.
+        merge_yaml_path(
+            &mut root,
+            &["server"],
+            yaml("host: 127.0.0.1\nport: 4100\nworkers: 8\n"),
+        )
+        .unwrap();
+        merge_yaml_path(
+            &mut root,
+            &["general_settings", "responses_store"],
+            yaml("enabled: true\nttl_secs: 3600\nmax_history_items: 200\n"),
+        )
+        .unwrap();
+        merge_yaml_path(
+            &mut root,
+            &["prompt_log"],
+            yaml("enabled: true\nsegment:\n  max_segment_mb: 256\notlp:\n  enabled: true\n"),
+        )
+        .unwrap();
+        merge_yaml_path(&mut root, &["trace"], yaml("enabled: true\n")).unwrap();
+        merge_yaml_path(
+            &mut root,
+            &["router_settings"],
+            yaml("flow_control_queue_timeout_secs: 300\n"),
+        )
+        .unwrap();
+
+        assert_eq!(root["server"]["port"].as_u64(), Some(4100));
+        assert_eq!(root["server"]["instance_id"].as_str(), Some("gw-node-a"));
+        assert_eq!(
+            root["general_settings"]["responses_store"]["force_persist"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            root["prompt_log"]["segment"]["max_segment_mb"].as_u64(),
+            Some(256)
+        );
+        assert_eq!(
+            root["prompt_log"]["segment"]["block_bytes"].as_u64(),
+            Some(10_485_760)
+        );
+        assert_eq!(
+            root["prompt_log"]["jsonl_export"]["dir"].as_str(),
+            Some("os.environ/BOOM_TEST_MERGE_EXPORT_DIR")
+        );
+        assert_eq!(
+            root["prompt_log"]["otlp"]["environment"].as_str(),
+            Some("prod")
+        );
+        assert_eq!(root["trace"]["capture_tool_details"].as_bool(), Some(true));
+        assert_eq!(root["trace"]["otlp"]["environment"].as_str(), Some("prod"));
+        assert_eq!(
+            root["router_settings"]["rollback"]["context"]["patterns"][0].as_str(),
+            Some("code:CustomOverflow")
+        );
+        assert_eq!(
+            root["router_settings"]["model_group_alias"]["gpt-4"].as_str(),
+            Some("gpt-4o")
+        );
+        assert_eq!(
+            root["router_settings"]["enable_workflow"].as_bool(),
+            Some(true)
+        );
+
+        // Partial sub-section update on jsonl_export flips only `enabled`
+        // without dropping `dir` or rotation caps.
+        merge_yaml_path(
+            &mut root,
+            &["prompt_log"],
+            yaml("jsonl_export:\n  enabled: false\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            root["prompt_log"]["jsonl_export"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            root["prompt_log"]["jsonl_export"]["dir"].as_str(),
+            Some("os.environ/BOOM_TEST_MERGE_EXPORT_DIR")
+        );
+        assert_eq!(
+            root["prompt_log"]["jsonl_export"]["max_files"].as_u64(),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn preserves_env_references_when_resolved_value_echoed_back() {
+        let var_a = "BOOM_MERGE_ENV_REF_A";
+        let var_b = "BOOM_MERGE_ENV_REF_B";
+        env::set_var(var_a, "/mnt/logs/node1");
+        env::set_var(var_b, "http://collector.internal:4318");
+
+        let mut root = yaml(
+            r#"
+prompt_log:
+  dir: os.environ/BOOM_MERGE_ENV_REF_A
+  otlp:
+    endpoint: ${BOOM_MERGE_ENV_REF_B}
+"#,
+        );
+
+        // Echoing back the runtime-resolved values keeps both env references.
+        merge_yaml_path(
+            &mut root,
+            &["prompt_log"],
+            yaml(
+                "dir: /mnt/logs/node1\notlp:\n  endpoint: http://collector.internal:4318\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            root["prompt_log"]["dir"].as_str(),
+            Some("os.environ/BOOM_MERGE_ENV_REF_A")
+        );
+        assert_eq!(
+            root["prompt_log"]["otlp"]["endpoint"].as_str(),
+            Some("${BOOM_MERGE_ENV_REF_B}")
+        );
+
+        // Explicitly changing to a new value updates it.
+        merge_yaml_path(
+            &mut root,
+            &["prompt_log", "dir"],
+            serde_yaml::Value::String("/mnt/logs/override".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(root["prompt_log"]["dir"].as_str(), Some("/mnt/logs/override"));
+
+        env::remove_var(var_a);
+        env::remove_var(var_b);
+    }
+
+    #[test]
+    fn replaces_freeform_headers_map_while_preserving_masked_secrets() {
+        let mut root = yaml(
+            r#"
+prompt_log:
+  otlp:
+    headers:
+      Authorization: ${OTEL_SECRET_HEADER}
+      X-Api-Key: real-key-value
+      X-Legacy: drop-me
+"#,
+        );
+
+        // UI echoes "****" for masked secret keys, drops X-Legacy, adds X-Team.
+        merge_yaml_path(
+            &mut root,
+            &["prompt_log", "otlp", "headers"],
+            yaml("Authorization: \"****\"\nX-Api-Key: \"****\"\nX-Team: core\n"),
+        )
+        .unwrap();
+
+        let headers = root["prompt_log"]["otlp"]["headers"]
+            .as_mapping()
+            .expect("headers mapping");
+        assert_eq!(
+            headers
+                .get(serde_yaml::Value::String("Authorization".into()))
+                .and_then(|v| v.as_str()),
+            Some("${OTEL_SECRET_HEADER}")
+        );
+        assert_eq!(
+            headers
+                .get(serde_yaml::Value::String("X-Api-Key".into()))
+                .and_then(|v| v.as_str()),
+            Some("real-key-value")
+        );
+        assert_eq!(
+            headers
+                .get(serde_yaml::Value::String("X-Team".into()))
+                .and_then(|v| v.as_str()),
+            Some("core")
+        );
+        assert!(!headers.contains_key(serde_yaml::Value::String("X-Legacy".into())));
+
+        // Rotating a secret to a non-mask value updates it; removing a secret
+        // key from the map deletes it.
+        merge_yaml_path(
+            &mut root,
+            &["prompt_log", "otlp", "headers"],
+            yaml("Authorization: Bearer rotated-secret\nX-Team: core\n"),
+        )
+        .unwrap();
+        let headers = root["prompt_log"]["otlp"]["headers"].as_mapping().unwrap();
+        assert_eq!(
+            headers
+                .get(serde_yaml::Value::String("Authorization".into()))
+                .and_then(|v| v.as_str()),
+            Some("Bearer rotated-secret")
+        );
+        assert!(!headers.contains_key(serde_yaml::Value::String("X-Api-Key".into())));
+    }
+
+    #[test]
+    fn serialize_and_validate_rejects_invalid_semantics() {
+        let mut root = yaml("server:\n  port: 4000\n");
+        merge_yaml_path(
+            &mut root,
+            &["router_settings", "kvc_aware", "max_blocks"],
+            serde_yaml::Value::Number(0.into()),
+        )
+        .unwrap();
+        let err = serialize_and_validate_raw_yaml(&root)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("max_blocks"), "{err}");
     }
 }

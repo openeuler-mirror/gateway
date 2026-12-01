@@ -1658,22 +1658,21 @@ impl AppState {
         )
     }
 
-    /// Update a single config section in the live `config.yaml` and reload.
+    /// Merge one or more dotted config paths into the live `config.yaml` and
+    /// trigger a single hot-reload.
     ///
-    /// `path` is dotted (`server`, `router_settings.kvc_aware`). Reads raw
-    /// YAML, sets the path to `value` (converted from JSON), writes back
-    /// atomically, then reloads.
-    ///
-    /// Returns a summary string on success or an error message. Used by the
-    /// Config page's section editors.
-    pub async fn update_config_section(
+    /// Uses [`boom_config::merge_yaml_path`] so partial section updates
+    /// preserve unexposed sibling/nested fields (e.g. `prompt_log.jsonl_export`,
+    /// `server.instance_id`, `trace.capture_tool_details`,
+    /// `router_settings.rollback`), unexpanded `${VAR}` / `os.environ/VAR`
+    /// references, and `"****"`-masked secret values. Validates the merged
+    /// document in memory before rolling `.bak` or writing to disk.
+    pub async fn update_config_sections(
         &self,
-        path: &str,
-        value: serde_json::Value,
+        patches: Vec<(String, serde_json::Value)>,
     ) -> Result<String, String> {
-        let segments: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
-        if segments.is_empty() {
-            return Err("Empty config path".to_string());
+        if patches.is_empty() {
+            return Err("Empty config patch list".to_string());
         }
 
         let Some(config_path) = &self.config_path else {
@@ -1685,11 +1684,10 @@ impl AppState {
             );
         };
 
-        // Business config is DB-owned. Writing these sections to YAML would
-        // create a second authority that the reconcile path deliberately
-        // ignores (or, pre-M4, partially consumes for workflow/cost) — reject
-        // with a pointer to the right surface instead of silently doing the
-        // wrong thing on the next reload.
+        // Business config is DB-owned. Writing these sections (or any sub-path
+        // beneath them) to YAML would create a second authority that the
+        // reconcile path deliberately ignores — reject with a pointer to the
+        // right surface instead of silently doing the wrong thing on reload.
         const DB_OWNED_PATHS: [&str; 9] = [
             "model_list",
             "plan_settings",
@@ -1701,27 +1699,63 @@ impl AppState {
             "trace.metrics.enabled",
             "rate_limit",
         ];
-        if DB_OWNED_PATHS.contains(&path) {
-            return Err(format!(
-                "'{path}' is managed in the database (dashboard CRUD), not in \
-                 config.yaml; use the dashboard's export/write-back buttons to \
-                 refresh the YAML snapshot"
-            ));
-        }
 
-        backup_yaml(config_path);
+        let mut parsed_patches: Vec<(String, Vec<String>, serde_yaml::Value)> =
+            Vec::with_capacity(patches.len());
+        for (raw_path, value) in patches {
+            let trimmed = raw_path.trim();
+            let segments: Vec<String> = trimmed
+                .split('.')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if segments.is_empty() {
+                return Err("Empty config path".to_string());
+            }
+            let canonical_path = segments.join(".");
+            if DB_OWNED_PATHS.iter().any(|owned| {
+                canonical_path == *owned
+                    || canonical_path
+                        .strip_prefix(owned)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            }) {
+                return Err(format!(
+                    "'{canonical_path}' is managed in the database (dashboard CRUD), not in \
+                     config.yaml; use the dashboard's export/write-back buttons to \
+                     refresh the YAML snapshot"
+                ));
+            }
+            let yaml_value = json_to_yaml(&value).map_err(|e| format!("JSON→YAML: {}", e))?;
+            parsed_patches.push((canonical_path, segments, yaml_value));
+        }
 
         let mut root: serde_yaml::Value = boom_config::read_raw_yaml(config_path)
             .map_err(|e| format!("Failed to read config: {}", e))?;
 
-        let yaml_value = json_to_yaml(&value).map_err(|e| format!("JSON→YAML: {}", e))?;
-        boom_config::set_yaml_path(&mut root, &segments, yaml_value)
-            .map_err(|e| format!("Failed to set path: {}", e))?;
+        for (_, segments, yaml_value) in &parsed_patches {
+            let seg_refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+            boom_config::merge_yaml_path(&mut root, &seg_refs, yaml_value.clone())
+                .map_err(|e| format!("Failed to set path: {}", e))?;
+        }
 
-        boom_config::write_yaml_atomic(config_path, &root)
+        // Validate the merged YAML document (including prompt_log pass-through)
+        // in memory BEFORE rolling .bak or overwriting config.yaml.
+        let (rendered, validated) = boom_config::serialize_and_validate_raw_yaml(&root)
+            .map_err(|e| format!("Invalid config: {}", e))?;
+        if let Some(ref pl) = validated.prompt_log {
+            serde_json::from_value::<boom_promptlog::PromptLogConfig>(pl.clone())
+                .map_err(|e| format!("Invalid prompt_log config: {}", e))?;
+        }
+
+        backup_yaml(config_path);
+        boom_config::write_yaml_string_atomic(config_path, &rendered)
             .map_err(|e| format!("Failed to write config: {}", e))?;
 
-        tracing::info!(path = %path, "Config section updated");
+        let updated_paths: Vec<&str> = parsed_patches
+            .iter()
+            .map(|(p, _, _)| p.as_str())
+            .collect();
+        tracing::info!(paths = ?updated_paths, "Config paths updated");
 
         self.reload()
             .await

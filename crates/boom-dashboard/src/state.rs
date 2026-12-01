@@ -106,13 +106,11 @@ pub enum AdminCommand {
     WriteBackConfig {
         reply: oneshot::Sender<Result<String, String>>,
     },
-    /// Update a singleton config section (e.g., `server`, `router_settings`)
-    /// by replacing it wholesale in the live `config.yaml`. Path is dotted
-    /// (`router_settings.kvc_aware`); value is the new JSON-serializable content.
-    /// Triggers a reload after writing.
-    UpdateConfigSection {
-        path: String,
-        value: Value,
+    /// Merge one or more dotted config paths into the live `config.yaml` in a
+    /// single atomic write + pre-validated hot-reload pass. Preserves unexposed
+    /// sibling fields, env-var references, and masked secrets.
+    UpdateConfigSections {
+        patches: Vec<(String, Value)>,
         reply: oneshot::Sender<Result<String, String>>,
     },
     /// Replace the DB-authoritative scheduling policy group

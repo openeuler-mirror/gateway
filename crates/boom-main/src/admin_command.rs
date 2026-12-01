@@ -99,8 +99,8 @@ async fn process_command(state: &AppState, cmd: AdminCommand) {
                 let _ = reply.send(Err(format!("Reload failed: {}", e)));
             }
         },
-        AdminCommand::UpdateConfigSection { path, value, reply } => {
-            let result = state.update_config_section(&path, value).await;
+        AdminCommand::UpdateConfigSections { patches, reply } => {
+            let result = state.update_config_sections(patches).await;
             let _ = reply.send(result);
         }
         AdminCommand::SetRouterPolicy { policy, reply } => {
