@@ -3,7 +3,6 @@
 > **版本**：v2 · 2026-07
 > **状态**：生产验证中（L2 PromptPrefix 🟡 / L0/L1/L3 ✅ / L4 AgentAffinity 🔄 roadmap）
 > **配套文档**：
-> - [用户感知模块](./user-facing-modules.md) — 面向业务方的功能描述
 > - [内部请求流](./internal-request-flow.md) — 面向开发者的逐行代码追踪
 > - [KV-Cache 设计](./kvc-aware-design.md) — L3 KvcAware 完整设计
 
@@ -680,7 +679,6 @@ CMD ["boom-main", "--config", "/etc/boom/config.yaml"]
 | `crates/boom-routing/src/policy/` | L0~L3 调度策略实现 |
 | `crates/boom-kvindex/src/` | ZMQ subscriber + TokenPrefixIndex Trie |
 | `crates/boom-dashboard/src/admin_command.rs` | AdminCommand enum 定义 |
-| `docs/user-facing-modules.md` | 用户感知功能详细描述 |
 | `docs/internal-request-flow.md` | 内部请求流逐行追踪 |
 | `docs/kvc-aware-design.md` | L3 KvcAware 完整设计 |
 
