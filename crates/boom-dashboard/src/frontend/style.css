@@ -1843,6 +1843,69 @@ div[id$="-table-wrap"]:not(.bare) > table > thead:first-child > tr:first-child >
 }
 .team-pick:hover { color: var(--text); background: var(--surface3); }
 .team-pick.selected { color: var(--success); font-weight: 600; }
+
+/* ── Decision tree: group labels + collapsible event rows ── */
+.rb-tree-group-label {
+  font-size: 12px; color: var(--text3); font-weight: 600;
+  padding: 6px 0 2px 24px; margin-top: 4px;
+  border-bottom: 1px solid var(--border);
+  letter-spacing: 0.5px;
+  user-select: none;
+}
+.rb-tree-evt {
+  cursor: pointer; display: flex; align-items: center; gap: 6px;
+  padding: 4px 0 4px 36px;
+  transition: background var(--transition);
+}
+.rb-tree-evt:hover { background: var(--surface3); }
+.rb-tree-evt .rb-tree-arrow {
+  font-size: 10px; color: var(--text3); width: 12px;
+  transition: transform var(--transition);
+}
+.rb-tree-evt.rb-evt-open .rb-tree-arrow {
+  transform: rotate(90deg);
+}
+.rb-tree-evt-children {
+  display: none;
+}
+.rb-tree-evt-children.rb-evt-children-open {
+  display: block;
+}
+
+/* ── Rollback target picker: searchable single-select (tp- visual family) ── */
+.rbt-list { display: block; padding: 6px; }
+.rbt-search {
+  width: 100%; margin-bottom: 6px; padding: 6px 8px;
+  background: var(--surface2); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); color: var(--text); font-size: 12.5px;
+}
+.rbt-search:focus { outline: none; border-color: var(--primary); }
+.rbt-items { display: block; max-height: 220px; overflow-y: auto; }
+.rbt-item {
+  display: block; padding: 5px 8px; font-size: 12.5px; color: var(--text3);
+  cursor: pointer; user-select: none; border-radius: 4px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.rbt-item:hover { color: var(--text); background: var(--surface3); }
+.rbt-item.selected { color: var(--success); font-weight: 600; }
+
+/* ── Rollback chain card: per-stage rows with semantic chips ── */
+.rb-chain-card { padding: 8px 12px; }
+.rb-chain-row {
+  display: flex; align-items: baseline; gap: 12px;
+  padding: 6px 0; border-bottom: 1px solid var(--border);
+  font-size: 13px; line-height: 1.5;
+}
+.rb-chain-row:last-child { border-bottom: none; }
+.rb-chain-label {
+  flex: 0 0 140px; font-weight: 600; color: var(--text2); font-size: 12.5px;
+  white-space: nowrap;
+}
+.rb-chain-vals { flex: 1; display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
+.rb-chain-ok { color: var(--success); font-weight: 500; }
+.rb-chain-fail { color: var(--danger); font-weight: 500; }
+.rb-chain-skip { color: var(--text3); }
+.kcs-dim .kcs-value { color: var(--text3); }
 .mcc-item-all { font-weight: 600; }
 .mcc-divider { height: 1px; background: var(--border); margin: 4px 0; }
 
@@ -2569,10 +2632,10 @@ input[list] {
 }
 .kcs-value {
   font-size: 24px; font-weight: 500; color: var(--text); line-height: 1.1;
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: tabular-nums; text-align: left;
 }
 .kcs-label {
-  font-size: 12px; color: var(--text3);
+  font-size: 12px; color: var(--text3); text-align: left; text-align: left;
   letter-spacing: 0; margin-top: 4px;
 }
 .kcs-warn .kcs-value { color: var(--warn, #e2a600); }
@@ -4048,7 +4111,7 @@ input[list] {
   padding: 5px 12px 5px 34px; font-size: 12px;
 }
 .rb-tree-child:hover { background: var(--surface3); }
-.rb-tree-model { color: var(--text2); }
+.rb-tree-model { color: var(--text2); flex: 1; text-align: left; }
 .rb-tree-val {
   color: var(--text); font-weight: 500;
   font-variant-numeric: tabular-nums;

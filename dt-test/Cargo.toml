@@ -19,6 +19,7 @@ boom-auth = { path = "../crates/boom-auth" }
 boom-provider = { path = "../crates/boom-provider" }
 boom-limiter = { path = "../crates/boom-limiter" }
 boom-routing = { path = "../crates/boom-routing" }
+boom-rollback = { path = "../crates/boom-rollback" }
 boom-audit = { path = "../crates/boom-audit" }
 boom-ctxaware = { path = "../crates/boom-ctxaware" }
 boom-flowcontrol = { path = "../crates/boom-flowcontrol" }

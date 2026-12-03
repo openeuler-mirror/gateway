@@ -343,46 +343,78 @@ impl OpenAIProvider {
         self
     }
 
-    fn build_request(&self, mut req: ChatCompletionRequest) -> serde_json::Value {
-        // Extract internal flags before serialization (they are skip_serializing).
+    fn build_request(&self, req: &ChatCompletionRequest) -> serde_json::Value {
+        // Internal flags are read out of the borrowed request; every wire-shape
+        // transform is applied to the serialized Value below. The struct is
+        // never mutated — the caller keeps ownership (rollback retry borrows).
         let kv_cache_report_full = req.kv_cache_report_full;
+        let from_anthropic_protocol = req.from_anthropic_protocol;
+
+        // Serialize — `extra` is flattened into the body, so non-standard
+        // fields (service_tier, store, reasoning_effort, ...) reach OpenAI-
+        // compatible upstreams as-is.
+        let mut body = serde_json::to_value(req).unwrap_or_default();
 
         // Replace model name with the actual provider model ID.
-        req.model = self.model.clone();
-        // Convert internal ContentPart::Reasoning to ContentPart::Text so that
-        // upstream OpenAI-compatible APIs don't reject the unknown "reasoning" type.
-        for msg in &mut req.messages {
-            if let MessageContent::Parts(parts) = &mut msg.content {
-                for part in parts.iter_mut() {
-                    if let ContentPart::Reasoning { reasoning } = part {
-                        *part = ContentPart::Text { text: std::mem::take(reasoning) };
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(
+                "model".to_string(),
+                serde_json::Value::String(self.model.clone()),
+            );
+        }
+
+        // Convert internal ContentPart::Reasoning ("type":"reasoning") to a
+        // Text part ("type":"text") at the Value level so that upstream
+        // OpenAI-compatible APIs don't reject the unknown "reasoning" type.
+        // (Formerly a struct-level walk — the borrow contract forbids that.)
+        if let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
+            for msg in messages.iter_mut() {
+                if let Some(parts) = msg.get_mut("content").and_then(|c| c.as_array_mut()) {
+                    for part in parts.iter_mut() {
+                        if part.get("type").and_then(|t| t.as_str()) == Some("reasoning") {
+                            if let Some(text) = part.get("reasoning").cloned() {
+                                if let Some(obj) = part.as_object_mut() {
+                                    obj.insert(
+                                        "type".to_string(),
+                                        serde_json::Value::String("text".into()),
+                                    );
+                                    obj.remove("reasoning");
+                                    obj.insert("text".to_string(), text);
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        // Anthropic-origin requests carry the `thinking` param in `extra`.
-        // The OpenAI protocol has no `thinking` field — translate it to
-        // `reasoning_effort` so OpenAI-compatible upstreams (vLLM et al.)
-        // honor the client's thinking intent instead of silently ignoring it.
-        // An explicitly set `reasoning_effort` always wins. `thinking` is
-        // removed either way: Anthropic vocabulary never goes on the wire here.
-        if req.from_anthropic_protocol {
-            if !req.extra.contains_key("reasoning_effort") {
-                if let Some(effort) = req
-                    .extra
+
+        // Anthropic-origin requests carry the `thinking` param in `extra`
+        // (flattened into the body's top level). The OpenAI protocol has no
+        // `thinking` field — translate it to `reasoning_effort` so OpenAI-
+        // compatible upstreams (vLLM et al.) honor the client's thinking
+        // intent instead of silently ignoring it. An explicitly set
+        // `reasoning_effort` always wins. `thinking` is removed either way:
+        // Anthropic vocabulary never goes on the wire here.
+        if from_anthropic_protocol {
+            let needs_effort = body.get("reasoning_effort").is_none();
+            if needs_effort {
+                let effort = body
                     .get("thinking")
-                    .and_then(boom_core::anthropic::translate_anthropic_thinking_to_reasoning_effort)
-                {
-                    req.extra
-                        .insert("reasoning_effort".to_string(), serde_json::json!(effort));
+                    .and_then(boom_core::anthropic::translate_anthropic_thinking_to_reasoning_effort);
+                if let Some(effort) = effort {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.insert(
+                            "reasoning_effort".to_string(),
+                            serde_json::Value::String(effort),
+                        );
+                    }
                 }
             }
-            req.extra.remove("thinking");
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("thinking");
+            }
         }
-        // Serialize — `extra` is flattened into the body, so non-standard
-        // fields (service_tier, store, reasoning_effort, ...) reach OpenAI-
-        // compatible upstreams as-is.
-        let mut body = serde_json::to_value(&req).unwrap_or_default();
+
         boom_core::request_defaults::apply(&mut body, &self.request_defaults);
 
         // Inject vllm_xargs for KV cache full reporting when requested by gateway.
@@ -401,10 +433,13 @@ impl OpenAIProvider {
 
 #[async_trait]
 impl Provider for OpenAIProvider {
-    async fn chat(&self, mut req: ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
-        // Take gateway-internal headers out before the request is serialized.
-        let gateway_headers = std::mem::take(&mut req.gateway_headers);
-        let raw_capture = std::mem::take(&mut req.raw_capture);
+    async fn chat(&self, req: &ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
+        // Gateway-internal side channels are read out of the borrowed request
+        // (skip-serialized, so they never reach the wire). raw_capture is an
+        // Arc handle — cloning it is cheap; the request itself is never
+        // mutated (the caller keeps ownership for the rollback retry).
+        let gateway_headers = &req.gateway_headers;
+        let raw_capture = req.raw_capture.clone();
         let body = self.build_request(req);
         // Record the exact serialized bytes — reqwest's .json() serializes
         // the same Value with the same serializer, so this is byte-identical
@@ -508,10 +543,10 @@ impl Provider for OpenAIProvider {
         Ok(parsed)
     }
 
-    async fn chat_stream(&self, mut req: ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
-        // Take gateway-internal headers out before the request is serialized.
-        let gateway_headers = std::mem::take(&mut req.gateway_headers);
-        let raw_capture = std::mem::take(&mut req.raw_capture);
+    async fn chat_stream(&self, req: &ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
+        // Same borrowed-request contract as chat() — see the note there.
+        let gateway_headers = &req.gateway_headers;
+        let raw_capture = req.raw_capture.clone();
         let mut body = self.build_request(req);
         // Ensure stream is enabled and request usage in the final chunk.
         if let Some(obj) = body.as_object_mut() {
@@ -892,7 +927,7 @@ mod tests {
             "prompt_cache_key".to_string(),
             serde_json::json!("pc-1"),
         );
-        let _ = provider.chat(req).await.unwrap();
+        let _ = provider.chat(&req).await.unwrap();
     }
 
     /// Matches a chat-completions body whose JSON contains `expect` and does
@@ -937,7 +972,7 @@ mod tests {
             .mount(&server)
             .await;
         let provider = provider_for(server.uri(), None);
-        let _ = provider.chat(req).await.unwrap();
+        let _ = provider.chat(&req).await.unwrap();
     }
 
     /// Anthropic-origin request with thinking enabled: the `thinking` param
@@ -975,7 +1010,7 @@ mod tests {
         let provider = provider_for("http://localhost".to_string(), None)
             .with_request_defaults(defaults.as_object().unwrap().clone());
 
-        let body = provider.build_request(req);
+        let body = provider.build_request(&req);
         assert_eq!(body["reasoning_effort"], "none");
         assert_eq!(body["temperature"], serde_json::json!(0.2));
         assert!(body.get("thinking").is_none());
@@ -1055,7 +1090,7 @@ mod tests {
 
         let provider = provider_for(server.uri(), None);
         let req = request_with_headers(&[("X-Gateway-Priority", "100")]);
-        assert!(provider.chat(req).await.is_ok());
+        assert!(provider.chat(&req).await.is_ok());
     }
 
     #[tokio::test]
@@ -1071,7 +1106,7 @@ mod tests {
 
         let provider = provider_for(server.uri(), None);
         let req = request_with_headers(&[("X-Gateway-Priority", "0")]);
-        assert!(provider.chat(req).await.is_ok());
+        assert!(provider.chat(&req).await.is_ok());
     }
 
     #[tokio::test]
@@ -1087,7 +1122,7 @@ mod tests {
 
         let provider = provider_for(server.uri(), None);
         let req = request_with_headers(&[("X-Gateway-Priority", "42")]);
-        assert!(provider.chat(req).await.is_ok());
+        assert!(provider.chat(&req).await.is_ok());
     }
 
     #[tokio::test]
@@ -1108,7 +1143,7 @@ mod tests {
 
         let provider = provider_for(server.uri(), None);
         let req = request_with_headers(&[("X-Gateway-Priority", "100")]);
-        assert!(provider.chat_stream(req).await.is_ok());
+        assert!(provider.chat_stream(&req).await.is_ok());
     }
 
     #[tokio::test]
@@ -1125,7 +1160,7 @@ mod tests {
 
         let provider = provider_for(server.uri(), Some("__YOUR_API_KEY__".to_string()));
         let req = request_with_headers(&[("X-Gateway-Priority", "100")]);
-        assert!(provider.chat(req).await.is_ok());
+        assert!(provider.chat(&req).await.is_ok());
     }
 
     /// When gateway_headers is empty (e.g. priority injection disabled), the
@@ -1142,7 +1177,7 @@ mod tests {
 
         let provider = provider_for(server.uri(), None);
         let req = request_with_headers(&[]);
-        assert!(provider.chat(req).await.is_ok());
+        assert!(provider.chat(&req).await.is_ok());
 
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
@@ -1168,7 +1203,7 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(request_with_headers(&[])).await.expect("missing usage must not fail parsing");
+        let resp = provider.chat(&request_with_headers(&[])).await.expect("missing usage must not fail parsing");
         assert!(resp.usage.is_none());
     }
 
@@ -1186,7 +1221,7 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let err = provider.chat(request_with_headers(&[])).await.unwrap_err();
+        let err = provider.chat(&request_with_headers(&[])).await.unwrap_err();
         match err {
             GatewayError::UpstreamParseError { parse_error, raw_body } => {
                 assert!(
@@ -1214,7 +1249,7 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(request_with_headers(&[])).await.expect("BOM-prefixed JSON must parse");
+        let resp = provider.chat(&request_with_headers(&[])).await.expect("BOM-prefixed JSON must parse");
         assert!(resp.usage.is_some());
     }
 
@@ -1242,7 +1277,7 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(request_with_headers(&[])).await.expect("SSE answer must be assembled");
+        let resp = provider.chat(&request_with_headers(&[])).await.expect("SSE answer must be assembled");
         assert_eq!(resp.id, "chatcmpl-1");
         assert_eq!(resp.object, "chat.completion");
         assert_eq!(resp.choices.len(), 1);
@@ -1277,7 +1312,7 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(request_with_headers(&[])).await.expect("missing passthrough fields must not fail parsing");
+        let resp = provider.chat(&request_with_headers(&[])).await.expect("missing passthrough fields must not fail parsing");
         assert!(matches!(
             &resp.choices[0].message.content,
             MessageContent::Text(text) if text == "hi"
@@ -1306,7 +1341,7 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let stream = provider.chat_stream(request_with_headers(&[])).await.expect("stream must start");
+        let stream = provider.chat_stream(&request_with_headers(&[])).await.expect("stream must start");
         let chunks: Vec<_> = stream
             .filter_map(|c| async move { c.ok() })
             .collect()
@@ -1376,7 +1411,7 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let stream = provider.chat_stream(request_with_headers(&[])).await.expect("stream must start");
+        let stream = provider.chat_stream(&request_with_headers(&[])).await.expect("stream must start");
         let chunks: Vec<_> = stream
             .filter_map(|c| async move { c.ok() })
             .collect()
@@ -1415,7 +1450,7 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let stream = provider.chat_stream(request_with_headers(&[])).await.expect("stream must start");
+        let stream = provider.chat_stream(&request_with_headers(&[])).await.expect("stream must start");
         let chunks: Vec<_> = stream
             .filter_map(|c| async move { c.ok() })
             .collect()
@@ -1446,7 +1481,7 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let stream = provider.chat_stream(request_with_headers(&[])).await.expect("stream must start");
+        let stream = provider.chat_stream(&request_with_headers(&[])).await.expect("stream must start");
         let chunks: Vec<_> = stream
             .filter_map(|c| async move { c.ok() })
             .collect()
@@ -1480,7 +1515,7 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let stream = provider.chat_stream(request_with_headers(&[])).await.expect("stream must start");
+        let stream = provider.chat_stream(&request_with_headers(&[])).await.expect("stream must start");
         let chunks: Vec<_> = stream
             .filter_map(|c| async move { c.ok() })
             .collect()
@@ -1514,7 +1549,7 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(request_with_headers(&[])).await.expect("partial usage must not fail parsing");
+        let resp = provider.chat(&request_with_headers(&[])).await.expect("partial usage must not fail parsing");
         let usage = resp.usage.expect("usage must be captured");
         assert_eq!(usage.prompt_tokens, 5);
         assert_eq!(usage.completion_tokens, 0);
@@ -1545,7 +1580,7 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(request_with_headers(&[])).await.expect("null identity fields must not fail parsing");
+        let resp = provider.chat(&request_with_headers(&[])).await.expect("null identity fields must not fail parsing");
         assert_eq!(resp.id, "");
         assert_eq!(resp.model, "");
     }
@@ -1572,7 +1607,7 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(request_with_headers(&[])).await.expect("unknown role must not fail parsing");
+        let resp = provider.chat(&request_with_headers(&[])).await.expect("unknown role must not fail parsing");
         assert!(matches!(resp.choices[0].message.role, MessageRole::Unknown));
     }
 
@@ -1608,7 +1643,7 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(request_with_headers(&[])).await.expect("unknown content part must not fail parsing");
+        let resp = provider.chat(&request_with_headers(&[])).await.expect("unknown content part must not fail parsing");
         let MessageContent::Parts(parts) = &resp.choices[0].message.content else {
             panic!("expected parts content");
         };

@@ -432,48 +432,110 @@ mod tests {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// RollbackStats — global counters for the debug page (design §10)
+// ═══════════════════════════════════════════════════════════════════
+// RollbackStats — chain-level counters for the debug page
+// (docs/rollback-design.md §6.1)
 // ═══════════════════════════════════════════════════════════════════
 
 /// Process-lifetime rollback counters, mirroring the KvcSchedulerStats
 /// pattern: held at AppState top level (survives config reloads — the
 /// module's functions are stateless, so per-module fields would reset).
 ///
-/// Two invariants hold by construction (the debug pane displays them):
-///   identify_total == identify_miss + pool_inert + no_target + fallback_selected
-///   fallback_selected == retry_success + retry_error + guard_error
+/// Chain vocabulary (rollback-design.md §6.1). Three invariants hold by
+/// construction (the debug pane displays them):
+///   ① triggers == s1_selected + s1_no_candidate
+///   ② s1_error + s1_no_candidate ==
+///     s2_selected + s2_unset + s2_permission_denied + s2_no_target
+///       + s2_gate_skipped
+///   ③ s1_selected == s1_success + s1_error + s1_guard_error + s1_cancelled
+///     s2_selected == s2_success + s2_error + s2_guard_error + s2_cancelled
+/// (guard errors, the permission gate, and cancellation are terminal — a
+/// guard-swap failure made no provider call, a gated-out stage2 makes none,
+/// and a cancelled hop (request future dropped mid-retry, client
+/// disconnect) lost its real terminal — the Drop backstop records the
+/// cancelled bucket so ③ closes; none of the three flows into stage2.)
+///
+/// Pools the chain never runs on (chain_capable == false — handler's
+/// non-clone path) produce NO records at all: "不生效不可怕，不可见才
+/// 可怕" cuts both ways — zero counters IS the visibility for them.
 #[derive(Default)]
 pub struct RollbackStats {
-    identify_total: std::sync::atomic::AtomicU64,
-    identify_miss: std::sync::atomic::AtomicU64,
-    pool_inert: std::sync::atomic::AtomicU64,
-    no_target: std::sync::atomic::AtomicU64,
-    fallback_selected: std::sync::atomic::AtomicU64,
-    retry_success: std::sync::atomic::AtomicU64,
-    retry_error: std::sync::atomic::AtomicU64,
-    guard_error: std::sync::atomic::AtomicU64,
-    no_fallback_return: std::sync::atomic::AtomicU64,
-    /// Converged requests: affinity direct hit on a rollback-capable pool,
-    /// no rollback needed (the memory-follow is working). Denominator with
-    /// retry_success for the convergence rate shown on the debug pane.
+    /// Provider Err entering the chain (every admission-phase error on a
+    /// capable pool — no error-class filter; design U1).
+    triggers: std::sync::atomic::AtomicU64,
+    // ── stage1 (same-model retry) ──
+    /// A stage1 candidate was selected (retry follows).
+    s1_selected: std::sync::atomic::AtomicU64,
+    /// No stage1 candidate (single-instance pool, or the error class's
+    /// candidate set is empty — e.g. context error in an all-undeclared
+    /// pool). These flow straight to the stage2 evaluation.
+    s1_no_candidate: std::sync::atomic::AtomicU64,
+    s1_success: std::sync::atomic::AtomicU64,
+    /// The stage1 retry call itself failed → stage2 evaluation.
+    s1_error: std::sync::atomic::AtomicU64,
+    /// Stage1 guard swap failed — terminal (no call made).
+    s1_guard_error: std::sync::atomic::AtomicU64,
+    /// Stage1 retry cancelled mid-flight (request future dropped between
+    /// selection and terminal — client disconnect). Closes invariant ③
+    /// under cancellation; see record_s1_cancelled.
+    s1_cancelled: std::sync::atomic::AtomicU64,
+    // ── stage2 (cross-model retry) ──
+    /// Stage2 evaluated, no rollback target configured.
+    s2_unset: std::sync::atomic::AtomicU64,
+    /// Stage2 evaluated, target configured, but the key lacks access to
+    /// the target model — stage2 blocked by permission (design U9 revised).
+    s2_permission_denied: std::sync::atomic::AtomicU64,
+    /// Stage2 evaluated, target pool has no candidates (empty/gone, or
+    /// no declared instances for a context error — design §4.2).
+    s2_no_target: std::sync::atomic::AtomicU64,
+    /// Context capability gate skipped stage2 (target's best declared
+    /// tier < requested tokens — provably futile, design §4.2).
+    s2_gate_skipped: std::sync::atomic::AtomicU64,
+    s2_selected: std::sync::atomic::AtomicU64,
+    s2_success: std::sync::atomic::AtomicU64,
+    s2_error: std::sync::atomic::AtomicU64,
+    s2_guard_error: std::sync::atomic::AtomicU64,
+    s2_cancelled: std::sync::atomic::AtomicU64,
+    // ── final disposition ──
+    /// Final error matched the context patterns → the client got a 400
+    /// passthrough (agents stop retrying; design U10). CHAIN failures only
+    /// — feeds the 未救回 breakdown's context bucket.
+    passthrough_400: std::sync::atomic::AtomicU64,
+    /// Same pattern match but on a chain-UNARMED pool (inert branch: single
+    /// instance / no target — rb_fail! runs finalize without any chain
+    /// events). Kept separate so the 未救回 breakdown never attributes
+    /// non-chain passthroughs to chain failures (review 2026-12-01).
+    passthrough_400_inert: std::sync::atomic::AtomicU64,
+    /// First-try affinity direct hit on a rollback-capable pool
+    /// (convergence-rate numerator — memory-follow is working).
     affinity_direct: std::sync::atomic::AtomicU64,
     /// Per-model breakdown (debug pane tree view).
     models: dashmap::DashMap<String, PerModelRollback>,
 }
 
-/// ═══ 维测:窗口化收敛率/// Serializable point-in-time snapshot. Field names are the dashboard API
-/// contract (`GET /admin/stats/rollback`).
+/// Serializable point-in-time snapshot. Field names are the dashboard API
+/// contract (`GET /admin/stats/rollback`) AND the per-model event
+/// vocabulary — the frontend tree keys map event names directly.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct RollbackStatsSnapshot {
-    pub identify_total: u64,
-    pub identify_miss: u64,
-    pub pool_inert: u64,
-    pub no_target: u64,
-    pub fallback_selected: u64,
-    pub retry_success: u64,
-    pub retry_error: u64,
-    pub guard_error: u64,
-    pub no_fallback_return: u64,
+    pub triggers: u64,
+    pub s1_selected: u64,
+    pub s1_no_candidate: u64,
+    pub s1_success: u64,
+    pub s1_error: u64,
+    pub s1_guard_error: u64,
+    pub s1_cancelled: u64,
+    pub s2_unset: u64,
+    pub s2_permission_denied: u64,
+    pub s2_no_target: u64,
+    pub s2_gate_skipped: u64,
+    pub s2_selected: u64,
+    pub s2_success: u64,
+    pub s2_error: u64,
+    pub s2_guard_error: u64,
+    pub s2_cancelled: u64,
+    pub passthrough_400: u64,
+    pub passthrough_400_inert: u64,
     pub affinity_direct: u64,
     /// Per-model tree breakdown (keyed by model_name).
     pub models: std::collections::BTreeMap<String, PerModelRollbackSnapshot>,
@@ -481,73 +543,45 @@ pub struct RollbackStatsSnapshot {
 
 /// Per-model rollback counters for the debug pane's tree breakdown.
 /// Keyed by model_name; entries live for the process lifetime.
+///
+/// Event vocabulary (snapshot field names — no alias layer):
+/// "trigger" / "s1_selected" / "s1_no_candidate" / "s1_success" /
+/// "s1_error" / "s1_guard_error" / "s2_unset" / "s2_no_target" /
+/// "s2_gate_skipped" / "s2_selected" / "s2_success" / "s2_error" /
+/// "s2_guard_error" / "passthrough_400" / "affinity_direct".
+/// The s1_/s2_ prefix IS the stage dimension on the deploys edges.
 #[derive(Default)]
 pub struct PerModelRollback {
-    pub identify_miss: std::sync::atomic::AtomicU64,
-    pub pool_inert: std::sync::atomic::AtomicU64,
-    pub no_target: std::sync::atomic::AtomicU64,
-    pub fallback_selected: std::sync::atomic::AtomicU64,
-    pub retry_success: std::sync::atomic::AtomicU64,
-    pub retry_error: std::sync::atomic::AtomicU64,
-    pub guard_error: std::sync::atomic::AtomicU64,
-    pub no_fallback_return: std::sync::atomic::AtomicU64,
-    pub affinity_direct: std::sync::atomic::AtomicU64,
-    /// Error-type breakdown for identify_miss (e.g., "timeout" → 5).
-        /// Unified error-code breakdown: key = "{event}:{code}".
+    /// event name → count.
+    pub events: dashmap::DashMap<String, std::sync::atomic::AtomicU64>,
+    /// Error-code breakdown for error-carrying events. Key = "{event}:{code}".
     pub error_codes: dashmap::DashMap<String, std::sync::atomic::AtomicU64>,
-    /// Deployment-dimension tallies per event (from / from→to). Bounded by
-    /// MAX_DISTINCT_DEPLOYS.
+    /// Deployment-dimension tallies per event (from / from→to), the
+    /// s1_/s2_ prefix carrying the stage. Key = "{event}:{code}|{edge}".
+    /// Bounded by MAX_DISTINCT_DEPLOYS.
     pub deploys: dashmap::DashMap<String, std::sync::atomic::AtomicU64>,
-    /// Cumulative retry duration (ms) — divide by retry_success for avg.
+    /// Cumulative retry duration (ms) — divide by success count for avg.
     pub retry_ms_sum: std::sync::atomic::AtomicU64,
+    /// Successful retries (per-model; the avg denominator).
+    pub retry_success_n: std::sync::atomic::AtomicU64,
 }
 
 /// Serializable per-model snapshot.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct PerModelRollbackSnapshot {
-    pub identify_miss: u64,
-    pub pool_inert: u64,
-    pub no_target: u64,
-    pub fallback_selected: u64,
-    pub retry_success: u64,
-    pub retry_error: u64,
-    pub guard_error: u64,
-    pub no_fallback_return: u64,
-    pub affinity_direct: u64,
-    /// Error-type breakdown for identify_miss.
+    /// event name → count (the s1_/s2_ prefix carries the stage).
+    pub events: std::collections::BTreeMap<String, u64>,
+    /// Error-code breakdown. Key = "{event}:{code}".
     pub error_codes: std::collections::BTreeMap<String, u64>,
-    /// Deployment tallies per event: key "{event}:{from}" (no retry) or
-    /// "{event}:{from}→{to}" (retry edge). Rendered as mono sub-rows next
-    /// to the error-code sub-rows in the tree.
+    /// Deployment tallies per event: key "{event}:{code}|{from}" (no
+    /// retry) or "{event}:{code}|{from}→{to}" (retry edge). Rendered as
+    /// mono sub-rows in the tree.
     pub deploys: std::collections::BTreeMap<String, u64>,
-    /// Upstream error codes for retry-error events.
-    /// Average retry duration in ms (None when no retries yet).
+    /// Average retry duration in ms (None when no successful retries yet).
     pub avg_retry_ms: Option<u64>,
 }
 
 impl PerModelRollback {
-    fn bump(field: &std::sync::atomic::AtomicU64) {
-        field.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Event names are the SNAPSHOT FIELD NAMES — the single vocabulary
-    /// shared by per-model counters, error_codes and deploys keys, the
-    /// frontend eventKeys and the snapshot struct. No short-name alias
-    /// layer anywhere.
-    pub fn record(&self, event: &str) {
-        match event {
-            "identify_miss" => Self::bump(&self.identify_miss),
-            "pool_inert" => Self::bump(&self.pool_inert),
-            "no_target" => Self::bump(&self.no_target),
-            "fallback_selected" => Self::bump(&self.fallback_selected),
-            "retry_error" => Self::bump(&self.retry_error),
-            "guard_error" => Self::bump(&self.guard_error),
-            "no_fallback_return" => Self::bump(&self.no_fallback_return),
-            "affinity_direct" => Self::bump(&self.affinity_direct),
-            _ => {}
-        }
-    }
-
     /// Distinct-code cap per model. The code key comes from the upstream
     /// message SNIPPET when no structured error.code exists — a chatty
     /// upstream that prefixes messages with timestamps/request-ids would
@@ -562,12 +596,23 @@ impl PerModelRollback {
     /// pools have a handful of instances; 64 is generous.
     const MAX_DISTINCT_DEPLOYS: usize = 64;
 
+    /// Event names are the SNAPSHOT FIELD NAMES — the single vocabulary
+    /// shared by per-model counters, error_codes and deploys keys, the
+    /// frontend eventKeys and the snapshot struct. No short-name alias
+    /// layer anywhere.
+    pub fn record(&self, event: &str) {
+        self.events
+            .entry(event.to_string())
+            .or_default()
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Record one deployment-dimension tally under an event + ITS code —
     /// the JOINT distribution, so the tree can nest edges under the exact
     /// error code they occurred with (multi-code nodes stay truthful).
     /// Key: "{event}:{code}|{edge}" (edge = "from" or "from→to"; code may
-    /// be empty for codeless decisions like fallback_selected). Same
-    /// full-name prefix scheme as error_codes.
+    /// be empty for codeless decisions like s1_selected). Same full-name
+    /// prefix scheme as error_codes.
     fn record_deploy(&self, event: &str, code: &str, from: Option<&str>, to: Option<&str>) {
         let edge = match (from, to) {
             (Some(f), Some(t2)) => format!("{}→{}", f, t2),
@@ -601,8 +646,10 @@ impl PerModelRollback {
     }
 
     /// Record a successful retry with its duration (ms) for avg computation.
+    /// The event label itself is recorded by the caller via `record()`.
     pub fn record_success_ms(&self, ms: u64) {
-        Self::bump(&self.retry_success);
+        self.retry_success_n
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.retry_ms_sum
             .fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
     }
@@ -610,29 +657,25 @@ impl PerModelRollback {
     pub fn snapshot(&self) -> PerModelRollbackSnapshot {
         use std::sync::atomic::Ordering::Relaxed;
         PerModelRollbackSnapshot {
-            identify_miss: self.identify_miss.load(Relaxed),
-            pool_inert: self.pool_inert.load(Relaxed),
-            no_target: self.no_target.load(Relaxed),
-            fallback_selected: self.fallback_selected.load(Relaxed),
-            retry_success: self.retry_success.load(Relaxed),
-            retry_error: self.retry_error.load(Relaxed),
-            guard_error: self.guard_error.load(Relaxed),
-            no_fallback_return: self.no_fallback_return.load(Relaxed),
-            affinity_direct: self.affinity_direct.load(Relaxed),
+            events: self
+                .events
+                .iter()
+                .map(|e| (e.key().clone(), e.value().load(Relaxed)))
+                .collect(),
             error_codes: self
                 .error_codes
                 .iter()
-                .map(|e| (e.key().clone(), e.value().load(std::sync::atomic::Ordering::Relaxed)))
+                .map(|e| (e.key().clone(), e.value().load(Relaxed)))
                 .collect(),
             deploys: self
                 .deploys
                 .iter()
-                .map(|e| (e.key().clone(), e.value().load(std::sync::atomic::Ordering::Relaxed)))
+                .map(|e| (e.key().clone(), e.value().load(Relaxed)))
                 .collect(),
             avg_retry_ms: {
-                let count = self.retry_success.load(std::sync::atomic::Ordering::Relaxed);
+                let count = self.retry_success_n.load(Relaxed);
                 if count > 0 {
-                    Some(self.retry_ms_sum.load(std::sync::atomic::Ordering::Relaxed) / count)
+                    Some(self.retry_ms_sum.load(Relaxed) / count)
                 } else {
                     None
                 }
@@ -654,22 +697,7 @@ impl RollbackStats {
         self.models.entry(model.to_string()).or_default().record(event);
     }
 
-    /// Record an identify-miss error type for a specific model.
-
-
-    /// Record a successful retry with duration for a specific model.
-
-
-
-
-    fn record_model_success_ms(&self, model: &str, ms: u64) {
-        self.models
-            .entry(model.to_string())
-            .or_default()
-            .record_success_ms(ms);
-    }
-
-        /// Record an error code for a specific model and event type.
+    /// Record an error code for a specific model and event type.
     fn record_model_error_code(&self, model: &str, event: &str, code: &str) {
         self.models
             .entry(model.to_string())
@@ -677,7 +705,9 @@ impl RollbackStats {
             .record_error_code(event, code);
     }
 
-    /// Deployment-dimension tally for a specific model and event.
+    /// Deployment-dimension tally for a specific model and event. The
+    /// s1_/s2_ event prefix is the stage dimension on the edge key
+    /// (rollback-design.md §6.1 — e.g. "s2_success:HTTP_500|A1→B1").
     fn record_model_deploys(
         &self,
         model: &str,
@@ -692,7 +722,14 @@ impl RollbackStats {
             .record_deploy(event, code, from, to);
     }
 
-/// Snapshot of per-model counters, sorted by model name.
+    fn record_model_success_ms(&self, model: &str, ms: u64) {
+        self.models
+            .entry(model.to_string())
+            .or_default()
+            .record_success_ms(ms);
+    }
+
+    /// Snapshot of per-model counters, sorted by model name.
     pub fn model_snapshots(&self) -> std::collections::BTreeMap<String, PerModelRollbackSnapshot> {
         self.models
             .iter()
@@ -709,139 +746,271 @@ impl RollbackStats {
     // derives the tree code internally via [`error_code_of`] — callers
     // cannot hand-craft codes, so one request shows the identical code
     // string under every tree section. The error_codes key is the SNAPSHOT
-    // FIELD NAME (e.g. "identify_miss:InputTokenExceeded"), which is exactly
-    // the frontend's eventKey — the two sides match by construction, no
-    // alias layer. The four decision methods bump identify_total (invariant
-    // ①: identify_total = identify_miss + pool_inert + no_target +
-    // fallback_selected); the three retry-outcome methods do not (invariant
-    // ②: fallback_selected = retry_success + retry_error + guard_error).
+    // FIELD NAME (e.g. "s1_error:HTTP_500"), which is exactly the
+    // frontend's eventKey — the two sides match by construction, no alias
+    // layer.
+    //
+    // Bump placement (invariants ①②③ above):
+    // - record_trigger bumps triggers only (every chain entry).
+    // - s1_* decision methods bump their own counter; s1_selected/s1_no_
+    //   candidate partition triggers (inv ①).
+    // - s2_unset/no_target/gate_skipped/selected partition the stage2
+    //   entries = s1_error + s1_no_candidate (inv ②).
+    // - success/error/guard are outcomes of a selection (inv ③) — they do
+    //   NOT bump the decision counters.
 
-    /// Decision: context error NOT identified as such — no retry possible.
-    /// Returns the derived code so call sites can reuse it (维测 ring).
-    pub fn record_miss_identified(
+    /// Chain entry: a provider Err on a capable pool. Every chain counts
+    /// exactly one trigger, whatever happens after.
+    pub fn record_trigger(
         &self,
         model: &str,
         error: &GatewayError,
         from: Option<&str>,
     ) -> String {
-        Self::rb_bump(&self.identify_total);
-        Self::rb_bump(&self.identify_miss);
-        self.record_model(model, "identify_miss");
+        Self::rb_bump(&self.triggers);
+        self.record_model(model, "trigger");
         let code = error_code_of(error);
-        self.record_model_error_code(model, "identify_miss", &code);
-        self.record_model_deploys(model, "identify_miss", &code, from, None);
+        self.record_model_error_code(model, "trigger", &code);
+        self.record_model_deploys(model, "trigger", &code, from, None);
         code
     }
 
-    /// Decision: context error identified but the pool cannot roll back
-    /// (mixed config / single tier — the handler's else branch, and the
-    /// defensive PoolInert arm in attempt.rs).
-    pub fn record_pool_inert_identified(
+    /// stage1 decision: no same-model candidate (single-instance pool, or
+    /// the error class's candidate set is empty — context error in an
+    /// all-undeclared pool). Flows into the stage2 evaluation.
+    pub fn record_s1_no_candidate(
         &self,
         model: &str,
-        error: &GatewayError,
+        error: Option<&GatewayError>,
         from: Option<&str>,
-    ) -> String {
-        Self::rb_bump(&self.identify_total);
-        Self::rb_bump(&self.pool_inert);
-        self.record_model(model, "pool_inert");
-        let code = error_code_of(error);
-        self.record_model_error_code(model, "pool_inert", &code);
-        self.record_model_deploys(model, "pool_inert", &code, from, None);
-        code
+    ) {
+        Self::rb_bump(&self.s1_no_candidate);
+        self.record_model(model, "s1_no_candidate");
+        if let Some(e) = error {
+            let code = error_code_of(e);
+            self.record_model_error_code(model, "s1_no_candidate", &code);
+            self.record_model_deploys(model, "s1_no_candidate", &code, from, None);
+        }
     }
 
-    /// Decision: identified + capable pool, but no satisfying tier.
-    pub fn record_no_target_identified(
-        &self,
-        model: &str,
-        error: &GatewayError,
-        from: Option<&str>,
-    ) -> String {
-        Self::rb_bump(&self.identify_total);
-        Self::rb_bump(&self.no_target);
-        self.record_model(model, "no_target");
-        let code = error_code_of(error);
-        self.record_model_error_code(model, "no_target", &code);
-        self.record_model_deploys(model, "no_target", &code, from, None);
-        code
+    /// stage1 decision: a candidate was selected (retry follows).
+    pub fn record_s1_selected(&self, model: &str, from: Option<&str>, to: Option<&str>) {
+        Self::rb_bump(&self.s1_selected);
+        self.record_model(model, "s1_selected");
+        self.record_model_deploys(model, "s1_selected", "", from, to);
     }
 
-    /// Decision: a fallback target was selected (retry follows). No code —
-    /// the retry outcome records exactly one (invariant ②).
-    pub fn record_selected(&self, model: &str, from: Option<&str>, to: Option<&str>) {
-        Self::rb_bump(&self.identify_total);
-        Self::rb_bump(&self.fallback_selected);
-        self.record_model(model, "fallback_selected");
-        self.record_model_deploys(model, "fallback_selected", "", from, to);
-    }
-
-    /// Retry succeeded. `fixed_error` is the ORIGINAL context error the
-    /// retry recovered from — its code feeds the retry-success tree's
-    /// per-model sub-rows ("成功修复了什么错误、各多少次").
-    pub fn record_retry_success_fixed(
+    /// stage1 retry succeeded. `fixed_error` = the ORIGINAL error the
+    /// chain recovered from — its code feeds the success tree's sub-rows
+    /// ("修复了什么错误、各多少次").
+    pub fn record_s1_success(
         &self,
         model: &str,
         fixed_error: &GatewayError,
         ms: u64,
         from: Option<&str>,
         to: Option<&str>,
-    ) -> String {
-        Self::rb_bump(&self.retry_success);
+    ) {
+        Self::rb_bump(&self.s1_success);
+        self.record_model(model, "s1_success");
         self.record_model_success_ms(model, ms);
         let code = error_code_of(fixed_error);
-        self.record_model_error_code(model, "retry_success", &code);
-        self.record_model_deploys(model, "retry_success", &code, from, to);
-        code
+        self.record_model_error_code(model, "s1_success", &code);
+        self.record_model_deploys(model, "s1_success", &code, from, to);
     }
 
-    /// Retry call itself failed (guard swap succeeded — a call was made).
-    pub fn record_retry_error(
+    /// stage1 retry call failed (guard swap succeeded — a call was made)
+    /// → stage2 evaluation.
+    pub fn record_s1_error(
         &self,
         model: &str,
         error: &GatewayError,
         from: Option<&str>,
         to: Option<&str>,
-    ) -> String {
-        Self::rb_bump(&self.retry_error);
-        self.record_model(model, "retry_error");
+    ) {
+        Self::rb_bump(&self.s1_error);
+        self.record_model(model, "s1_error");
         let code = error_code_of(error);
-        self.record_model_error_code(model, "retry_error", &code);
-        self.record_model_deploys(model, "retry_error", &code, from, to);
-        code
+        self.record_model_error_code(model, "s1_error", &code);
+        self.record_model_deploys(model, "s1_error", &code, from, to);
     }
 
-    /// Guard swap failed — terminal (no retry call was made).
-    pub fn record_guard_error(
+    /// stage1 guard swap failed — terminal (no retry call was made).
+    pub fn record_s1_guard_error(
         &self,
         model: &str,
         error: &GatewayError,
         from: Option<&str>,
         to: Option<&str>,
-    ) -> String {
-        Self::rb_bump(&self.guard_error);
-        self.record_model(model, "guard_error");
+    ) {
+        Self::rb_bump(&self.s1_guard_error);
+        self.record_model(model, "s1_guard_error");
         let code = error_code_of(error);
-        self.record_model_error_code(model, "guard_error", &code);
-        self.record_model_deploys(model, "guard_error", &code, from, to);
-        code
+        self.record_model_error_code(model, "s1_guard_error", &code);
+        self.record_model_deploys(model, "s1_guard_error", &code, from, to);
+    }
+
+    /// Stage1 retry cancelled mid-flight: the request future was dropped
+    /// (client disconnect) between selection and the terminal record. The
+    /// terminal bucket is lost forever, so the guard (attempt.rs) records
+    /// this bucket instead — invariant ③ stays closed under cancellation
+    /// (production 2026-12-01: 触发4/失败3 never reconciled; stress runs
+    /// showed thousands of these under client-timeout overload).
+    pub fn record_s1_cancelled(&self, model: &str, from: Option<&str>, to: Option<&str>) {
+        Self::rb_bump(&self.s1_cancelled);
+        self.record_model(model, "s1_cancelled");
+        // No error code: the terminal outcome is unknowable (cancelled).
+        // Empty code segment mirrors s1_selected's deploy-edge key shape.
+        self.record_model_deploys(model, "s1_cancelled", "", from, to);
+    }
+
+    /// stage2 counterpart of [`record_s1_cancelled`].
+    pub fn record_s2_cancelled(&self, model: &str, from: Option<&str>, to: Option<&str>) {
+        Self::rb_bump(&self.s2_cancelled);
+        self.record_model(model, "s2_cancelled");
+        self.record_model_deploys(model, "s2_cancelled", "", from, to);
+    }
+
+    /// stage2 evaluation: no rollback target configured for the model.
+    pub fn record_s2_unset(&self, model: &str) {
+        Self::rb_bump(&self.s2_unset);
+        self.record_model(model, "s2_unset");
+    }
+
+    /// stage2 evaluation: target configured but key lacks access — blocked.
+    /// Distinct from s2_unset (no target configured): operators need to
+    /// tell "forgot to configure" from "configured but key can't use it".
+    pub fn record_s2_permission_denied(&self, model: &str) {
+        Self::rb_bump(&self.s2_permission_denied);
+        self.record_model(model, "s2_permission_denied");
+    }
+
+    /// stage2 evaluation: target configured but no candidates (pool
+    /// empty/gone, or a context error with no declared instances in the
+    /// target pool — design §4.2: an undeclared instance is not a context
+    /// rollback target). `error` = the error that drove the chain here.
+    pub fn record_s2_no_target(
+        &self,
+        model: &str,
+        error: Option<&GatewayError>,
+        from: Option<&str>,
+    ) {
+        Self::rb_bump(&self.s2_no_target);
+        self.record_model(model, "s2_no_target");
+        if let Some(e) = error {
+            let code = error_code_of(e);
+            self.record_model_error_code(model, "s2_no_target", &code);
+            self.record_model_deploys(model, "s2_no_target", &code, from, None);
+        }
+    }
+
+    /// stage2 context capability gate: the target's best declared tier is
+    /// below the parsed requested tokens — provably futile, skipped
+    /// (design §4.2). `error` = the original context error (code feeds the
+    /// tree).
+    pub fn record_s2_gate_skipped(
+        &self,
+        model: &str,
+        error: &GatewayError,
+        from: Option<&str>,
+    ) {
+        Self::rb_bump(&self.s2_gate_skipped);
+        self.record_model(model, "s2_gate_skipped");
+        let code = error_code_of(error);
+        self.record_model_error_code(model, "s2_gate_skipped", &code);
+        self.record_model_deploys(model, "s2_gate_skipped", &code, from, None);
+    }
+
+    /// stage2 decision: a cross-model candidate was selected (retry follows).
+    pub fn record_s2_selected(&self, model: &str, from: Option<&str>, to: Option<&str>) {
+        Self::rb_bump(&self.s2_selected);
+        self.record_model(model, "s2_selected");
+        self.record_model_deploys(model, "s2_selected", "", from, to);
+    }
+
+    /// stage2 retry succeeded (cross-model). `fixed_error` = the ORIGINAL
+    /// error the chain recovered from.
+    pub fn record_s2_success(
+        &self,
+        model: &str,
+        fixed_error: &GatewayError,
+        ms: u64,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) {
+        Self::rb_bump(&self.s2_success);
+        self.record_model(model, "s2_success");
+        self.record_model_success_ms(model, ms);
+        let code = error_code_of(fixed_error);
+        self.record_model_error_code(model, "s2_success", &code);
+        self.record_model_deploys(model, "s2_success", &code, from, to);
+    }
+
+    /// stage2 retry call failed.
+    pub fn record_s2_error(
+        &self,
+        model: &str,
+        error: &GatewayError,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) {
+        Self::rb_bump(&self.s2_error);
+        self.record_model(model, "s2_error");
+        let code = error_code_of(error);
+        self.record_model_error_code(model, "s2_error", &code);
+        self.record_model_deploys(model, "s2_error", &code, from, to);
+    }
+
+    /// stage2 guard swap failed — terminal.
+    pub fn record_s2_guard_error(
+        &self,
+        model: &str,
+        error: &GatewayError,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) {
+        Self::rb_bump(&self.s2_guard_error);
+        self.record_model(model, "s2_guard_error");
+        let code = error_code_of(error);
+        self.record_model_error_code(model, "s2_guard_error", &code);
+        self.record_model_deploys(model, "s2_guard_error", &code, from, to);
     }
 
     /// Final passthrough: the client got the identified context error back
-    /// (after the 502→400 conversion). Outside both invariants; per-model
-    /// part only when the model is known.
-    pub fn record_no_fallback_return(
+    /// (after the 502→400 conversion). Outside all three invariants;
+    /// per-model part only when the model is known.
+    pub fn record_passthrough_400(
         &self,
         model: Option<&str>,
         error: &GatewayError,
         from: Option<&str>,
     ) -> String {
-        Self::rb_bump(&self.no_fallback_return);
+        Self::rb_bump(&self.passthrough_400);
         let code = error_code_of(error);
         if let Some(m) = model {
-            self.record_model(m, "no_fallback_return");
-            self.record_model_error_code(m, "no_fallback_return", &code);
-            self.record_model_deploys(m, "no_fallback_return", &code, from, None);
+            self.record_model(m, "passthrough_400");
+            self.record_model_error_code(m, "passthrough_400", &code);
+            self.record_model_deploys(m, "passthrough_400", &code, from, None);
+        }
+        code
+    }
+
+    /// Chain-EXTERNAL passthrough: the same pattern match on a pool the
+    /// chain never armed (inert branch). Separate counter + separate
+    /// per-model event name so the 未救回 breakdown (which partitions
+    /// CHAIN failures) cannot absorb non-chain requests.
+    pub fn record_passthrough_400_inert(
+        &self,
+        model: Option<&str>,
+        error: &GatewayError,
+        from: Option<&str>,
+    ) -> String {
+        Self::rb_bump(&self.passthrough_400_inert);
+        let code = error_code_of(error);
+        if let Some(m) = model {
+            self.record_model(m, "passthrough_400_inert");
+            self.record_model_error_code(m, "passthrough_400_inert", &code);
+            self.record_model_deploys(m, "passthrough_400_inert", &code, from, None);
         }
         code
     }
@@ -853,23 +1022,27 @@ impl RollbackStats {
         self.record_model(model, "affinity_direct");
     }
 
-    // ═══ 维测:事件 ring / 迁移矩阵 / 窗口化收敛率 ═══
-
-
-
-
     pub fn snapshot(&self) -> RollbackStatsSnapshot {
         use std::sync::atomic::Ordering::Relaxed;
         RollbackStatsSnapshot {
-            identify_total: self.identify_total.load(Relaxed),
-            identify_miss: self.identify_miss.load(Relaxed),
-            pool_inert: self.pool_inert.load(Relaxed),
-            no_target: self.no_target.load(Relaxed),
-            fallback_selected: self.fallback_selected.load(Relaxed),
-            retry_success: self.retry_success.load(Relaxed),
-            retry_error: self.retry_error.load(Relaxed),
-            guard_error: self.guard_error.load(Relaxed),
-            no_fallback_return: self.no_fallback_return.load(Relaxed),
+            triggers: self.triggers.load(Relaxed),
+            s1_selected: self.s1_selected.load(Relaxed),
+            s1_no_candidate: self.s1_no_candidate.load(Relaxed),
+            s1_success: self.s1_success.load(Relaxed),
+            s1_error: self.s1_error.load(Relaxed),
+            s1_guard_error: self.s1_guard_error.load(Relaxed),
+            s1_cancelled: self.s1_cancelled.load(Relaxed),
+            s2_unset: self.s2_unset.load(Relaxed),
+            s2_permission_denied: self.s2_permission_denied.load(Relaxed),
+            s2_no_target: self.s2_no_target.load(Relaxed),
+            s2_gate_skipped: self.s2_gate_skipped.load(Relaxed),
+            s2_selected: self.s2_selected.load(Relaxed),
+            s2_success: self.s2_success.load(Relaxed),
+            s2_error: self.s2_error.load(Relaxed),
+            s2_guard_error: self.s2_guard_error.load(Relaxed),
+            s2_cancelled: self.s2_cancelled.load(Relaxed),
+            passthrough_400: self.passthrough_400.load(Relaxed),
+            passthrough_400_inert: self.passthrough_400_inert.load(Relaxed),
             affinity_direct: self.affinity_direct.load(Relaxed),
             models: self.model_snapshots(),
         }

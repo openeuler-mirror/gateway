@@ -132,6 +132,30 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
         outcome.imported |= n > 0;
     }
 
+    // ── Rollback targets (rollback-design.md §3.2) ──
+    // Same seed semantics as deployments/aliases: once-only on an empty
+    // table, marker-gated. The YAML section comes from the export/write-back
+    // (disaster-recovery artifact) or hand authoring.
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_model_rollback_target")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| anyhow::anyhow!("seed: count rollback targets: {}", e))?;
+    if count == 0 && !config.rollback_targets.is_empty() {
+        let targets: Vec<(String, String)> = config
+            .rollback_targets
+            .iter()
+            .flat_map(|(m, list)| {
+                list.iter()
+                    .map(move |t| (m.clone(), t.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let n = DeploymentStore::seed_rollback_targets_db(&mut tx, &targets)
+            .await
+            .map_err(|e| anyhow::anyhow!("seed: rollback targets: {}", e))?;
+        outcome.imported |= n > 0;
+    }
+
     // ── Block rules ──
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_client_block_rule")
         .fetch_one(&mut *tx)
@@ -267,6 +291,12 @@ pub struct ReconcileDeps<'a> {
     pub request_rate: &'a Arc<RequestRateTracker>,
     pub cost_template_store: &'a Arc<CostTemplateStore>,
     pub workflow_store: &'a Arc<WorkflowStore>,
+    /// Permission-denied warn dedup (routes.rs). Cleared whenever rollback
+    /// targets reconcile: a new target or grant must re-warn on the next
+    /// denial instead of being silently swallowed by a stale dedup entry —
+    /// and the map stays bounded (one entry per observed denial triple,
+    /// reset on every routing config change).
+    pub rb_perm_dedup: &'a dashmap::DashMap<String, ()>,
 }
 
 /// Incrementally reconcile the live stores with DB state. Never clears a
@@ -278,9 +308,24 @@ pub async fn reconcile_db_config(deps: &ReconcileDeps<'_>) -> anyhow::Result<()>
     reconcile_cost_templates(deps).await?;
     reconcile_deployments(deps).await?;
     reconcile_aliases(deps).await?;
+    reconcile_rollback_targets(deps).await?;
     reconcile_plans(deps).await?;
     reconcile_block_rules(deps).await?;
     reconcile_workflows(deps).await?;
+    Ok(())
+}
+
+/// Rollback targets: full-table reload (small — one row per model, design
+/// §3.2). Replaces the in-memory map wholesale; the DB is the authority and
+/// the table has no incremental-diff need.
+async fn reconcile_rollback_targets(deps: &ReconcileDeps<'_>) -> anyhow::Result<()> {
+    deps.deployment_store
+        .reload_rollback_targets_db(deps.pool)
+        .await?;
+    // Clear permission dedup cache: a new target or grant should trigger
+    // a fresh warn on the next denial instead of being silently swallowed.
+    deps.rb_perm_dedup.clear();
+
     Ok(())
 }
 
@@ -293,6 +338,7 @@ pub(crate) async fn reconcile_routing_config(deps: &ReconcileDeps<'_>) -> anyhow
     reconcile_cost_templates(deps).await?;
     reconcile_deployments(deps).await?;
     reconcile_aliases(deps).await?;
+    reconcile_rollback_targets(deps).await?;
     reconcile_workflows(deps).await?;
     Ok(())
 }

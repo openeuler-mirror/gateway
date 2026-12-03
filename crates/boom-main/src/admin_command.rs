@@ -27,6 +27,14 @@ pub async fn admin_command_handler(mut rx: tokio::sync::mpsc::Receiver<AdminComm
                 let result = handle_delete_model(&state, id).await;
                 let _ = reply.send(result);
             }
+            AdminCommand::SetModelRollbackTarget {
+                model_name,
+                targets,
+                reply,
+            } => {
+                let result = handle_set_rollback_targets(&state, &model_name, targets).await;
+                let _ = reply.send(result);
+            }
             AdminCommand::ImportModelsFromYaml { reply } => {
                 let result = handle_import_models_from_yaml(&state).await;
                 let _ = reply.send(result);
@@ -368,6 +376,7 @@ fn overlay_db_owned_sections(config: &mut Value, snapshot: &Value) {
         "client_blocklist",
         "workflow_settings",
         "cost_templates",
+        "rollback_targets",
         "rate_limit",
     ] {
         if let Some(v) = snap_obj.get(key) {
@@ -557,11 +566,46 @@ async fn handle_update_model(
     // keeps routing, and stats reverse-lookup flips nondeterministically
     // between old and new names. Reload (not blind removal) keeps any other
     // deployments still configured under the old name.
+    let mut cleaned_rollback_refs: Vec<String> = Vec::new();
     if old_model_name != req.model_name {
         reload_model_deployments(state, &old_model_name).await;
+
+        // Rollback-target cascade (design §3.2 / U14): renaming away the
+        // group's LAST row makes the old model gone — drop its own target
+        // config and every reference pointing at it. "Gone" = no DB rows
+        // left under the old name (all-disabled groups still exist).
+        let old_gone = !DeploymentStore::model_group_exists_db(db_pool, &old_model_name)
+            .await
+            .unwrap_or(true); // DB check failed → skip (reconcile fixes drift)
+        if old_gone {
+            match state
+                .deployment_store
+                .cleanup_rollback_targets_db(db_pool, &old_model_name)
+                .await
+            {
+                Ok(refs) => {
+                    if !refs.is_empty() {
+                        tracing::info!(
+                            model = %old_model_name,
+                            cleaned = refs.join(","),
+                            "cascade-cleaned rollback target references (rename)"
+                        );
+                    }
+                    cleaned_rollback_refs = refs;
+                }
+                Err(e) => tracing::warn!(
+                    model = %old_model_name,
+                    "rollback target cascade cleanup failed (continuing): {}", e
+                ),
+            }
+        }
     }
 
-    Ok(json!({"ok": true}))
+    let mut resp = json!({"ok": true});
+    if !cleaned_rollback_refs.is_empty() {
+        resp["cleaned_rollback_refs"] = json!(cleaned_rollback_refs);
+    }
+    Ok(resp)
 }
 
 fn ensure_not_workflow_model(state: &AppState, model_name: &str) -> Result<(), String> {
@@ -638,8 +682,109 @@ async fn handle_delete_model(
         reload_model_deployments(state, &model_name).await;
     }
 
+    // Rollback-target cascade (design §3.2 / U14): when this was the group's
+    // last DB row the model is gone — drop its own target config and every
+    // reference pointing at it (a dangling reference would silently
+    // re-activate when a same-named model is recreated later). The reply
+    // lists the cleaned models so the operator sees what was touched.
+    // "Group gone" = no DB rows left — NOT in-memory provider count: an
+    // all-disabled group keeps 0 live providers while its rows (and the
+    // re-enable path) still exist, so it must NOT trigger cleanup.
+    let mut cleaned_rollback_refs: Vec<String> = Vec::new();
+    let group_gone = !DeploymentStore::model_group_exists_db(db_pool, &model_name)
+        .await
+        .unwrap_or(true); // DB check failed → skip cleanup (reconcile fixes drift)
+    if group_gone {
+        match state
+            .deployment_store
+            .cleanup_rollback_targets_db(db_pool, &model_name)
+            .await
+        {
+            Ok(refs) => {
+                if !refs.is_empty() {
+                    tracing::info!(
+                        model = %model_name,
+                        cleaned = refs.join(","),
+                        "cascade-cleaned rollback target references"
+                    );
+                }
+                cleaned_rollback_refs = refs;
+            }
+            Err(e) => tracing::warn!(
+                model = %model_name,
+                "rollback target cascade cleanup failed (continuing): {}", e
+            ),
+        }
+    }
+
     tracing::info!(model = %model_name, "Model deployment deleted");
-    Ok(json!({"ok": true, "model_name": model_name}))
+    Ok(json!({
+        "ok": true,
+        "model_name": model_name,
+        "cleaned_rollback_refs": cleaned_rollback_refs,
+    }))
+}
+
+/// Set or clear a model's cross-model rollback target (design §3.2).
+/// Validation is store-based: the target must be a configured model with
+/// ≥1 online instance (`deployment_count` — NOT `contains`: emptied groups
+/// keep an empty key for wildcard suppression), differ from the source
+/// model, and not be the "*" catch-all. The write bumps CATEGORY_ROUTING
+/// (peers reconcile within 5s); no provider rebuild — targets never
+/// participate in provider construction.
+async fn handle_set_rollback_targets(
+    state: &AppState,
+    model_name: &str,
+    targets: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let pool = state.db_pool.as_ref().ok_or("Database not available")?;
+    // Normalize: None = clear; filter empty strings and deduplicate.
+    let mut targets: Vec<String> = targets
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect();
+    // First-occurrence dedup, order-preserving. Vec::dedup only collapses
+    // ADJACENT duplicates — ["t2","t1","t2"] would pass through, leaving the
+    // in-memory map holding a duplicate while the DB (PK) silently collapses
+    // it, scrambling the operator's expressed priority order.
+    {
+        let mut seen = std::collections::HashSet::new();
+        targets.retain(|t| seen.insert(t.clone()));
+    }
+
+    if model_name.is_empty() || model_name == "*" {
+        return Err("model_name must be a real configured model (not \"*\")".into());
+    }
+    for t in &targets {
+        if t == model_name {
+            return Err(format!("rollback target '{t}' must differ from the model itself"));
+        }
+        if t == "*" {
+            return Err("\"*\" (catch-all) cannot be a rollback target".into());
+        }
+        if state.deployment_store.deployment_count(t) == 0 {
+            return Err(format!(
+                "target model '{t}' is not configured (or has no online instances)"
+            ));
+        }
+    }
+
+    state
+        .deployment_store
+        .set_rollback_targets_db(pool, model_name, &targets)
+        .await
+        .map_err(|e| format!("DB write failed: {e}"))?;
+    tracing::info!(
+        model = model_name,
+        targets = targets.join(","),
+        "rollback targets set"
+    );
+    Ok(json!({
+        "ok": true,
+        "model_name": model_name,
+        "targets": targets,
+    }))
 }
 
 /// Split YAML deployment inputs into (missing groups, skipped names) against

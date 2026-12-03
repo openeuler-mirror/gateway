@@ -230,7 +230,7 @@ fn rich_chunk(model: &str, content: &str, usage: Option<(i32, i32, Option<i32>, 
 
 #[async_trait]
 impl Provider for FakeProvider {
-    async fn chat(&self, request: ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
+    async fn chat(&self, request: &ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
         self.calls.lock().unwrap().push(request.clone());
         if self.fail_models.lock().unwrap().contains(&request.model) {
             return Err(GatewayError::ProviderError(format!("{} unavailable", request.model)));
@@ -243,7 +243,7 @@ impl Provider for FakeProvider {
         Ok(text_response(&request.model, content))
     }
 
-    async fn chat_stream(&self, request: ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
+    async fn chat_stream(&self, request: &ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
         self.calls.lock().unwrap().push(request.clone());
         if self.stream_error_models.lock().unwrap().contains(&request.model) {
             return Err(GatewayError::UpstreamError {
@@ -306,10 +306,10 @@ struct KvProbe {
 
 #[async_trait]
 impl Provider for KvProbe {
-    async fn chat(&self, _r: ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
+    async fn chat(&self, _r: &ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
         Err(GatewayError::ProviderError("probe".into()))
     }
-    async fn chat_stream(&self, _r: ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
+    async fn chat_stream(&self, _r: &ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
         Err(GatewayError::ProviderError("probe".into()))
     }
     fn name(&self) -> &str {
@@ -518,9 +518,9 @@ async fn fusion_provider_requires_context() {
     assert!(fusion.create_prompt_trace().is_some());
     assert_eq!(fusion.custom_headers().len(), 0);
 
-    let err = fusion.chat(request("fusion", "hi")).await.err().expect("context required");
+    let err = fusion.chat(&request("fusion", "hi")).await.err().expect("context required");
     assert!(matches!(&err, GatewayError::UnsupportedMode(m) if m.contains("/v1/chat/completions")), "{err:?}");
-    let err = fusion.chat_stream(request("fusion", "hi")).await.err().expect("context required");
+    let err = fusion.chat_stream(&request("fusion", "hi")).await.err().expect("context required");
     assert!(matches!(&err, GatewayError::UnsupportedMode(m) if m.contains("/v1/chat/completions")), "{err:?}");
 }
 
@@ -709,7 +709,7 @@ async fn fusion_chat_full_pipeline() {
     req.extra.insert("metadata".to_string(), json!({"run_id": "dt"}));
 
     let result = fusion
-        .chat_with_context(req, ctx(billing.clone(), Some(prompt_trace.clone())))
+        .chat_with_context(&req, ctx(billing.clone(), Some(prompt_trace.clone())))
         .await
         .expect("fusion chat ok");
 
@@ -755,7 +755,7 @@ async fn fusion_chat_non_vip_gets_zero_priority() {
     let fusion = fusion_provider(&f);
     let mut c = vip_ctx();
     c.is_vip = false;
-    let result = fusion.chat_with_context(request("fusion", "solve it"), c).await.expect("ok");
+    let result = fusion.chat_with_context(&request("fusion", "solve it"), c).await.expect("ok");
     assert_eq!(result.usage.unwrap().total_tokens, 9);
     let child_calls = f.calls.lock().unwrap();
     assert!(child_calls.iter().all(|c| {
@@ -773,7 +773,7 @@ async fn fusion_chat_with_foreign_prompt_trace() {
     let fusion = fusion_provider(&f);
     let mut c = vip_ctx();
     c.prompt_trace = Some(Arc::new(ForeignTrace));
-    let result = fusion.chat_with_context(request("fusion", "solve it"), c).await.expect("ok");
+    let result = fusion.chat_with_context(&request("fusion", "solve it"), c).await.expect("ok");
     assert_eq!(result.usage.unwrap().total_tokens, 9);
 }
 
@@ -790,7 +790,7 @@ async fn fusion_stream_lazy_then_full_pipeline() {
     let prompt_trace = fusion.create_prompt_trace().unwrap();
     let before = f.calls.lock().unwrap().len();
     let stream = fusion
-        .chat_stream_with_context(request("fusion", "stream it"), ctx(billing.clone(), Some(prompt_trace.clone())))
+        .chat_stream_with_context(&request("fusion", "stream it"), ctx(billing.clone(), Some(prompt_trace.clone())))
         .await
         .expect("stream starts");
     assert_eq!(f.calls.lock().unwrap().len(), before, "workflow must stay lazy before first poll");
@@ -822,7 +822,7 @@ async fn fusion_stream_aggregator_start_error_falls_back_to_panel() {
     let fusion = fusion_provider(&f);
     let billing = ProviderBilling::default();
     let stream = fusion
-        .chat_stream_with_context(request("fusion", "fallback"), ctx(billing.clone(), None))
+        .chat_stream_with_context(&request("fusion", "fallback"), ctx(billing.clone(), None))
         .await
         .expect("stream starts");
     let chunks: Vec<_> = stream.collect().await;
@@ -844,7 +844,7 @@ async fn fusion_stream_mid_stream_error_propagates() {
     let billing = ProviderBilling::default();
     let prompt_trace = fusion.create_prompt_trace().unwrap();
     let stream = fusion
-        .chat_stream_with_context(request("fusion", "err"), ctx(billing.clone(), Some(prompt_trace.clone())))
+        .chat_stream_with_context(&request("fusion", "err"), ctx(billing.clone(), Some(prompt_trace.clone())))
         .await
         .expect("stream starts");
     let chunks: Vec<_> = stream.collect().await;
@@ -865,7 +865,7 @@ async fn fusion_stream_dropped_midway_marks_unfinished() {
     let fusion = fusion_provider(&f);
     let prompt_trace = fusion.create_prompt_trace().unwrap();
     let mut stream = fusion
-        .chat_stream_with_context(request("fusion", "drop"), ctx(ProviderBilling::default(), Some(prompt_trace.clone())))
+        .chat_stream_with_context(&request("fusion", "drop"), ctx(ProviderBilling::default(), Some(prompt_trace.clone())))
         .await
         .expect("stream starts");
     // 只 poll 第一个 chunk 然后 Drop GuardedFusionStream
@@ -890,7 +890,7 @@ async fn fusion_aggregator_failure_falls_back_to_panel() {
     let fusion = fusion_provider(&f);
     let billing = ProviderBilling::default();
     let result = fusion
-        .chat_with_context(request("fusion", "fall back"), ctx(billing.clone(), None))
+        .chat_with_context(&request("fusion", "fall back"), ctx(billing.clone(), None))
         .await
         .expect("panel fallback ok");
     let content = match &result.choices[0].message.content {
@@ -914,7 +914,7 @@ async fn fusion_invalid_panels_error_but_bill_usage() {
     let fusion = fusion_provider(&f);
     let billing = ProviderBilling::default();
     let result = fusion
-        .chat_with_context(request("fusion", "invalid panels"), ctx(billing.clone(), None))
+        .chat_with_context(&request("fusion", "invalid panels"), ctx(billing.clone(), None))
         .await;
     assert!(result.is_err());
     assert_eq!(billing.actual_usage().unwrap().total_tokens, 12);
@@ -980,7 +980,7 @@ workflow_settings:
         .select_provider_with_prefix("fusion", Some("parent-key"), 4, &[])
         .expect("fusion provider present")
         .provider;
-    let err = fusion.chat_with_context(request("fusion", "q"), vip_ctx()).await.err().expect("must fail");
+    let err = fusion.chat_with_context(&request("fusion", "q"), vip_ctx()).await.err().expect("must fail");
     assert_eq!(err.status_code(), 502);
     let msg = err.to_string();
     assert!(msg.contains("failed at aggregator stage"), "{msg}");
@@ -1049,7 +1049,7 @@ workflow_settings:
         .select_provider_with_prefix("fusion", Some("parent-key"), 4, &[])
         .expect("fusion provider present")
         .provider;
-    let err = fusion.chat_with_context(request("fusion", "q"), vip_ctx()).await.err().expect("must fail");
+    let err = fusion.chat_with_context(&request("fusion", "q"), vip_ctx()).await.err().expect("must fail");
     let msg = err.to_string();
     assert!(msg.contains("resolves to virtual provider"), "{msg}");
 }
@@ -1074,7 +1074,7 @@ async fn fusion_child_flow_control_queue_timeout() {
         .expect("occupy slot");
 
     let fusion = fusion_provider(&f);
-    let err = fusion.chat_with_context(request("fusion", "q"), vip_ctx()).await.err().expect("must fail");
+    let err = fusion.chat_with_context(&request("fusion", "q"), vip_ctx()).await.err().expect("must fail");
     // panel 阶段把子调用错误包装成 workflow 失败，type 标记 flow_control_timeout
     let msg = err.to_string();
     assert!(msg.contains("flow_control_timeout"), "{msg}");
@@ -1092,7 +1092,7 @@ async fn fusion_child_context_exceeded() {
     let fusion = fusion_provider(&f);
     let long_input = "x".repeat(300);
     let err = fusion
-        .chat_with_context(request("fusion", &long_input), vip_ctx())
+        .chat_with_context(&request("fusion", &long_input), vip_ctx())
         .await
         .err()
         .expect("must fail");
@@ -1109,7 +1109,7 @@ async fn fusion_router_dropped_reports_unavailable() {
     let fusion = fusion_provider(&f);
     let Fixture { router, .. } = f;
     drop(router);
-    let err = fusion.chat_with_context(request("fusion", "q"), vip_ctx()).await.err().expect("must fail");
+    let err = fusion.chat_with_context(&request("fusion", "q"), vip_ctx()).await.err().expect("must fail");
     let msg = err.to_string();
     assert!(msg.contains("fusion routing runtime is unavailable"), "{msg}");
 }
@@ -1142,7 +1142,7 @@ async fn fusion_records_request_prefix_into_kv_index() {
     );
     f.deployment_store.add_deployment("panel-a", panel_extra);
     let fusion = fusion_provider(&f);
-    let result = fusion.chat_with_context(request("fusion", "solve it"), vip_ctx()).await.expect("ok");
+    let result = fusion.chat_with_context(&request("fusion", "solve it"), vip_ctx()).await.expect("ok");
     assert_eq!(result.usage.unwrap().total_tokens, 9);
 
     // 子调用（panel-a，消息同父请求）的前缀已被记录到选中 worker（fake-deployment）下；
@@ -1211,7 +1211,7 @@ async fn finalize_merges_live_stream_state() {
     assert!(prompt_trace.snapshot().is_none());
 
     let mut stream = fusion
-        .chat_stream_with_context(request("fusion", "live"), ctx(ProviderBilling::default(), Some(prompt_trace.clone())))
+        .chat_stream_with_context(&request("fusion", "live"), ctx(ProviderBilling::default(), Some(prompt_trace.clone())))
         .await
         .expect("stream starts");
     // 只消费一个 chunk，保持 GuardedFusionStream 存活（子调用处于非终态）
@@ -1241,7 +1241,7 @@ async fn fusion_stream_with_foreign_prompt_trace() {
     let mut c = vip_ctx();
     c.prompt_trace = Some(Arc::new(ForeignTrace));
     let stream = fusion
-        .chat_stream_with_context(request("fusion", "foreign"), c)
+        .chat_stream_with_context(&request("fusion", "foreign"), c)
         .await
         .expect("stream starts");
     let chunks: Vec<_> = stream.collect().await;
@@ -1261,7 +1261,7 @@ async fn stream_start_error_traced_records_upstream_status() {
     let fusion = fusion_provider(&f);
     let prompt_trace = fusion.create_prompt_trace().unwrap();
     let stream = fusion
-        .chat_stream_with_context(request("fusion", "boom"), ctx(ProviderBilling::default(), Some(prompt_trace.clone())))
+        .chat_stream_with_context(&request("fusion", "boom"), ctx(ProviderBilling::default(), Some(prompt_trace.clone())))
         .await
         .expect("stream starts (falls back to panel)");
     let chunks: Vec<_> = stream.collect().await;
@@ -1286,7 +1286,7 @@ async fn stream_usage_cached_tokens_and_delta() {
     let fusion = fusion_provider(&f);
     let billing = ProviderBilling::default();
     let stream = fusion
-        .chat_stream_with_context(request("fusion", "rich"), ctx(billing.clone(), None))
+        .chat_stream_with_context(&request("fusion", "rich"), ctx(billing.clone(), None))
         .await
         .expect("stream starts");
     let chunks: Vec<_> = stream.collect().await;
@@ -1326,7 +1326,7 @@ async fn request_tools_and_parts_content_flow_through() {
         }]
     }))
     .expect("request parses");
-    let result = fusion.chat_with_context(req, vip_ctx()).await.expect("fusion chat ok");
+    let result = fusion.chat_with_context(&req, vip_ctx()).await.expect("fusion chat ok");
     assert_eq!(result.usage.unwrap().total_tokens, 9);
     // 子调用收到 tools
     let calls = f.calls.lock().unwrap();
@@ -1340,7 +1340,7 @@ async fn flow_slot_grant_guard_holds_and_releases() {
     let f = fixture();
     f.flow.ensure_slot("fake-deployment", &FlowControlConfig { max_inflight: 10, max_context: 0 });
     let fusion = fusion_provider(&f);
-    let result = fusion.chat_with_context(request("fusion", "slotted"), vip_ctx()).await.expect("ok");
+    let result = fusion.chat_with_context(&request("fusion", "slotted"), vip_ctx()).await.expect("ok");
     assert_eq!(result.usage.unwrap().total_tokens, 9);
     // guard 已全部释放（inflight 归零）
     let stats = f.flow.get_stats();
@@ -1382,7 +1382,7 @@ workflow_settings:
     let f = fixture_with(yaml, None, None, true, 1200, false);
     f.deployment_store.add_deployment("panel-c", Arc::new(NoDeploymentProvider));
     let fusion = fusion_provider(&f);
-    let result = fusion.chat_with_context(request("fusion", "nodepl"), vip_ctx()).await.expect("ok");
+    let result = fusion.chat_with_context(&request("fusion", "nodepl"), vip_ctx()).await.expect("ok");
     assert_eq!(result.usage.unwrap().total_tokens, 9);
     // 父请求 1 次 + 3 个子调用（含 panel-c）都经过路由
     let routed = f.key_hashes.lock().unwrap().clone();
@@ -1430,10 +1430,10 @@ struct NoDeploymentProvider;
 
 #[async_trait]
 impl Provider for NoDeploymentProvider {
-    async fn chat(&self, request: ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
+    async fn chat(&self, request: &ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
         Ok(text_response(&request.model, format!("answer from {}", request.model)))
     }
-    async fn chat_stream(&self, request: ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
+    async fn chat_stream(&self, request: &ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
         Ok(Box::pin(futures::stream::iter([Ok(text_chunk(
             &request.model,
             "streamed answer",
