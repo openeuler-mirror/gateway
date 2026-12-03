@@ -33,6 +33,10 @@ function dashboard() {
     confirm: () => true,
     alert: (msg) => alerts.push(msg),
     setTimeout: () => 0,
+    clearTimeout: () => {},
+    // api()'s timeout wrapper drives every fetch through an AbortController;
+    // vm contexts do not inherit host globals.
+    AbortController,
     clearInterval: () => {},
     setInterval: () => 0,
     fetch: async (url, opts = {}) => {

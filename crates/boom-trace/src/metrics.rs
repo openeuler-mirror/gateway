@@ -404,24 +404,6 @@ pub(crate) fn truncate_bounded(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Stable per-process instance identity. HOSTNAME is set in most container
-/// runtimes; /etc/hostname covers bare Linux; the pid suffix guarantees
-/// uniqueness even when both are absent. Shared with the traces channel's
-/// Resource builder.
-pub(crate) fn service_instance_id() -> String {
-    let host = std::env::var("HOSTNAME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .or_else(|| {
-            std::fs::read_to_string("/etc/hostname")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_string());
-    format!("{host}-{}", std::process::id())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,12 +424,6 @@ mod tests {
         assert_eq!(truncate_bounded("short", 32), "short");
         let long = "x".repeat(64);
         assert_eq!(truncate_bounded(&long, 32).chars().count(), 32);
-    }
-
-    #[test]
-    fn service_instance_id_is_stable_within_process() {
-        assert_eq!(service_instance_id(), service_instance_id());
-        assert!(service_instance_id().contains('-'));
     }
 
     #[test]

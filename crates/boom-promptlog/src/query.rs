@@ -68,6 +68,14 @@ pub trait PromptLogQueryApi: Send + Sync {
     /// push the result back through `AdminCommand::UpdatePromptLogConfig`.
     /// The narrow `config_snapshot()` is for rendering; this is for mutation.
     fn full_config(&self) -> PromptLogConfig;
+
+    /// Live state of the prompt-log OTLP exporter (Online/Offline state
+    /// machine). `None` when OTLP is not configured. Cheap — atomic loads
+    /// only. The dashboard polls this every 5s for the connectivity
+    /// indicator; it deliberately bypasses the AdminCommand channel (a
+    /// serialized write lane) so a slow command can never wedge the poll.
+    #[cfg(feature = "otlp")]
+    fn otlp_status(&self) -> Option<crate::ExporterStatusSnapshot>;
 }
 
 /// Segment-store-backed `PromptLogQueryApi`. Holds the store the writer
@@ -76,11 +84,31 @@ pub trait PromptLogQueryApi: Send + Sync {
 pub struct SegmentPromptLogQuery {
     store: Arc<SegmentStore>,
     config: Arc<arc_swap::ArcSwap<PromptLogConfig>>,
+    /// The writer's transport — read-only here. The status snapshot is
+    /// pure atomics, so this never blocks and is safe to call from a 5s
+    /// dashboard poll. The transport hot-swaps its config internally, so
+    /// the Arc stays valid across reloads.
+    #[cfg(feature = "otlp")]
+    otlp: Option<Arc<boom_otlp::OtlpTransport>>,
 }
 
 impl SegmentPromptLogQuery {
     pub fn new(store: Arc<SegmentStore>, config: Arc<arc_swap::ArcSwap<PromptLogConfig>>) -> Self {
-        Self { store, config }
+        Self {
+            store,
+            config,
+            #[cfg(feature = "otlp")]
+            otlp: None,
+        }
+    }
+
+    /// Attach the writer's OTLP transport (boom-main calls this at
+    /// assembly, passing `writer.otlp_handle()`). Builder-style so the
+    /// base constructor signature stays stable for no-otlp builds.
+    #[cfg(feature = "otlp")]
+    pub fn with_otlp(mut self, transport: Option<Arc<boom_otlp::OtlpTransport>>) -> Self {
+        self.otlp = transport;
+        self
     }
 }
 
@@ -96,6 +124,11 @@ impl PromptLogQueryApi for SegmentPromptLogQuery {
     fn full_config(&self) -> PromptLogConfig {
         self.config.load().as_ref().clone()
     }
+
+    #[cfg(feature = "otlp")]
+    fn otlp_status(&self) -> Option<crate::ExporterStatusSnapshot> {
+        Some(self.otlp.as_ref()?.status_snapshot())
+    }
 }
 
 /// Query handle for the degraded boot (the store failed to open — bad `dir`,
@@ -104,11 +137,26 @@ impl PromptLogQueryApi for SegmentPromptLogQuery {
 /// dashboard renders the committed YAML state and shows the retention form.
 pub struct DisabledPromptLogQuery {
     config: Arc<arc_swap::ArcSwap<PromptLogConfig>>,
+    /// Same transport as the segment variant — a degraded store does not
+    /// hide the collector's health; the indicator must still show the
+    /// truth (nothing exports, but Online/Offline is observable).
+    #[cfg(feature = "otlp")]
+    otlp: Option<Arc<boom_otlp::OtlpTransport>>,
 }
 
 impl DisabledPromptLogQuery {
     pub fn new(config: Arc<arc_swap::ArcSwap<PromptLogConfig>>) -> Self {
-        Self { config }
+        Self {
+            config,
+            #[cfg(feature = "otlp")]
+            otlp: None,
+        }
+    }
+
+    #[cfg(feature = "otlp")]
+    pub fn with_otlp(mut self, transport: Option<Arc<boom_otlp::OtlpTransport>>) -> Self {
+        self.otlp = transport;
+        self
     }
 }
 
@@ -123,6 +171,11 @@ impl PromptLogQueryApi for DisabledPromptLogQuery {
 
     fn full_config(&self) -> PromptLogConfig {
         self.config.load().as_ref().clone()
+    }
+
+    #[cfg(feature = "otlp")]
+    fn otlp_status(&self) -> Option<crate::ExporterStatusSnapshot> {
+        Some(self.otlp.as_ref()?.status_snapshot())
     }
 }
 

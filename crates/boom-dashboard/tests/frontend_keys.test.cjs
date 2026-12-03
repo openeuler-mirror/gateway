@@ -22,8 +22,11 @@ function dashboard() {
   }
   const requests = [];
   const window = {};
+  const storage = { getItem() { return null; }, setItem() {}, removeItem() {} };
   const context = vm.createContext({
     window,
+    localStorage: storage,
+    sessionStorage: storage,
     document: {
       addEventListener() {}, // Do not start login, routing, or polling.
       getElementById: (id) => elements.get(id) || null,
@@ -36,6 +39,9 @@ function dashboard() {
     },
     t: (key, args) => key + (args ? JSON.stringify(args) : ""),
     console: { error() {}, warn() {} },
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    AbortController,
     fetch(url) {
       return new Promise((resolve, reject) => requests.push({
         url,

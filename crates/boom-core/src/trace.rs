@@ -160,3 +160,59 @@ pub enum ProbeResult {
     Ok { latency_ms: u64 },
     Fail { error: String },
 }
+
+/// Deterministic 16-byte trace id derived from a request id, for requests
+/// that arrive without a W3C `traceparent`. Shared by the traces channel
+/// (synthetic span context) and the logs channel (LogRecord correlation)
+/// so both channels derive the SAME id for one request — the backend
+/// JOIN key when the gateway synthesized the trace itself.
+pub fn synthetic_trace_id(request_id: &str) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(request_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+/// Extract the 16-byte trace id from a W3C `traceparent` value
+/// (`version-traceid-spanid-flags`). `None` on any malformation. Shared
+/// by both OTLP channels; boom-trace's context parser also extracts the
+/// span id / flags around it.
+pub fn trace_id_from_traceparent(value: &str) -> Option<[u8; 16]> {
+    let parts: Vec<&str> = value.split('-').collect();
+    if parts.len() != 4 || parts[0].len() != 2 || parts[1].len() != 32 || parts[2].len() != 16 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, byte_str) in parts[1].as_bytes().chunks(2).enumerate() {
+        let s = std::str::from_utf8(byte_str).ok()?;
+        out[i] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_trace_id_is_deterministic_and_distinct() {
+        let a = synthetic_trace_id("req-1");
+        assert_eq!(a, synthetic_trace_id("req-1"));
+        assert_ne!(a, synthetic_trace_id("req-2"));
+        assert_eq!(a.len(), 16);
+    }
+
+    #[test]
+    fn trace_id_from_traceparent_parses_and_rejects() {
+        let tp = "00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01";
+        let id = trace_id_from_traceparent(tp).unwrap();
+        assert_eq!(id[0], 0x0a);
+        assert_eq!(id[15], 0xab);
+        assert!(trace_id_from_traceparent("garbage").is_none());
+        assert!(trace_id_from_traceparent("00-short-short-01").is_none());
+        assert!(trace_id_from_traceparent("").is_none());
+    }
+}

@@ -12,11 +12,8 @@ edition.workspace = true
 # NOT part of this feature — it self-aggregates and has no OTel deps.
 default = ["otlp"]
 otlp = [
+    "dep:boom-otlp",
     "dep:opentelemetry-proto",
-    "dep:reqwest",
-    "dep:prost",
-    "dep:sha2",
-    "dep:bytes",
 ]
 
 [dependencies]
@@ -28,19 +25,22 @@ serde_json = { workspace = true }
 async-trait = { workspace = true }
 dashmap = { workspace = true }
 arc-swap = { workspace = true }
-bytes = { workspace = true, optional = true }
 chrono = { workspace = true }
 # hex is non-optional — `trace_filter_matches` (always compiled) encodes the
 # W3C trace_id as 32-char lowercase hex for pattern matching.
 hex = { workspace = true }
+# Non-optional: `fresh_span_id` (always compiled) hashes counter+nanos into
+# the span id. Being otlp-gated before was the actual cause of the
+# `--no-default-features` compile break.
+sha2 = { workspace = true }
 
-# OTLP exporter deps — only pulled in when the `otlp` feature is on.
-# Pinned to match boom-promptlog so the proto-generated types stay compatible
-# (the two crates share the same opentelemetry-proto major.minor).
-opentelemetry-proto = { version = "0.32", optional = true, default-features = false, features = ["gen-tonic-messages", "trace", "with-serde"] }
-reqwest = { workspace = true, optional = true }
-prost = { version = "0.14", optional = true }
-sha2 = { workspace = true, optional = true }
+# OTLP exporter deps — only pulled in when the `otlp` feature is on. The HTTP
+# transport (reqwest/prost encoding, Online/Offline state machine, retries)
+# lives in boom-otlp, shared with the boom-promptlog logs channel; this crate
+# only needs the proto types to build ResourceSpans. Pinned to the same
+# major.minor as boom-otlp so the generated types stay compatible.
+boom-otlp = { path = "../boom-otlp", optional = true }
+opentelemetry-proto = { version = "0.32", optional = true, default-features = false, features = ["gen-tonic-messages", "trace"] }
 
 [dev-dependencies]
 tokio = { workspace = true }

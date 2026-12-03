@@ -66,11 +66,12 @@
 //!
 //! - 活跃 span 表、慢请求 ring buffer 是运行时累积的状态，不受 SIGHUP 热加载
 //!   影响（与 inflight / stressmon / agent_stats 同款生命周期）
-//! - OTLP exporter 通过 `Arc<ArcSwap<Option<Arc<TraceExporter>>>>` 持有，
-//!   热加载时 `replace_otlp` abort 旧 flush task → best-effort flush →
-//!   构造新 exporter → store → spawn 新 flush task（与 promptlog 同款）
+//! - OTLP exporter 是共享 `boom_otlp::OtlpTransport` 上的薄批量适配器
+//!   （`Arc<ArcSwap<Option<Arc<TraceExporter>>>>` 持有）；热加载时
+//!   `replace_otlp` 原位 update_config——缓冲队列跨配置编辑保留，仅
+//!   enabled/disabled 边沿才建/拆 exporter
 //! - 配置项（OTLP endpoint、ring 容量、慢请求阈值）走 boom-config 的
-//!   `TraceConfig`，热加载只重建 exporter / 调阈值；活跃 span 不丢
+//!   `TraceConfig`，热加载只更新 exporter 配置 / 调阈值；活跃 span 不丢
 //!
 //! ## 与周边模块的关系
 //!
@@ -97,7 +98,7 @@ pub use context::{parse_traceparent, build_child_traceparent, synthetic_context,
 pub use guard::{trace_filter_matches, TraceGuard};
 pub use metrics::MetricsRecorder;
 #[cfg(feature = "otlp")]
-pub use otlp_export::{convert_span_to_resource_spans, ping_endpoint, TraceExporter};
+pub use otlp_export::{convert_span_to_resource_spans, TraceExporter};
 pub use registry::TraceRegistry;
 pub use span::{RequestSpan, UpstreamAttempt, truncate_at_byte_boundary};
 

@@ -1,12 +1,10 @@
 //! W3C Trace Context parsing — `traceparent` / `tracestate` HTTP headers.
 //!
-//! The parser is the same shape as `boom_promptlog::otlp::parse_traceparent`
-//! (4-part hyphen-separated `version-traceid-spanid-flags`) but lives here
-//! so boom-trace can be the producer of W3C context for the gateway. The
-//! promptlog crate still uses its own copy for OTLP logs correlation —
-//! the two crates are leaf crates (both depend only on boom-core) and
-//! keeping the parser duplicated avoids introducing a boom-trace → boom-promptlog
-//! or reverse dependency.
+//! Both the trace id derivation and the traceparent parser used to be
+//! duplicated between this crate and `boom_promptlog::otlp`; the shared
+//! primitives now live in `boom_core::trace` so the two leaf crates
+//! converge on one implementation (same trace id for the same request —
+//! the backend JOIN key).
 //!
 //! `build_child_traceparent` is the inverse: given a parent context and
 //! the new gateway span id, emit the `traceparent` header that gets injected
@@ -58,19 +56,15 @@ impl W3cContext {
 
 /// Build a synthetic context for requests that arrive without a valid
 /// `traceparent` header. The trace id is derived deterministically from the
-/// request id (same SHA-256 trick as `fresh_span_id`), the parent span id is
-/// all-zero (no upstream parent), and sampled=true so the gateway span
-/// records as sampled. Used so metrics cover every request — spans created
-/// from a synthetic context simply aren't export-eligible as traces.
+/// request id via the shared `boom_core::trace::synthetic_trace_id` (same
+/// derivation the OTLP logs channel uses, so a request's trace and log
+/// records land on the same trace id), the parent span id is all-zero (no
+/// upstream parent), and sampled=true so the gateway span records as
+/// sampled. Used so metrics cover every request — spans created from a
+/// synthetic context simply aren't export-eligible as traces.
 pub fn synthetic_context(request_id: &str) -> W3cContext {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(request_id.as_bytes());
-    let digest = hasher.finalize();
-    let mut trace_id = [0u8; 16];
-    trace_id.copy_from_slice(&digest[..16]);
     W3cContext {
-        trace_id,
+        trace_id: boom_core::trace::synthetic_trace_id(request_id),
         parent_span_id: [0u8; 8],
         sampled: true,
         trace_state: String::new(),

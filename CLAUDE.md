@@ -40,6 +40,7 @@ Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
 ```
 boom-core ← boom-auth, boom-provider, boom-config, boom-limiter, boom-audit, boom-trace
 boom-state ← boom-gatekeeper, boom-dashboard, boom-limiter, boom-routing, boom-audit, boom-main（第二机制叶子）
+boom-otlp ← boom-promptlog, boom-trace, boom-main（第三机制叶子）
 boom-routing → boom-core, boom-config, boom-ctxaware, boom-flowcontrol, boom-fusion
 boom-main → 依赖所有 boom-* 模块（组装层）
 boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依赖 boom-provider, boom-config）
@@ -47,9 +48,10 @@ boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依
 
 - **boom-core 是唯一的业务/机制叶子之外的存在**——所有功能模块只依赖 boom-core，不互相依赖。
 - **boom-state 是第二机制叶子**（只依赖 boom-core）：跨实例机制原语——实例心跳注册表 + 配置 revision 广播。机制 only、无业务语义；功能 crate 可依赖它收发信号，业务反应归各模块（见 §12）。
+- **boom-otlp 是第三机制叶子**（只依赖 boom-core）：OTLP/HTTP 共享传输——reqwest 客户端 + 重试（3 次指数退避驱动 Offline）+ Online/Offline 状态机 + 配置热更（ArcSwap，无客户端重建）+ 统一 Resource（service.instance.id）+ ping。两渠道各持一个 transport（状态机独立老化）；**丢数据语义归调用方**——traces 渠道失败 requeue、logs 渠道从段存储重读，transport 本身不缓存。信号语义（Span/LogRecord 转换、攒批、游标）归各信号 crate。
 - **boom-main 是唯一的根**。它负责组装所有模块、管理生命周期、处理路由。其他模块之间不直接通信。
 - **boom-dashboard 不依赖 boom-provider 和 boom-config**。Dashboard 需要操作模型/配置时，通过 AdminCommand channel 异步通知 boom-main 处理。
-- **boom-trace 是 leaf crate**（与 boom-stressmon 同款），只依赖 boom-core。`TraceApi` trait 定义在 boom-core（§5 trait-over-concrete-type 模式），让 boom-dashboard 用 `Arc<dyn TraceApi>` 消费而不依赖本 crate。
+- **boom-trace 是 leaf crate**（与 boom-stressmon 同款），只依赖 boom-core + boom-otlp（otlp feature，机制叶子不算横向依赖）。`TraceApi` trait 定义在 boom-core（§5 trait-over-concrete-type 模式），让 boom-dashboard 用 `Arc<dyn TraceApi>` 消费而不依赖本 crate。
 
 ### 2. 每个模块有清晰的职责边界
 
@@ -68,6 +70,7 @@ boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依
 | boom-stressmon | 系统压力打点：1Hz 采样聚合为 10s 峰值点，24h ring + `boom_stress_sample` 持久化（多实例各写各行，看板读全集群） | 采样编排归 boom-main（保持叶子 crate，不依赖 boom-routing） |
 | boom-dashboard | Web UI + REST API + JWT 认证 | 不直接操作 Provider/Config |
 | boom-state | 跨实例机制原语：心跳注册表（实例活性）、revision changelog（配置变更广播） | 无业务语义；不持有热路径请求状态 |
+| boom-otlp | OTLP/HTTP 共享传输机制：wire + 重试 + Online/Offline 状态机 + 配置热更 + ping（机制叶子，两渠道各持一份） | 不做信号转换、不缓存/不丢数据（丢数据语义归调用方）、不写 DB |
 | boom-main | 路由处理、状态组装、热加载、后台任务 | 不在 handler 里写业务逻辑 |
 
 ### 3. DB 表所有权（DDL Ownership）
@@ -127,7 +130,7 @@ Dashboard 需要执行写操作（创建模型、修改配置等）时：
 
 | 域 | 权威源 | 生效方式 | 多实例语义 | 例子 |
 |----|--------|----------|------------|------|
-| **私域配置**（实例级） | 本地 YAML | reload / 重启 | **永不广播**——各实例可异构（server ip/port、线程数、路径本就该不同） | server、master_key/database_url、router_settings 非全局字段（flow_control_queue_timeout_secs、auto_router、rollback patterns、enable_workflow）、prompt_log（存储旋钮：dir/segment/otlp——retention 除外；fsync/zstd/背压预算/扫描间隔为内置常量非配置）、trace（OTLP endpoint/采样）、hooks、deployment_health_check、quota_sync.interval_secs |
+| **私域配置**（实例级） | 本地 YAML | reload / 重启 | **永不广播**——各实例可异构（server ip/port、线程数、路径本就该不同） | server、master_key/database_url、router_settings 非全局字段（flow_control_queue_timeout_secs、auto_router、rollback patterns、enable_workflow）、prompt_log（存储旋钮：dir/segment/otlp——retention 除外；fsync/zstd/背压预算/扫描间隔/OTLP 回灌窗口 1h 为内置常量非配置）、trace（OTLP endpoint/采样）、hooks、deployment_health_check、quota_sync.interval_secs |
 | **全局配置**（集群级） | 共享 DB | 写 DB + bump category → 全实例 ≤5s 增量对账 | **必须广播**（§12；广播集 == DB 权威集） | model/alias/workflow/cost、plan/assignment、key/team、blocklist、user_tag headers、decision base、trace metrics 开关、rate_limit 兜底（CATEGORY_PLAN，boom_config KV）、调度策略组（CATEGORY_ROUTER_POLICY，boom_router_policy 单行：schedule_policy / key_affinity_* / rebalance_threshold / kvc router_ttl_secs / kvc max_blocks）、行为开关三元组（CATEGORY_ROUTER_BEHAVIOR，boom_config KV `router_behavior`：enable_priority_header / strip_claude_code_attribution / forward_client_headers）、prompt_log retention 老化策略（CATEGORY_PROMPTLOG，boom_config KV `prompt_log_retention`：enabled / max_age_days / max_total_gb / disk_pct_watermark；enabled 默认 false=零老化，勾选才按策略删除；各实例按共享策略老化各自本地段目录，端点 `PUT /admin/prompt-log/retention`） |
 | **运行时覆写**（单实例临时） | 进程内存 | 即时 | 不持久、不广播，重启回归权威源值 | Logs 页 Prompt Log / Debug 快捷开关（覆写 YAML-home 字段的内存值；持久修改走 Config 页 section editor） |
 
@@ -238,6 +241,7 @@ crates/                 — 全部 workspace 成员 crate
   boom-rollback/        — 两级回退链（docs/rollback-design.md）
   boom-audit/           — 请求日志读写
   boom-trace/           — 请求级 trace 链路 + 延迟分布
+  boom-otlp/            — OTLP/HTTP 共享传输层（机制叶子，logs/traces 两渠道共用）
   boom-dashboard/       — Web 管理 UI + REST API
   boom-main/            — 主程序入口、路由、状态组装
 test/                   — 压测与测试工具（独立于主 workspace 的子项目）

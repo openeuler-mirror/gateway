@@ -1,0 +1,23 @@
+[package]
+name = "boom-otlp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# OtlpConfig + ExporterStatusSnapshot/ProbeResult live in boom-core so
+# boom-dashboard can consume the status API without depending on this crate.
+boom-core = { path = "../boom-core" }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+arc-swap = { workspace = true }
+tracing = { workspace = true }
+bytes = { workspace = true }
+reqwest = { workspace = true }
+prost = "0.14"
+# Proto-generated OTLP types. Pinned to the same major.minor as the crates
+# that consume the conversion output (boom-promptlog / boom-trace) so their
+# generated types stay compatible.
+opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "trace", "logs"] }
+
+[dev-dependencies]
+tokio = { workspace = true }

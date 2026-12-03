@@ -11,262 +11,233 @@ use crate::state::AppState;
 /// Security boundary: dashboard handlers take an authenticated `AdminSession`
 /// before enqueueing a command, mutating UI actions are gated behind
 /// `common.confirm_write`, and each applied outcome is recorded via `tracing`.
-pub async fn admin_command_handler(mut rx: tokio::sync::mpsc::Receiver<AdminCommand>, state: AppState) {
+/// Ceiling on any single command's execution — the poison-command guard
+/// (MQ dead-letter analogue). The lane is serialized, so ONE wedged command
+/// would queue every later command behind it forever. Generous by design:
+/// the per-statement/lock DB timeouts (state.rs pool guards) bound each
+/// query; this catches non-DB wedges (fsync on a dead disk, network probes
+/// gone rogue) and multi-query worst cases.
+///
+/// Cancellation safety (verified per write path): writes are DB-first +
+/// memory-apply-after (CLAUDE.md §10) — a drop between the two is healed
+/// by the revision watcher's own bump (≤5s self-reconcile); reload keeps
+/// the old inner routing until the new one fully builds (§7); config file
+/// writes go through temp+rename (atomic, `.bak` rolled first). On expiry
+/// the future is dropped — its oneshot reply sender drops with it and the
+/// dashboard handler surfaces "Admin command handler dropped reply" (500).
+const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub async fn admin_command_handler(
+    mut rx: tokio::sync::mpsc::Receiver<AdminCommand>,
+    state: AppState,
+) {
     tracing::info!("Admin command handler started");
     while let Some(cmd) = rx.recv().await {
-        match cmd {
-            AdminCommand::CreateModel { req, reply } => {
-                let result = handle_create_model(&state, req).await;
-                let _ = reply.send(result);
+        if tokio::time::timeout(COMMAND_TIMEOUT, process_command(&state, cmd))
+            .await
+            .is_err()
+        {
+            tracing::error!(
+                timeout_secs = COMMAND_TIMEOUT.as_secs(),
+                "admin command timed out — command dropped (reply dropped with it, \
+                 dashboard sees a 500); lane continues with the next command"
+            );
+        }
+    }
+    tracing::warn!("Admin command handler stopped (channel closed)");
+}
+
+async fn process_command(state: &AppState, cmd: AdminCommand) {
+    match cmd {
+        AdminCommand::CreateModel { req, reply } => {
+            let result = handle_create_model(state, req).await;
+            let _ = reply.send(result);
+        }
+        AdminCommand::UpdateModel { id, req, reply } => {
+            let result = handle_update_model(state, id, req).await;
+            let _ = reply.send(result);
+        }
+        AdminCommand::DeleteModel { id, reply } => {
+            let result = handle_delete_model(state, id).await;
+            let _ = reply.send(result);
+        }
+        AdminCommand::SetModelRollbackTarget { model_name, targets, reply } => {
+            let result = handle_set_rollback_targets(state, &model_name, targets).await;
+            let _ = reply.send(result);
+        }
+        AdminCommand::ImportModelsFromYaml { reply } => {
+            let result = handle_import_models_from_yaml(state).await;
+            let _ = reply.send(result);
+        }
+        AdminCommand::UpsertWorkflow { req, reply } => {
+            let result = handle_upsert_workflow(state, req).await;
+            let _ = reply.send(result);
+        }
+        AdminCommand::DeleteWorkflow { name, reply } => {
+            let result = handle_delete_workflow(state, name).await;
+            let _ = reply.send(result);
+        }
+        AdminCommand::UpsertWorkflowModel { req, reply } => {
+            let result = handle_upsert_workflow_model(state, req).await;
+            let _ = reply.send(result);
+        }
+        AdminCommand::DeleteWorkflowModel { model_name, reply } => {
+            let result = handle_delete_workflow_model(state, model_name).await;
+            let _ = reply.send(result);
+        }
+        AdminCommand::UpsertCostTemplate { req, reply } => {
+            let result = handle_upsert_cost_template(state, req).await;
+            let _ = reply.send(result);
+        }
+        AdminCommand::DeleteCostTemplate { name, reply } => {
+            let result = handle_delete_cost_template(state, name).await;
+            let _ = reply.send(result);
+        }
+        AdminCommand::ReloadConfig { reply } => match state.reload().await {
+            Ok(summary) => {
+                tracing::info!("Config hot-reloaded via dashboard: {}", summary);
+                let _ = reply.send(Ok(summary));
             }
-            AdminCommand::UpdateModel { id, req, reply } => {
-                let result = handle_update_model(&state, id, req).await;
-                let _ = reply.send(result);
+            Err(e) => {
+                tracing::error!("Config hot-reload failed: {}", e);
+                let _ = reply.send(Err(format!("Reload failed: {}", e)));
             }
-            AdminCommand::DeleteModel { id, reply } => {
-                let result = handle_delete_model(&state, id).await;
-                let _ = reply.send(result);
-            }
-            AdminCommand::SetModelRollbackTarget {
-                model_name,
-                targets,
-                reply,
-            } => {
-                let result = handle_set_rollback_targets(&state, &model_name, targets).await;
-                let _ = reply.send(result);
-            }
-            AdminCommand::ImportModelsFromYaml { reply } => {
-                let result = handle_import_models_from_yaml(&state).await;
-                let _ = reply.send(result);
-            }
-            AdminCommand::UpsertWorkflow { req, reply } => {
-                let result = handle_upsert_workflow(&state, req).await;
-                let _ = reply.send(result);
-            }
-            AdminCommand::DeleteWorkflow { name, reply } => {
-                let result = handle_delete_workflow(&state, name).await;
-                let _ = reply.send(result);
-            }
-            AdminCommand::UpsertWorkflowModel { req, reply } => {
-                let result = handle_upsert_workflow_model(&state, req).await;
-                let _ = reply.send(result);
-            }
-            AdminCommand::DeleteWorkflowModel { model_name, reply } => {
-                let result = handle_delete_workflow_model(&state, model_name).await;
-                let _ = reply.send(result);
-            }
-            AdminCommand::UpsertCostTemplate { req, reply } => {
-                let result = handle_upsert_cost_template(&state, req).await;
-                let _ = reply.send(result);
-            }
-            AdminCommand::DeleteCostTemplate { name, reply } => {
-                let result = handle_delete_cost_template(&state, name).await;
-                let _ = reply.send(result);
-            }
-            AdminCommand::ReloadConfig { reply } => {
-                match state.reload().await {
-                    Ok(summary) => {
-                        tracing::info!("Config hot-reloaded via dashboard: {}", summary);
-                        let _ = reply.send(Ok(summary));
-                    }
-                    Err(e) => {
-                        tracing::error!("Config hot-reload failed: {}", e);
-                        let _ = reply.send(Err(format!("Reload failed: {}", e)));
-                    }
+        },
+        AdminCommand::UpdateConfigSections { patches, reply } => {
+            let result = state.update_config_sections(patches).await;
+            let _ = reply.send(result);
+        }
+        AdminCommand::SetRouterPolicy { policy, reply } => {
+            let result = async {
+                if let Err(e) = policy.validate() {
+                    return Err(e);
                 }
-            }
-            AdminCommand::UpdateConfigSections { patches, reply } => {
-                let result = state.update_config_sections(patches).await;
-                let _ = reply.send(result);
-            }
-            AdminCommand::SetRouterPolicy { policy, reply } => {
-                let result = async {
-                    if let Err(e) = policy.validate() {
-                        return Err(e);
-                    }
-                    let pool = state
-                        .db_pool
-                        .as_ref()
-                        .ok_or_else(|| {
-                            "Database not available — the scheduling policy group is DB-backed; \
+                let pool = state.db_pool.as_ref().ok_or_else(|| {
+                    "Database not available — the scheduling policy group is DB-backed; \
                              edit the router_settings section in YAML for no-DB mode"
-                                .to_string()
-                        })?;
-                    let reply_value =
-                        serde_json::to_value(&policy).map_err(|e| format!("serialize: {e}"))?;
-                    // Authenticated, confirmed dashboard write through this controlled channel;
-                    // DB persistence, in-memory apply, and tracing form one managed operation.
-                    boom_routing::router_policy::write_policy_db(pool, &policy).await?;
-                    state
-                        .apply_router_policy(policy)
-                        .await
-                        .map_err(|e| format!("apply router policy: {e}"))?;
-                    tracing::info!(
-                        schedule_policy = %reply_value.get("schedule_policy")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("-"),
-                        "router policy updated (DB write + bump + policy rebuild)"
-                    );
-                    Ok(reply_value)
-                }
-                .await;
-                let _ = reply.send(result);
-            }
-            AdminCommand::SetRouterBehavior {
-                enable_priority_header,
-                strip_claude_code_attribution,
-                forward_client_headers,
-                reply,
-            } => {
-                let result = async {
-                    let pool = state
-                        .db_pool
-                        .as_ref()
-                        .ok_or_else(|| {
-                            "Database not available — the behavior switches are DB-backed; \
-                             edit the router_settings section in YAML for no-DB mode"
-                                .to_string()
-                        })?;
-                    let behavior = crate::config_reconcile::RouterBehavior {
-                        enable_priority_header,
-                        strip_claude_code_attribution,
-                        forward_client_headers,
-                    };
-                    let reply_value =
-                        serde_json::to_value(&behavior).map_err(|e| format!("serialize: {e}"))?;
-                    let json = reply_value.clone();
-                    // The same AdminSession + common.confirm_write boundary covers this
-                    // controlled KV update; local apply and tracing record the outcome.
-                    boom_dashboard::config_kv::set_value(
-                        pool,
-                        boom_dashboard::config_kv::ROUTER_BEHAVIOR,
-                        json,
-                    )
+                        .to_string()
+                })?;
+                let reply_value =
+                    serde_json::to_value(&policy).map_err(|e| format!("serialize: {e}"))?;
+                // Authenticated, confirmed dashboard write through this controlled channel;
+                // DB persistence, in-memory apply, and tracing form one managed operation.
+                boom_routing::router_policy::write_policy_db(pool, &policy).await?;
+                state
+                    .apply_router_policy(policy)
                     .await
-                    .map_err(|e| format!("write KV: {e}"))?;
-                    // DB write + local apply landed — a bump failure only
-                    // delays peer propagation (next bump / periodic
-                    // reconcile heals), so best-effort, not an error.
-                    boom_state::revision::bump_best_effort(
-                        pool,
-                        boom_state::CATEGORY_ROUTER_BEHAVIOR,
-                    )
-                    .await;
-                    state
-                        .apply_router_behavior(behavior)
-                        .map_err(|e| format!("apply router behavior: {e}"))?;
-                    tracing::info!(
-                        enable_priority_header = reply_value
-                            .get("enable_priority_header")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
-                        "router behavior updated (DB write + bump + inner swap)"
-                    );
-                    Ok(reply_value)
-                }
-                .await;
-                let _ = reply.send(result);
+                    .map_err(|e| format!("apply router policy: {e}"))?;
+                tracing::info!(
+                    schedule_policy = %reply_value.get("schedule_policy")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("-"),
+                    "router policy updated (DB write + bump + policy rebuild)"
+                );
+                Ok(reply_value)
             }
-            AdminCommand::GetConfig { reply } => {
-                // Serialize + drop the inner guard BEFORE the DB await —
-                // holding an ArcSwap guard across .await pins the old config
-                // Arc for the whole query.
-                let mut json = {
-                    let inner = state.inner.load();
-                    serde_json::to_value(&inner.config)
-                        .map_err(|e| format!("Serialize config: {}", e))
+            .await;
+            let _ = reply.send(result);
+        }
+        AdminCommand::SetRouterBehavior {
+            enable_priority_header,
+            strip_claude_code_attribution,
+            forward_client_headers,
+            reply,
+        } => {
+            let result = async {
+                let pool = state.db_pool.as_ref().ok_or_else(|| {
+                    "Database not available — the behavior switches are DB-backed; \
+                             edit the router_settings section in YAML for no-DB mode"
+                        .to_string()
+                })?;
+                let behavior = crate::config_reconcile::RouterBehavior {
+                    enable_priority_header,
+                    strip_claude_code_attribution,
+                    forward_client_headers,
                 };
-                if let Ok(ref mut v) = json {
-                    // DB mode: overlay the DB-owned runtime sections (models,
-                    // aliases, plans, blocklist switch+rules) on top of the
-                    // process-level config. The YAML runtime sections are
-                    // inert — showing them would be showing stale state.
-                    if let Some(ref pool) = state.db_pool {
-                        match crate::state::build_config_snapshot_value(pool).await {
-                            Ok(snapshot) => {
-                                overlay_db_owned_sections(v, &snapshot);
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "GetConfig DB snapshot overlay failed: {} \
-                                     (falling back to process config only)",
-                                    e
-                                );
-                            }
-                        }
-                    }
-                    boom_config::mask_secrets_in_place(v);
-                }
-                let _ = reply.send(json);
+                let reply_value =
+                    serde_json::to_value(&behavior).map_err(|e| format!("serialize: {e}"))?;
+                let json = reply_value.clone();
+                // The same AdminSession + common.confirm_write boundary covers this
+                // controlled KV update; local apply and tracing record the outcome.
+                boom_dashboard::config_kv::set_value(
+                    pool,
+                    boom_dashboard::config_kv::ROUTER_BEHAVIOR,
+                    json,
+                )
+                .await
+                .map_err(|e| format!("write KV: {e}"))?;
+                // DB write + local apply landed — a bump failure only
+                // delays peer propagation (next bump / periodic
+                // reconcile heals), so best-effort, not an error.
+                boom_state::revision::bump_best_effort(pool, boom_state::CATEGORY_ROUTER_BEHAVIOR)
+                    .await;
+                state
+                    .apply_router_behavior(behavior)
+                    .map_err(|e| format!("apply router behavior: {e}"))?;
+                tracing::info!(
+                    enable_priority_header = reply_value
+                        .get("enable_priority_header")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    "router behavior updated (DB write + bump + inner swap)"
+                );
+                Ok(reply_value)
             }
-            AdminCommand::GetConfigSchema { reply } => {
-                let schema = json!({
-                    "model_deployments": boom_config::manifest::model_deployment_fields(),
-                    "general_settings": boom_config::manifest::general_settings_fields(),
-                    "router_settings": boom_config::manifest::router_settings_fields(),
-                    "process_sections": boom_config::manifest::process_section_fields(),
-                    "cost_templates": boom_config::manifest::cost_template_fields(),
-                    "workflows": boom_config::manifest::workflow_fields(),
-                    "aliases": boom_config::manifest::alias_fields(),
-                    "rate_limit_plans": boom_config::manifest::rate_limit_plan_fields(),
-                    "block_rules": boom_config::manifest::block_rule_fields(),
-                    "blocklist_switches": boom_config::manifest::blocklist_switch_fields(),
-                    "plan_pointers": boom_config::manifest::plan_pointer_fields(),
-                });
-                let _ = reply.send(Ok(schema));
+            .await;
+            let _ = reply.send(result);
+        }
+        AdminCommand::ExportConfig { reply } => {
+            let result = state.export_config_yaml().await;
+            if let Err(ref e) = result {
+                tracing::warn!("Config export failed: {}", e);
             }
-            AdminCommand::ExportConfig { reply } => {
-                let result = state.export_config_yaml().await;
-                if let Err(ref e) = result {
-                    tracing::warn!("Config export failed: {}", e);
-                }
-                let _ = reply.send(result);
-            }
-            AdminCommand::WriteBackConfig { reply } => {
-                // Dashboard write-back: `handlers_admin::writeback_config` requires an
-                // authenticated `AdminSession` before sending this command, and the
-                // frontend calls `/admin/config/writeback` through `api()`, which
-                // prompts `common.confirm_write` first. A newly generated file is
-                // chmod 0600, and the YAML it writes contains plaintext secrets.
-                let result = state.persist_config_in_place().await.map(|path| {
-                    if state.config_path.is_some() {
-                        format!("Config written back to {}", path)
-                    } else {
-                        format!(
-                            "Config generated at {} (mode 0600) — contains plaintext \
+            let _ = reply.send(result);
+        }
+        AdminCommand::WriteBackConfig { reply } => {
+            // Dashboard write-back: `handlers_admin::writeback_config` requires an
+            // authenticated `AdminSession` before sending this command, and the
+            // frontend calls `/admin/config/writeback` through `api()`, which
+            // prompts `common.confirm_write` first. A newly generated file is
+            // chmod 0600, and the YAML it writes contains plaintext secrets.
+            let result = state.persist_config_in_place().await.map(|path| {
+                if state.config_path.is_some() {
+                    format!("Config written back to {}", path)
+                } else {
+                    format!(
+                        "Config generated at {} (mode 0600) — contains plaintext \
                              secrets; restart with this file to adopt it as the boot config",
-                            path
-                        )
-                    }
-                });
-                if let Err(ref e) = result {
-                    tracing::warn!("Config write-back failed: {}", e);
+                        path
+                    )
                 }
-                let _ = reply.send(result);
+            });
+            if let Err(ref e) = result {
+                tracing::warn!("Config write-back failed: {}", e);
             }
-            AdminCommand::UpdatePromptLogConfig { config, reply } => {
-                // Hot-swap the live prompt-log config. The writer's
-                // `Arc<ArcSwap<_>>` makes this observable to the dashboard's
-                // `PromptLogQueryApi` handle on the next read.
-                //
-                // Runtime override (CLAUDE.md §7 三域模型): prompt_log is a
-                // YAML-home (instance-scoped) section — this toggle mutates
-                // local memory only. Not persisted, not broadcast; restart
-                // reverts to the YAML value. Persistent edits go through the
-                // Config page section editor.
-                state.prompt_log_writer.update_config(config);
-                let _ = reply.send(Ok(()));
-            }
-            AdminCommand::SetPromptLogRetention { retention, reply } => {
-                // DB-authoritative retention policy (global domain):
-                // DB write first, CATEGORY_PROMPTLOG bump second (peer
-                // instances re-adopt on their next poll, ≤5s), local writer
-                // overlay third. Only the retention fields are merged — the
-                // rest of prompt_log stays YAML-private.
-                let result = match state.db_pool.as_ref() {
-                    Some(pool) => async {
-                        let json = serde_json::to_value(&retention)
-                            .map_err(|e| e.to_string())?;
+            let _ = reply.send(result);
+        }
+        AdminCommand::UpdatePromptLogConfig { config, reply } => {
+            // Hot-swap the live prompt-log config. The writer's
+            // `Arc<ArcSwap<_>>` makes this observable to the dashboard's
+            // `PromptLogQueryApi` handle on the next read.
+            //
+            // Runtime override (CLAUDE.md §7 三域模型): prompt_log is a
+            // YAML-home (instance-scoped) section — this toggle mutates
+            // local memory only. Not persisted, not broadcast; restart
+            // reverts to the YAML value. Persistent edits go through the
+            // Config page section editor.
+            state.prompt_log_writer.update_config(config);
+            let _ = reply.send(Ok(()));
+        }
+        AdminCommand::SetPromptLogRetention { retention, reply } => {
+            // DB-authoritative retention policy (global domain):
+            // DB write first, CATEGORY_PROMPTLOG bump second (peer
+            // instances re-adopt on their next poll, ≤5s), local writer
+            // overlay third. Only the retention fields are merged — the
+            // rest of prompt_log stays YAML-private.
+            let result = match state.db_pool.as_ref() {
+                Some(pool) => {
+                    async {
+                        let json = serde_json::to_value(&retention).map_err(|e| e.to_string())?;
                         boom_dashboard::config_kv::set_value(
                             pool,
                             boom_dashboard::config_kv::PROMPT_LOG_RETENTION,
@@ -282,36 +253,22 @@ pub async fn admin_command_handler(mut rx: tokio::sync::mpsc::Receiver<AdminComm
                         state.prompt_log_writer.set_retention(retention);
                         Ok(json)
                     }
-                    .await,
-                    None => Err("no DB pool — retention is YAML-home in no-DB mode".to_string()),
-                };
-                let _ = reply.send(result);
-            }
-            AdminCommand::PingOtlpEndpoint { endpoint, headers, timeout_secs, reply } => {
-                // Single attempt — no retry. The dashboard polls every 5s and
-                // would compound backoff if we retried internally.
-                let probe_config = boom_promptlog::OtlpConfig {
-                    enabled: true,
-                    endpoint,
-                    service_name: "boom-gateway".to_string(),
-                    service_version: None,
-                    environment: None,
-                    timeout_secs,
-                    batch_size: 512,
-                    flush_interval_secs: 5,
-                    max_attribute_bytes: 4096,
-                    headers,
-                    max_queue_size: 10000,
-                    max_queue_bytes: 0,
-                };
-                let result = boom_promptlog::ping_endpoint(&probe_config).await;
-                let _ = reply.send(result);
-            }
-            AdminCommand::PingTraceOtlpEndpoint { endpoint, headers, timeout_secs, reply } => {
-                // Mirror of PingOtlpEndpoint but for the traces channel —
-                // sends an empty ExportTraceServiceRequest to validate
-                // collector connectivity before saving config. Single attempt,
-                // no retry.
+                    .await
+                }
+                None => Err("no DB pool — retention is YAML-home in no-DB mode".to_string()),
+            };
+            let _ = reply.send(result);
+        }
+        AdminCommand::PingOtlpEndpoint {
+            endpoint,
+            headers,
+            timeout_secs,
+            reply,
+        } => {
+            // Single attempt — no retry. The dashboard polls every 5s and
+            // would compound backoff if we retried internally.
+            #[cfg(feature = "otlp")]
+            {
                 let probe_config = boom_core::OtlpConfig {
                     enabled: true,
                     endpoint,
@@ -326,98 +283,70 @@ pub async fn admin_command_handler(mut rx: tokio::sync::mpsc::Receiver<AdminComm
                     max_queue_size: 10000,
                     max_queue_bytes: 0,
                 };
-                let result = boom_trace::ping_endpoint(&probe_config).await;
+                let result =
+                    boom_otlp::ping_endpoint(&probe_config, boom_otlp::SignalPath::Logs).await;
                 let _ = reply.send(result);
             }
-            AdminCommand::GetOtlpStatus { reply } => {
-                // Read-only snapshot of the live exporter's state machine.
-                // The writer's `otlp_status` takes an owned Arc out of the
-                // ArcSwap guard before awaiting, so we don't hold the guard
-                // across the await.
-                let snap = state.prompt_log_writer.otlp_status().await;
-                let _ = reply.send(snap);
+            #[cfg(not(feature = "otlp"))]
+            {
+                let _ = (endpoint, headers, timeout_secs);
+                let _ = reply.send(Err("OTLP support not compiled in this build".to_string()));
             }
-            AdminCommand::ProbeOtlp { reply } => {
-                // Manual probe — drives Offline → Online on success.
-                let result = state.prompt_log_writer.probe_otlp().await;
+        }
+        AdminCommand::PingTraceOtlpEndpoint {
+            endpoint,
+            headers,
+            timeout_secs,
+            reply,
+        } => {
+            // Mirror of PingOtlpEndpoint but for the traces channel —
+            // sends an empty ExportTraceServiceRequest to validate
+            // collector connectivity before saving config. Single attempt,
+            // no retry.
+            #[cfg(feature = "otlp")]
+            {
+                let probe_config = boom_core::OtlpConfig {
+                    enabled: true,
+                    endpoint,
+                    service_name: "boom-gateway".to_string(),
+                    service_version: None,
+                    environment: None,
+                    timeout_secs,
+                    batch_size: 512,
+                    flush_interval_secs: 5,
+                    max_attribute_bytes: 4096,
+                    headers,
+                    max_queue_size: 10000,
+                    max_queue_bytes: 0,
+                };
+                let result =
+                    boom_otlp::ping_endpoint(&probe_config, boom_otlp::SignalPath::Traces).await;
                 let _ = reply.send(result);
             }
-            AdminCommand::InvalidateAuthCache { token_hashes } => {
-                // Take the Arc out of the ArcSwap guard before awaiting so the
-                // guard is never held across an await point. load_full() gets
-                // the *current* authenticator — if a reload races us and swaps
-                // in a fresh one, its cache starts empty and the invalidation
-                // is moot, so no lockstep is needed.
-                let auth = state.inner.load_full().auth.clone();
-                for hash in &token_hashes {
-                    auth.invalidate_key(hash).await;
-                }
-                if token_hashes.len() > 1 {
-                    tracing::debug!("Invalidated auth cache for {} token(s)", token_hashes.len());
-                }
+            #[cfg(not(feature = "otlp"))]
+            {
+                let _ = (endpoint, headers, timeout_secs);
+                let _ = reply.send(Err("OTLP support not compiled in this build".to_string()));
             }
         }
-    }
-    tracing::warn!("Admin command handler stopped (channel closed)");
-}
-
-/// Overlay the DB-owned runtime sections from a `build_config_snapshot_value`
-/// snapshot onto the serialized live config (GetConfig path). The snapshot
-/// keys replace their YAML counterparts wholesale — the DB is the authority;
-/// process-level sections (server, router policy, prompt log, ...) are kept
-/// from the live config.
-fn overlay_db_owned_sections(config: &mut Value, snapshot: &Value) {
-    let Some(cfg_obj) = config.as_object_mut() else { return };
-    let Some(snap_obj) = snapshot.as_object() else { return };
-
-    for key in [
-        "model_list",
-        "plan_settings",
-        "client_blocklist",
-        "workflow_settings",
-        "cost_templates",
-        "rollback_targets",
-        "rate_limit",
-    ] {
-        if let Some(v) = snap_obj.get(key) {
-            cfg_obj.insert(key.to_string(), v.clone());
+        AdminCommand::ProbeOtlp { reply } => {
+            // Manual probe — drives Offline → Online on success.
+            let result = state.prompt_log_writer.probe_otlp().await;
+            let _ = reply.send(result);
         }
-    }
-    // Aliases live under router_settings.model_group_alias — merge at the
-    // sub-key so the rest of router_settings (process-level) stays intact.
-    if let Some(aliases) = snapshot
-        .get("router_settings")
-        .and_then(|r| r.get("model_group_alias"))
-    {
-        let router = cfg_obj
-            .entry("router_settings")
-            .or_insert_with(|| serde_json::json!({}));
-        if let Some(router_obj) = router.as_object_mut() {
-            router_obj.insert("model_group_alias".to_string(), aliases.clone());
-        }
-    }
-    // user_tag_headers lives under general_settings — same sub-key merge so
-    // master_key / database_url (process-level, secret) stay untouched.
-    if let Some(headers) = snapshot
-        .get("general_settings")
-        .and_then(|g| g.get("user_tag_headers"))
-    {
-        let gs = cfg_obj
-            .entry("general_settings")
-            .or_insert_with(|| serde_json::json!({}));
-        if let Some(gs_obj) = gs.as_object_mut() {
-            gs_obj.insert("user_tag_headers".to_string(), headers.clone());
-        }
-    }
-    // trace.metrics.enabled lives under trace — same sub-key merge so the
-    // rest of trace (endpoint, filters, master switch — process-level) stays
-    // untouched.
-    if let Some(metrics) = snapshot.get("trace").and_then(|t| t.get("metrics")) {
-        let trace = cfg_obj
-            .entry("trace")
-            .or_insert_with(|| serde_json::json!({}));
-        if let Some(trace_obj) = trace.as_object_mut() {
-            trace_obj.insert("metrics".to_string(), metrics.clone());
+        AdminCommand::InvalidateAuthCache { token_hashes } => {
+            // Take the Arc out of the ArcSwap guard before awaiting so the
+            // guard is never held across an await point. load_full() gets
+            // the *current* authenticator — if a reload races us and swaps
+            // in a fresh one, its cache starts empty and the invalidation
+            // is moot, so no lockstep is needed.
+            let auth = state.inner.load_full().auth.clone();
+            for hash in &token_hashes {
+                auth.invalidate_key(hash).await;
+            }
+            if token_hashes.len() > 1 {
+                tracing::debug!("Invalidated auth cache for {} token(s)", token_hashes.len());
+            }
         }
     }
 }
@@ -505,7 +434,10 @@ async fn handle_update_model(
     let headers_json = serde_json::to_value(&req.headers).unwrap_or(json!({}));
     let visibility = parse_model_visibility(&req.visibility)?;
 
-    let mut tx = db_pool.begin().await.map_err(|e| format!("DB update failed: {e}"))?;
+    let mut tx = db_pool
+        .begin()
+        .await
+        .map_err(|e| format!("DB update failed: {e}"))?;
     let request_defaults = match req.request_defaults {
         Some(defaults) => defaults,
         None => DeploymentStore::request_defaults_for_update(&mut tx, id)
@@ -553,7 +485,9 @@ async fn handle_update_model(
         .await
         .map_err(|e| format!("DB update failed: {e}"))?
         .ok_or("Model deployment not found")?;
-    tx.commit().await.map_err(|e| format!("DB update failed: {e}"))?;
+    tx.commit()
+        .await
+        .map_err(|e| format!("DB update failed: {e}"))?;
     boom_state::revision::bump_best_effort(db_pool, boom_state::revision::CATEGORY_ROUTING).await;
 
     // Reload the affected model + wildcard from DB so the updated deployment
@@ -639,10 +573,7 @@ fn ensure_not_workflow_child(state: &AppState, model_name: &str) -> Result<(), S
 // authenticated `AdminSession` before dispatching `AdminCommand::DeleteModel`
 // to this handler, the UI gates the action behind the `confirm.delete_model`
 // prompt, and a successful delete is logged below ("Model deployment deleted").
-async fn handle_delete_model(
-    state: &AppState,
-    id: Uuid,
-) -> Result<Value, String> {
+async fn handle_delete_model(state: &AppState, id: Uuid) -> Result<Value, String> {
     let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
 
     // Pre-check against the live workflow store (cheaper than post-delete
@@ -671,7 +602,9 @@ async fn handle_delete_model(
     // dispatcher; these in-memory updates make the deletion take effect
     // immediately even when YAML is read-only.
     if let Some(did) = old_deployment_id.as_deref() {
-        state.deployment_store.remove_deployment_by_deployment_id(did);
+        state
+            .deployment_store
+            .remove_deployment_by_deployment_id(did);
         state.flow_controller.remove_slot(did);
         // Drop the deleted deployment's rate series too — otherwise its
         // tracker entry lingers forever as an all-zero ghost chart card.
@@ -805,7 +738,10 @@ fn partition_import_groups<'a>(
         if !groups.contains_key(&input.model_name) {
             order.push(input.model_name.clone());
         }
-        groups.entry(input.model_name.clone()).or_default().push(input);
+        groups
+            .entry(input.model_name.clone())
+            .or_default()
+            .push(input);
     }
 
     let mut missing = Vec::new();
@@ -882,7 +818,10 @@ async fn handle_import_models_from_yaml(state: &AppState) -> Result<Value, Strin
         }
         crate::config_reconcile::reload_wildcard_deployments(db_pool, &state.deployment_store)
             .await;
-        tracing::info!(count = imported.len(), "Imported model deployments from YAML");
+        tracing::info!(
+            count = imported.len(),
+            "Imported model deployments from YAML"
+        );
     }
 
     Ok(json!({
@@ -900,7 +839,10 @@ async fn handle_import_models_from_yaml(state: &AppState) -> Result<Value, Strin
 /// refreshes the "*" wildcard key so serve_not_match changes take effect.
 pub async fn reload_model_deployments(state: &AppState, model_name: &str) {
     let Some(pool) = state.db_pool.as_ref() else {
-        tracing::error!(model = model_name, "reload_model_deployments: no DB pool available");
+        tracing::error!(
+            model = model_name,
+            "reload_model_deployments: no DB pool available"
+        );
         return;
     };
 
@@ -1041,7 +983,13 @@ async fn re_register_fusion(state: &AppState) -> Result<(), String> {
 /// rejected instead of silently no-op'ing — a created binding would never
 /// route, so the caller deserves the error.
 fn ensure_workflow_enabled(state: &AppState) -> Result<(), String> {
-    if state.inner.load_full().config.router_settings.enable_workflow {
+    if state
+        .inner
+        .load_full()
+        .config
+        .router_settings
+        .enable_workflow
+    {
         Ok(())
     } else {
         Err(
@@ -1083,10 +1031,7 @@ async fn handle_upsert_workflow(
     Ok(json!({"ok": true}))
 }
 
-async fn handle_delete_workflow(
-    state: &AppState,
-    name: String,
-) -> Result<Value, String> {
+async fn handle_delete_workflow(state: &AppState, name: String) -> Result<Value, String> {
     ensure_workflow_enabled(state)?;
     let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
 
@@ -1196,12 +1141,18 @@ async fn handle_upsert_cost_template(
         return Err("cost template name must not be empty".to_string());
     }
     for (field, value) in [
-        ("input_cost_per_million_tokens", req.input_cost_per_million_tokens),
+        (
+            "input_cost_per_million_tokens",
+            req.input_cost_per_million_tokens,
+        ),
         (
             "cached_input_cost_per_million_tokens",
             req.cached_input_cost_per_million_tokens,
         ),
-        ("output_cost_per_million_tokens", req.output_cost_per_million_tokens),
+        (
+            "output_cost_per_million_tokens",
+            req.output_cost_per_million_tokens,
+        ),
     ] {
         if value.is_some_and(|v| !v.is_finite() || v < 0.0) {
             return Err(format!("{} must be a finite non-negative number", field));
@@ -1235,10 +1186,7 @@ async fn handle_upsert_cost_template(
     Ok(json!({"ok": true, "affected_models": affected}))
 }
 
-async fn handle_delete_cost_template(
-    state: &AppState,
-    name: String,
-) -> Result<Value, String> {
+async fn handle_delete_cost_template(state: &AppState, name: String) -> Result<Value, String> {
     let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
 
     // Models keep their model_info.cost_template reference; the lookup just

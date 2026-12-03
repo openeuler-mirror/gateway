@@ -1,6 +1,7 @@
 mod admin_command;
 mod alert_reconciler;
 mod config_reconcile;
+mod config_view;
 mod extractor;
 mod health_monitor;
 mod hooks;
@@ -342,6 +343,7 @@ fn build_router(state: AppState) -> Router {
         state.trace.clone() as Arc<dyn boom_core::TraceApi>,
         state.alerts.clone() as Arc<dyn boom_core::AlertApi>,
         state.daily_stats.clone(),
+        Arc::new(config_view::ConfigView::new(state.clone())),
     );
     let dashboard_router = boom_dashboard::build_router(dashboard_state);
 

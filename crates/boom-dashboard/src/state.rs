@@ -104,17 +104,6 @@ pub enum AdminCommand {
     ReloadConfig {
         reply: oneshot::Sender<Result<String, String>>,
     },
-    /// Read the live in-memory config as JSON (secrets masked).
-    GetConfig {
-        reply: oneshot::Sender<Result<Value, String>>,
-    },
-    /// Read the field manifest — declarative list of which config fields
-    /// are editable from the dashboard UI. See boom-config `manifest` module
-    /// and CLAUDE.md §9. Used by `GET /admin/config/schema` and (future)
-    /// auto-rendering frontend code.
-    GetConfigSchema {
-        reply: oneshot::Sender<Result<Value, String>>,
-    },
     /// Compose the full current config as a YAML document (runtime sections
     /// from the DB snapshot, everything else verbatim from the raw YAML on
     /// disk — `${VAR}` references preserved). Reply carries the YAML text.
@@ -189,15 +178,6 @@ pub enum AdminCommand {
         headers: std::collections::HashMap<String, String>,
         timeout_secs: u64,
         reply: oneshot::Sender<Result<u64, String>>,
-    },
-    /// Read the live OTLP exporter's state machine snapshot — Online/Offline
-    /// status, endpoint, last_failure_ts, last_recovery_ts, episode counters,
-    /// dropped counts. The dashboard polls this every 5s to drive the
-    /// connectivity indicator (green=online, red=offline, gray=disabled).
-    /// Returns `None` when OTLP is not configured (no exporter in the
-    /// ArcSwap); the dashboard treats `None` as "disabled".
-    GetOtlpStatus {
-        reply: oneshot::Sender<Option<boom_promptlog::ExporterStatusSnapshot>>,
     },
     /// Manually trigger a probe on the live exporter. On success transitions
     /// Offline → Online; on failure records a probe failure (but does NOT
@@ -313,6 +293,13 @@ pub struct DashboardState {
     /// status. Erased to `Arc<dyn TraceApi>` so boom-dashboard stays leaf-of-
     /// boom-core (no dep on boom-trace). Polled by the admin trace page.
     pub trace: Arc<dyn boom_core::TraceApi>,
+    /// Live-config view (config page rendering + field manifest). Read-only,
+    /// deliberately OFF the AdminCommand channel — the channel serializes
+    /// commands, so routing these reads through it let any stuck write wedge
+    /// every config-page load. Erased to `Arc<dyn ConfigViewApi>` per the §5
+    /// trait-over-concrete-type pattern; boom-main implements it over
+    /// AppState (§5 boundary preserved: no boom-config/boom-provider dep).
+    pub config_view: Arc<dyn boom_core::ConfigViewApi>,
     /// Alert state — active alerts + history ring, maintained by boom-main's
     /// alert reconciler. Erased to `Arc<dyn boom_core::AlertApi>` so
     /// boom-dashboard doesn't depend on boom-alert. Read by the status page.
@@ -359,6 +346,7 @@ impl DashboardState {
         trace: Arc<dyn boom_core::TraceApi>,
         alerts: Arc<dyn boom_core::AlertApi>,
         daily_stats: Arc<boom_audit::DailyStatsTracker>,
+        config_view: Arc<dyn boom_core::ConfigViewApi>,
     ) -> Self {
         // The session signing key must NOT be derived from the master key:
         // anyone who knows the master key (API clients, a leaked config file)
@@ -397,6 +385,7 @@ impl DashboardState {
             trace,
             alerts,
             daily_stats,
+            config_view,
             analytics: Arc::new(boom_audit::AnalyticsHub::new()),
         }
     }
