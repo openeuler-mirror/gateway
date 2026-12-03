@@ -17,6 +17,10 @@ listen_port: 6198
 # Authorization 密钥）与请求体（含模型名）原样透传，LB 无任何鉴权配置。
 default_backend: "10.0.1.10:8000"
 
+# routes 是 LB 必填字段（无缺省值）：本场景不用任何路由规则，
+# 必须显式写空列表，否则 LB 启动即 panic 退出。
+routes: []
+
 # 真实后端走 HTTPS 时开启（明文 HTTP 省略本节）：
 # upstream_tls:
 #   enabled: true
