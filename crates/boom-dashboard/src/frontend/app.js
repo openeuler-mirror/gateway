@@ -3241,7 +3241,7 @@
         "<td class=\"num\">" + fmtToken(s ? s.avg_input_tokens : null) + "</td>" +
         "<td class=\"num\">" + fmtToken(s ? s.avg_output_tokens : null) + "</td>" +
         "<td class=\"num\">" + fmtTtft(s ? s.avg_ttft_ms : null) + "</td>" +
-        "<td class=\"num\">" + fmtPrefixHit(s ? s.avg_prefix_hit_rate : null) + "</td>" +
+        "<td class=\"num\">" + fmtPrefixHit(s ? s.prefix_hit_rate : null) + "</td>" +
         "</tr>"
       );
       if (isOpen) {
@@ -3289,7 +3289,7 @@
       legend +
       '<table class="data-table"><thead><tr>' +
       "<th>" + t("stats.inflight.col.model") + "</th><th>" + t("stats.inflight.col.deployment") + "</th><th class=\"num\">" + t("stats.inflight.col.fc_queue") + "</th><th class=\"num\">" + t("stats.inflight.col.in_reqs") + "</th><th class=\"num\">" + t("stats.inflight.col.in_context") + "</th>" +
-      "<th class=\"num\">" + t("stats.inflight.col.24h_reqs") + "</th><th class=\"num\">" + t("stats.inflight.col.avg_in") + "</th><th class=\"num\">" + t("stats.inflight.col.avg_out") + "</th><th class=\"num\">" + t("stats.inflight.col.avg_ttft") + "</th><th class=\"num\">" + t("stats.inflight.col.avg_prefix_hit_rate") + "</th>" +
+      "<th class=\"num\">" + t("stats.inflight.col.24h_reqs") + "</th><th class=\"num\">" + t("stats.inflight.col.avg_in") + "</th><th class=\"num\">" + t("stats.inflight.col.avg_out") + "</th><th class=\"num\">" + t("stats.inflight.col.avg_ttft") + "</th><th class=\"num\">" + t("stats.inflight.col.prefix_hit_rate") + "</th>" +
       "</tr></thead><tbody>" +
       rows.join("") +
       "</tbody></table>";
@@ -3460,7 +3460,7 @@
   // ── Stats summary strip (real-time totals above the fold) ──
   // Two data sources, both already fetched for this page:
   //   - lastInflightData (3s poll) → cluster-wide 在途/上下文/流控 totals
-  //   - deployment24hSummary cache → 24h request total + weighted hit rate
+  //   - deployment24hSummary cache → 24h request total + token-weighted hit rate
   // Pure client-side aggregation; whichever loader lands last re-renders.
   function inflightClusterTotals() {
     var out = { reqs: 0, ctx: 0, fc: 0, has: false };
@@ -3480,15 +3480,18 @@
     return out;
   }
 
-  function weighted24h(key) {
-    var num = 0, den = 0;
+  // Token-weighted cluster prefix hit rate: sum cached_tokens over sum of
+  // the same requests' input_tokens (per-deployment sums come pre-filtered
+  // to requests that actually reported cache usage).
+  function prefixHit24h() {
+    var cached = 0, input = 0;
     Object.keys(deployment24hSummary).forEach(function (id) {
       var s = deployment24hSummary[id];
-      if (!s || !s.total_requests || s[key] == null) return;
-      num += s.total_requests * s[key];
-      den += s.total_requests;
+      if (!s) return;
+      cached += s.sum_cached_tokens || 0;
+      input += s.sum_cache_input_tokens || 0;
     });
-    return den > 0 ? num / den : null;
+    return input > 0 ? (cached / input) * 100 : null;
   }
 
   function renderStatsSummary() {
@@ -3500,7 +3503,7 @@
       var s = deployment24hSummary[id];
       if (s && s.total_requests) total24 += s.total_requests;
     });
-    var hit = weighted24h("avg_prefix_hit_rate");
+    var hit = prefixHit24h();
     var fmtInt = function (v, has) { return has ? Math.round(v).toLocaleString() : "—"; };
     var cards = [
       {

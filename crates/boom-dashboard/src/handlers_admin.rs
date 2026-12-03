@@ -4633,7 +4633,8 @@ struct DeploymentSummaryRow {
     sum_output_tokens: i64,
     ttft_count: i64,
     sum_ttft_ms: i64,
-    avg_prefix_hit_rate: Option<f64>,
+    sum_cached_tokens: i64,
+    sum_cache_input_tokens: i64,
 }
 
 /// GET /admin/stats/deployments/summary — 24h per-deployment aggregates.
@@ -4659,15 +4660,8 @@ pub async fn get_deployment_summary_24h(
                  COALESCE(SUM(output_tokens), 0)::bigint AS sum_output_tokens,
                  COUNT(ttft_ms)::bigint AS ttft_count,
                  COALESCE(SUM(ttft_ms), 0)::bigint AS sum_ttft_ms,
-                 AVG(
-                   CASE
-                     WHEN cached_tokens IS NOT NULL
-                      AND COALESCE(input_tokens, 0) > 0
-                     THEN cached_tokens::double precision
-                          / COALESCE(input_tokens, 0)
-                          * 100.0
-                   END
-                 ) AS avg_prefix_hit_rate
+                 COALESCE(SUM(CASE WHEN cached_tokens IS NOT NULL AND COALESCE(input_tokens, 0) > 0 THEN cached_tokens END), 0)::bigint AS sum_cached_tokens,
+                 COALESCE(SUM(CASE WHEN cached_tokens IS NOT NULL AND COALESCE(input_tokens, 0) > 0 THEN input_tokens END), 0)::bigint AS sum_cache_input_tokens
                FROM boom_request_log
                WHERE created_at >= NOW() - INTERVAL '24 hours'
                  AND deployment_id IS NOT NULL
@@ -4693,13 +4687,18 @@ pub async fn get_deployment_summary_24h(
             let avg = |sum: i64, count: i64| -> Option<f64> {
                 if count == 0 { None } else { Some(sum as f64 / count as f64) }
             };
+            let prefix_hit = |cached: i64, input: i64| -> Option<f64> {
+                if input > 0 { Some(cached as f64 / input as f64 * 100.0) } else { None }
+            };
             json!({
                 "deployment_id": r.deployment_id,
                 "total_requests": r.total_requests,
                 "avg_input_tokens": avg(r.sum_input_tokens, r.input_count),
                 "avg_output_tokens": avg(r.sum_output_tokens, r.output_count),
                 "avg_ttft_ms": avg(r.sum_ttft_ms, r.ttft_count),
-                "avg_prefix_hit_rate": r.avg_prefix_hit_rate,
+                "prefix_hit_rate": prefix_hit(r.sum_cached_tokens, r.sum_cache_input_tokens),
+                "sum_cached_tokens": r.sum_cached_tokens,
+                "sum_cache_input_tokens": r.sum_cache_input_tokens,
             })
         })
         .collect();

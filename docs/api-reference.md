@@ -742,7 +742,7 @@ curl $BASE/dashboard/api/admin/stats/inflight -H "Cookie: boom_session=$JWT"
 
 **GET** `/dashboard/api/admin/stats/deployments/summary` · admin（不进自动刷新，按需拉取）
 
-返回 `deployments[]`（`deployment_id`、`total_requests`、`avg_input_tokens`、`avg_output_tokens`、`avg_ttft_ms`、`avg_prefix_hit_rate`）、`window_hours:24`。
+返回 `deployments[]`（`deployment_id`、`total_requests`、`avg_input_tokens`、`avg_output_tokens`、`avg_ttft_ms`、`prefix_hit_rate`、`sum_cached_tokens`、`sum_cache_input_tokens`）、`window_hours:24`。`prefix_hit_rate` = 有缓存用量记录的请求的 `SUM(cached_tokens)/SUM(input_tokens)`（token 加权，非百分比平均）。
 
 ### 13.4 Rebalance Move Stats
 
