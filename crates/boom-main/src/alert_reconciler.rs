@@ -112,8 +112,8 @@ async fn reconcile_otlp(state: &AppState) {
                     OTEL_ALERT_KEY,
                     snapshot.endpoint.clone(),
                     format!(
-                        "OTLP traces exporter at '{}' is offline (consecutive probe failures: {}, traces dropped during outage: {})",
-                        snapshot.endpoint, snapshot.consecutive_probe_failures, snapshot.total_dropped_during_offline
+                        "OTLP traces exporter at '{}' is offline (consecutive probe failures: {}, traces dropped total: {})",
+                        snapshot.endpoint, snapshot.consecutive_probe_failures, snapshot.dropped_count
                     ),
                 );
             } else {

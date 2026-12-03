@@ -4,8 +4,11 @@
 //! (boom-promptlog) and the traces channel (boom-trace) share:
 //!
 //! - **HTTP transport**: POST `{endpoint}/v1/{logs|traces}` with
-//!   `application/x-protobuf`, 3 attempts with exponential backoff,
-//!   per-request timeout, and the configured extra headers on every push.
+//!   `application/x-protobuf`, per-request timeout, and the configured
+//!   extra headers on every push. Retryable failures (network errors,
+//!   timeout, 429/502/503/504) back off at 2s→4s (× jitter,
+//!   Retry-After honored); other rejections (auth/routing/payload) fail
+//!   fast to Offline instead of holding the batch through retries.
 //! - **Result-oriented Online/Offline state machine**: three failed
 //!   attempts drive the transport Offline; a successful probe (empty
 //!   export request) drives it back Online. All state is atomic —
@@ -47,9 +50,52 @@ use boom_core::OtlpConfig;
 const STATUS_ONLINE: u8 = 0;
 const STATUS_OFFLINE: u8 = 1;
 
-/// Send attempts before the transport goes Offline. Backoff is
-/// 100ms × 2^attempt between attempts.
+/// Send attempts before the transport goes Offline. Retryable failures
+/// between attempts back off at RETRY_BASE_SECS × 2^n — the ~6s span
+/// (2s + 4s, before per-request timeouts) rides out the sub-6s blips
+/// that would otherwise flappy-trigger Offline (and the alert).
 const MAX_SEND_ATTEMPTS: u32 = 3;
+
+/// First backoff between retryable send attempts; doubles each retry.
+const RETRY_BASE_SECS: u64 = 2;
+
+/// Upper clamp for a server-provided Retry-After (seconds) so a bogus
+/// value can't park the exporter for minutes.
+const RETRY_AFTER_MAX_SECS: u64 = 30;
+
+/// Whether a failed response is worth retrying. Follows the OTel
+/// collector exporterhelper set: rate limiting and gateway-style upstream
+/// failures are transient; other codes (auth, routing, payload) fail
+/// identically on every retry, so they go straight to Offline.
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503 | 504)
+}
+
+/// Parse a Retry-After header (delta-seconds form only), clamped to
+/// [1, RETRY_AFTER_MAX_SECS].
+fn parse_retry_after(value: Option<&str>) -> Option<u64> {
+    let secs = value?.trim().parse::<u64>().ok()?;
+    Some(secs.clamp(1, RETRY_AFTER_MAX_SECS))
+}
+
+/// Backoff before the next attempt: the server's Retry-After when
+/// present, else RETRY_BASE_SECS × 2^failed_attempt scaled by a
+/// 0.5–1.0 jitter so multi-instance retry storms de-synchronize.
+fn backoff_secs(failed_attempt: u32, retry_after: Option<u64>) -> u64 {
+    if let Some(secs) = retry_after {
+        return secs;
+    }
+    let base = RETRY_BASE_SECS << failed_attempt;
+    let jitter = 0.5 + nanos_fract() * 0.5;
+    (((base as f64) * jitter).max(1.0)).ceil() as u64
+}
+
+fn nanos_fract() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| f64::from(d.subsec_nanos()) / 1e9)
+        .unwrap_or(0.5)
+}
 
 /// Which OTLP signal this transport pushes. A transport is bound to one
 /// signal at construction — the two channels never share a transport
@@ -285,27 +331,43 @@ impl OtlpTransport {
             for (k, v) in &headers {
                 builder = builder.header(k, v);
             }
-            match builder.send().await {
+            let retry_after = match builder.send().await {
                 Ok(resp) if resp.status().is_success() => return Ok(()),
-                Ok(resp) => tracing::warn!(
-                    attempt = attempt + 1,
-                    status = %resp.status(),
-                    signal = self.signal.url_segment(),
-                    "OTLP push returned non-success status"
-                ),
-                Err(e) => tracing::warn!(
-                    attempt = attempt + 1,
-                    error = %e,
-                    signal = self.signal.url_segment(),
-                    "OTLP push failed"
-                ),
-            }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let retry_after = parse_retry_after(
+                        resp.headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok()),
+                    );
+                    tracing::warn!(
+                        attempt = attempt + 1,
+                        status = %status,
+                        signal = self.signal.url_segment(),
+                        "OTLP push returned non-success status"
+                    );
+                    if !is_retryable_status(status) {
+                        self.transition_to_offline();
+                        return Err(());
+                    }
+                    retry_after
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        attempt = attempt + 1,
+                        error = %e,
+                        signal = self.signal.url_segment(),
+                        "OTLP push failed"
+                    );
+                    None
+                }
+            };
             attempt += 1;
             if attempt >= MAX_SEND_ATTEMPTS {
                 self.transition_to_offline();
                 return Err(());
             }
-            tokio::time::sleep(Duration::from_millis(100u64 * (1 << attempt))).await;
+            tokio::time::sleep(Duration::from_secs(backoff_secs(attempt - 1, retry_after))).await;
         }
     }
 
@@ -565,5 +627,46 @@ mod tests {
         let traces = SignalPath::Traces.empty_request();
         ExportLogsServiceRequest::decode(logs.as_ref()).unwrap();
         ExportTraceServiceRequest::decode(traces.as_ref()).unwrap();
+    }
+
+    #[test]
+    fn retryable_status_follows_exporterhelper_set() {
+        use reqwest::StatusCode;
+        for retryable in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(is_retryable_status(retryable), "{retryable} must retry");
+        }
+        for fatal in [200u16, 400, 401, 403, 404, 413, 500] {
+            let code = StatusCode::from_u16(fatal).unwrap();
+            assert!(!is_retryable_status(code), "{code} must fail fast");
+        }
+    }
+
+    #[test]
+    fn retry_after_parses_and_clamps() {
+        assert_eq!(parse_retry_after(None), None);
+        assert_eq!(parse_retry_after(Some("garbage")), None);
+        assert_eq!(parse_retry_after(Some(" 3 ")), Some(3));
+        // 0 and negatives-ish clamp up to 1; absurd values clamp down.
+        assert_eq!(parse_retry_after(Some("0")), Some(1));
+        assert_eq!(parse_retry_after(Some("9999")), Some(RETRY_AFTER_MAX_SECS));
+    }
+
+    #[test]
+    fn backoff_doubles_with_jitter_and_honors_retry_after() {
+        // Jitter factor [0.5, 1.0) on base 2/4 must stay inside [1,2]/[2,4].
+        for _ in 0..128 {
+            let first = backoff_secs(0, None);
+            assert!((1..=2).contains(&first), "first backoff {first} outside [1,2]");
+            let second = backoff_secs(1, None);
+            assert!((2..=4).contains(&second), "second backoff {second} outside [2,4]");
+        }
+        // Server-provided Retry-After overrides the doubling entirely.
+        assert_eq!(backoff_secs(0, Some(7)), 7);
+        assert_eq!(backoff_secs(1, Some(7)), 7);
     }
 }
