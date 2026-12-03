@@ -103,6 +103,12 @@ pub struct AppState {
     /// Rollback observability counters (debug page). Top-level Arc:
     /// survives reloads; the rollback module's functions are stateless.
     pub rollback_stats: Arc<boom_rollback::RollbackStats>,
+    /// Permission denial dedup: (key_hash, model, target) triples already
+    /// warned. Prevents log flood on persistent misconfiguration — the
+    /// first denial warns, subsequent silent until process restart.
+    /// Cleared on rollback_targets config change (reconcile clears stale
+    /// dedup entries so a new grant triggers a fresh check).
+    pub rb_perm_dedup: Arc<dashmap::DashMap<String, ()>>,
     /// Current rollback patterns — injected into DashboardState (self-test).
     /// Refreshed on reload.
     pub rollback_patterns: Arc<std::sync::RwLock<Vec<String>>>,
@@ -350,8 +356,9 @@ impl AppState {
         // recreated on every reload — per-policy counters would reset).
         let kvc_stats = Arc::new(KvcSchedulerStats::new());
         let rollback_stats = Arc::new(boom_rollback::RollbackStats::new());
+        let rb_perm_dedup = Arc::new(dashmap::DashMap::new());
         let rollback_patterns = Arc::new(std::sync::RwLock::new(
-            config.router_settings.rollback.context.patterns.clone(),
+            config.router_settings.rollback.effective_patterns().to_vec(),
         ));
         let request_rate = Arc::new(RequestRateTracker::new());
         let agent_stats = Arc::new(AgentStatsTracker::new());
@@ -451,6 +458,7 @@ impl AppState {
                     request_rate: &request_rate,
                     cost_template_store: &cost_template_store,
                     workflow_store: &workflow_store,
+                    rb_perm_dedup: &rb_perm_dedup,
                 },
             )
             .await?;
@@ -524,6 +532,11 @@ impl AppState {
         } else {
             build_deployments_from_config(&config, &deployment_store, &cost_template_store);
             build_aliases_from_config(&config, &alias_store, &deployment_store);
+            // No-DB mode: YAML is the rollback-target runtime source (the
+            // DB table is the authority only where a DB exists).
+            for (m, targets) in &config.rollback_targets {
+                deployment_store.set_rollback_targets_mem(m, targets);
+            }
             build_block_rules_from_config(&config, &block_rule_store);
             load_plans_from_config(&plan_store, &config);
             // No-DB mode: YAML is the fallback authority (dbless deployment
@@ -709,6 +722,7 @@ impl AppState {
             rebalance_move_tracker,
             kvc_stats,
             rollback_stats,
+        rb_perm_dedup,
             rollback_patterns,
             request_rate,
             agent_stats,
@@ -896,6 +910,10 @@ impl AppState {
 
             self.alias_store.clear();
             build_aliases_from_config(&new_config, &self.alias_store, &self.deployment_store);
+            self.deployment_store.clear_rollback_targets_mem();
+            for (m, targets) in &new_config.rollback_targets {
+                self.deployment_store.set_rollback_targets_mem(m, targets);
+            }
             build_block_rules_from_config(&new_config, &self.block_rule_store);
 
             self.plan_store.clear_plans();
@@ -1019,6 +1037,7 @@ impl AppState {
                         request_rate: &self.request_rate,
                         cost_template_store: &self.cost_template_store,
                         workflow_store: &self.workflow_store,
+                        rb_perm_dedup: &self.rb_perm_dedup,
                     },
                 ),
             )
@@ -1684,17 +1703,19 @@ impl AppState {
             );
         };
 
-        // Business config is DB-owned. Writing these sections (or any sub-path
-        // beneath them) to YAML would create a second authority that the
-        // reconcile path deliberately ignores — reject with a pointer to the
-        // right surface instead of silently doing the wrong thing on reload.
-        const DB_OWNED_PATHS: [&str; 9] = [
+        // Business config is DB-owned. Writing these sections to YAML would
+        // create a second authority that the reconcile path deliberately
+        // ignores (or, pre-M4, partially consumes for workflow/cost) — reject
+        // with a pointer to the right surface instead of silently doing the
+        // wrong thing on the next reload.
+        const DB_OWNED_PATHS: [&str; 10] = [
             "model_list",
             "plan_settings",
             "client_blocklist",
             "router_settings.model_group_alias",
             "workflow_settings",
             "cost_templates",
+            "rollback_targets",
             "general_settings.user_tag_headers",
             "trace.metrics.enabled",
             "rate_limit",
@@ -1846,6 +1867,21 @@ fn merge_runtime_sections(
         let yaml_val = json_to_yaml(cost_templates)?;
         boom_config::set_yaml_path(root, &["cost_templates"], yaml_val)
             .map_err(|e| format!("set cost_templates: {}", e))?;
+    }
+    // Rollback targets (rollback-design.md §3.2): empty map REMOVES the key
+    // — same resurrection guard as user_tag_headers (a stale YAML value
+    // would re-seed deleted targets on a fresh-DB restore).
+    if let Some(rollback_targets) = obj.get("rollback_targets") {
+        let empty = matches!(rollback_targets, serde_json::Value::Object(m) if m.is_empty());
+        if empty {
+            if let Some(mapping) = root.as_mapping_mut() {
+                mapping.remove("rollback_targets");
+            }
+        } else {
+            let yaml_val = json_to_yaml(rollback_targets)?;
+            boom_config::set_yaml_path(root, &["rollback_targets"], yaml_val)
+                .map_err(|e| format!("set rollback_targets: {}", e))?;
+        }
     }
 
     // user_tag_headers is DB-owned runtime state. The snapshot carries the DB
@@ -3220,6 +3256,25 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
     }
     plan_settings.insert("plans".into(), serde_json::Value::Object(plans_map));
 
+    // Rollback targets (design §3.2) — carried so the export/write-back
+    // keeps them across a disaster-recovery restart (empty DB + snapshot
+    // YAML boots through the seed path).
+    let rollback_targets: serde_json::Map<String, serde_json::Value> =
+        DeploymentStore::rollback_targets_db(pool)
+            .await?
+            .into_iter()
+            .fold(
+                serde_json::Map::new(),
+                |mut acc: serde_json::Map<String, serde_json::Value>, (m, t)| {
+                    acc.entry(m)
+                        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::Value::String(t));
+                    acc
+                },
+            );
+
     Ok(serde_json::json!({
         "model_list": model_list,
         "router_settings": {
@@ -3235,6 +3290,7 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
             "workflows": workflows_map,
         },
         "cost_templates": cost_templates,
+        "rollback_targets": rollback_targets,
         "general_settings": {
             "user_tag_headers": user_tag_headers,
         },
@@ -3467,6 +3523,7 @@ mod merge_runtime_sections_tests {
                 {"model_name": "m1", "litellm_params": {"model": "gpt", "timeout": 30}}
             ],
             "client_blocklist": {"rules": []},
+            "rollback_targets": {"m1": "m2"},
         });
         let yaml = compose_export_yaml(&mut root, &snapshot, true, &[], false, &serde_json::json!({}), &serde_json::json!({}), &serde_json::json!({})).expect("compose");
         let reparsed = parse(&yaml);
@@ -3484,6 +3541,17 @@ mod merge_runtime_sections_tests {
             .and_then(|v| v.as_sequence())
             .expect("model_list merged in");
         assert_eq!(model_list.len(), 1);
+        // Rollback targets survive the round-trip (§3.2 — the export is the
+        // disaster-recovery artifact; empty maps REMOVE the key instead).
+        assert_eq!(
+            reparsed
+                .get("rollback_targets")
+                .and_then(|v| v.as_mapping())
+                .and_then(|m| m.get("m1"))
+                .and_then(|v| v.as_str()),
+            Some("m2"),
+            "rollback targets must survive the export round-trip"
+        );
         assert_eq!(
             reparsed
                 .get("client_blocklist")

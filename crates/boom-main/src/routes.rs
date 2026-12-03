@@ -1079,13 +1079,13 @@ impl<S: futures::Stream + Unpin> futures::Stream for LoggedStream<S> {
 // Chat Completions
 // ============================================================
 
-/// Post-success rollback bookkeeping (design §6) — ONE copy shared by all
-/// 3 handlers × stream/non-stream paths. When a fallback served the
-/// request: audit "+rollback" label, key-binding correction (on_outcome →
-/// the deployment that actually served), trace marker. Otherwise, on a
-/// capable pool with a trie prefix hit: the convergence counter (memory-
-/// follow numerator). `schedule_policy` is the handler's mutable label —
-/// taken and re-stamped in place.
+/// Post-success rollback bookkeeping (docs/rollback-design.md §4.1) — ONE
+/// copy shared by all 3 handlers × stream/non-stream paths. When a retry
+/// served the request: audit label carrying the stage, key-binding
+/// correction (on_outcome → the deployment that actually served), per-hop
+/// trace rendering. Otherwise, on a capable pool with a trie prefix hit:
+/// the convergence counter (memory-follow numerator). `schedule_policy` is
+/// the handler's mutable label — taken and re-stamped in place.
 #[allow(clippy::too_many_arguments)]
 fn rb_success_bookkeeping(
     state: &AppState,
@@ -1094,41 +1094,55 @@ fn rb_success_bookkeeping(
     deployment_id: Option<&str>,
     schedule_policy: &mut Option<String>,
     rollback_from: &Option<String>,
+    rollback_stage: Option<&boom_rollback::FallbackStage>,
+    rollback_hops: &[boom_rollback::RollbackHop],
     rb_capable: bool,
     kv_hit_blocks: Option<i64>,
     trace_guard: Option<&boom_trace::TraceGuard>,
+    rollback_serving_model: &str,
 ) {
-    if let Some(ref rb_from) = rollback_from {
-        *schedule_policy = schedule_policy.take().map(|p| format!("{}+rollback", p));
+    if rollback_from.is_some() {
+        // Audit suffix carries the stage (design §4.1): stage1 keeps the
+        // legacy `+rollback`, stage2 uses `+rollback-cross` which contains
+        // the `+rollback` substring — existing ILIKE filters match both.
+        let suffix = rollback_stage
+            .map(|s| s.audit_suffix())
+            .unwrap_or("+rollback");
+        *schedule_policy = schedule_policy.take().map(|p| format!("{}{}", p, suffix));
+        // Key-affinity binding must land in the model domain the request was
+        // actually SERVED under (review 2026-11-30): on a stage2 cross-model
+        // hop the deployment belongs to the TARGET pool — binding it under
+        // the source model name would create a preferred_id that no source
+        // candidate ever matches (dead entry, affinity count inflated until
+        // TTL sweep). rollback_serving_model == resolved_model except on the
+        // stage2 hop, where attempt returns the target model — same
+        // rationale as the kvc trie's serving_model distinction.
         state
             .router
-            .notify_outcome(Some(&identity.key_hash), resolved_model, deployment_id, true);
+            .notify_outcome(Some(&identity.key_hash), rollback_serving_model, deployment_id, true);
         if let Some(g) = trace_guard {
+            // Per-hop rendering (design §4.1): an A1→A2→B1 chain records
+            // BOTH hops — the middle hop must not be lost. One attribute
+            // (set_attribute overwrites), hop list joined with " | ".
+            let line = rollback_hops
+                .iter()
+                .map(|h| {
+                    format!(
+                        "{}:{}→{}",
+                        h.stage.label(),
+                        h.from.as_deref().unwrap_or("-"),
+                        h.to.as_deref().unwrap_or("-")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" | ");
             g.set_attribute(
                 "boom-gateway.rollback",
-                boom_core::trace::SpanAttributeValue::String(format!(
-                    "{:?} -> {:?}",
-                    rb_from, deployment_id
-                )),
+                boom_core::trace::SpanAttributeValue::String(line),
             );
         }
     } else if rb_capable && kv_hit_blocks.map(|b| b > 0).unwrap_or(false) {
         state.rollback_stats.record_affinity_direct(resolved_model);
-    }
-}
-
-/// Non-capable-pool passthrough recording (6 handler sites share this):
-/// an identified context error on a pool that can't roll back → inert tally.
-#[inline]
-fn rb_record_inert_passthrough(
-    stats: &boom_core::context_error::RollbackStats,
-    model: &str,
-    e: &boom_core::GatewayError,
-    from: Option<&str>,
-    patterns: &[String],
-) {
-    if e.context_error_match(patterns).matched {
-        stats.record_pool_inert_identified(model, e, from);
     }
 }
 
@@ -1471,10 +1485,14 @@ async fn chat_completions_inner(
     req.raw_capture = prompt_log_raw_capture.clone();
 
     // 4. Route to provider (streaming or non-streaming).
-    // ── Context rollback setup (design §6): identities rebind on a
-    // successful fallback; a request clone is kept only when the pool
-    // could roll back (the feature's only steady-state cost). ──
-    let rb_patterns = &inner.config.router_settings.rollback.context.patterns;
+    // ── Rollback setup (docs/rollback-design.md §4): identities rebind on
+    // a successful retry. The success path pays two cheap lookups
+    // (rollback_targets_of + capability arithmetic) and ZERO body copies —
+    // the request is passed by reference to the first call and the chain
+    // borrows it again on the error path (PR #184 review: the old
+    // per-request clone was the feature's only steady-state cost).
+    // Permission filtering moved INTO the chain (stage2, at trigger time). ──
+    let rb_patterns = inner.config.router_settings.rollback.effective_patterns();
     let rb_route = boom_rollback::RollbackRoute {
         model: &resolved_model,
         key_hash: Some(&identity.key_hash),
@@ -1482,23 +1500,30 @@ async fn chat_completions_inner(
         prefix_bytes: &prefix_bytes,
         candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
     };
-    let rb_capable = boom_rollback::capable(rb_patterns, rb_route.candidates);
+    let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
+    let rb_capable =
+        boom_rollback::chain_capable(rb_route.candidates.len(), !rb_targets_all.is_empty());
     let mut provider = provider;
     let mut deployment_id = deployment_id;
     let mut fc_guard = fc_guard;
     let mut schedule_policy = schedule_policy;
     let mut rollback_from: Option<String> = None;
+    let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
+    let mut rollback_hops: Vec<boom_rollback::RollbackHop> = Vec::new();
+    let mut rollback_serving_model: String = resolved_model.clone();
+    let rb_perm_gate = rb_permission_gate(&state, &identity, &resolved_model);
     let rb_ctx = boom_rollback::RollbackCtx {
         router: &state.router,
         flow_controller: &state.flow_controller,
         stats: &state.rollback_stats,
         patterns: rb_patterns,
         fc_queue_timeout_secs: inner.config.router_settings.flow_control_queue_timeout_secs(),
+        perm_gate: Some(&rb_perm_gate),
     };
-    macro_rules! rb_fail { ($err:expr, $stream:expr) => {{
+    macro_rules! rb_fail { ($err:expr, $stream:expr, $inert:expr) => {{
         // Finalize FIRST so the audit row records the client-visible status
         // (400 passthrough for context errors), not the masked 502.
-        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref());
+        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref(), $inert);
         let partial_usage = provider_billing.actual_usage();
         settle_partial_provider_accounting(&mut plan_charge, &provider_billing);
         log_error_with_usage(&state, &identity, &model, api_path, $stream, start, &rb_final, Some(request_id.clone()), deployment_id.clone(), debug_req_body.clone(), Some(client_ip.clone()), user_tags.clone(), partial_usage.as_ref(), None, schedule_policy.clone());
@@ -1528,15 +1553,18 @@ async fn chat_completions_inner(
     // 引用的都是此时已声明的局部)。
     macro_rules! rb_rebind { ($outcome:expr, $orig:expr, $stream:expr) => {{
         match ($outcome) {
-            boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream),
-            boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id } => {
+            boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream, false),
+            boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id, stage: rb_hop_stage, hops: rb_hop_list, serving_model: rb_serving_model } => {
                 provider = p2;
                 deployment_id = d2;
                 fc_guard = g2;
                 rollback_from = from_deployment_id;
+                rollback_stage = Some(rb_hop_stage);
+                rollback_hops = rb_hop_list;
+                rollback_serving_model = rb_serving_model;
                 match result {
                     Ok(s) => s,
-                    Err(e2) => rb_fail!(e2, $stream),
+                    Err(e2) => rb_fail!(e2, $stream, false),
                 }
             }
         }
@@ -1548,29 +1576,21 @@ async fn chat_completions_inner(
         let stream = if rb_capable {
             // Capable pool: first call rides a clone; the original request is
             // reserved verbatim for the potential retry (the feature's only
-            // steady-state cost — paid per request on rollback-configured
+            // steady-state cost — paid per request on rollback-capable
             // pools, never on inert pools).
-            match provider.chat_stream_with_context(req.clone(), provider_context.clone()).await {
+            match provider.chat_stream_with_context(&req, provider_context.clone()).await {
                 Ok(s) => s,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_stream(&rb_ctx, &e, req, Some(provider_context), provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route,).await,
+                    boom_rollback::attempt_rollback_stream(&rb_ctx, &e, &req, Some(provider_context), provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
                     e, true
                 )
             }
         } else {
-            match provider.chat_stream_with_context(req, provider_context).await {
+            // Inert pool (single instance, no target): zero rollback cost,
+            // zero counters — the chain never runs (design §3.3).
+            match provider.chat_stream_with_context(&req, provider_context).await {
                 Ok(s) => s,
-                Err(e) => { {
-          // Unified with attempt.rs / finalize.rs: L1 via the GatewayError
-          // helper (actual upstream status + raw body — not the Display
-          // string, and not a hardcoded 400) and the same error_code_of
-          // extraction. The bespoke match here produced "unknown" for
-          // wrapper-shaped bodies ("Context length exceeded: {json}")
-          // while the other paths recorded "HTTP_400" — one request,
-          // two different codes across tree sections.
-          rb_record_inert_passthrough(&state.rollback_stats, &resolved_model, &e, deployment_id.as_deref(), rb_patterns);
-        }
-        rb_fail!(e, true) }
+                Err(e) => rb_fail!(e, true, true)
             }
         };
         // Provider accepted the request — commit the plan charge now.
@@ -1578,9 +1598,9 @@ async fn chat_completions_inner(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&resolved_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rb_capable, kv_hit_blocks, trace_guard.as_ref());
+        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
         if let Some(g) = trace_guard.as_ref() {
             stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
         }
@@ -1761,27 +1781,19 @@ async fn chat_completions_inner(
         };
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
         let response = if rb_capable {
-            match provider.chat_with_context(req.clone(), provider_context.clone()).await {
+            match provider.chat_with_context(&req, provider_context.clone()).await {
                 Ok(r) => r,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_call(&rb_ctx, &e, req, Some(provider_context), provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route,).await,
+                    boom_rollback::attempt_rollback_call(&rb_ctx, &e, &req, Some(provider_context), provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
                     e, false
                 )
             }
         } else {
-            match provider.chat_with_context(req, provider_context).await {
+            // Inert pool (single instance, no target): zero rollback cost,
+            // zero counters — the chain never runs (design §3.3).
+            match provider.chat_with_context(&req, provider_context).await {
                 Ok(r) => r,
-                Err(e) => { {
-          // Unified with attempt.rs / finalize.rs: L1 via the GatewayError
-          // helper (actual upstream status + raw body — not the Display
-          // string, and not a hardcoded 400) and the same error_code_of
-          // extraction. The bespoke match here produced "unknown" for
-          // wrapper-shaped bodies ("Context length exceeded: {json}")
-          // while the other paths recorded "HTTP_400" — one request,
-          // two different codes across tree sections.
-          rb_record_inert_passthrough(&state.rollback_stats, &resolved_model, &e, deployment_id.as_deref(), rb_patterns);
-        }
-        rb_fail!(e, false) }
+                Err(e) => rb_fail!(e, false, true)
             }
         };
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_end(); }
@@ -1793,9 +1805,9 @@ async fn chat_completions_inner(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&resolved_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rb_capable, kv_hit_blocks, trace_guard.as_ref());
+        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
         if let Some(g) = trace_guard.as_ref() {
             stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
         }
@@ -2652,6 +2664,48 @@ fn snapshot_prompt_log_headers(
         }
     }
     if map.is_empty() { None } else { Some(map) }
+}
+
+/// Cross-model permission gate for stage2 (PR #184 review, S2): returns a
+/// closure deciding target-model accessibility for this key. Invoked ONLY
+/// inside the rollback chain (attempt stage2) — the request's success path
+/// never pays a permission check. Denials are warn-logged once per unique
+/// (key_hash, model, target) triple (rb_perm_dedup; the map resets on
+/// rollback-target reconcile so a new target or grant re-warns) and
+/// silently counted otherwise. The gate covers EVERY key class —
+/// public/private/team-ACL/wildcard/alias/master — and unrestricted keys
+/// do NOT bypass private-model team ACL (security fix 2026-11-30).
+fn rb_permission_gate<'a>(
+    state: &'a AppState,
+    identity: &'a AuthIdentity,
+    model: &'a str,
+) -> impl Fn(&str) -> bool + 'a {
+    move |target: &str| {
+        if check_model_access(identity, target, &state.router).is_ok() {
+            return true;
+        }
+        // Deduplicated warn: only log when the (key, model, target) triple
+        // is new. Persistent misconfiguration doesn't flood. The map is
+        // cleared on every rollback-target reconcile; between reconciles it
+        // is capped — churny keys against a misconfigured target must not
+        // grow AppState without bound. Clearing only affects warn frequency
+        // (the deny decision and the s2 counter are unaffected).
+        let dedup_key = format!("{}:{}:{}", identity.key_hash, model, target);
+        const RB_PERM_DEDUP_CAP: usize = 4096;
+        if state.rb_perm_dedup.len() >= RB_PERM_DEDUP_CAP {
+            state.rb_perm_dedup.clear();
+        }
+        state.rb_perm_dedup.entry(dedup_key).or_insert_with(|| {
+            tracing::warn!(
+                key = ?identity.key_name,
+                model = %model,
+                target = %target,
+                "stage2 target filtered: key lacks access to rollback target model"
+            );
+            ()
+        });
+        false
+    }
 }
 
 /// Check if an identity can access the given model, considering the gateway's
@@ -4316,7 +4370,7 @@ pub async fn messages(
     // 4. Route to provider.
     // ── Context rollback setup (design §6; see the chat handler for the
     // full rationale — clone reserved only on rollback-capable pools). ──
-    let rb_patterns = &inner.config.router_settings.rollback.context.patterns;
+    let rb_patterns = inner.config.router_settings.rollback.effective_patterns();
     let rb_route = boom_rollback::RollbackRoute {
         model: &resolved_model,
         key_hash: Some(&identity.key_hash),
@@ -4324,22 +4378,32 @@ pub async fn messages(
         prefix_bytes: &prefix_bytes,
         candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
     };
-    let rb_capable = boom_rollback::capable(rb_patterns, rb_route.candidates);
+        let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
+    // Permission filtering moved INTO the chain (stage2, at trigger time —
+    // rb_permission_gate): the success path pays no per-target
+    // check_model_access and records no counters (PR #184 review).
+    let rb_capable =
+        boom_rollback::chain_capable(rb_route.candidates.len(), !rb_targets_all.is_empty());
     let mut provider = provider;
     let mut deployment_id = deployment_id;
     let mut fc_guard = fc_guard;
     let mut schedule_policy = schedule_policy;
     let mut rollback_from: Option<String> = None;
+    let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
+    let mut rollback_hops: Vec<boom_rollback::RollbackHop> = Vec::new();
+    let mut rollback_serving_model: String = resolved_model.clone();
+    let rb_perm_gate = rb_permission_gate(&state, &identity, &resolved_model);
     let rb_ctx = boom_rollback::RollbackCtx {
         router: &state.router,
         flow_controller: &state.flow_controller,
         stats: &state.rollback_stats,
         patterns: rb_patterns,
         fc_queue_timeout_secs: inner.config.router_settings.flow_control_queue_timeout_secs(),
+        perm_gate: Some(&rb_perm_gate),
     };
-    macro_rules! rb_fail { ($err:expr, $stream:expr) => {{
+    macro_rules! rb_fail { ($err:expr, $stream:expr, $inert:expr) => {{
         // Finalize FIRST so the audit row records the client-visible status.
-        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref());
+        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref(), $inert);
         crate::request_log::log_error_with_policy(&state, &identity, &model, "/v1/messages", $stream, start, &rb_final, Some(request_id.clone()), deployment_id.clone(), debug_req_body.clone(), Some(client_ip.clone()), user_tags.clone(), schedule_policy.clone());
         write_prompt_log_error(
             &state,
@@ -4368,15 +4432,18 @@ pub async fn messages(
     // 引用的都是此时已声明的局部)。
     macro_rules! rb_rebind { ($outcome:expr, $orig:expr, $stream:expr) => {{
         match ($outcome) {
-            boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream),
-            boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id } => {
+            boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream, false),
+            boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id, stage: rb_hop_stage, hops: rb_hop_list, serving_model: rb_serving_model } => {
                 provider = p2;
                 deployment_id = d2;
                 fc_guard = g2;
                 rollback_from = from_deployment_id;
+                rollback_stage = Some(rb_hop_stage);
+                rollback_hops = rb_hop_list;
+                rollback_serving_model = rb_serving_model;
                 match result {
                     Ok(s) => s,
-                    Err(e2) => rb_fail!(e2, $stream),
+                    Err(e2) => rb_fail!(e2, $stream, false),
                 }
             }
         }
@@ -4386,27 +4453,19 @@ pub async fn messages(
     if is_stream {
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
         let stream = if rb_capable {
-            match provider.chat_stream(openai_req.clone()).await {
+            match provider.chat_stream(&openai_req).await {
                 Ok(s) => s,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_stream(&rb_ctx, &e, openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route,).await,
+                    boom_rollback::attempt_rollback_stream(&rb_ctx, &e, &openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
                     e, true
                 )
             }
         } else {
-            match provider.chat_stream(openai_req).await {
+            match provider.chat_stream(&openai_req).await {
                 Ok(s) => s,
-                Err(e) => { {
-          // Unified with attempt.rs / finalize.rs: L1 via the GatewayError
-          // helper (actual upstream status + raw body — not the Display
-          // string, and not a hardcoded 400) and the same error_code_of
-          // extraction. The bespoke match here produced "unknown" for
-          // wrapper-shaped bodies ("Context length exceeded: {json}")
-          // while the other paths recorded "HTTP_400" — one request,
-          // two different codes across tree sections.
-          rb_record_inert_passthrough(&state.rollback_stats, &resolved_model, &e, deployment_id.as_deref(), rb_patterns);
-        }
-        rb_fail!(e, true) }
+                // Inert pool (single instance, no target): zero rollback
+                // cost, zero counters — the chain never runs (design §3.3).
+                Err(e) => rb_fail!(e, true, true)
             }
         };
         // Provider accepted the request — commit the plan charge now.
@@ -4414,9 +4473,9 @@ pub async fn messages(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&resolved_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rb_capable, kv_hit_blocks, trace_guard.as_ref());
+        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
         if let Some(g) = trace_guard.as_ref() {
             stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
         }
@@ -4562,27 +4621,19 @@ pub async fn messages(
         };
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
         let response = if rb_capable {
-            match provider.chat(openai_req.clone()).await {
+            match provider.chat(&openai_req).await {
                 Ok(r) => r,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_call(&rb_ctx, &e, openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route,).await,
+                    boom_rollback::attempt_rollback_call(&rb_ctx, &e, &openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
                     e, false
                 )
             }
         } else {
-            match provider.chat(openai_req).await {
+            match provider.chat(&openai_req).await {
                 Ok(r) => r,
-                Err(e) => { {
-          // Unified with attempt.rs / finalize.rs: L1 via the GatewayError
-          // helper (actual upstream status + raw body — not the Display
-          // string, and not a hardcoded 400) and the same error_code_of
-          // extraction. The bespoke match here produced "unknown" for
-          // wrapper-shaped bodies ("Context length exceeded: {json}")
-          // while the other paths recorded "HTTP_400" — one request,
-          // two different codes across tree sections.
-          rb_record_inert_passthrough(&state.rollback_stats, &resolved_model, &e, deployment_id.as_deref(), rb_patterns);
-        }
-        rb_fail!(e, false) }
+                // Inert pool (single instance, no target): zero rollback
+                // cost, zero counters — the chain never runs (design §3.3).
+                Err(e) => rb_fail!(e, false, true)
             }
         };
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_end(); }
@@ -4593,9 +4644,9 @@ pub async fn messages(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&resolved_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rb_capable, kv_hit_blocks, trace_guard.as_ref());
+        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
         if let Some(g) = trace_guard.as_ref() {
             stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
         }
@@ -5414,7 +5465,7 @@ pub async fn responses(
     // 4. Route to provider.
     // ── Context rollback setup (design §6; see the chat handler for the
     // full rationale — clone reserved only on rollback-capable pools). ──
-    let rb_patterns = &inner.config.router_settings.rollback.context.patterns;
+    let rb_patterns = inner.config.router_settings.rollback.effective_patterns();
     let rb_route = boom_rollback::RollbackRoute {
         model: &resolved_model,
         key_hash: Some(&identity.key_hash),
@@ -5422,25 +5473,35 @@ pub async fn responses(
         prefix_bytes: &prefix_bytes,
         candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
     };
-    let rb_capable = boom_rollback::capable(rb_patterns, rb_route.candidates);
+        let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
+    // Permission filtering moved INTO the chain (stage2, at trigger time —
+    // rb_permission_gate): the success path pays no per-target
+    // check_model_access and records no counters (PR #184 review).
+    let rb_capable =
+        boom_rollback::chain_capable(rb_route.candidates.len(), !rb_targets_all.is_empty());
     let mut provider = provider;
     let mut deployment_id = deployment_id;
     let mut fc_guard = fc_guard;
     let mut schedule_policy = schedule_policy;
     let mut rollback_from: Option<String> = None;
+    let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
+    let mut rollback_hops: Vec<boom_rollback::RollbackHop> = Vec::new();
+    let mut rollback_serving_model: String = resolved_model.clone();
+    let rb_perm_gate = rb_permission_gate(&state, &identity, &resolved_model);
     let rb_ctx = boom_rollback::RollbackCtx {
         router: &state.router,
         flow_controller: &state.flow_controller,
         stats: &state.rollback_stats,
         patterns: rb_patterns,
         fc_queue_timeout_secs: inner.config.router_settings.flow_control_queue_timeout_secs(),
+        perm_gate: Some(&rb_perm_gate),
     };
     // Streaming failure is delivered IN-STREAM (responses_failed_sse);
     // non-streaming is a plain error return. persist_ctx uses take() so
     // the macro can expand on both the first-error and retry-error paths.
-    macro_rules! rb_fail { ($err:expr, $stream:expr) => {{
+    macro_rules! rb_fail { ($err:expr, $stream:expr, $inert:expr) => {{
         // Finalize FIRST so the audit row records the client-visible status.
-        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref());
+        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref(), $inert);
         crate::request_log::log_error_with_policy(&state, &identity, &model, "/v1/responses", $stream, start, &rb_final, Some(request_id.clone()), deployment_id.clone(), debug_req_body.clone(), Some(client_ip.clone()), user_tags.clone(), schedule_policy.clone());
         write_prompt_log_error(
             &state,
@@ -5491,15 +5552,18 @@ pub async fn responses(
     // 引用的都是此时已声明的局部)。
     macro_rules! rb_rebind { ($outcome:expr, $orig:expr, $stream:expr) => {{
         match ($outcome) {
-            boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream),
-            boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id } => {
+            boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream, false),
+            boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id, stage: rb_hop_stage, hops: rb_hop_list, serving_model: rb_serving_model } => {
                 provider = p2;
                 deployment_id = d2;
                 fc_guard = g2;
                 rollback_from = from_deployment_id;
+                rollback_stage = Some(rb_hop_stage);
+                rollback_hops = rb_hop_list;
+                rollback_serving_model = rb_serving_model;
                 match result {
                     Ok(s) => s,
-                    Err(e2) => rb_fail!(e2, $stream),
+                    Err(e2) => rb_fail!(e2, $stream, false),
                 }
             }
         }
@@ -5509,36 +5573,28 @@ pub async fn responses(
     if is_stream {
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
         let stream = if rb_capable {
-            match provider.chat_stream(openai_req.clone()).await {
+            match provider.chat_stream(&openai_req).await {
                 Ok(s) => s,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_stream(&rb_ctx, &e, openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route,).await,
+                    boom_rollback::attempt_rollback_stream(&rb_ctx, &e, &openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
                     e, true
                 )
             }
         } else {
-            match provider.chat_stream(openai_req).await {
+            match provider.chat_stream(&openai_req).await {
                 Ok(s) => s,
-                Err(e) => { {
-          // Unified with attempt.rs / finalize.rs: L1 via the GatewayError
-          // helper (actual upstream status + raw body — not the Display
-          // string, and not a hardcoded 400) and the same error_code_of
-          // extraction. The bespoke match here produced "unknown" for
-          // wrapper-shaped bodies ("Context length exceeded: {json}")
-          // while the other paths recorded "HTTP_400" — one request,
-          // two different codes across tree sections.
-          rb_record_inert_passthrough(&state.rollback_stats, &resolved_model, &e, deployment_id.as_deref(), rb_patterns);
-        }
-        rb_fail!(e, true) }
+                // Inert pool (single instance, no target): zero rollback
+                // cost, zero counters — the chain never runs (design §3.3).
+                Err(e) => rb_fail!(e, true, true)
             }
         };
         let _decision = plan_charge.commit();
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&resolved_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rb_capable, kv_hit_blocks, trace_guard.as_ref());
+        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
         if let Some(g) = trace_guard.as_ref() {
             stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
         }
@@ -5699,27 +5755,19 @@ pub async fn responses(
         };
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
         let response = if rb_capable {
-            match provider.chat(openai_req.clone()).await {
+            match provider.chat(&openai_req).await {
                 Ok(r) => r,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_call(&rb_ctx, &e, openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route,).await,
+                    boom_rollback::attempt_rollback_call(&rb_ctx, &e, &openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
                     e, false
                 )
             }
         } else {
-            match provider.chat(openai_req).await {
+            match provider.chat(&openai_req).await {
                 Ok(r) => r,
-                Err(e) => { {
-          // Unified with attempt.rs / finalize.rs: L1 via the GatewayError
-          // helper (actual upstream status + raw body — not the Display
-          // string, and not a hardcoded 400) and the same error_code_of
-          // extraction. The bespoke match here produced "unknown" for
-          // wrapper-shaped bodies ("Context length exceeded: {json}")
-          // while the other paths recorded "HTTP_400" — one request,
-          // two different codes across tree sections.
-          rb_record_inert_passthrough(&state.rollback_stats, &resolved_model, &e, deployment_id.as_deref(), rb_patterns);
-        }
-        rb_fail!(e, false) }
+                // Inert pool (single instance, no target): zero rollback
+                // cost, zero counters — the chain never runs (design §3.3).
+                Err(e) => rb_fail!(e, false, true)
             }
         };
         if let Some(g) = trace_guard.as_ref() { g.note_upstream_end(); }
@@ -5728,9 +5776,9 @@ pub async fn responses(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&resolved_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rb_capable, kv_hit_blocks, trace_guard.as_ref());
+        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
         if let Some(g) = trace_guard.as_ref() {
             stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
         }

@@ -39,7 +39,7 @@ impl BedrockProvider {
 
 #[async_trait]
 impl Provider for BedrockProvider {
-    async fn chat(&self, _req: ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
+    async fn chat(&self, _req: &ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
         // TODO: Implement AWS SigV4 request signing.
         // This requires either the aws-sdk-bedrockruntime crate or a manual SigV4 implementation.
         Err(GatewayError::ProviderError(
@@ -47,7 +47,7 @@ impl Provider for BedrockProvider {
         ))
     }
 
-    async fn chat_stream(&self, _req: ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
+    async fn chat_stream(&self, _req: &ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
         // TODO: Implement with streaming invoke endpoint.
         Err(GatewayError::ProviderError(
             "Bedrock streaming is not yet implemented.".to_string(),

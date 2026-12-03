@@ -104,19 +104,15 @@ jsonwebtoken = "9"
 flate2 = "1"
 
 # KV-cache aware routing
-tokenizers = "0.21"
 twox-hash = "2"
 
 # LRU cache
 lru = "0.12"
 
 # ZMQ + msgpack (KV event transport)
-tmq = "0.5"
-rmpv = "1"
 
 # Decimal arithmetic (cost / billing)
 rust_decimal = { version = "1", features = ["serde", "db-postgres"] }
-rust_decimal_macros = { version = "1" }
 
 # Dynamic library loading (hook framework)
 libloading = "0.8"

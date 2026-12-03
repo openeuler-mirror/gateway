@@ -73,6 +73,14 @@ pub struct Config {
     /// content) with a configurable message. Optional; absent = no blocking.
     #[serde(default)]
     pub client_blocklist: Option<ClientBlocklistConfig>,
+    /// Cross-model rollback targets (rollback-design.md §3.2), model →
+    /// target. YAML is the SEED source (first boot against an empty
+    /// `boom_model_rollback_target`) and the RUNTIME source in no-DB mode;
+    /// with a DB the table is authoritative and this section is inert
+    /// (reload ignores it). Carried by the config export/write-back so a
+    /// disaster-recovery restart keeps the targets.
+    #[serde(default, deserialize_with = "deserialize_rollback_targets")]
+    pub rollback_targets: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// Top-level hook configuration. Each entry corresponds to one hook point
@@ -739,37 +747,62 @@ impl ModelGroupAlias {
     }
 }
 
-/// Rollback policy framework — `router_settings.rollback`.
+/// Rollback policy framework — `router_settings.rollback`
+/// (docs/rollback-design.md §3.1).
 ///
 /// ```yaml
 /// router_settings:
 ///   rollback:
-///     context:                 # context-length strategy (first of its kind)
-///       patterns:
-///         - "code:InputTokenExceeded"
-///         - "maximum context length"
+///     patterns:                     # new home (flat)
+///       - "code:InputTokenExceeded"
+///       - "maximum context length"
+///     context:                       # legacy home — still deserialized
+///       patterns: [ ... ]            # (compat with pre-rename YAML)
 /// ```
 ///
-/// Participation is per-deployment DB state (Models page pool toggles +
-/// global select-all / deselect-all), not YAML. This section only carries
-/// strategy parameters; the framework name is generic so future strategies
-/// extend as sibling sub-sections.
+/// No switch lives here: rollback availability is derived from the two
+/// configs (context declarations + rollback targets, both DB). This section
+/// only carries the identification patterns used by the final-error 400
+/// passthrough and the stage2 context capability gate — they are NOT an
+/// on/off switch.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct RollbackSettings {
-    /// Context-length rollback strategy (currently the only strategy).
-    /// Framework container kept generic: future strategies extend as
-    /// sibling sub-sections.
+    /// Identification patterns — new flat home (`rollback.patterns`).
+    /// Each entry is matched against the upstream error `code` first
+    /// (entries prefixed `code:`, exact match), then as a case-insensitive
+    /// substring of the error message. Defaults cover the GLM / vLLM /
+    /// Anthropic stacks (empirically verified).
     ///
-    /// Participation lives in the DB (`boom_model_deployment.max_context_tokens`,
-    /// toggled per pool / globally from the Models page) — NOT here. This
-    /// section only carries strategy parameters (identification patterns).
+    /// Empty + no legacy value = the built-in defaults (via
+    /// [`RollbackSettings::effective_patterns`]). Known ambiguity: an
+    /// intentionally-empty new-style list cannot be distinguished from
+    /// "unset" — accepted, since disabling identification is expressed by
+    /// removing both keys and relies on the legacy default instead.
+    #[serde(default)]
+    pub patterns: Vec<String>,
+    /// Legacy nested home (`rollback.context.patterns`) — deserialized for
+    /// YAML written before the rename. `effective_patterns()` prefers the
+    /// new flat list when non-empty, else this one.
     #[serde(default)]
     pub context: ContextRollbackSettings,
+}
+
+impl RollbackSettings {
+    /// The patterns in effect: new flat home wins when non-empty, else the
+    /// legacy nested home (which carries the built-in defaults).
+    pub fn effective_patterns(&self) -> &[String] {
+        if !self.patterns.is_empty() {
+            &self.patterns
+        } else {
+            &self.context.patterns
+        }
+    }
 }
 
 impl Default for RollbackSettings {
     fn default() -> Self {
         Self {
+            patterns: Vec::new(),
             context: ContextRollbackSettings::default(),
         }
     }
@@ -3178,4 +3211,53 @@ prompt_log:
             .to_string();
         assert!(err.contains("max_blocks"), "{err}");
     }
+
+}
+/// YAML compatibility: `rollback_targets` accepts both a single string and
+/// a list of strings per model — a single value is wrapped into a Vec.
+/// ```yaml
+/// rollback_targets:
+///   model-a: model-b                  # single (legacy)
+///   model-b: [model-c, model-d]      # list
+/// ```
+fn deserialize_rollback_targets<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let mut result = std::collections::BTreeMap::new();
+    if let serde_json::Value::Object(map) = value {
+        for (k, v) in map {
+            let targets = match v {
+                serde_json::Value::String(s) => vec![s],
+                serde_json::Value::Array(arr) => {
+                    // Strict: a non-string entry is an authoring mistake —
+                    // reject instead of silently dropping it (a dropped
+                    // entry turns a typo'd target into "no target").
+                    let mut list = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        match item.as_str() {
+                            Some(s) => list.push(s.to_string()),
+                            None => {
+                                return Err(D::Error::custom(format!(
+                                    "rollback_targets[{k}]: array entries must all be strings"
+                                )))
+                            }
+                        }
+                    }
+                    list
+                }
+                _ => {
+                    return Err(D::Error::custom(format!(
+                        "rollback_targets[{k}]: expected string or array"
+                    )))
+                }
+            };
+            result.insert(k, targets);
+        }
+    }
+    Ok(result)
 }

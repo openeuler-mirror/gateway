@@ -486,13 +486,13 @@ mod tests {
     impl Provider for FakeProvider {
         async fn chat(
             &self,
-            _request: ChatCompletionRequest,
+            _request: &ChatCompletionRequest,
         ) -> Result<ChatCompletionResponse, GatewayError> {
             unimplemented!("stats test only inspects counters")
         }
         async fn chat_stream(
             &self,
-            _request: ChatCompletionRequest,
+            _request: &ChatCompletionRequest,
         ) -> Result<boom_core::types::ChatStream, GatewayError> {
             unimplemented!()
         }

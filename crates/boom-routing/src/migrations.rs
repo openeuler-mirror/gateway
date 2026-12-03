@@ -65,6 +65,68 @@ ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS max_context_tokens BI
 "#
 }
 
+/// Model-level rollback target table (docs/rollback-design.md §3.2):
+/// multiple targets per model — PK (model_name, target_model) prevents
+/// duplicate pairs. The `priority` column orders same-tier targets
+/// (lower = tried first; defaults to 0 = insertion order).
+pub fn migration_create_rollback_target() -> &'static str {
+    r#"
+CREATE TABLE IF NOT EXISTS boom_model_rollback_target (
+    model_name   TEXT NOT NULL,
+    target_model TEXT NOT NULL,
+    priority     INT NOT NULL DEFAULT 0,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (model_name, target_model)
+)
+"#
+}
+
+/// Migration: upgrade the old single-target table (PK=model_name) to the
+/// multi-target schema (composite PK + priority column). Existing rows are
+/// preserved with priority=0. Runs as ALTER statements guarded by column
+/// existence checks (idempotent).
+pub async fn migration_upgrade_rollback_target_multi(
+    conn: &mut sqlx::PgConnection,
+) -> Result<(), sqlx::Error> {
+    // Add priority column if missing
+    let has_priority: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM information_schema.columns \
+         WHERE table_name = 'boom_model_rollback_target' AND column_name = 'priority' LIMIT 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    if has_priority.is_none() {
+        sqlx::query("ALTER TABLE boom_model_rollback_target ADD COLUMN priority INT NOT NULL DEFAULT 0")
+            .execute(&mut *conn)
+            .await?;
+    }
+
+    // Drop old PK (model_name) and add composite PK if needed
+    let has_composite_pk: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM pg_constraint \
+         WHERE conrelid = 'boom_model_rollback_target'::regclass \
+           AND contype = 'p' AND pg_get_constraintdef(oid) LIKE '%model_name, target_model%' LIMIT 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    if has_composite_pk.is_none() {
+        // Drop the old single-column PK (ignore error — may not exist)
+        let _ = sqlx::query(
+            "ALTER TABLE boom_model_rollback_target DROP CONSTRAINT boom_model_rollback_target_pkey",
+        )
+        .execute(&mut *conn)
+        .await;
+        // Add composite PK
+        sqlx::query(
+            "ALTER TABLE boom_model_rollback_target \
+             ADD PRIMARY KEY (model_name, target_model)",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Intent-carrying removal of `rollback_enabled` (the Models-page pool
 /// toggle). Participation is now the `max_context_tokens` DECLARATION alone,
 /// so the old toggle's expressed intent must not be lost: any pool that had

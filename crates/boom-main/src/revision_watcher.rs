@@ -416,6 +416,7 @@ async fn dispatch(category: &str, state: &AppState, pool: &PgPool) -> anyhow::Re
         request_rate: &state.request_rate,
         cost_template_store: &state.cost_template_store,
         workflow_store: &state.workflow_store,
+        rb_perm_dedup: &state.rb_perm_dedup,
     };
     match category {
         boom_state::CATEGORY_PLAN => {

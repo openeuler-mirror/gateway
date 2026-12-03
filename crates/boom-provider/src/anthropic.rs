@@ -551,10 +551,10 @@ impl AnthropicProvider {
 
 #[async_trait]
 impl Provider for AnthropicProvider {
-    async fn chat(&self, mut req: ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
+    async fn chat(&self, req: &ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
         let requested_model = req.model.clone();
-        let gateway_headers = std::mem::take(&mut req.gateway_headers);
-        let body = self.to_anthropic_request(&req);
+        let gateway_headers = &req.gateway_headers;
+        let body = self.to_anthropic_request(req);
         let url = format!("{}/messages", self.base_url.trim_end_matches('/'));
         let betas = self.beta_headers(&req);
 
@@ -601,10 +601,10 @@ impl Provider for AnthropicProvider {
         Ok(self.from_anthropic_response(body, &requested_model))
     }
 
-    async fn chat_stream(&self, mut req: ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
+    async fn chat_stream(&self, req: &ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
         let requested_model = req.model.clone();
-        let gateway_headers = std::mem::take(&mut req.gateway_headers);
-        let mut body = self.to_anthropic_request(&req);
+        let gateway_headers = &req.gateway_headers;
+        let mut body = self.to_anthropic_request(req);
         body["stream"] = serde_json::json!(true);
         let betas = self.beta_headers(&req);
 
@@ -1096,7 +1096,7 @@ mod tests {
 
         let provider = provider_for(server.uri(), None);
         let req = request_with_gateway_headers(&[("x-gateway-priority", "100")]);
-        assert!(provider.chat(req).await.is_ok());
+        assert!(provider.chat(&req).await.is_ok());
     }
 
     #[tokio::test]
@@ -1117,7 +1117,7 @@ mod tests {
 
         let provider = provider_for(server.uri(), None);
         let req = request_with_gateway_headers(&[("x-gateway-priority", "100")]);
-        let stream = provider.chat_stream(req).await.expect("stream must start");
+        let stream = provider.chat_stream(&req).await.expect("stream must start");
         // Drain the stream so the mock sees a complete request lifecycle.
         use futures::StreamExt;
         tokio::pin!(stream);
@@ -1140,7 +1140,7 @@ mod tests {
 
         let provider = provider_for(server.uri(), None);
         let req = request_with_gateway_headers(&[]);
-        assert!(provider.chat(req).await.is_ok());
+        assert!(provider.chat(&req).await.is_ok());
 
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
@@ -1175,7 +1175,7 @@ mod tests {
 
         let provider = provider_for(server.uri(), None);
         let req = request_with_gateway_headers(&[]);
-        let stream = provider.chat_stream(req).await.expect("stream must start");
+        let stream = provider.chat_stream(&req).await.expect("stream must start");
         use futures::StreamExt;
         tokio::pin!(stream);
         let mut saw_content = false;
@@ -1218,7 +1218,7 @@ mod tests {
 
         let provider = provider_for(server.uri(), None);
         let req = request_with_gateway_headers(&[]);
-        let stream = provider.chat_stream(req).await.expect("stream must start");
+        let stream = provider.chat_stream(&req).await.expect("stream must start");
         use futures::StreamExt;
         tokio::pin!(stream);
         let mut saw_content = false;

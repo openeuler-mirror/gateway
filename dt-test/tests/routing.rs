@@ -78,23 +78,25 @@ impl Provider for MockProvider {
     fn deployment_id(&self) -> Option<&str> { self.deployment_id.as_deref() }
     fn kv_worker_id(&self) -> Option<&str> { self.kv_worker_id.as_deref() }
 
-    fn chat<'life0, 'async_trait>(
+    fn chat<'life0, 'life1, 'async_trait>(
         &'life0 self,
-        _request: ChatCompletionRequest,
+        _request: &'life1 ChatCompletionRequest,
     ) -> Pin<Box<dyn Future<Output = Result<ChatCompletionResponse, GatewayError>> + Send + 'async_trait>>
     where
         Self: 'async_trait,
         'life0: 'async_trait,
+        'life1: 'async_trait,
     {
         Box::pin(async { Err(GatewayError::ConfigError("mock".into())) })
     }
-    fn chat_stream<'life0, 'async_trait>(
+    fn chat_stream<'life0, 'life1, 'async_trait>(
         &'life0 self,
-        _request: ChatCompletionRequest,
+        _request: &'life1 ChatCompletionRequest,
     ) -> Pin<Box<dyn Future<Output = Result<ChatStream, GatewayError>> + Send + 'async_trait>>
     where
         Self: 'async_trait,
         'life0: 'async_trait,
+        'life1: 'async_trait,
     {
         Box::pin(async { Err(GatewayError::ConfigError("mock".into())) })
     }
@@ -1106,8 +1108,8 @@ fn load_helpers_deployment_load() {
     impl Provider for NoId {
         fn name(&self) -> &str { "n" }
         fn models(&self) -> &[String] { &[] }
-        fn chat<'l, 'a>(&'l self, _r: ChatCompletionRequest) -> Pin<Box<dyn Future<Output = Result<ChatCompletionResponse, GatewayError>> + Send + 'a>> where Self: 'a, 'l: 'a { Box::pin(async { Err(GatewayError::ConfigError("x".into())) }) }
-        fn chat_stream<'l, 'a>(&'l self, _r: ChatCompletionRequest) -> Pin<Box<dyn Future<Output = Result<ChatStream, GatewayError>> + Send + 'a>> where Self: 'a, 'l: 'a { Box::pin(async { Err(GatewayError::ConfigError("x".into())) }) }
+        fn chat<'l, 'r, 'a>(&'l self, _r: &'r ChatCompletionRequest) -> Pin<Box<dyn Future<Output = Result<ChatCompletionResponse, GatewayError>> + Send + 'a>> where Self: 'a, 'l: 'a, 'r: 'a { Box::pin(async { Err(GatewayError::ConfigError("x".into())) }) }
+        fn chat_stream<'l, 'r, 'a>(&'l self, _r: &'r ChatCompletionRequest) -> Pin<Box<dyn Future<Output = Result<ChatStream, GatewayError>> + Send + 'a>> where Self: 'a, 'l: 'a, 'r: 'a { Box::pin(async { Err(GatewayError::ConfigError("x".into())) }) }
     }
     assert_eq!(deployment_load(&tracker, &qi, "m", &NoId), 0);
     // 有 deployment_id 但无 inflight → 0

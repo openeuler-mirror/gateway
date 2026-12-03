@@ -429,6 +429,13 @@ pub fn build_router<S: Clone + Send + Sync + 'static>(state: DashboardState) -> 
             "/dashboard/api/admin/rate-limit-fallback",
             put(handlers_admin::set_rate_limit_fallback),
         )
+        // Admin — Model-level cross-model rollback target (single value per
+        // model, boom_model_rollback_target PK; validated + written by
+        // boom-main through the AdminCommand channel — needs the live store).
+        .route(
+            "/dashboard/api/admin/models/rollback-target",
+            put(handlers_admin::set_model_rollback_target),
+        )
         // Admin — Cluster scheduling policy group (DB-backed via the
         // boom_router_policy single row; applied by boom-main through the
         // AdminCommand channel — policy/trie rebuild lives there).

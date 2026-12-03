@@ -66,11 +66,19 @@ impl AzureProvider {
 
 #[async_trait]
 impl Provider for AzureProvider {
-    async fn chat(&self, mut req: ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
-        req.model = self.deployment.clone();
-        let gateway_headers = std::mem::take(&mut req.gateway_headers);
-        let body = serde_json::to_value(&req)
+    async fn chat(&self, req: &ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
+        let gateway_headers = &req.gateway_headers;
+        // Serialize from the borrowed request; the model rewrite happens at
+        // the Value level (the struct must stay unmutated — the rollback
+        // retry borrows it afterwards).
+        let mut body = serde_json::to_value(req)
             .map_err(|e| GatewayError::InternalError(format!("Serialize error: {}", e)))?;
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(
+                "model".to_string(),
+                serde_json::Value::String(self.deployment.clone()),
+            );
+        }
 
         let mut builder = self.client.post(self.azure_url());
         if let Some(ref key) = self.api_key {
@@ -106,11 +114,16 @@ impl Provider for AzureProvider {
             })
     }
 
-    async fn chat_stream(&self, mut req: ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
-        req.model = self.deployment.clone();
-        let gateway_headers = std::mem::take(&mut req.gateway_headers);
-        let mut body = serde_json::to_value(&req)
+    async fn chat_stream(&self, req: &ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
+        let gateway_headers = &req.gateway_headers;
+        let mut body = serde_json::to_value(req)
             .map_err(|e| GatewayError::InternalError(format!("Serialize error: {}", e)))?;
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(
+                "model".to_string(),
+                serde_json::Value::String(self.deployment.clone()),
+            );
+        }
 
         if let Some(obj) = body.as_object_mut() {
             obj.insert("stream".to_string(), serde_json::Value::Bool(true));
@@ -315,7 +328,7 @@ mod tests {
             false,
         );
         let stream = provider
-            .chat_stream(minimal_request())
+            .chat_stream(&minimal_request())
             .await
             .expect("stream must start");
         let chunks: Vec<_> = stream

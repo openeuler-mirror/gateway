@@ -364,27 +364,34 @@ impl FusionProvider {
 impl Provider for FusionProvider {
     async fn chat(
         &self,
-        _request: ChatCompletionRequest,
+        _request: &ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, GatewayError> {
         Err(self.context_required())
     }
 
     async fn chat_stream(
         &self,
-        _request: ChatCompletionRequest,
+        _request: &ChatCompletionRequest,
     ) -> Result<ChatStream, GatewayError> {
         Err(self.context_required())
     }
 
     async fn chat_with_context(
         &self,
-        mut request: ChatCompletionRequest,
+        request: &ChatCompletionRequest,
         context: ProviderCallContext,
     ) -> Result<ChatCompletionResponse, GatewayError> {
         // Fusion fans the parent request out to multiple panels/aggregators —
         // a shared raw-capture channel would get frames from every sub-call
         // interleaved, so detach it. Sub-call details stay in the fusion
         // prompt trace instead.
+        //
+        // The workflow engine consumes an owned request (it rewrites the
+        // model per panel leg), so fusion takes one body copy at entry. This
+        // is the fusion path's own existing cost class (each leg clones
+        // anyway) — the borrowed-request contract only guarantees zero-copy
+        // on ordinary provider hops.
+        let mut request = request.clone();
         request.raw_capture = None;
         let execution = self
             .workflow
@@ -400,9 +407,12 @@ impl Provider for FusionProvider {
 
     async fn chat_stream_with_context(
         &self,
-        mut request: ChatCompletionRequest,
+        request: &ChatCompletionRequest,
         context: ProviderCallContext,
     ) -> Result<ChatStream, GatewayError> {
+        // Same owned-copy at entry as chat_with_context — the request moves
+        // into the returned stream, so it cannot stay borrowed.
+        let mut request = request.clone();
         request.raw_capture = None;
         let workflow = self.workflow.clone();
         let invoker = Arc::new(RoutingModelInvoker::new(self.runtime.clone(), context));
@@ -719,7 +729,7 @@ impl ModelInvoker for RoutingModelInvoker {
             deployment_id = deployment_id.as_deref(),
             "fusion child model call started"
         );
-        let response = match provider.chat(request).await {
+        let response = match provider.chat(&request).await {
             Ok(response) => {
                 self.finish_prompt_call(
                     prompt_call,
@@ -789,7 +799,7 @@ impl ModelInvoker for RoutingModelInvoker {
             stream = true,
             "fusion child model call started"
         );
-        let stream = match provider.chat_stream(request).await {
+        let stream = match provider.chat_stream(&request).await {
             Ok(stream) => {
                 if let (Some(prompt_trace), Some(call_index)) =
                     (self.context.prompt_trace.as_ref(), prompt_call)
@@ -1214,7 +1224,7 @@ mod tests {
     impl Provider for FakeProvider {
         async fn chat(
             &self,
-            request: ChatCompletionRequest,
+            request: &ChatCompletionRequest,
         ) -> Result<ChatCompletionResponse, GatewayError> {
             self.calls.lock().unwrap().push(request.clone());
             if self.fail_models.lock().unwrap().contains(&request.model) {
@@ -1259,14 +1269,14 @@ mod tests {
 
         async fn chat_stream(
             &self,
-            request: ChatCompletionRequest,
+            request: &ChatCompletionRequest,
         ) -> Result<ChatStream, GatewayError> {
             self.calls.lock().unwrap().push(request.clone());
             Ok(Box::pin(futures::stream::iter([Ok(ChatStreamChunk {
                 id: format!("chatcmpl-stream-{}", request.model),
                 object: "chat.completion.chunk".to_string(),
                 created: 1,
-                model: request.model,
+                model: request.model.clone(),
                 choices: vec![StreamChoice {
                     index: 0,
                     delta: StreamDelta {
@@ -1577,7 +1587,7 @@ workflow_settings:
         .unwrap();
         let error = fusion
             .chat_with_context(
-                request,
+                &request,
                 ProviderCallContext {
                     key_hash: "parent-key".to_string(),
                     key_alias: None,
@@ -1710,7 +1720,7 @@ workflow_settings:
         let prompt_trace = fusion.create_prompt_trace().unwrap();
         let result = fusion
             .chat_with_context(
-                request,
+                &request,
                 ProviderCallContext {
                     key_hash: "parent-key".to_string(),
                     key_alias: Some("parent-alias".to_string()),
@@ -1776,7 +1786,7 @@ workflow_settings:
         let calls_before_stream = calls.lock().unwrap().len();
         let stream = fusion
             .chat_stream_with_context(
-                serde_json::from_value(json!({
+                &serde_json::from_value(json!({
                     "model": "fusion",
                     "messages": [{"role": "user", "content": "stream it"}],
                     "stream": true
@@ -1820,7 +1830,7 @@ workflow_settings:
         let fallback_billing = ProviderBilling::default();
         let fallback = fusion
             .chat_with_context(
-                serde_json::from_value(json!({
+                &serde_json::from_value(json!({
                     "model": "fusion",
                     "messages": [{"role": "user", "content": "fall back"}]
                 }))
@@ -1848,7 +1858,7 @@ workflow_settings:
         let invalid_billing = ProviderBilling::default();
         let invalid_result = fusion
             .chat_with_context(
-                serde_json::from_value(json!({
+                &serde_json::from_value(json!({
                     "model": "fusion",
                     "messages": [{"role": "user", "content": "invalid panels"}]
                 }))

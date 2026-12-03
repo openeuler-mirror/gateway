@@ -10,3 +10,4 @@ e2e-tools = { workspace = true }
 e2e-envs = { workspace = true }
 futures = { workspace = true }
 serde_json = { workspace = true }
+sqlx = { workspace = true }

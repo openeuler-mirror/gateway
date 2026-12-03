@@ -3,6 +3,7 @@
 
 pub mod broadcast;
 pub mod metering;
+pub mod rollback;
 
 use e2e_envs::TestEnv;
 use futures::future::BoxFuture;
@@ -12,6 +13,8 @@ pub enum EnvGroup {
     GBase,
     GFresh,
     GFault,
+    /// 通用回退链（rollback-design.md）：单实例 + 多模型池 + 目标 seed。
+    GRollback,
 }
 
 /// 用例函数：输入就绪环境，输出证据行；Err = 失败（带 divergence）
@@ -34,5 +37,6 @@ pub fn all_cases() -> Vec<&'static CaseEntry> {
     let mut all: Vec<&'static CaseEntry> = Vec::new();
     all.extend(metering::ALL);
     all.extend(broadcast::ALL);
+    all.extend(rollback::ALL);
     all
 }

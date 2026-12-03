@@ -418,6 +418,7 @@ dependencies = [
  "boom-otlp",
  "boom-promptlog",
  "boom-provider",
+ "boom-rollback",
  "boom-routing",
  "boom-stressmon",
  "boom-trace",

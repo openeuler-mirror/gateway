@@ -40,6 +40,10 @@ pub struct EnvParams {
     /// mock 响应长度区间（min==max 时 completion tokens 逐请求确定，精确剧本用）
     pub mock_min_chars: u32,
     pub mock_max_chars: u32,
+    /// 回退链用例的 model_list 覆盖（多模型多部署 + 实例 headers）。
+    pub model_list_yaml: Option<String>,
+    /// 回退链用例的 rollback_targets 节（seed 源）。
+    pub rollback_targets_yaml: Option<String>,
 }
 
 pub struct GatewayHandle {
@@ -153,6 +157,8 @@ pub async fn start_env(root: &std::path::Path, params: &EnvParams) -> anyhow::Re
                 model_name: params.model_name.clone(),
                 mock_url: mock_api_base.clone(),
                 quota_sync_interval_secs: QUOTA_SYNC_INTERVAL_SECS,
+                model_list_yaml: params.model_list_yaml.clone(),
+                rollback_targets_yaml: params.rollback_targets_yaml.clone(),
             },
         )?;
         let log = run_root.join("logs").join(format!("{}.log", inst.name));

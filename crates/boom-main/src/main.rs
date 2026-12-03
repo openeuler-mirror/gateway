@@ -689,9 +689,36 @@ fn read_proc_rss_only() -> u64 {
         .unwrap_or(0)
 }
 
+/// Non-Linux fallback (macOS dev/bench boxes): `/proc` doesn't exist, so
+/// shell out to `ps` for the same two numbers. `ps -o time=` reports
+/// cumulative CPU as [H:]MM:SS.cc — centiseconds are exactly the 100 Hz
+/// jiffy unit the Linux path produces, so the downstream diffing math is
+/// unchanged. Production deployments are Linux (`/proc` path); this exists
+/// so the system-pressure page has CPU/RSS curves on local test machines
+/// too. One short-lived `ps` per 1s sample tick.
 #[cfg(not(target_os = "linux"))]
 fn read_proc_cpu_rss() -> (u64, u64) {
-    (0, 0)
+    use std::process::Command;
+    let pid = std::process::id();
+    let out = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "time=,rss="])
+        .output();
+    let Ok(out) = out else { return (0, 0) };
+    let text = String::from_utf8_lossy(&out.stdout);
+    // Two whitespace-separated columns: "MM:SS.cc  RSS_KB" (or H:MM:SS.cc).
+    let mut it = text.split_whitespace();
+    let (jiffies, rss_kb) = match (it.next(), it.next()) {
+        (Some(t), Some(r)) => (t, r),
+        _ => return (0, 0),
+    };
+    // [H:]MM:SS.cc → total seconds → centiseconds (== 100 Hz jiffies).
+    let secs: f64 = jiffies
+        .split(':')
+        .map(|p| p.parse::<f64>().unwrap_or(0.0))
+        .fold(0.0, |acc, part| acc * 60.0 + part);
+    let jiffies: u64 = (secs * 100.0) as u64;
+    let rss = rss_kb.parse::<u64>().unwrap_or(0).saturating_mul(1024);
+    (jiffies, rss)
 }
 
 /// Background task: every 1s, trigger dispatch on all flow control slots.
