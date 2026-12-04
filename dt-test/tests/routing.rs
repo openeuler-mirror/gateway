@@ -10,8 +10,6 @@
 //! - InFlightTracker + InFlightGuard（RAII，model + deployment 双层）
 //! - RebalanceCounter（ring buffer 60 桶 + advance 清理）/ RebalanceMoveTracker
 //! - RequestRateTracker（record/snapshot_all/remove + _total 聚合）
-//! - MlServiceStats（attempt/success/failure/fallback + min/max CAS + tier 分布）
-//! - AutoRouter / TierClassifier / StrategyRegistry（内容分类）
 //! - Router：resolve_model_name/candidates_for/select_with_candidates/visible_model_names/
 //!   team_can_access/is_*_model/policy_name/set_policy
 //! - Policy：RoundRobinPolicy / ShufflePolicy / KeyAffinityPolicy / KvcAwarePolicy
@@ -24,19 +22,15 @@ use std::sync::Arc;
 
 use boom_core::kv_event::{GatewayKvEvent, KvIndexBackend, StorageTier};
 use boom_core::provider::{DeploymentQueueInfo, Provider};
-use boom_core::types::{
-    ChatCompletionRequest, ChatCompletionResponse, ChatStream, Message, MessageContent,
-    MessageRole, Tool,
-};
+use boom_core::types::{ChatCompletionRequest, ChatCompletionResponse, ChatStream};
 use boom_core::GatewayError;
 use boom_kvindex::TokenPrefixIndex;
 use boom_routing::{
-    AliasStore, AutoRouter, DeploymentStore, InFlightGuard, InFlightTracker, KeyAffinityPolicy,
-    KvcAwarePolicy, ModelCostRate, MlServiceStats, RequestRateTracker, RebalanceCounter,
+    AliasStore, DeploymentStore, InFlightGuard, InFlightTracker, KeyAffinityPolicy,
+    KvcAwarePolicy, ModelCostRate, RequestRateTracker, RebalanceCounter,
     RebalanceMoveTracker, Router, RoundRobinPolicy, SchedulePolicy,
-    ShufflePolicy, TierClassifier, VisibilityState,
+    ShufflePolicy, VisibilityState,
 };
-use boom_routing::auto_router::{ClassifyRequest, ClassificationStrategy, StrategyRegistry};
 use boom_routing::deployment_store::{
     parse_allowed_teams, visibility_from_db,
 };
@@ -277,26 +271,6 @@ fn store_add_deployment() {
     // 新组
     assert!(s.add_deployment("n", p("a", "d3")));
     assert_eq!(s.len(), 2);
-}
-
-/// DT-RT-11：set_exclusive_deployment 注册独占模型；再次 set/add/remove 被拒。
-#[test]
-fn store_exclusive_deployment() {
-    let s = DeploymentStore::new();
-    s.set_exclusive_deployment("vip".into(), p("a", "d1")).unwrap();
-    assert!(s.is_exclusive_model("vip"));
-    assert_eq!(s.deployment_count("vip"), 1);
-    // 冲突：同名再注册 → Err
-    assert!(s.set_exclusive_deployment("vip".into(), p("a", "d2")).is_err());
-    // 已有 deployment 的名字注册独占 → Err
-    s.set_deployments("normal".into(), vec![p("a", "d9")]);
-    assert!(s.set_exclusive_deployment("normal".into(), p("a", "dx")).is_err());
-    // 对独占模型 set_deployments → 被拒返回 false
-    assert!(!s.set_deployments("vip".into(), vec![p("a", "d2")]));
-    // 对独占模型 add_deployment → 被拒
-    assert!(!s.add_deployment("vip", p("a", "d2")));
-    // 对独占模型 remove_deployments → 被拒
-    assert!(!s.remove_deployments("vip"));
 }
 
 /// DT-RT-12：remove_deployments 普通模型 → true 并清除；不存在 → false。
@@ -710,164 +684,6 @@ fn request_rate_remove() {
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].0, "_total");
 }
-
-// ═════════════════════════════════════════════════════════════════
-// MlServiceStats
-// ═════════════════════════════════════════════════════════════════
-
-/// DT-RT-39：counters 记录正确（attempt/success/failure/fallback + tier 分布）。
-#[test]
-fn mlstats_counters() {
-    let s = MlServiceStats::new();
-    let _ = s.record_attempt();
-    s.record_success("small", std::time::Duration::from_millis(10));
-    let _ = s.record_attempt();
-    s.record_failure();
-    s.record_fallback("small");
-    assert_eq!(s.attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
-    assert_eq!(s.successes.load(std::sync::atomic::Ordering::Relaxed), 1);
-    assert_eq!(s.failures.load(std::sync::atomic::Ordering::Relaxed), 1);
-    assert_eq!(s.fallbacks.load(std::sync::atomic::Ordering::Relaxed), 1);
-    assert_eq!(
-        s.tier_distribution.get("small").unwrap().value().load(std::sync::atomic::Ordering::Relaxed),
-        2, // success + fallback 都 bump tier
-    );
-}
-
-/// DT-RT-40：min/max latency 仅成功调用更新（CAS 取最大/最小）。
-#[test]
-fn mlstats_min_max_latency() {
-    let s = MlServiceStats::new();
-    s.record_success("a", std::time::Duration::from_millis(10));
-    s.record_success("b", std::time::Duration::from_millis(50));
-    s.record_success("c", std::time::Duration::from_millis(5));
-    s.record_failure(); // 不影响 min/max
-    let max_ns = s.max_latency_ns.load(std::sync::atomic::Ordering::Relaxed);
-    let min_ns = s.min_latency_ns.load(std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(max_ns / 1_000_000, 50);
-    assert_eq!(min_ns / 1_000_000, 5);
-}
-
-/// DT-RT-41：无成功调用时 min_latency 保持 NO_LATENCY 哨兵。
-#[test]
-fn mlstats_min_sentinel_when_no_success() {
-    let s = MlServiceStats::new();
-    let _ = s.record_attempt();
-    s.record_failure();
-    // NO_LATENCY = u64::MAX
-    assert_eq!(s.min_latency_ns.load(std::sync::atomic::Ordering::Relaxed), u64::MAX);
-}
-
-/// DT-RT-42：maybe_emit_summary 首次 true（last=0）；窗口内第二次 false。
-#[test]
-fn mlstats_maybe_emit_summary_window() {
-    let s = MlServiceStats::new();
-    assert!(s.maybe_emit_summary("http://x"));
-    assert!(!s.maybe_emit_summary("http://x"));
-}
-
-// ═════════════════════════════════════════════════════════════════
-// AutoRouter / TierClassifier / StrategyRegistry
-// ═════════════════════════════════════════════════════════════════
-
-fn msg(role: &str, text: &str) -> Message {
-    Message {
-        role: match role {
-            "user" => MessageRole::User,
-            "system" => MessageRole::System,
-            "assistant" => MessageRole::Assistant,
-            _ => MessageRole::User,
-        },
-        content: MessageContent::Text(text.to_string()),
-        name: None,
-        tool_calls: None,
-        tool_call_id: None,
-        reasoning_content: None,
-    }
-}
-
-fn make_router() -> AutoRouter {
-    let mut tiers = std::collections::HashMap::new();
-    tiers.insert("small".into(), "small-cup".into());
-    tiers.insert("medium".into(), "medium-cup".into());
-    tiers.insert("large".into(), "large-cup".into());
-    AutoRouter::new("auto".into(), Arc::new(TierClassifier), "medium".into(), tiers)
-}
-
-/// DT-RT-43：非匹配 model → classify 返回 None（透传）。
-#[tokio::test]
-async fn auto_router_non_matching_model() {
-    let r = make_router();
-    let msgs = vec![msg("user", "hi")];
-    assert!(r.classify("gpt-4o", &msgs, &None).await.is_none());
-    assert_eq!(r.model_name(), "auto");
-}
-
-/// DT-RT-44：短问候 → small；debug 关键词 → medium；代码块+推理关键词 → large。
-/// （打分：code 0.8 + reasoning 0.8 = 1.6 ≥ 1.5 才到 large；上游内部测试
-/// `code_request_routes_to_large` 用例只到 1.3，本身是失败的——此处按真实打分断言。）
-#[tokio::test]
-async fn auto_router_tier_classification() {
-    let r = make_router();
-    let small = r.classify("auto", &[msg("user", "hi")], &None).await;
-    assert_eq!(small.as_deref(), Some("small-cup"));
-
-    let medium = r.classify("auto", &[msg("user", "debug this code:\n```python\nprint(1)\n```")], &None).await;
-    assert_eq!(medium.as_deref(), Some("medium-cup"));
-
-    let large = r.classify("auto", &[msg("user", "prove the formula:\n```python\nprint(1)\n```")], &None).await;
-    assert_eq!(large.as_deref(), Some("large-cup"));
-}
-
-/// DT-RT-45：tools 存在 → 至少 medium。
-#[tokio::test]
-async fn auto_router_tool_request_medium_plus() {
-    let r = make_router();
-    let tools = vec![Tool {
-        tool_type: "function".into(),
-        function: boom_core::types::ToolFunction {
-            name: "get_weather".into(),
-            description: Some("w".into()),
-            parameters: serde_json::json!({}),
-        },
-    }];
-    let res = r.classify("auto", &[msg("user", "weather?")], &Some(tools)).await;
-    assert!(res == Some("medium-cup".into()) || res == Some("large-cup".into()));
-}
-
-/// DT-RT-46：未知 tier → 回退 default_tier；default 也缺失 → 回退 model_name。
-#[tokio::test]
-async fn auto_router_unknown_tier_falls_back() {
-    // strategy 返回未知 tier
-    struct Unknown;
-    #[async_trait::async_trait]
-    impl ClassificationStrategy for Unknown {
-        fn name(&self) -> &str { "unknown" }
-        async fn classify(&self, _req: &ClassifyRequest<'_>) -> String { "x-large".into() }
-    }
-    let mut tiers = std::collections::HashMap::new();
-    tiers.insert("medium".into(), "medium-cup".into()); // 只有 default
-    let r = AutoRouter::new("auto".into(), Arc::new(Unknown), "medium".into(), tiers);
-    let res = r.classify("auto", &[msg("user", "x")], &None).await;
-    assert_eq!(res.as_deref(), Some("medium-cup"));
-
-    // default 也缺失 → 回退 model_name
-    let r2 = AutoRouter::new("auto".into(), Arc::new(Unknown), "missing".into(), std::collections::HashMap::new());
-    let res2 = r2.classify("auto", &[msg("user", "x")], &None).await;
-    assert_eq!(res2.as_deref(), Some("auto"));
-}
-
-/// DT-RT-47：StrategyRegistry register + get（命中/未命中）。
-#[tokio::test]
-async fn strategy_registry_register_lookup() {
-    let mut reg = StrategyRegistry::new();
-    reg.register(Arc::new(TierClassifier));
-    assert!(reg.get("tier_classifier").is_some());
-    assert!(reg.get("nonexistent").is_none());
-    let def: StrategyRegistry = StrategyRegistry::default();
-    assert!(def.get("any").is_none());
-}
-
 // ═════════════════════════════════════════════════════════════════
 // RoundRobinPolicy / ShufflePolicy
 // ═════════════════════════════════════════════════════════════════
@@ -1256,31 +1072,6 @@ fn router_policy_name_and_swap() {
     assert_eq!(r.policy_name(), "round_robin");
     r.set_policy(Arc::new(ShufflePolicy::new()));
     assert_eq!(r.policy_name(), "shuffle");
-}
-
-/// DT-RT-72：with_classifier + is_auto_virtual_model + resolve_request_model。
-#[tokio::test]
-async fn router_with_classifier() {
-    let store = Arc::new(DeploymentStore::new());
-    store.set_deployments("small-cup".into(), vec![p("a", "d1")]);
-    let classifier = Arc::new(make_router());
-    let r = Router::with_classifier(
-        store,
-        Arc::new(AliasStore::new()),
-        Arc::new(RoundRobinPolicy::new()),
-        Some(classifier),
-    );
-    assert!(r.is_auto_virtual_model("auto"));
-    assert!(!r.is_auto_virtual_model("other"));
-    // resolve_request_model：匹配 virtual → 分类
-    let res = r.resolve_request_model("auto", &[msg("user", "hi")], &None).await;
-    assert_eq!(res, "small-cup");
-    // 非匹配 → 走 resolve_model_name
-    let res2 = r.resolve_request_model("small-cup", &[msg("user", "hi")], &None).await;
-    assert_eq!(res2, "small-cup");
-    // set_classifier 清空
-    r.set_classifier(None);
-    assert!(!r.is_auto_virtual_model("auto"));
 }
 
 // ═════════════════════════════════════════════════════════════════

@@ -28,10 +28,6 @@
 - **密钥亲和（`key_affinity`）**
   - 同一密钥 + 模型的请求稳定落在同一节点，最大化上游会话级缓存复用
   - 节点负载失衡时自动迁移再平衡
-- **语义路由（`auto_router`）**
-  - 按请求内容（推理链、代码、工具调用等信号）自动分级
-  - 简单请求不占用大模型算力，复杂请求不降级到小模型
-  - 内置启发式分类，也可对接外部 ML 分类服务，失败自动回落本地
 - **反馈式负载均衡**
   - 由实时负载与健康状况驱动选点，请求不堆积到热点节点
   - 容量优势节点自动分流，过载节点自动旁路
@@ -66,8 +62,8 @@
 
 - **多协议接入**：统一接入 20+ 上游服务商；litellm 密钥体系兼容
 - **原生协议端点**：Anthropic `/v1/messages`（Claude Code / opencode 直连）；OpenAI Responses API `/v1/responses`（Codex CLI 直连）
-- **模型路由**：公开模型、模型别名与 `"*"` 兜底路由；Direct Synthesis Workflow（多 panel 模型并发调用后聚合）
-- **配置 DB 权威**：模型 / 套餐 / 别名 / 拦截规则 / Workflow / 计费模板全部面板 CRUD、写完即生效；YAML 仅作首次 seed 与回滚工件
+- **模型路由**：公开模型、模型别名与 `"*"` 兜底路由
+- **配置 DB 权威**：模型 / 套餐 / 别名 / 拦截规则 / 计费模板全部面板 CRUD、写完即生效；YAML 仅作首次 seed 与回滚工件
 - **Web 管理面板**：密钥 / 模型 / 套餐 / 配额 / 日志 / 实时在途与统计
 - **零停机热加载**：SIGHUP / API / 面板按钮触发
 - **多实例**：共享 DB 零配置自适应（详见下方专节）
@@ -244,7 +240,6 @@ gateway/
 │   ├── boom-provider/     LLM Provider 实现（OpenAI / Anthropic / Bedrock 等）
 │   ├── boom-routing/      DeploymentStore + AliasStore + 调度策略族
 │   ├── boom-kvindex/      KV 前缀索引（自学习 Trie）
-│   ├── boom-fusion/       Workflow 抽象与 Direct Synthesis 编排
 │   ├── boom-flowcontrol/  按 deployment 的流量控制（VIP 优先队列）
 │   ├── boom-limiter/      滑动窗口限流 + 并发控制 + PlanStore
 │   ├── boom-ctxaware/     客户端类型识别与统计
@@ -285,7 +280,6 @@ gateway/
 | [docs/software-design.md](docs/software-design.md) | 软件设计：模块职责、特性清单、DB schema |
 | [docs/architecture-overview.md](docs/architecture-overview.md) | 架构总览 |
 | [docs/internal-request-flow.md](docs/internal-request-flow.md) | 内部请求流转详解 |
-| [docs/direct-synthesis-workflow-design.md](docs/direct-synthesis-workflow-design.md) | Direct Synthesis Workflow 设计 |
 | [docs/kvc-aware-design.md](docs/kvc-aware-design.md) | KV 亲和路由早期设计（基于 ZMQ 订阅架构；现行为网关侧自学习 Trie，以 software-design.md 为准） |
 | [misc/LB/README.md](misc/LB/README.md) | Pingora 负载均衡前端 |
 | [CLAUDE.md](CLAUDE.md) | 开发指南与架构原则 |

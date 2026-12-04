@@ -23,7 +23,6 @@ boom-rollback = { path = "../crates/boom-rollback" }
 boom-audit = { path = "../crates/boom-audit" }
 boom-ctxaware = { path = "../crates/boom-ctxaware" }
 boom-flowcontrol = { path = "../crates/boom-flowcontrol" }
-boom-fusion = { path = "../crates/boom-fusion" }
 boom-kvindex = { path = "../crates/boom-kvindex" }
 boom-promptlog = { path = "../crates/boom-promptlog" }
 boom-trace = { path = "../crates/boom-trace" }
@@ -53,7 +52,7 @@ rust_decimal = { workspace = true }
 chrono = { workspace = true }
 # 与 boom-flowcontrol 同款 futures（noop_waker poll acquire future / FlowControlledStream）
 futures = { workspace = true }
-# 与 boom-fusion 同款 async-trait（实现 ModelInvoker / Workflow trait 所需）
+# 与 boom-core Provider trait 同款 async-trait（测试内 mock provider 实现所需）
 async-trait = { workspace = true }
 # 与 boom-trace 同款 opentelemetry-proto（断言 convert_span_to_resource_spans 映射用）
 opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "trace", "with-serde"] }

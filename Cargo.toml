@@ -14,7 +14,6 @@ members = [
     "crates/boom-dashboard",
     "crates/boom-promptlog",
     "crates/boom-kvindex",
-    "crates/boom-fusion",
     "crates/boom-hooks-sdk",
     "crates/boom-stressmon",
     "crates/boom-alert",

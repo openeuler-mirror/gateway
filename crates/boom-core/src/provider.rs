@@ -5,7 +5,6 @@ use crate::types::{
 use crate::GatewayError;
 use async_trait::async_trait;
 use rust_decimal::Decimal;
-use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -134,18 +133,6 @@ fn add_optional_usage(target: &mut Option<u32>, value: Option<u32>) {
     }
 }
 
-/// Optional per-request trace owned by a provider implementation.
-///
-/// The gateway only snapshots the trace into Prompt Log. Its schema and
-/// mutation logic stay inside the provider that created it.
-pub trait ProviderPromptTrace: Send + Sync {
-    fn finalize(&self) {}
-    fn snapshot(&self) -> Option<serde_json::Value>;
-    fn as_any(&self) -> &dyn Any;
-}
-
-pub type SharedProviderPromptTrace = Arc<dyn ProviderPromptTrace>;
-
 /// Side channel capturing the exact bodies exchanged with the upstream
 /// provider. Created by the route layer when `prompt_log.capture_raw_upstream`
 /// or raw trace capture is enabled; providers write at their send/receive
@@ -264,7 +251,6 @@ pub struct ProviderCallContext {
     pub is_vip: bool,
     pub api_path: String,
     pub billing: ProviderBilling,
-    pub prompt_trace: Option<SharedProviderPromptTrace>,
 }
 
 /// Provider trait — each LLM provider implements this.
@@ -307,11 +293,6 @@ pub trait Provider: Send + Sync + 'static {
         self.chat_stream(request).await
     }
 
-    /// Create provider-owned Prompt Log trace state for one parent request.
-    fn create_prompt_trace(&self) -> Option<SharedProviderPromptTrace> {
-        None
-    }
-
     /// Provider identifier (e.g. "openai", "anthropic").
     fn name(&self) -> &str;
 
@@ -349,8 +330,8 @@ pub trait Provider: Send + Sync + 'static {
     }
 
     /// Context capability declaration for rollback tiering (tokens).
-    /// `None` = not participating (default — fusion virtual providers,
-    /// non-OpenAI-compatible providers, test fakes). Stored per deployment
+    /// `None` = not participating (default — non-OpenAI-compatible
+    /// providers, test fakes). Stored per deployment
     /// from `boom_model_deployment.max_context_tokens`.
     fn max_context_tokens(&self) -> Option<u64> {
         None

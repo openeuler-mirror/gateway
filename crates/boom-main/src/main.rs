@@ -319,7 +319,6 @@ fn build_router(state: AppState) -> Router {
         state.limiter.clone(),
         state.deployment_store.clone(),
         state.alias_store.clone(),
-        state.workflow_store.clone(),
         state.cost_template_store.clone(),
         state.inflight.clone(),
         state.flow_controller.clone(),

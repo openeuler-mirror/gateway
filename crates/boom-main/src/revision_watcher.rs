@@ -415,7 +415,6 @@ async fn dispatch(category: &str, state: &AppState, pool: &PgPool) -> anyhow::Re
         flow_controller: &state.flow_controller,
         request_rate: &state.request_rate,
         cost_template_store: &state.cost_template_store,
-        workflow_store: &state.workflow_store,
         rb_perm_dedup: &state.rb_perm_dedup,
     };
     match category {
@@ -461,7 +460,7 @@ async fn dispatch(category: &str, state: &AppState, pool: &PgPool) -> anyhow::Re
             tracing::info!(shared, "quota decision base switched (revision bump)");
         }
         boom_state::CATEGORY_ROUTING => {
-            // Peer model/alias/workflow/cost write: apply the same diff the
+            // Peer model/alias/cost write: apply the same diff the
             // reload path runs. Idempotent, never clears a store.
             crate::config_reconcile::reconcile_routing_config(&deps).await?;
         }

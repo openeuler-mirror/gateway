@@ -13,7 +13,7 @@
 | `/admin/*`（boom-main 直挂） | API key，且必须等于 master_key | 旧式计划管理与配置热加载（兼容 curl） |
 | `/dashboard/api/auth/*` | 无（登录端点） | 账号密码登录 |
 | `/dashboard/api/user/*` | JWT cookie（role=user 或 admin） | 用户自助（仅本人 key） |
-| `/dashboard/api/admin/*` | JWT cookie（必须 role=admin） | 控制面：Keys/Plans/Teams/Models/Aliases/Workflows/Cost-Templates/Blocklist/Logs/Stats/Quota/Config |
+| `/dashboard/api/admin/*` | JWT cookie（必须 role=admin） | 控制面：Keys/Plans/Teams/Models/Aliases/Cost-Templates/Blocklist/Logs/Stats/Quota/Config |
 | `/health*`、`/dashboard`、`/dashboard/*` 静态资源 | 无 | 健康检查/前端 |
 
 ### 0.2 环境变量约定
@@ -174,7 +174,7 @@ curl $BASE/health
 
 ### 3.1 配置热加载
 
-**POST** `/admin/config/reload` — 重读 YAML 进程级配置（server / router 调度参数 / prompt_log / trace / hooks），并与 DB 业务配置做增量对账（per-key diff，永不清空 store），原子交换运行状态。SIGHUP 等价。注意：业务配置（模型 / 套餐 / 别名 / 拦截 / workflow / 计费模板）以 DB 为权威，Dashboard CRUD 写完即生效，不依赖本端点。
+**POST** `/admin/config/reload` — 重读 YAML 进程级配置（server / router 调度参数 / prompt_log / trace / hooks），并与 DB 业务配置做增量对账（per-key diff，永不清空 store），原子交换运行状态。SIGHUP 等价。注意：业务配置（模型 / 套餐 / 别名 / 拦截 / 计费模板）以 DB 为权威，Dashboard CRUD 写完即生效，不依赖本端点。
 
 ```bash
 curl -X POST $BASE/admin/config/reload -H "Authorization: Bearer $MASTER"
@@ -857,7 +857,7 @@ curl $BASE/dashboard/api/admin/config -H "Cookie: boom_session=$JWT" | jq .
 
 ### 16.2 字段 manifest（声明式 UI schema）
 
-**GET** `/dashboard/api/admin/config/schema` · admin — 返回 `model_deployments`、`general_settings`、`router_settings`、`cost_templates`、`workflows` 五组 FieldMeta 数组（CLAUDE.md §9 单一真相源）。每个字段带 `home`（`yaml` / `db`）标注其权威归属——业务字段 home=db（Dashboard CRUD 管理），进程字段 home=yaml（本页 section editor 管理）。
+**GET** `/dashboard/api/admin/config/schema` · admin — 返回 `model_deployments`、`general_settings`、`router_settings`、`cost_templates` 四组 FieldMeta 数组（CLAUDE.md §9 单一真相源）。每个字段带 `home`（`yaml` / `db`）标注其权威归属——业务字段 home=db（Dashboard CRUD 管理），进程字段 home=yaml（本页 section editor 管理）。
 
 ### 16.3 局部更新（dotted path → 写 YAML → reload）
 
@@ -865,7 +865,7 @@ curl $BASE/dashboard/api/admin/config -H "Cookie: boom_session=$JWT" | jq .
 
 `path` 为 dotted 路径，如 `router_settings.kvc_aware`、`general_settings.public_models`、`server.port`。`value` 为任意 JSON 可序列化值。会先备份 `config.yaml.bak`，原子写盘后触发热加载。
 
-**黑名单**：以下路径一律拒绝（400，指向 Dashboard CRUD）——`model_list`、`plan_settings`、`client_blocklist`、`router_settings.model_group_alias`、`workflow_settings`、`cost_templates`。这些是 DB 权威的业务配置。env bootstrap 模式（无 YAML 启动）下本端点报错，先用 16.6 回写生成 config.yaml 再重启。
+**黑名单**：以下路径一律拒绝（400，指向 Dashboard CRUD）——`model_list`、`plan_settings`、`client_blocklist`、`router_settings.model_group_alias`、`cost_templates`。这些是 DB 权威的业务配置。env bootstrap 模式（无 YAML 启动）下本端点报错，先用 16.6 回写生成 config.yaml 再重启。
 
 ```bash
 # 调整 kvc_aware 配置
@@ -990,71 +990,15 @@ curl $BASE/dashboard/api/admin/debug/errors/$REQUEST_ID -H "Cookie: boom_session
 
 ---
 
-## 19. Admin — Workflows（DB 权威）
-
-> workflow 定义与模型映射存于 `boom_workflow_definition` / `boom_workflow_model`，写操作走 AdminCommand（fusion registry 重建需要 boom-main 的跨模块状态）。写完即生效。
-
-### 19.1 列表
-
-**GET** `/dashboard/api/admin/workflows` · admin — 返回 `{"models": {...}, "workflows": {...}}`，与 YAML `workflow_settings` 同形状（models = 客户端模型名→workflow 名映射，workflows = 定义表）。
-
-```bash
-curl $BASE/dashboard/api/admin/workflows -H "Cookie: boom_session=$JWT"
-```
-
-### 19.2 Upsert 定义
-
-**POST** `/dashboard/api/admin/workflows` · admin · body：`{name, definition}`
-
-`definition` 为 workflow 定义 JSON（`type: direct_synthesis` 内部标签）：`roles.panel`（≥2 个实例，各 `{model, temperature?}`）、`roles.aggregator`（恰 1 个）、`panel_timeout_secs?`。校验：panel/aggregator 引用的模型名或别名必须在当前可路由集合内，否则 400。
-
-```bash
-curl -X POST $BASE/dashboard/api/admin/workflows \
-  -H "Cookie: boom_session=$JWT" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name":"direct_synthesis",
-    "definition":{
-      "type":"direct_synthesis",
-      "roles":{
-        "panel":[{"model":"gpt-4o-mini"},{"model":"deepseek-chat","temperature":0.3}],
-        "aggregator":{"model":"gpt-4o"}
-      },
-      "panel_timeout_secs":120
-    }
-  }'
-```
-
-### 19.3 删除定义
-
-**DELETE** `/dashboard/api/admin/workflows/{name}` · admin — 同时摘除该 workflow 的 fusion 虚拟 deployment。
-
-### 19.4 绑定模型名
-
-**POST** `/dashboard/api/admin/workflow-models` · admin · body：`{model_name, workflow_name}` — 客户端用 `model_name` 请求即触发该 workflow。
-
-```bash
-curl -X POST $BASE/dashboard/api/admin/workflow-models \
-  -H "Cookie: boom_session=$JWT" \
-  -H "Content-Type: application/json" \
-  -d '{"model_name":"fusion","workflow_name":"direct_synthesis"}'
-```
-
-### 19.5 解绑模型名
-
-**DELETE** `/dashboard/api/admin/workflow-models/{model_name}` · admin
-
----
-
-## 20. Admin — Cost Templates（DB 权威）
+## 19. Admin — Cost Templates（DB 权威）
 
 > 计费模板存于 `boom_cost_template`，价格单位 USD / 1M tokens。写操作走 AdminCommand：改模板会对其引用方（`model_info.cost_template = name` 的模型）逐个重算 cost_rate。
 
-### 20.1 列表
+### 19.1 列表
 
 **GET** `/dashboard/api/admin/cost-templates` · admin — `{"templates": [{name, input_cost_per_million_tokens, cached_input_cost_per_million_tokens, output_cost_per_million_tokens}]}`
 
-### 20.2 Upsert
+### 19.2 Upsert
 
 **POST** `/dashboard/api/admin/cost-templates` · admin · body：`{name, input_cost_per_million_tokens?, cached_input_cost_per_million_tokens?, output_cost_per_million_tokens?}` — 未设的维度不计费。
 
@@ -1065,21 +1009,21 @@ curl -X POST $BASE/dashboard/api/admin/cost-templates \
   -d '{"name":"gpt-4o","input_cost_per_million_tokens":2.5,"cached_input_cost_per_million_tokens":1.25,"output_cost_per_million_tokens":10.0}'
 ```
 
-### 20.3 删除
+### 19.3 删除
 
 **DELETE** `/dashboard/api/admin/cost-templates/{name}` · admin — 引用该模板的模型费率归零（不删除模型）。
 
 ---
 
-## 21. Admin — Client Blocklist（DB 权威）
+## 20. Admin — Client Blocklist（DB 权威）
 
 > 客户端拦截规则存于 `boom_client_block_rule`，总开关存于 `boom_client_blocklist_state`（单行）。规则在认证之后、模型权限检查之前执行，被拒请求记审计日志并强制写 prompt log 全文。定位是运维手段而非安全边界（header 与 prompt 都可伪造）。
 
-### 21.1 规则列表
+### 20.1 规则列表
 
 **GET** `/dashboard/api/admin/client-block-rules` · admin — 返回规则数组 + `blocklist_enabled` 总开关状态。
 
-### 21.2 创建规则
+### 20.2 创建规则
 
 **POST** `/dashboard/api/admin/client-block-rules` · admin · body：`{name, enabled?, conditions, action}`
 
@@ -1101,15 +1045,15 @@ curl -X POST $BASE/dashboard/api/admin/client-block-rules \
   }'
 ```
 
-### 21.3 修改规则
+### 20.3 修改规则
 
 **PUT** `/dashboard/api/admin/client-block-rules/{rule_name}` · admin · body 同 21.2
 
-### 21.4 删除规则
+### 20.4 删除规则
 
 **DELETE** `/dashboard/api/admin/client-block-rules/{rule_name}` · admin
 
-### 21.5 总开关
+### 20.5 总开关
 
 **PUT** `/dashboard/api/admin/blocklist/enabled` · admin · body：`{enabled: bool}` — 写 `boom_client_blocklist_state` 单行表，立即生效（原 YAML `client_blocklist.enabled` 已迁移至此）。
 
@@ -1122,7 +1066,7 @@ curl -X PUT $BASE/dashboard/api/admin/blocklist/enabled \
 
 ---
 
-## 22. 静态资源与 SPA（无认证）
+## 21. 静态资源与 SPA（无认证）
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
@@ -1137,7 +1081,7 @@ curl -X PUT $BASE/dashboard/api/admin/blocklist/enabled \
 
 ---
 
-## 23. 速查 · 典型工作流
+## 22. 速查 · 典型工作流
 
 ### 23.1 创建用户 key 并立即拿 JWT
 

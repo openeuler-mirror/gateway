@@ -1208,11 +1208,9 @@ AgentPoolFilter 的池饱和判定会复用 §3.5 描述的负载信号(InFlight
                         │      └─ 恢复 → 清 auto_disable     │
                         │                                    │
                         │   ⑦ admin_command_handler          │
-                        │      (mpsc::Receiver, 21 变体)      │
+                        │      (mpsc::Receiver, 19 变体)      │
                         │      ├─ CreateModel / Update /     │
                         │      │  DeleteModel                │
-                        │      ├─ UpsertWorkflow(Model) /    │
-                        │      │  Delete...                  │
                         │      ├─ Upsert/DeleteCostTemplate  │
                         │      ├─ ReloadConfig / GetConfig / │
                         │      │  GetConfigSchema            │

@@ -399,7 +399,7 @@ mod tests {
         rs.kvc_aware.router_ttl_secs = 600.0;
         rs.kvc_aware.max_blocks = 123_456;
         // Unrelated fields must survive the overlay untouched.
-        rs.enable_workflow = true;
+        rs.flow_control_queue_timeout_secs = Some(900);
 
         let p = RouterPolicy::from_settings(&rs);
         let mut out = boom_config::RouterSettings::default();
@@ -410,6 +410,6 @@ mod tests {
         assert_eq!(out.rebalance_threshold, 35);
         assert_eq!(out.kvc_aware.router_ttl_secs, 600.0);
         assert_eq!(out.kvc_aware.max_blocks, 123_456);
-        assert!(!out.enable_workflow);
+        assert_eq!(out.flow_control_queue_timeout_secs, None);
     }
 }

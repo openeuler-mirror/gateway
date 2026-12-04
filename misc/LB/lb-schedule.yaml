@@ -1,0 +1,28 @@
+# gateway-lb 定时上下线场景专用最小配置（配合 scripts/lb-schedule-daemon.sh）
+#
+# 用法：LB 进程由守护脚本按时间窗启停。网关侧两处配合：
+#   1. deployment 的 api_base 指向 http://<本机>:6198/v1（/v1 不能丢，
+#      业务请求 = base_url + /chat/completions）
+#   2. 网关 YAML deployment_health_check：
+#        auto_offline_enabled: true
+#        auto_recovery_enabled: true
+#        path: "/__lb_healthz"        # LB 进程级端点，黑名单/路由之前由 LB 直接应答
+#        request_failure_auto_offline_enabled: false  # 见下
+#      LB 停 → 探测连接拒绝 → 网关 auto_disable；LB 起 → 200 → auto_enable。
+#      注意：request_failure_auto_offline 必须关闭，否则窗口内上游故障会与
+#      恒 200 的进程级探测形成摘除/恢复振荡。
+listen_port: 6198
+
+# 唯一真实后端：所有未命中 route 的路径全部透明转发；请求头（含
+# Authorization 密钥）与请求体（含模型名）原样透传，LB 无任何鉴权配置。
+default_backend: "10.0.1.10:8000"
+
+# routes 是 LB 必填字段（无缺省值）：本场景不用任何路由规则，
+# 必须显式写空列表，否则 LB 启动即 panic 退出。
+routes: []
+
+# 真实后端走 HTTPS 时开启（明文 HTTP 省略本节）：
+# upstream_tls:
+#   enabled: true
+#   sni: "real-backend.example.com"
+#   verify: true

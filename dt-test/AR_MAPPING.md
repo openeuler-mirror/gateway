@@ -1,25 +1,26 @@
 # DT 用例 ↔ AR 验收项映射
 
-把 boom-dt 的 **566 个 DT 用例**（20 个测试文件）对应到 5 条 AR。规则：
+把 boom-dt 的 **483 个 DT 用例**（18 个测试文件）对应到 5 条 AR。规则：
 
 - 每个用例按其验证的行为归入**一个主 AR**；横切用例在"关联"栏标注（计入主 AR 的数量，
-  不重复计数）。总数 566 = 各 AR 之和。
+  不重复计数）。本表逐行登记 467 例；另有 rollback.rs 全文件与 trace_otlp.rs
+  后增的共 16 例未逐行登记（功能分别归 AR2 路由兜底 / AR1 OTLP 导出）。
 - 用例 ID 前缀与文件一一对应（如 `DT-ANT-*` 都在 `tests/anthropic.rs`）。
   各 AR 的表均为**函数名 → 用例 ID → 覆盖点**：函数名按用例 ID 升序排列、
   与 ID 逐位对应；编号跳号处按文件中实际存在的用例计（如 DT-FUS-31 不存在）。
 
 | AR | 用例数 | 主要文件 |
 | --- | ---: | --- |
-| AR1 推理链路可观测 | 79 | trace.rs / trace_otlp.rs / alert.rs / stressmon.rs / core.rs / routing.rs / ctxaware.rs / config.rs / routing_fusion.rs |
-| AR2 权限·配额计费·路由兜底·限流 | 87 | limiter.rs / flowcontrol.rs / routing.rs / core.rs / ml_service.rs / routing_fusion.rs |
-| AR3 协议转换·team 层级·认证校验 | 319 | anthropic.rs / provider.rs / azure.rs / core.rs / fusion.rs / routing_fusion.rs / routing.rs / auth.rs / config.rs |
+| AR1 推理链路可观测 | 73 | trace.rs / trace_otlp.rs / alert.rs / stressmon.rs / core.rs / routing.rs / ctxaware.rs / config.rs |
+| AR2 权限·配额计费·路由兜底·限流 | 72 | limiter.rs / flowcontrol.rs / routing.rs / core.rs |
+| AR3 协议转换·team 层级·认证校验 | 243 | anthropic.rs / provider.rs / azure.rs / core.rs / routing.rs / auth.rs / config.rs |
 | AR4 用户级 kvc 亲和调度 | 19 | routing.rs（KeyAffinityPolicy + 负载/迁移原语） |
-| AR5 前缀 kvc 缓存感知调度 | 38 | kvindex.rs / routing.rs（KvcAwarePolicy）/ routing_fusion.rs / config.rs |
+| AR5 前缀 kvc 缓存感知调度 | 37 | kvindex.rs / routing.rs（KvcAwarePolicy）/ config.rs |
 | 公共支撑（不专属单一 AR） | 24 | smoke.rs / config.rs / harness.rs |
 
 ---
 
-## AR1 推理链路可观测（审计日志 / 缓存命中率统计 / 详细 prompt 上下文记录 / 模型检测与自恢复）— 79 例
+## AR1 推理链路可观测（审计日志 / 缓存命中率统计 / 详细 prompt 上下文记录 / 模型检测与自恢复）— 73 例
 
 | 函数名 | 用例 | 覆盖点 |
 | --- | --- | --- |
@@ -30,16 +31,15 @@
 | `error_should_log_to_db_excludes_expected_rejections` / `error_should_dedup_log_whitelist` / `error_dedup_superset_of_non_db` / `error_is_deployment_failure_classification`（core.rs） | DT-CORE-03..06 | **审计日志记录判定**（should_log_to_db / dedup 白名单）；**部署故障判定** is_deployment_failure（检测输入） |
 | `debug_store_new_disabled_ignores_records` / `debug_store_enabled_records_and_lookup` / `debug_store_fifo_eviction_per_key` / `debug_store_per_key_limit_independent` / `debug_store_disable_clears_and_blocks` / `debug_store_clear_preserves_enabled`（core.rs） | DT-CORE-31..36 | **prompt 上下文记录**：DebugStore 按 key FIFO 记录、启停/清空 |
 | `raw_capture_request_body_first_writer_wins` / `raw_capture_response_frames_join`（core.rs） | DT-CORE-43..44 | **详细 prompt 上下文**：raw_capture 原始请求体 + 响应帧记录 |
-| `request_rate_record_and_snapshot` / `request_rate_rename_updates_label` / `request_rate_remove` / `mlstats_counters` / `mlstats_min_max_latency` / `mlstats_min_sentinel_when_no_success` / `mlstats_maybe_emit_summary_window`（routing.rs） | DT-RT-36..42 | 调用可观测：每模型/部署请求量、成败、时延 min/max、汇总发射窗口 |
+| `request_rate_record_and_snapshot` / `request_rate_rename_updates_label` / `request_rate_remove`（routing.rs） | DT-RT-36..38 | 调用可观测：每模型/部署请求量、成败 |
 | `record_buckets_by_path_and_aggregates_summary` / `cold_start_has_zero_ratio` / `record_tokens_accumulates_by_path` / `record_tokens_without_record_bumps_tokens_only` / `default_equals_new_and_event_labels` / `mixed_record_and_tokens_both_counted`（ctxaware.rs） | DT-CTX-04..09 | anthropic/openai 流量占比统计（关联 AR3 的协议识别） |
 | `user_tag_headers_present_default_and_legacy_string`（config.rs） | DT-CFG-38 | **审计归因配置**：general_settings.user_tag_headers 列表 / 旧单数 key 字符串兼容 / 缺省（audit 的 per-user 归因头，最多 3 个、值以分号拼接，空即关闭） |
-| `finalize_merges_live_stream_state` / `stream_start_error_traced_records_upstream_status`（routing_fusion.rs） | DT-RF-22, 24 | fusion 请求 trace：流仍在写时 finalize 合并流状态（cancelled + 响应事件数 + duration）；流式起始错误把 upstream_status 记入 trace 聚合 |
 
 关联（计入其他 AR）：`DT-PRV-OAI-21` raw_capture 端到端（AR3）、`DT-PRV-OAI-22`
 kv_cache_report_full 命中率条件全量上报开关（AR3）、`DT-CORE-41` usage 的
 cached_tokens 统计（AR2）、`DT-KV-16/17` trie 命中率排序与 TTL 老化（AR5）。
 
-## AR2 模型权限和配额计费管理 / 路由兜底 / 滑动窗口限流等 — 87 例
+## AR2 模型权限和配额计费管理 / 路由兜底 / 滑动窗口限流等 — 72 例
 
 | 函数名 | 用例 | 覆盖点 |
 | --- | --- | --- |
@@ -48,17 +48,14 @@ cached_tokens 统计（AR2）、`DT-KV-16/17` trie 命中率排序与 TTL 老化
 | `alias_store_new_empty` / `alias_set_visible` / `alias_set_hidden_excluded_from_visible` / `alias_unhide_via_set` / `alias_remove` / `alias_all_and_clear`（routing.rs） | DT-RT-01..06 | 别名存储（路由解析链） |
 | `store_quota_ratio` / `store_cost_rate` / `store_visibility_states` / `store_team_can_access` / `store_remove_clears_visibility` / `visibility_from_db_combinations` / `parse_allowed_teams_forms`（routing.rs） | DT-RT-16..20, 26, 27 | **模型权限**：quota_ratio、费率、可见性 Public/Private + team ACL（DB 行解析） |
 | `cost_rate_no_cached_pricing` / `cost_rate_with_cached_pricing` / `cost_rate_cached_saturates_to_input` / `cost_rate_is_zero`（routing.rs） | DT-RT-22..25 | **配额计费**：compute_cost、cached 折扣价、cached_tokens 截断 |
-| `auto_router_non_matching_model` / `auto_router_tier_classification` / `auto_router_tool_request_medium_plus` / `auto_router_unknown_tier_falls_back` / `router_with_classifier`（routing.rs） | DT-RT-43..46, 72 | tier 分级路由（成本感知分流 + 分类器挂载） |
 | `router_resolve_model_name` / `router_resolve_candidates_cascade` / `router_empty_group_suppresses_fallback`（routing.rs） | DT-RT-64..66 | **路由兜底**：精确→别名→`"*"` 通配级联；空组抑制 fallback |
 | `provider_cost_total_and_add` / `provider_billing_accumulates_cost` / `provider_billing_accumulates_usage_nested` / `provider_billing_usage_none_details`（core.rs） | DT-CORE-39..42 | ProviderCost/ProviderBilling 成本与 usage 累计（含 cached_tokens） |
 | `window_limit_is_empty` / `deserialize_window_limit_vec_array_form` / `deserialize_window_limit_vec_object_form` / `plan_type_default_and_serde` / `window_limit_vec_via_annotated_field`（core.rs） | DT-CORE-56..58, 69, 73 | WindowLimit 判空与紧凑/对象两种反序列化（`deserialize_with` 注解字段的真实入口，列表内两形态可混用）、PlanType serde（限流配置容错） |
-| `try_new_validation_matrix` / `new_stats_and_name` / `classify_valid_tier_used_directly` / `classify_unknown_tier_falls_back` / `classify_non_2xx_falls_back` / `classify_malformed_json_falls_back` / `classify_connection_refused_falls_back` / `classify_forwards_tools_in_body`（ml_service.rs） | DT-ML-01..08 | 外置 ML 分级服务：合法 tier 直用、非 2xx/坏 JSON/连接失败全回退矩阵 |
 | `flow_control_queue_timeout_secs_default_and_override`（config.rs） | DT-CFG-11 | flow_control 排队超时配置默认/覆盖 |
-| `stream_usage_cached_tokens_and_delta` / `flow_slot_grant_guard_holds_and_releases`（routing_fusion.rs） | DT-RF-25, 27 | fusion 流式 usage/cost 归账：prompt_tokens_details.cached 累计、usage 增量饱和差、cached_input 折扣成本；ensure_slot 满配直通与请求结束释放 |
 
 关联：`DT-CORE-49` 预算超限判定（AR3 认证链路）。
 
-## AR3 集群调度网关接入：openai/anthropic 等主流协议转换 / team 用户层级管理 / 认证和权限校验等 — 319 例
+## AR3 集群调度网关接入：openai/anthropic 等主流协议转换 / team 用户层级管理 / 认证和权限校验等 — 243 例
 
 | 函数名 | 用例 | 覆盖点 |
 | --- | --- | --- |
@@ -77,28 +74,23 @@ cached_tokens 统计（AR2）、`DT-KV-16/17` trie 命中率排序与 TTL 老化
 | `message_normalize_reasoning_extracts_and_collapses_text` / `message_normalize_reasoning_only_parts` / `message_normalize_reasoning_keeps_multipart` / `message_normalize_reasoning_no_reasoning_unchanged` / `content_part_serde_roundtrip` / `content_part_deserialize_edge_cases` / `completion_request_into_chat_request` / `usage_lenient_deserialize` / `chat_completion_response_lenient_identity` / `tool_call_lenient_string_fields` / `message_role_serde_lowercase_and_unknown_fallback` / `stop_sequence_untagged_forms` / `message_content_default_and_untagged` / `lenient_deserialize_type_errors`（core.rs） | DT-CORE-50..55, 59..64, 70, 72 | 消息/usage/响应 serde 容错（兼容各家属格式）；72 类型错误路径（数值/字符串/布尔互换的报错面） |
 | `storage_tier_priority_score_ordered` / `storage_tier_serde_lowercase`（core.rs） | DT-CORE-65, 66 | StorageTier 集群分层存储优先级 |
 | `otlp_config_default_values` / `otlp_config_serde_roundtrip`（core.rs） | DT-CORE-67, 68 | OtlpConfig 默认与 serde（关联 AR1） |
-| `store_new_empty` / `store_set_deployments` / `store_set_empty_list_keeps_key` / `store_add_deployment` / `store_exclusive_deployment` / `store_remove_deployments` / `store_find_and_remove_by_deployment_id` / `store_select_round_robin` / `store_get_providers_and_names` / `store_clear_all` / `migrations_ddl_content`（routing.rs） | DT-RT-07..15, 21, 73 | **集群调度接入**：DeploymentStore 多 provider 轮询、独占模型、增量增删、migrations DDL |
+| `store_new_empty` / `store_set_deployments` / `store_set_empty_list_keeps_key` / `store_add_deployment` / `store_remove_deployments` / `store_find_and_remove_by_deployment_id` / `store_select_round_robin` / `store_get_providers_and_names` / `store_clear_all` / `migrations_ddl_content`（routing.rs） | DT-RT-07..10, 12..15, 21, 73 | **集群调度接入**：DeploymentStore 多 provider 轮询、增量增删、migrations DDL |
 | `router_select_with_candidates` / `router_select_provider_with_prefix` / `router_access_checks` / `router_visible_model_names` / `router_policy_name_and_swap`（routing.rs） | DT-RT-67..71 | Router 选择委托、策略热替换、可见模型列表 |
 | `hash_token_is_sha256_of_whole_raw_key` / `master_key_authenticates_with_full_access` / `no_master_no_db_rejects_everything` / `check_model_access_matrix` / `lookup_key_aliases_without_db_returns_empty` / `cache_invalidate_key_and_all_safe_without_db`（auth.rs） | DT-AU-01..06 | **认证**：整键 SHA-256（litellm 兼容）、主密钥常量时间比较、无库拒绝、check_model_access、认证缓存失效钩子（dashboard 编辑 key 后立即生效） |
-| `workflow_role_as_str` / `workflow_failure_display_and_source` / `model_invoker_default_invoke_stream_unsupported` / `workflow_default_execute_stream_unsupported` / `new_rejects_empty_id` / `new_rejects_single_panel` / `new_rejects_empty_panel_model` / `new_rejects_empty_aggregator_model` / `new_accepts_valid_config_and_id` / `registry_empty` / `registry_rejects_empty_model_name` / `registry_rejects_unknown_workflow` / `registry_lookup_and_sorted_names` / `execute_aggregates_two_panels` / `execute_panel_parts_reasoning_content` / `execute_tools_passthrough_and_empty_stripped` / `execute_empty_tools_array_stripped` / `execute_single_panel_with_tools_skips_aggregator` / `execute_aggregator_error_falls_back_to_first_panel` / `execute_aggregator_missing_fails` / `execute_aggregator_empty_not_revalidated` / `execute_rejects_n_gt_1_before_child_calls` / `execute_all_panels_fail_retries_and_reports` / `execute_retry_after_first_round_all_fail` / `execute_single_panel_no_tools_rejected` / `execute_panel_timeout_treated_as_failure` / `execute_stream_aggregates_usage` / `execute_stream_single_panel_with_tools_returns_panel_stream` / `execute_stream_aggregator_missing_fails` / `execute_stream_aggregator_error_wraps_with_workflow_id` / `response_stream_passes_tool_calls_and_reasoning` / `execute_tools_request_uses_reference_context_template` / `execute_no_tools_uses_self_moa_template` / `execute_panel_null_content_treated_as_invalid` / `execute_no_user_message_empty_question` / `execute_panel_no_choices_invalid_reason` / `execute_stream_negative_usage_clamped_to_zero` / `execute_stream_overflow_usage_capped_at_i32_max` / `execute_stream_no_cache_details_stays_none`（fusion.rs） | DT-FUS-01..30, 32..40 | **team/多模型编排**：工作流 panel+aggregator、重试、回退、流式聚合、usage/成本归账、prompt 模板 |
-| `fusion_provider_requires_context` / `fusion_registration_is_exclusive` / `registration_rejects_deployment_conflict` / `registration_rejects_alias_conflict` / `registration_rejects_native_protocol_children` / `fusion_chat_full_pipeline` / `fusion_chat_non_vip_gets_zero_priority` / `fusion_chat_with_foreign_prompt_trace` / `fusion_stream_lazy_then_full_pipeline` / `fusion_stream_aggregator_start_error_falls_back_to_panel` / `fusion_stream_mid_stream_error_propagates` / `fusion_stream_dropped_midway_marks_unfinished` / `fusion_aggregator_failure_falls_back_to_panel` / `fusion_invalid_panels_error_but_bill_usage` / `fusion_missing_child_fails_at_runtime_wildcard_does_not_take_over` / `fusion_child_alias_resolving_to_fusion_rejected` / `fusion_child_flow_control_queue_timeout` / `fusion_child_context_exceeded` / `fusion_router_dropped_reports_unavailable` / `gateway_headers_combinations` / `fusion_stream_with_foreign_prompt_trace` / `request_tools_and_parts_content_flow_through` / `provider_without_deployment_id_flows_through` / `register_unknown_workflow_errors`（routing_fusion.rs） | DT-RF-01..19, 21, 23, 26, 28, 29 | fusion 虚拟模型端到端接入：独占候选集、冲突校验、非流式/流式全链路、队列与上下文限流联动、网关头构造（RF-20 归 AR5）；23 外来 trace 透传、26 tools/Parts 内容下发子调用、28 无 deployment_id 的子 provider 直通、29 注册未知 workflow 报配置错误 |
 | `resolve_explicit_provider_prefix` / `auto_detect_openai_family` / `auto_detect_other_providers` / `auto_detect_unknown_defaults_to_openai` / `model_group_alias_variants`（config.rs） | DT-CFG-01..05 | provider 前缀拆分与别名配置 |
-| `workflow_direct_synthesis_valid` / `workflow_model_conflicts_with_deployment` / `workflow_model_references_unknown_workflow` / `workflow_panel_too_few_instances` / `workflow_role_model_empty_rejected` / `workflow_role_model_not_configured` / `workflow_role_temperature_nan_rejected` / `workflow_empty_model_name_rejected` / `workflow_empty_workflow_id_rejected` / `workflow_panel_timeout_zero_rejected` / `workflow_role_references_workflow_model_rejected` / `workflow_role_alias_resolves_to_workflow_model_rejected`（config.rs） | DT-CFG-26..37 | workflow（fusion）配置校验全矩阵 |
 | `client_blocklist_rules_parsing_and_defaults`（config.rs） | DT-CFG-39 | **客户端封禁配置**：规则/条件/动作解析、五匹配算子（eq/contains/regex/prefix/exists）、status/code 默认（403/client_blocked）与显式覆盖 |
 | `anthropic_path_exact_and_subpath` / `classify_routes_messages_to_anthropic` / `wire_label_and_header_constant`（ctxaware.rs） | DT-CTX-01..03 | 协议路径识别（anthropic 流量判定，关联 AR1 统计） |
 
 **team 用户层级管理**的证据分散在：`DT-RT-19/26/27`（team ACL 模型访问）、
-`DT-LM-15`（team plan 分配/默认 team plan）、`DT-LM-03`（team 累计配额 scope）、
-`DT-FUS-*`（多模型编排）——auth 的 team 解析本体（lookup_team/
+`DT-LM-15`（team plan 分配/默认 team plan）、`DT-LM-03`（team 累计配额 scope）——auth 的 team 解析本体（lookup_team/
 resolve_team_models）在 DB 路径上，见下"缺口"。
 
-## AR4 推理集群 kvc 亲和调度器：用户级请求前缀 kvc 亲和调度 — 19 例
+## AR4 推理集群 kvc 亲和调度器：用户级请求前缀 kvc 亲和调度 — 18 例
 
 用户（key_hash）维度的亲和：同用户请求粘到同一 worker，含 warm-up 与过载迁移。
 
 | 函数名（routing.rs） | 用例 | 覆盖点 |
 | --- | --- | --- |
-| `strategy_registry_register_lookup` | DT-RT-47 | 策略注册表（调度策略框架） |
 | `round_robin_policy` | DT-RT-48 | RR 基线（无亲和时的行为） |
 | `shuffle_policy_distribution` | DT-RT-49 | Shuffle 基线 |
 | `key_affinity_empty_and_single` | DT-RT-50 | KeyAffinityPolicy 空候选/单候选 |
@@ -113,7 +105,7 @@ resolve_team_models）在 DB 路径上，见下"缺口"。
 关联：`DT-KV-09` record_request_prefix（用户请求前缀入库，AR5）、
 `DT-FC-17` DeploymentQueueInfo total_load（AR2）。
 
-## AR5 推理集群 kvc 亲和调度器：请求前缀 kvc 缓存感知和预测的调度策略 — 38 例
+## AR5 推理集群 kvc 亲和调度器：请求前缀 kvc 缓存感知和预测的调度策略 — 37 例
 
 请求前缀（system+tools+messages 按 512B 块哈希）维度的缓存感知调度：trie 自学习、
 命中率评分、降级回退。
@@ -152,7 +144,6 @@ resolve_team_models）在 DB 路径上，见下"缺口"。
 | `kvc_aware_cold_round_robin` | DT-RT-58 | 冷启动 trie 空 → 全 0 分 round-robin |
 | `kvc_aware_affinity_hit` | DT-RT-59 | trie 命中 → 亲和派发到命中 worker（hit_ratio>0） |
 | `kvc_aware_rebalance_when_winner_overloaded` | DT-RT-60 | winner 过载超阈值 → 迁移 |
-| `fusion_records_request_prefix_into_kv_index`（routing_fusion.rs） | DT-RF-20 | 端到端：路由后前缀写入 trie → 同前缀请求命中 |
 | `kvc_aware_valid_passes` / `kvc_aware_invalid_ttl_rejected` / `kvc_aware_zero_max_blocks_rejected` / `kvc_aware_zero_ttl_is_valid` / `load_config_rejects_invalid_rebalance_threshold`（config.rs） | DT-CFG-07..10, 15 | kvc_aware 配置校验（TTL/max_blocks/rebalance_threshold 边界） |
 
 关联：`DT-PRV-OAI-22` kv_cache_report_full（命中率驱动条件全量上报，AR3）、
@@ -184,7 +175,6 @@ resolve_team_models）在 DB 路径上，见下"缺口"。
      构造与真实上游交互路径，DT 无外网不可达；
    - **`*_db` 路径**：routing / limiter / auth 的 SQL 函数（见 README"DB 路径约定"）；
    - **纯竞态分支**：flowcontrol 槽位恰好在派发瞬间释放 / wait_duration None 竞态 /
-     超时与派发竞争，fusion 流 poll 竞态——确定性单线程测试不可达；
-   - **防御性死代码**：fusion.rs 101-105（registry 先行校验使该分支不可达）、
-     update_call 的防御 else 臂、flowcontrol remove_key_ref 无匹配分支、
+     超时与派发竞争——确定性单线程测试不可达；
+   - **防御性死代码**：update_call 的防御 else 臂、flowcontrol remove_key_ref 无匹配分支、
      types.rs:208 `unreachable!()` 等——按"不改功能源码"约定保持原样。

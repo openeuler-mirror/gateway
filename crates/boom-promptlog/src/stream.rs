@@ -279,9 +279,8 @@ impl<S, F> Drop for PromptLogStream<S, F> {
             }
         }
 
-        // Nested provider streams finalize their trace state on drop. Runs
-        // AFTER the response sink (span stamping) and BEFORE the enricher
-        // (fusion snapshot needs finalization side effects).
+        // Drop the inner stream before the enricher runs so it can observe
+        // the inner stream's finalization side effects.
         self.inner.take();
 
         // Trace-only wrappers have no entry to ship.
@@ -328,10 +327,10 @@ impl<S, F> Drop for PromptLogStream<S, F> {
             entry.error_code = Some(code);
         }
 
-        // Let the producer inject extra fields (e.g. fusion trace snapshot,
-        // raw upstream exchange captured via the provider side channel)
-        // before the entry ships. Runs AFTER inner stream drop so the trace
-        // can observe finalization side effects.
+        // Let the producer inject extra fields (e.g. raw upstream exchange
+        // captured via the provider side channel) before the entry ships.
+        // Runs AFTER inner stream drop so the capture can observe
+        // finalization side effects.
         if let Some(enricher) = &self.entry_enricher {
             enricher(&mut entry);
         }
@@ -627,7 +626,7 @@ mod tests {
 
     /// Stream that never produces an item but signals on Drop. Used to verify
     /// the inner stream's Drop runs BEFORE the entry_enricher callback — the
-    /// fusion trace snapshot must observe finalization side effects.
+    /// enricher must observe finalization side effects.
     struct DropSignalStream {
         dropped: Arc<AtomicBool>,
     }
