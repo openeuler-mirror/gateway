@@ -14,7 +14,7 @@ use serde::Serialize;
 /// Where a config field's runtime authority lives (DB-authority model).
 ///
 /// `Db` — business / cluster-scoped config (models, aliases, plans, blocklist
-/// rules, workflows, cost templates). The database is the single writable
+/// rules, cost templates). The database is the single writable
 /// authority; YAML only seeds fresh tables and receives manual write-back
 /// snapshots. Edited via dashboard CRUD.
 /// `Yaml` — process / host-scoped config (server, router policy, prompt log,
@@ -182,11 +182,9 @@ pub fn general_settings_fields() -> &'static [FieldMeta] {
 }
 
 /// Manifest for `router_settings.*` editable from the dashboard config page.
-/// Excludes the `kvc_aware` sub-tree (it has its own card), `model_group_alias`
+/// Excludes the `kvc_aware` sub-tree (it has its own card) and `model_group_alias`
 /// (managed via the Models page alias CRUD — DB + AdminCommand, not the config
-/// editor), and `enable_workflow` (feature-parked switch, YAML-only: flipped in
-/// config.yaml + reload; no dashboard editor while the Workflows page is
-/// disabled). Fields marked `section: "general"` are surfaced on the General card
+/// editor). Fields marked `section: "general"` are surfaced on the General card
 /// but still live under `router_settings` in YAML — the frontend saves them
 /// via dotted sub-paths (`router_settings.<field>`).
 pub fn router_settings_fields() -> &'static [FieldMeta] {
@@ -517,38 +515,6 @@ pub fn cost_template_fields() -> &'static [FieldMeta] {
     ]
 }
 
-/// Manifest for `workflow_settings` — DB-owned (`boom_workflow_definition` +
-/// `boom_workflow_model`), edited via the dedicated Workflows page. The page
-/// renders its own dedicated UI (nested panel/aggregator editor), so these
-/// entries are the registry of what's editable, not an auto-render source.
-///
-/// Field paths mirror the YAML shape: `models` is the virtual-model →
-/// workflow binding map; definition fields live under
-/// `workflows.<name>.*` (dotted paths use the `DirectSynthesis` variant's
-/// field names).
-pub fn workflow_fields() -> &'static [FieldMeta] {
-    &[
-        FieldMeta { field: "models", section: "workflow_binding", input_type: "kv",
-                    label_key: "workflows.bindings_title", tip_key: "",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "workflows.name", section: "workflow_def", input_type: "text",
-                    label_key: "workflows.col.name", tip_key: "",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "roles.panel", section: "workflow_def", input_type: "list",
-                    label_key: "workflows.panel_label", tip_key: "",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "roles.aggregator", section: "workflow_def", input_type: "text",
-                    label_key: "workflows.aggregator_label", tip_key: "",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "temperature", section: "workflow_def", input_type: "number",
-                    label_key: "workflows.temperature", tip_key: "",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "panel_timeout_secs", section: "workflow_def", input_type: "number",
-                    label_key: "workflows.panel_timeout", tip_key: "",
-                    home: ConfigHome::Db },
-    ]
-}
-
 /// Manifest for model aliases (`boom_model_alias`, DB-owned). Edited via the
 /// alias card embedded in the model edit dialog (`AliasInput` shape).
 /// `source` / `updated_at` are provenance columns — same exclusion as the
@@ -724,7 +690,6 @@ mod tests {
             router_settings_fields(),
             process_section_fields(),
             cost_template_fields(),
-            workflow_fields(),
             alias_fields(),
             rate_limit_plan_fields(),
             block_rule_fields(),
@@ -751,7 +716,7 @@ mod tests {
         assert!(total >= 40, "expected the full manifest registry, got {} fields", total);
     }
 
-    /// Business config (models, cost templates, workflows) must declare
+    /// Business config (models, cost templates) must declare
     /// `home: Db`; process config (general/router settings) must declare
     /// `home: Yaml`. This is the §9 registry of the DB-authority split —
     /// registering a business field as Yaml (or vice versa) means the
@@ -768,7 +733,6 @@ mod tests {
         for m in model_deployment_fields()
             .iter()
             .chain(cost_template_fields())
-            .chain(workflow_fields())
             .chain(alias_fields())
             .chain(rate_limit_plan_fields())
             .chain(block_rule_fields())

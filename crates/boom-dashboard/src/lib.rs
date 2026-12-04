@@ -139,23 +139,6 @@ pub fn build_router<S: Clone + Send + Sync + 'static>(state: DashboardState) -> 
             "/dashboard/api/admin/aliases/{alias_name}",
             put(handlers_admin::update_alias).delete(handlers_admin::delete_alias),
         )
-        // Admin — Workflow definition + model-binding CRUD (DB-authoritative).
-        .route(
-            "/dashboard/api/admin/workflows",
-            get(handlers_admin::list_workflows).post(handlers_admin::upsert_workflow),
-        )
-        .route(
-            "/dashboard/api/admin/workflows/{name}",
-            delete(handlers_admin::delete_workflow),
-        )
-        .route(
-            "/dashboard/api/admin/workflow-models",
-            post(handlers_admin::upsert_workflow_model),
-        )
-        .route(
-            "/dashboard/api/admin/workflow-models/{model_name}",
-            delete(handlers_admin::delete_workflow_model),
-        )
         // Admin — Cost template CRUD (DB-authoritative).
         .route(
             "/dashboard/api/admin/cost-templates",

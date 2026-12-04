@@ -20,7 +20,7 @@ rollback = 两次尝试：stage1（同模型最优候选）→ stage2（跨模�
 - **触发不分类**：任何 `Provider` 调用 Err（ProviderError / UpstreamTimeout / UpstreamParseError / UpstreamError 任意非 2xx）都进链；网关侧拒绝（认证/限流/流控/ingress）天然不在 provider Err 分支；
 - **防递归**：stage2 结果不进任何回退决策；目标模型的回退目标不被跟随；
 - **流式安全**：仅 admission 阶段 Err（`chat_stream` 返回 Err 即未发出字节）；流中错误帧不重试；
-- **入口**：3 个 chat 入口（`chat_completions_inner` / `messages` / `responses`）；非 chat 端点不做；fusion 虚拟模型 v1 不参与；
+- **入口**：3 个 chat 入口（`chat_completions_inner` / `messages` / `responses`）；非 chat 端点不做；
 - **错误分类仅三个用途**：分派候选集（§2）、最终错误 400 透传识别（§4.1 收口）、stage2 上下文能力门（§4.2）。
 
 ### 1.1 流程
@@ -101,7 +101,7 @@ chain_capable  = 本池 ≥2 在线实例 || 回退目标已配   ← 链武装�
 
 （历史注记：`rollback_enabled` 池开关在早期设计存在，实现期已由 `migration_drop_rollback_enabled` 删除——参与改为声明制；本设计无任何开关。）
 
-**请求传递契约（U17，2026-11-30）**：`Provider::chat*` 改为**借用** `&ChatCompletionRequest`——调用方（handler）保持所有权，首呼与 stage1 重试零深拷贝；每个已触发 hop 的错误路径仅付一次 body 拷贝（重绑上游自定义头，RB-002 语义），跨模型重试的模型名改写由 provider 序列化时完成。旧实现每请求预克隆一份（能力池全量付费）已删除——回退链的稳态成本只剩 `rollback_targets_of`（一次 DashMap 读）+ 门算术。fusion 虚拟 provider 因 workflow 引擎持有所有权，入口处显式拷贝一次（其既有成本类，每 leg 本就克隆）。
+**请求传递契约（U17，2026-11-30）**：`Provider::chat*` 改为**借用** `&ChatCompletionRequest`——调用方（handler）保持所有权，首呼与 stage1 重试零深拷贝；每个已触发 hop 的错误路径仅付一次 body 拷贝（重绑上游自定义头，RB-002 语义），跨模型重试的模型名改写由 provider 序列化时完成。旧实现每请求预克隆一份（能力池全量付费）已删除——回退链的稳态成本只剩 `rollback_targets_of`（一次 DashMap 读）+ 门算术。
 
 ## 4. 执行链
 
@@ -198,7 +198,6 @@ origin 为上下文错误且解析出 `requested_tokens` 时启用（其余错�
 ▸ v4-edge      stage1 ✓ · 上下文回退 ◐ 未声明兜底 · stage2 ✗ 未配
 ▸ legacy-7b    stage1 ✗ 单实例 · 上下文回退 ✗ 单实例 · stage2 ✗ 未配
 ▸ rb-mix      stage1 ✓ · 上下文回退 ◐ 未声明兜底 · stage2 ✗ 未配       ← 唯一声明者失败，未声明兄弟兜（RB-004）
-▸ fusion-auto  stage1 — · 上下文回退 — · stage2 —（fusion v1 不参与）
 ▸ "*"          stage1 ✓ · 上下文回退 ✓ · stage2 ✗ 未配
 ```
 
@@ -231,10 +230,9 @@ pool_rescue = full（声明实例 ≥2） → 上下文回退 ✓
 | 9 | 全未声明 | 本池：可用性 stage1 普通排序 ✓、上下文 stage1 不生效；目标侧：可用性 stage2 普通排序 ✓、上下文 stage2 不生效 |
 | **特殊模型 / 模式** | | |
 | 10 | `"*"` 通配组 | 照常入列（服务未匹配名请求）；**不可作为目标**（保存校验拒绝） |
-| 11 | fusion 虚拟模型 | v1 不参与，错误直返 |
 | 12 | 空组（删空残留 key） | 隐藏不显示；直改 DB 残留则 `⚠ 残留空组` 防御展示 |
 | 13 | 无 DB 模式 | stage1 / context / stage2 三标签照常判定（声明与目标均来自 YAML——targets 经 mem map 注入） |
-| 14 | 目标校验排除项 | 保存即拒：自指 / `"*"` / fusion 虚拟名（不在 store）/ 无在线实例模型 |
+| 14 | 目标校验排除项 | 保存即拒：自指 / `"*"` / 无在线实例模型 |
 | 15 | 链全败 | 返回最后一次错误；最终错误命中上下文模式 → 400 透传，否则原样 |
 | 16 | alias 归并 | 按真实 model_name 展示；alias 请求计入目标模型行 |
 | 17 | `gate_skipped` 计数 | §4.2 门拦截，仅 context 错误 + 目标档不足时发生 |
@@ -283,7 +281,6 @@ A1(200K) 400 → stage1 落最优档 A2(1M)；A2 也 400 → stage2 落目标池
 | U5 | 排序信号 = 声明配置，非探测——✅ 拍板 |
 | U6 | 候选集按错误类别（U16）：可用性 = 全部实例（未声明最低档）、上下文 = 声明实例 |
 | U7 | ~~stage2 空 prefix_bytes~~ → **修订 2026-11-28**：stage2 传实际 prefix_bytes + 跨模型成功记录在**目标模型**的 trie（前缀→目标实例的亲和只对目标模型有意义；源模型 trie 不记死条目——目标实例不会出现在源池候选中） |
-| U8 | fusion 虚拟模型 v1 不参与 |
 | U9 | 跨模型回退**必须经 key 模型白名单**（~~不经~~ → 修订 2026-11-28：`check_model_access` 校验，无权限拦截 stage2，`s2_permission_denied` 独立计数） |
 | U10 | finalize 作用于最终错误（命中模式才 400 透传） |
 | U11 | 命名统一 rollback（无 fallback/chain）；文档唯一化 |

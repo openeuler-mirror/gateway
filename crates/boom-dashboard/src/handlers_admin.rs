@@ -3189,24 +3189,8 @@ pub async fn import_models_from_yaml(
 }
 
 // ═══════════════════════════════════════════════════════════
-// Workflow + cost template management (DB-authoritative)
+// Cost template management (DB-authoritative)
 // ═══════════════════════════════════════════════════════════
-
-#[derive(Debug, Deserialize)]
-pub struct UpsertWorkflowRequest {
-    pub name: String,
-    /// Raw workflow definition JSON (shape: `WorkflowDefinitionConfig`,
-    /// internally tagged `type: direct_synthesis`). Kept as raw JSON here so
-    /// boom-dashboard doesn't depend on boom-config; boom-main parses and
-    /// validates it against the live routable universe.
-    pub definition: Value,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct UpsertWorkflowModelRequest {
-    pub model_name: String,
-    pub workflow_name: String,
-}
 
 #[derive(Debug, Deserialize)]
 pub struct UpsertCostTemplateRequest {
@@ -3220,7 +3204,7 @@ pub struct UpsertCostTemplateRequest {
 }
 
 /// Send an AdminCommand carrying a `Result<Value, String>` oneshot reply and
-/// await the answer. Shared plumbing for all workflow/cost CRUD handlers.
+/// await the answer. Shared plumbing for cost-template CRUD handlers.
 async fn exec_admin_json_cmd(
     state: &std::sync::Arc<DashboardState>,
     build: impl FnOnce(
@@ -3246,69 +3230,12 @@ async fn exec_admin_json_cmd(
     }
 }
 
-/// List workflows as `{"models": {...}, "workflows": {...}}` — the same
-/// `WorkflowSettings` shape the YAML section uses. Reads the in-memory store
-/// (the authoritative view the router registers from).
-pub async fn list_workflows(
-    _session: AdminSession,
-    Extension(state): Extension<std::sync::Arc<DashboardState>>,
-) -> Response {
-    match serde_json::to_value(state.workflow_store.settings()) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => Json(json!({"error": e.to_string()})).into_response(),
-    }
-}
-
 /// List cost templates as a flat array sorted by name.
 pub async fn list_cost_templates(
     _session: AdminSession,
     Extension(state): Extension<std::sync::Arc<DashboardState>>,
 ) -> Response {
     Json(json!({"templates": state.cost_template_store.list()})).into_response()
-}
-
-pub async fn upsert_workflow(
-    _session: AdminSession,
-    Extension(state): Extension<std::sync::Arc<DashboardState>>,
-    Json(req): Json<UpsertWorkflowRequest>,
-) -> Response {
-    exec_admin_json_cmd(&state, |reply| {
-        crate::state::AdminCommand::UpsertWorkflow { req, reply }
-    })
-    .await
-}
-
-pub async fn delete_workflow(
-    _session: AdminSession,
-    Extension(state): Extension<std::sync::Arc<DashboardState>>,
-    Path(name): Path<String>,
-) -> Response {
-    exec_admin_json_cmd(&state, |reply| {
-        crate::state::AdminCommand::DeleteWorkflow { name, reply }
-    })
-    .await
-}
-
-pub async fn upsert_workflow_model(
-    _session: AdminSession,
-    Extension(state): Extension<std::sync::Arc<DashboardState>>,
-    Json(req): Json<UpsertWorkflowModelRequest>,
-) -> Response {
-    exec_admin_json_cmd(&state, |reply| {
-        crate::state::AdminCommand::UpsertWorkflowModel { req, reply }
-    })
-    .await
-}
-
-pub async fn delete_workflow_model(
-    _session: AdminSession,
-    Extension(state): Extension<std::sync::Arc<DashboardState>>,
-    Path(model_name): Path<String>,
-) -> Response {
-    exec_admin_json_cmd(&state, |reply| {
-        crate::state::AdminCommand::DeleteWorkflowModel { model_name, reply }
-    })
-    .await
 }
 
 pub async fn upsert_cost_template(
@@ -3385,15 +3312,6 @@ pub async fn create_alias(
     Extension(state): Extension<std::sync::Arc<DashboardState>>,
     Json(req): Json<CreateAliasRequest>,
 ) -> Response {
-    if state.deployment_store.is_exclusive_model(&req.alias_name) {
-        return Json(json!({
-            "error": format!(
-                "alias '{}' conflicts with an exclusive workflow model",
-                req.alias_name
-            )
-        }))
-        .into_response();
-    }
     let db_pool = match &state.db_pool {
         Some(pool) => pool,
         None => {
@@ -3425,15 +3343,6 @@ pub async fn update_alias(
     Path(alias_name): Path<String>,
     Json(req): Json<CreateAliasRequest>,
 ) -> Response {
-    if state.deployment_store.is_exclusive_model(&req.alias_name) {
-        return Json(json!({
-            "error": format!(
-                "alias '{}' conflicts with an exclusive workflow model",
-                req.alias_name
-            )
-        }))
-        .into_response();
-    }
     let db_pool = match &state.db_pool {
         Some(pool) => pool,
         None => {
@@ -3468,21 +3377,6 @@ pub async fn delete_alias(
             return Json(json!({"error": "Database not available"})).into_response();
         }
     };
-
-    // Deleting an alias a workflow references as a panel/aggregator member
-    // would fail the next fusion re-registration ("model is not configured")
-    // and take every workflow down with it — reject up front.
-    let referencing = state.workflow_store.workflows_referencing(&alias_name);
-    if !referencing.is_empty() {
-        return Json(json!({
-            "error": format!(
-                "alias '{}' is referenced by workflow(s) [{}] — remove or edit the workflow(s) first",
-                alias_name,
-                referencing.join(", ")
-            ),
-        }))
-        .into_response();
-    }
 
     match state.alias_store.delete_db(db_pool, &alias_name).await {
         Ok(true) => {

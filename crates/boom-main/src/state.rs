@@ -7,7 +7,7 @@ use boom_kvindex::{TokenPrefixIndex};
 use boom_core::kv_event::KvIndexBackend;
 use boom_limiter::{PlanStore, RateLimitPlan, ScheduleSlot, SlidingWindowLimiter};
 use boom_flowcontrol::{FlowControlConfig, FlowController};
-use boom_routing::{register_fusion_providers, AliasStore, CostTemplateStore, DeploymentStore, FusionRuntime, AutoRouter, InFlightTracker, KeyAffinityPolicy, KvcSchedulerStats, MlServiceClient, RebalanceMoveTracker, RequestRateTracker, Router, RoundRobinPolicy, SchedulePolicy, ShufflePolicy, StrategyRegistry, TierClassifier, VisibilityState, WorkflowStore, parse_allowed_teams};
+use boom_routing::{AliasStore, CostTemplateStore, DeploymentStore, InFlightTracker, KeyAffinityPolicy, KvcSchedulerStats, RebalanceMoveTracker, RequestRateTracker, Router, RoundRobinPolicy, SchedulePolicy, ShufflePolicy, VisibilityState, parse_allowed_teams};
 use boom_ctxaware::AgentStatsTracker;
 use boom_promptlog::PromptLogWriter;
 use boom_provider;
@@ -33,7 +33,7 @@ pub struct AppState {
     /// Config file path (stored for reload). `None` = env-bootstrap mode:
     /// no YAML file exists; process config came from
     /// `boom_config::bootstrap_from_env` and stays fixed across reloads
-    /// (SIGHUP still rebuilds policy/classifier and reconciles DB business
+    /// (SIGHUP still rebuilds policy and reconciles DB business
     /// config). The write-back button generates `./config.yaml` from this
     /// state; a restart with that file adopts file mode.
     pub config_path: Option<String>,
@@ -59,10 +59,6 @@ pub struct AppState {
     pub deployment_store: Arc<DeploymentStore>,
     /// Alias store survives reloads (preserves model aliases).
     pub alias_store: Arc<AliasStore>,
-    /// Workflow definition + binding store survives reloads. Content is
-    /// DB-authoritative (DB mode) or YAML-seeded (no-DB mode); fusion
-    /// registration consumes its `settings()` snapshot.
-    pub workflow_store: Arc<WorkflowStore>,
     /// Cost template store survives reloads. Resolves
     /// `model_info.cost_template` references for rate derivation — never the
     /// YAML config, which is only the bootstrap seed.
@@ -328,10 +324,9 @@ impl AppState {
         let deployment_store = Arc::new(DeploymentStore::new());
         let alias_store = Arc::new(AliasStore::new());
 
-        // 4a. Workflow + cost template stores survive across reloads. Same
-        // lifecycle as the stores above: DB-authoritative content in DB mode,
-        // YAML-seeded in no-DB mode.
-        let workflow_store = Arc::new(WorkflowStore::new());
+        // 4a. Cost template store survives across reloads. Same lifecycle as
+        // the stores above: DB-authoritative content in DB mode, YAML-seeded
+        // in no-DB mode.
         let cost_template_store = Arc::new(CostTemplateStore::new());
 
         // 4b. Client blocklist store survives across reloads.
@@ -363,7 +358,7 @@ impl AppState {
         let request_rate = Arc::new(RequestRateTracker::new());
         let agent_stats = Arc::new(AgentStatsTracker::new());
 
-        // KV-cache index + scheduling policy + auto router classifier are
+        // KV-cache index + scheduling policy are
         // built AFTER the DB branch below: in DB mode the router policy
         // group (schedule_policy / key_affinity_* / rebalance_threshold /
         // kvc router_ttl_secs) is DB-authoritative and must be adopted and
@@ -457,7 +452,6 @@ impl AppState {
                     flow_controller: &flow_controller,
                     request_rate: &request_rate,
                     cost_template_store: &cost_template_store,
-                    workflow_store: &workflow_store,
                     rb_perm_dedup: &rb_perm_dedup,
                 },
             )
@@ -545,7 +539,6 @@ impl AppState {
                 &config.rate_limit,
             ));
             seed_flow_controller_from_config(&config, &flow_controller);
-            load_workflows_from_config(&config, &workflow_store);
             load_cost_templates_from_config(&config, &cost_template_store);
         }
 
@@ -560,15 +553,11 @@ impl AppState {
         // Create scheduling policy from config (may reference inflight, rebalance_move_tracker, kv_index).
         let policy = create_policy(&config, &inflight, &flow_controller, &rebalance_move_tracker, &kvc_stats, &kv_index_val);
 
-        // Build auto router classifier (optional, content-based model routing).
-        let auto_classifier = build_auto_router(&config);
-
-        // Router wraps stores + policy + classifier for routing decisions.
-        let router = Arc::new(Router::with_classifier(
+        // Router wraps stores + policy for routing decisions.
+        let router = Arc::new(Router::new(
             deployment_store.clone(),
             alias_store.clone(),
             policy,
-            auto_classifier,
         ));
 
         // 6. Build inner state (config + auth + health).
@@ -706,7 +695,6 @@ impl AppState {
             plan_store,
             deployment_store,
             alias_store,
-            workflow_store,
             cost_template_store,
             block_rule_store,
             user_tag_store,
@@ -735,7 +723,6 @@ impl AppState {
             daily_stats: Arc::new(boom_audit::DailyStatsTracker::new()),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
-        state.register_fusion_models(&state.inner.load().config).await?;
         Ok(state)
     }
 
@@ -835,7 +822,7 @@ impl AppState {
     ///
     /// Both modes re-read YAML for process-level sections (server, router
     /// policy, prompt log, trace) and rebuild the derived runtime objects
-    /// (policy, classifier, fusion). They differ on business config:
+    /// (policy). They differ on business config:
     ///
     ///   - DB mode: the DB is the runtime authority. YAML runtime sections
     ///     (model_list / plans / blocklist rules / model_group_alias) are
@@ -860,7 +847,7 @@ impl AppState {
 
         // 1. Re-read config. Env-bootstrap mode has no file to re-read:
         // keep the current process config and let the reconcile step pull
-        // the DB business state (SIGHUP still rebuilds policy/classifier
+        // the DB business state (SIGHUP still rebuilds policy
         // and reconciles the stores, so it remains useful in this mode).
         let mut new_config = match &self.config_path {
             Some(p) => boom_config::load_config(p)?,
@@ -923,8 +910,6 @@ impl AppState {
             );
             seed_flow_controller_from_config(&new_config, &self.flow_controller);
 
-            self.workflow_store.clear();
-            load_workflows_from_config(&new_config, &self.workflow_store);
             self.cost_template_store.clear();
             load_cost_templates_from_config(&new_config, &self.cost_template_store);
         }
@@ -1007,9 +992,6 @@ impl AppState {
         );
         self.router.set_policy(new_policy);
 
-        // Rebuild auto router classifier.
-        self.router.set_classifier(build_auto_router(&new_config));
-
         // Metrics switch: Some(v) = re-adopted DB value; None = no-DB mode.
         let mut metrics_switch: Option<bool> = None;
         if let Some(ref pool) = db_pool {
@@ -1036,7 +1018,6 @@ impl AppState {
                         flow_controller: &self.flow_controller,
                         request_rate: &self.request_rate,
                         cost_template_store: &self.cost_template_store,
-                        workflow_store: &self.workflow_store,
                         rb_perm_dedup: &self.rb_perm_dedup,
                     },
                 ),
@@ -1086,8 +1067,6 @@ impl AppState {
             .await?;
             self.limiter.set_decision_shared(decision_shared);
         }
-
-        self.register_fusion_models(&new_config).await?;
 
         // Clean up assignments pointing to plans that no longer exist.
         self.plan_store.cleanup_assignments();
@@ -1365,13 +1344,9 @@ impl AppState {
     /// Apply a newly adopted/PUT router behavior trio to the live config.
     /// The three fields are read per-request from `inner.config`
     /// (routes.rs), so a plain inner swap takes effect immediately — no
-    /// policy/trie rebuild. One capture exception: FusionRuntime freezes
-    /// `enable_priority_header` at construction (register_fusion_models);
-    /// while workflow is parked (enable_workflow=false) it registers
-    /// nothing, so the stale capture is dormant and refreshes on the next
-    /// reload. Shared by the dashboard PUT path (after the KV write +
-    /// bump) and the revision watcher's router_behavior arm. Idempotent:
-    /// adopting an unchanged trio is a no-op.
+    /// policy/trie rebuild. Shared by the dashboard PUT path (after the KV
+    /// write + bump) and the revision watcher's router_behavior arm.
+    /// Idempotent: adopting an unchanged trio is a no-op.
     pub(crate) fn apply_router_behavior(
         &self,
         behavior: crate::config_reconcile::RouterBehavior,
@@ -1500,97 +1475,6 @@ impl AppState {
         })
     }
 
-    /// (Re-)register workflow virtual models from the WorkflowStore.
-    ///
-    /// The store is the authority (DB in DB mode, YAML in no-DB mode); the
-    /// YAML config's workflow_settings is only the bootstrap seed. Validation
-    /// runs here via `workflow_validation_namespaces` — see its doc for why
-    /// the universe includes disabled models.
-    pub(crate) async fn register_fusion_models(&self, config: &Config) -> Result<(), boom_core::GatewayError> {
-        let settings = self.workflow_store.settings();
-        // Feature-parked gate (router_settings.enable_workflow, default false).
-        // When disabled we register an EMPTY set: the teardown pass inside
-        // register_fusion_providers then unregisters any previous fusion
-        // registrations, so flipping the flag off + reload deactivates
-        // cleanly instead of leaving stale virtual models routing.
-        let settings = if config.router_settings.enable_workflow {
-            settings
-        } else {
-            if !settings.models.is_empty() {
-                tracing::warn!(
-                    count = settings.models.len(),
-                    "workflow bindings present but router_settings.enable_workflow=false — workflow virtual models are disabled"
-                );
-            }
-            Default::default()
-        };
-        let namespaces = self.workflow_validation_namespaces(config).await;
-        settings.validate_with_namespaces(&namespaces)?;
-
-        let runtime = FusionRuntime::new(
-            Arc::downgrade(&self.router),
-            self.deployment_store.clone(),
-            self.flow_controller.clone(),
-            self.inflight.clone(),
-            self.request_rate.clone(),
-            self.kv_index.clone(),
-            config.router_settings.enable_priority_header,
-            config
-                .router_settings
-                .flow_control_queue_timeout_secs(),
-        );
-        register_fusion_providers(
-            &settings,
-            &self.deployment_store,
-            &self.alias_store,
-            runtime,
-        )
-    }
-
-    /// The model-name universe workflow settings validate against: every
-    /// KNOWN model — including disabled deployments — minus the workflow-
-    /// owned exclusive registrations (their own previous registrations must
-    /// not self-collide on re-registration).
-    ///
-    /// Disabled models stay in the universe on purpose: a disabled panel or
-    /// aggregator is a runtime 502 by design (the fusion runtime resolves
-    /// children per request and reports `Model not found`), NOT a boot-time
-    /// config error — YAML-era validation checked `model_list`, which also
-    /// kept disabled entries. This also catches latent name collisions: a
-    /// workflow model named after a disabled deployment would shadow it the
-    /// moment it is re-enabled.
-    pub(crate) async fn workflow_validation_namespaces(
-        &self,
-        config: &Config,
-    ) -> boom_config::WorkflowNamespaces {
-        let names: Vec<String> = if let Some(pool) = &self.db_pool {
-            match DeploymentStore::all_model_names_db(pool).await {
-                Ok(n) => n,
-                Err(e) => {
-                    tracing::warn!(
-                        "workflow namespace assembly: all_model_names_db failed ({}); \
-                         falling back to routable store names",
-                        e
-                    );
-                    self.deployment_store.model_names()
-                }
-            }
-        } else {
-            config
-                .model_list
-                .iter()
-                .map(|m| m.model_name.clone())
-                .collect()
-        };
-        boom_config::WorkflowNamespaces {
-            deployment_names: names
-                .into_iter()
-                .filter(|n| !self.deployment_store.is_exclusive_model(n))
-                .collect(),
-            aliases: self.alias_store.all_aliases().into_iter().collect(),
-        }
-    }
-
     /// Write the current DB snapshot + process config back to the YAML file
     /// (the write-back button). Rolls a `.bak` of the previous file first —
     /// serde_yaml serialization drops comments, so the `.bak` is also the
@@ -1627,7 +1511,7 @@ impl AppState {
     }
 
     /// Compose the full current config as a YAML document: runtime sections
-    /// (models/aliases/plans/block rules/workflows/cost templates) from the
+    /// (models/aliases/plans/block rules/cost templates) from the
     /// DB snapshot, everything else preserved verbatim from the raw YAML on
     /// disk (including `${VAR}` secret references — see `read_raw_yaml`).
     ///
@@ -1705,15 +1589,13 @@ impl AppState {
 
         // Business config is DB-owned. Writing these sections to YAML would
         // create a second authority that the reconcile path deliberately
-        // ignores (or, pre-M4, partially consumes for workflow/cost) — reject
-        // with a pointer to the right surface instead of silently doing the
-        // wrong thing on the next reload.
-        const DB_OWNED_PATHS: [&str; 10] = [
+        // ignores — reject with a pointer to the right surface instead of
+        // silently doing the wrong thing on the next reload.
+        const DB_OWNED_PATHS: [&str; 9] = [
             "model_list",
             "plan_settings",
             "client_blocklist",
             "router_settings.model_group_alias",
-            "workflow_settings",
             "cost_templates",
             "rollback_targets",
             "general_settings.user_tag_headers",
@@ -1856,13 +1738,8 @@ fn merge_runtime_sections(
         }
     }
 
-    // Workflows + cost templates are DB-owned runtime state — same wholesale
+    // Cost templates are DB-owned runtime state — same wholesale
     // replacement as the other runtime sections.
-    if let Some(workflow_settings) = obj.get("workflow_settings") {
-        let yaml_val = json_to_yaml(workflow_settings)?;
-        boom_config::set_yaml_path(root, &["workflow_settings"], yaml_val)
-            .map_err(|e| format!("set workflow_settings: {}", e))?;
-    }
     if let Some(cost_templates) = obj.get("cost_templates") {
         let yaml_val = json_to_yaml(cost_templates)?;
         boom_config::set_yaml_path(root, &["cost_templates"], yaml_val)
@@ -2385,22 +2262,6 @@ fn build_deployments_from_config(
     );
 }
 
-/// Load workflow definitions + bindings from YAML into the WorkflowStore
-/// (no-DB mode build path; DB mode seeds the tables from the same section
-/// once and is authoritative afterwards).
-fn load_workflows_from_config(config: &Config, workflow_store: &Arc<WorkflowStore>) {
-    for (name, definition) in &config.workflow_settings.workflows {
-        workflow_store.upsert_definition(name, definition.clone());
-    }
-    for (model, workflow_name) in &config.workflow_settings.models {
-        workflow_store.upsert_model(model, workflow_name);
-    }
-    let n = config.workflow_settings.models.len();
-    if n > 0 {
-        tracing::info!("Loaded {n} workflow virtual model(s) from YAML");
-    }
-}
-
 /// Load cost templates from YAML into the CostTemplateStore (no-DB mode
 /// build path; DB mode seeds the table from the same list once).
 fn load_cost_templates_from_config(
@@ -2586,98 +2447,6 @@ pub(crate) fn load_plans_from_config(plan_store: &Arc<PlanStore>, config: &Confi
 // ═══════════════════════════════════════════════════════════
 // Helpers
 // ═══════════════════════════════════════════════════════════
-
-/// Build an AutoRouter from config, if auto_router section is present.
-fn build_auto_router(config: &Config) -> Option<Arc<AutoRouter>> {
-    let hr_config = config.router_settings.auto_router.as_ref()?;
-
-    // ── Strategy / section consistency checks ──────────────────────
-    let wants_ml = hr_config.strategy == "ml_service";
-    let has_ml = hr_config.ml_service.is_some();
-    if wants_ml && !has_ml {
-        tracing::error!(
-            strategy = %hr_config.strategy,
-            "auto_router.strategy=ml_service requires the ml_service sub-section \
-             (url, timeout_ms). Add it or switch strategy to tier_classifier. \
-             Disabling auto router."
-        );
-        return None;
-    }
-    if has_ml && !wants_ml {
-        tracing::warn!(
-            strategy = %hr_config.strategy,
-            "ml_service section is configured but auto_router.strategy is not \
-             'ml_service' — the ml_service section will be ignored"
-        );
-    }
-
-    let mut registry = StrategyRegistry::new();
-    registry.register(Arc::new(TierClassifier));
-    if let Some(ml) = &hr_config.ml_service {
-        // `timeout_ms == 0` is rejected up-front in MlServiceClient::try_new
-        // (reqwest treats 0 as no-timeout). Surface the same condition here
-        // as an error so the operator sees the actionable message before
-        // registration is even attempted.
-        if ml.timeout_ms == 0 {
-            tracing::error!(
-                url = %ml.url,
-                timeout_ms = ml.timeout_ms,
-                "ml_service.timeout_ms must be > 0 (reqwest treats 0 as 'no timeout', \
-                 which would let a hung ML service block every classifier call \
-                 indefinitely). Skipping ml_service strategy registration."
-            );
-        } else {
-            tracing::info!(
-                url = %ml.url,
-                timeout_ms = ml.timeout_ms,
-                "Registering ML service classification strategy"
-            );
-            let valid_tiers: std::collections::HashSet<String> =
-                hr_config.tiers.keys().cloned().collect();
-            match MlServiceClient::try_new(&ml.url, ml.timeout_ms, valid_tiers) {
-                Ok(client) => registry.register(Arc::new(client)),
-                Err(e) => tracing::error!(
-                    url = %ml.url,
-                    error = %e,
-                    "Failed to build ML service client; ml_service strategy \
-                     unavailable (other strategies remain registered)"
-                ),
-            }
-        }
-    }
-
-    let strategy = match registry.get(&hr_config.strategy) {
-        Some(s) => s.clone(),
-        None => {
-            tracing::error!(
-                strategy = %hr_config.strategy,
-                "Unknown auto_router strategy, disabling auto router"
-            );
-            return None;
-        }
-    };
-
-    let tiers: std::collections::HashMap<String, String> = hr_config
-        .tiers
-        .iter()
-        .map(|(name, tier)| (name.clone(), tier.target_model.clone()))
-        .collect();
-
-    tracing::info!(
-        model_name = %hr_config.model_name,
-        strategy = %hr_config.strategy,
-        default_tier = %hr_config.default_tier,
-        tiers = ?tiers,
-        "Auto router enabled"
-    );
-
-    Some(Arc::new(AutoRouter::new(
-        hr_config.model_name.clone(),
-        strategy,
-        hr_config.default_tier.clone(),
-        tiers,
-    )))
-}
 
 /// Create a scheduling policy from config.
 fn create_policy(
@@ -3205,18 +2974,6 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
         )
         .await?;
 
-    // ── Workflows (delegated to WorkflowStore tables) ──
-    let definition_rows = boom_routing::WorkflowStore::list_definitions_db(pool).await?;
-    let model_binding_rows = boom_routing::WorkflowStore::list_models_db(pool).await?;
-    let mut workflows_map = serde_json::Map::new();
-    for row in &definition_rows {
-        workflows_map.insert(row.name.clone(), row.definition.clone());
-    }
-    let models_map: serde_json::Map<String, serde_json::Value> = model_binding_rows
-        .into_iter()
-        .map(|r| (r.model_name, serde_json::Value::String(r.workflow_name)))
-        .collect();
-
     // ── Cost templates (delegated to CostTemplateStore table) ──
     let cost_template_rows = boom_routing::CostTemplateStore::list_all_db(pool).await?;
     let cost_templates: Vec<serde_json::Value> = cost_template_rows
@@ -3284,10 +3041,6 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
         "client_blocklist": {
             "enabled": blocklist_enabled,
             "rules": block_rules,
-        },
-        "workflow_settings": {
-            "models": models_map,
-            "workflows": workflows_map,
         },
         "cost_templates": cost_templates,
         "rollback_targets": rollback_targets,

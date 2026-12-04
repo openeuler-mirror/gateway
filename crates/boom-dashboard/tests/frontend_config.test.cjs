@@ -219,7 +219,7 @@ test("config cards submit atomic leaf-path patches without clobbering unexposed 
   assert.equal(app.alerts.length, 0);
 
   // Router card: patches only router-card fields (never reads hidden General
-  // card inputs or strips rollback / model_group_alias / auto_router).
+  // card inputs or strips rollback / model_group_alias).
   app.calls.length = 0;
   setInputs({
     "cfg-rs-policy": { value: "kvc_aware" },

@@ -1,7 +1,7 @@
 //! DB-authoritative config: seed + incremental reconcile.
 //!
 //! The DB is the single runtime authority for business config (model
-//! deployments, aliases, plans, block rules, workflows, cost templates).
+//! deployments, aliases, plans, block rules, cost templates).
 //! This module owns the two mechanisms that keep memory in step with the DB:
 //!
 //! - [`seed_if_empty`] — boot-time one-shot import of YAML runtime sections
@@ -26,7 +26,6 @@ use boom_gatekeeper::BlockRuleStore;
 use boom_limiter::{PlanStore, RateLimitPlan};
 use boom_routing::{
     AliasStore, CostTemplateStore, DeploymentStore, DeploymentInput, RequestRateTracker,
-    WorkflowStore,
 };
 use sqlx::PgPool;
 
@@ -221,28 +220,6 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
         }
     }
 
-    // ── Workflows (definitions + model bindings) ──
-    // Skipped while the feature is parked (enable_workflow=false): seeding
-    // would write dead data. Note the seed marker below still lands — enabling
-    // the feature later on an already-seeded database means adding workflows
-    // via CRUD, not re-running the YAML import.
-    if config.router_settings.enable_workflow {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_workflow_definition")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| anyhow::anyhow!("seed: count workflow definitions: {}", e))?;
-        let binding_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_workflow_model")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| anyhow::anyhow!("seed: count workflow models: {}", e))?;
-        if count == 0 && binding_count == 0 {
-            let n = WorkflowStore::seed_rows_db(&mut tx, &config.workflow_settings)
-                .await
-                .map_err(|e| anyhow::anyhow!("seed: workflows: {}", e))?;
-            outcome.imported |= n > 0;
-        }
-    }
-
     // ── Cost templates ──
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_cost_template")
         .fetch_one(&mut *tx)
@@ -290,7 +267,6 @@ pub struct ReconcileDeps<'a> {
     pub flow_controller: &'a Arc<FlowController>,
     pub request_rate: &'a Arc<RequestRateTracker>,
     pub cost_template_store: &'a Arc<CostTemplateStore>,
-    pub workflow_store: &'a Arc<WorkflowStore>,
     /// Permission-denied warn dedup (routes.rs). Cleared whenever rollback
     /// targets reconcile: a new target or grant must re-warn on the next
     /// denial instead of being silently swallowed by a stale dedup entry —
@@ -311,7 +287,6 @@ pub async fn reconcile_db_config(deps: &ReconcileDeps<'_>) -> anyhow::Result<()>
     reconcile_rollback_targets(deps).await?;
     reconcile_plans(deps).await?;
     reconcile_block_rules(deps).await?;
-    reconcile_workflows(deps).await?;
     Ok(())
 }
 
@@ -330,7 +305,7 @@ async fn reconcile_rollback_targets(deps: &ReconcileDeps<'_>) -> anyhow::Result<
 }
 
 /// Routing-plane section of [`reconcile_db_config`] — the reaction to a
-/// `CATEGORY_ROUTING` revision bump from a peer's model/alias/workflow/cost
+/// `CATEGORY_ROUTING` revision bump from a peer's model/alias/cost
 /// write. Same order (cost templates first: deployment cost derivation
 /// resolves through the CostTemplateStore), same functions, minus the
 /// plan/blocklist sections that have their own categories.
@@ -339,7 +314,6 @@ pub(crate) async fn reconcile_routing_config(deps: &ReconcileDeps<'_>) -> anyhow
     reconcile_deployments(deps).await?;
     reconcile_aliases(deps).await?;
     reconcile_rollback_targets(deps).await?;
-    reconcile_workflows(deps).await?;
     Ok(())
 }
 
@@ -366,11 +340,10 @@ async fn reconcile_deployments(deps: &ReconcileDeps<'_>) -> anyhow::Result<()> {
     reload_wildcard_deployments(deps.pool, deps.deployment_store).await;
 
     // Removals: names in memory but gone from the DB. Skip '*' (rebuilt by
-    // the wildcard reload above) and exclusive models (workflow fusion
-    // providers — re-registered from workflow_settings, never DB-backed).
+    // the wildcard reload above).
     let removals = keys_to_remove(&desired, &current);
     for name in removals {
-        if name == "*" || deps.deployment_store.is_exclusive_model(&name) {
+        if name == "*" {
             continue;
         }
         if let Some(providers) = deps.deployment_store.get_providers(&name) {
@@ -644,75 +617,6 @@ async fn reconcile_cost_templates(deps: &ReconcileDeps<'_>) -> anyhow::Result<()
     for name in keys_to_remove(&desired, &current) {
         deps.cost_template_store.remove(&name);
         tracing::info!(template = %name, "Removed cost template no longer present in DB");
-    }
-    Ok(())
-}
-
-async fn reconcile_workflows(deps: &ReconcileDeps<'_>) -> anyhow::Result<()> {
-    let definition_rows = WorkflowStore::list_definitions_db(deps.pool).await?;
-    let binding_rows = WorkflowStore::list_models_db(deps.pool).await?;
-
-    // Definitions: upsert every parseable row; a corrupt row is skipped with
-    // a warn (must not take down workflow loading).
-    let mut broken_definitions = 0usize;
-    let mut loaded_definitions: HashSet<String> = HashSet::new();
-    for row in &definition_rows {
-        match serde_json::from_value::<boom_config::WorkflowDefinitionConfig>(row.definition.clone())
-        {
-            Ok(definition) => {
-                deps.workflow_store
-                    .upsert_definition(&row.name, definition);
-                loaded_definitions.insert(row.name.clone());
-            }
-            Err(e) => {
-                tracing::warn!(
-                    workflow = %row.name,
-                    "Skip unparseable workflow definition in DB: {}",
-                    e
-                );
-                broken_definitions += 1;
-            }
-        }
-    }
-
-    // Bindings: skip rows referencing an unloaded definition — keeping them
-    // would fail validation ("references unknown workflow") and abort the
-    // boot/reload.
-    let mut skipped_bindings = 0usize;
-    let mut desired_models: Vec<String> = Vec::new();
-    for row in &binding_rows {
-        if !loaded_definitions.contains(&row.workflow_name) {
-            tracing::warn!(
-                model = %row.model_name,
-                workflow = %row.workflow_name,
-                "Skip workflow model binding — referenced definition is missing or broken"
-            );
-            skipped_bindings += 1;
-            continue;
-        }
-        deps.workflow_store
-            .upsert_model(&row.model_name, &row.workflow_name);
-        desired_models.push(row.model_name.clone());
-    }
-
-    // Removals: memory keys gone from the DB.
-    let desired_definitions: Vec<String> = loaded_definitions.into_iter().collect();
-    let current_definitions = deps.workflow_store.definition_names();
-    for name in keys_to_remove(&desired_definitions, &current_definitions) {
-        deps.workflow_store.remove_definition(&name);
-        tracing::info!(workflow = %name, "Removed workflow no longer present in DB");
-    }
-    let current_models = deps.workflow_store.model_names();
-    for name in keys_to_remove(&desired_models, &current_models) {
-        deps.workflow_store.remove_model(&name);
-        tracing::info!(model = %name, "Removed workflow model no longer present in DB");
-    }
-    if broken_definitions > 0 || skipped_bindings > 0 {
-        tracing::warn!(
-            definitions = broken_definitions,
-            bindings = skipped_bindings,
-            "Skipped broken workflow row(s) — fix or delete them via the Dashboard"
-        );
     }
     Ok(())
 }

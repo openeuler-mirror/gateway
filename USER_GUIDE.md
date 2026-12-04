@@ -12,8 +12,8 @@
 
 | 类别 | 内容 | 权威 | 修改方式 |
 |------|------|------|----------|
-| **业务配置** | 模型部署（`model_list`）、模型别名、套餐（`plan_settings`）、默认套餐指针、客户端拦截规则（`client_blocklist`）、Workflow（`workflow_settings`）、计费模板（`cost_templates`） | **DB**（唯一运行时权威） | Dashboard CRUD——写 DB + 直改内存，**写完即生效**，无需 reload |
-| **进程级配置** | `server`、`general_settings`（master_key / database_url）、router 调度参数（`schedule_policy` / `kvc_aware` / `auto_router` 等）、`deployment_health_check`、`prompt_log`、`trace`、`hooks` | **YAML**（+ 热加载） | 改 YAML → SIGHUP / reload API / 面板按钮 |
+| **业务配置** | 模型部署（`model_list`）、模型别名、套餐（`plan_settings`）、默认套餐指针、客户端拦截规则（`client_blocklist`）、计费模板（`cost_templates`） | **DB**（唯一运行时权威） | Dashboard CRUD——写 DB + 直改内存，**写完即生效**，无需 reload |
+| **进程级配置** | `server`、`general_settings`（master_key / database_url）、router 调度参数（`schedule_policy` / `kvc_aware` 等）、`deployment_health_check`、`prompt_log`、`trace`、`hooks` | **YAML**（+ 热加载） | 改 YAML → SIGHUP / reload API / 面板按钮 |
 
 **YAML 中业务 section 的语义 = 首次 seed + 回滚工件**：
 
@@ -92,7 +92,6 @@ model_list:
 | `round_robin`（默认） | 轮询，请求均匀分布到所有同名 deployment |
 | `key_affinity` | 会话亲和：同一 API key 的请求尽量固定到同一 deployment，命中本地 KV-cache；当偏好节点利用率比最低负载节点高出 `rebalance_threshold` 个百分点时迁移到最低负载节点；上下文小于 `key_affinity_context_threshold` 字符时跳过亲和、走最低负载（冷启动预热） |
 | `kvc_aware` | 前缀缓存亲和：相同会话前缀（system+tools+messages）的请求路由到已学到该前缀的 worker，命中上游 KV-cache 降低 TTFT。网关侧自学习 trie（512B 块、LRU + TTL 老化），不依赖 vLLM 事件订阅、无需上游改造；冷请求由轮询摊开，过载干预由 `rebalance_threshold` 控制 |
-| `auto_router`（配合项） | 语义路由：客户端请求一个虚拟模型名（如 `model: "auto"`），网关按请求内容（推理链 / 代码 / 工具调用信号）分级 small / medium / large，路由到各档 `target_model`。内置启发式分类，也可外接 ML 分类服务，失败自动回落本地 |
 
 ```yaml
 # 同名多 deployment — 自动负载均衡
@@ -347,7 +346,6 @@ prompt_log:
 
 - Stats：请求量 / 成功率 / token 统计图表、实时在途与流控排队（In-Flight）、Agent 类型分布
 - Models：deployment CRUD、流控参数编辑
-- Workflows：workflow 定义与模型绑定 CRUD（见 1.15）
 - Plans：套餐 CRUD、默认套餐指针
 - Keys：创建 / 批量创建 / 搜索 / VIP 过滤 / 文件导入
 - Quota：配额总览（team 组织）与多维重置
@@ -368,7 +366,7 @@ prompt_log:
 
 限流计数器、并发占用、key-plan 分配等运行时状态跨 reload 保留，不丢业务上下文。
 
-> 业务配置（模型 / 套餐 / 别名 / 拦截规则 / workflow / 计费模板）改 YAML **无效**——它们以 DB 为权威，走 Dashboard 管理（见 §0）。
+> 业务配置（模型 / 套餐 / 别名 / 拦截规则 / 计费模板）改 YAML **无效**——它们以 DB 为权威，走 Dashboard 管理（见 §0）。
 
 ### 1.13 客户端类型标识
 
@@ -390,14 +388,6 @@ model_list:
 定位是**运维手段，不是安全边界**——header 与 prompt 都可被客户端伪造，强边界仍是禁用 key / 模型权限。
 
 （seed 配置格式见 §2.2.9）
-
-### 1.15 Direct Synthesis Workflow
-
-客户端请求一个 workflow 模型名（如 `model: "fusion"`），网关并行调用多个 panel 模型、再由 aggregator 合成标准 OpenAI 响应——对客户端表现为一个普通模型。workflow 定义与模型绑定在 Dashboard Workflows 页管理（DB 权威，写完即生效）。
-
-panel / aggregator 引用真实模型名或别名，受与普通模型一致的鉴权和套餐限制；子调用 token usage 聚合计入父请求。
-
-（seed 配置格式见 §2.2.10；设计详见 [docs/direct-synthesis-workflow-design.md](docs/direct-synthesis-workflow-design.md)）
 
 ---
 
@@ -491,7 +481,7 @@ server:
 | `litellm_params.max_tokens` | `null` | 最大输出 token 覆盖 |
 | `model_info.id` | `null` | deployment 标识。流控必须配 |
 | `model_info.input_cost_per_token` / `output_cost_per_token` | `null` | 成本统计（内联定价，一次性配置用） |
-| `model_info.cost_template` | `null` | 引用计费模板名（见 §2.2.11），同名模板覆盖内联价格。多模型共用定价时推荐 |
+| `model_info.cost_template` | `null` | 引用计费模板名（见 §2.2.10），同名模板覆盖内联价格。多模型共用定价时推荐 |
 | `model_info.quota_count_ratio` | `1` | 配额消耗倍率 |
 | `flow_control.model_queue_limit` | `null`(=无限制) | 最大在途请求数 |
 | `flow_control.model_context_limit` | `null`(=无限制) | 在途输入字符总量上限 |
@@ -553,11 +543,6 @@ model_list:
 | `rebalance_threshold`（兼容旧名 `key_affinity_rebalance_threshold`） | `20` | 再均衡阈值（百分比 1..=100），key_affinity 与 kvc_aware 共用：优选/命中 worker 利用率比最低负载候选高出此百分比时改交最低负载 |
 | `kvc_aware.max_blocks` | `500000` | 前缀 trie 容量上限（块数），超出按 LRU 淘汰最久未访问块 |
 | `kvc_aware.router_ttl_secs` | `1200` | 自学习块 TTL（秒），到期由后台扫描删除。`0` = 禁用 TTL 扫描 |
-| `auto_router.model_name` | `null` | 语义路由虚拟模型名（如 `"auto"`），客户端请求此名触发内容分级 |
-| `auto_router.strategy` | `tier_classifier` | `tier_classifier`（内置启发式）或 `ml_service`（外部 HTTP 分类服务） |
-| `auto_router.default_tier` | `medium` | 分类不确定时的默认档位 |
-| `auto_router.tiers` | — | 档位到目标模型的映射（small / medium / large → `target_model`） |
-| `auto_router.ml_service` | — | `strategy: ml_service` 时的分类服务 `{url, timeout_ms(默认 100)}`；任何失败自动回落 tier_classifier |
 | `enable_priority_header` | `false` | 向上游注入 `X-Gateway-Priority` 头，供下游调度器识别优先级 |
 | `strip_claude_code_attribution` | `false` | 剥离 Claude Code 在 `/v1/messages` 注入的 `x-anthropic-billing-header` 块 |
 
@@ -578,16 +563,6 @@ router_settings:
     "GPT-4o":
       model: "gpt-4o"
       hidden: true
-
-  # 语义路由（可选）：请求 "auto" 触发内容分级
-  # auto_router:
-  #   model_name: "auto"
-  #   strategy: "tier_classifier"       # 或 "ml_service" 外接分类
-  #   default_tier: "medium"
-  #   tiers:
-  #     small:  { target_model: "gpt-4o-mini" }
-  #     medium: { target_model: "gpt-4o" }
-  #     large:  { target_model: "gpt-4o" }
 
   # 向上游注入优先级头（默认 false）
   enable_priority_header: false
@@ -737,36 +712,7 @@ client_blocklist:
         code: client_blocked
 ```
 
-#### 2.2.10 workflow_settings（seed-only）
-
-Direct Synthesis Workflow 的定义与模型映射。运行期经 Dashboard Workflows 页管理（DB 权威）；本 section 仅首次 seed。
-
-| 字段 | 说明 |
-|------|------|
-| `models` | 客户端模型名 → workflow 名映射（如 `fusion: direct_synthesis`） |
-| `workflows.<name>.type` | workflow 类型，当前仅 `direct_synthesis` |
-| `workflows.<name>.roles.panel[]` | panel 实例列表（≥2 个），每项 `{model, temperature?}` |
-| `workflows.<name>.roles.aggregator` | aggregator 实例（恰 1 个），`{model, temperature?}` |
-| `workflows.<name>.panel_timeout_secs` | panel 调用超时（秒） |
-
-```yaml
-workflow_settings:
-  models:
-    fusion: direct_synthesis            # 客户端请求 model: "fusion" 即触发
-  workflows:
-    direct_synthesis:
-      type: direct_synthesis
-      roles:
-        panel:
-          - { model: gpt-4o-mini }
-          - { model: deepseek-chat, temperature: 0.3 }
-        aggregator: { model: gpt-4o }
-      panel_timeout_secs: 120
-```
-
-校验：panel / aggregator 引用的模型名或别名必须在当前可路由集合内，否则启动 / 保存被拒绝。
-
-#### 2.2.11 cost_templates（seed-only）
+#### 2.2.10 cost_templates（seed-only）
 
 计费模板：可复用的模型定价（USD / 1M tokens），由 `model_info.cost_template` 引用。运行期经 Dashboard Config 页管理（DB 权威，改模板会对引用方模型重算费率）；本 section 仅首次 seed。
 
@@ -785,7 +731,7 @@ cost_templates:
     output_cost_per_million_tokens: 10.0
 ```
 
-#### 2.2.12 hooks（进程级）
+#### 2.2.11 hooks（进程级）
 
 pre_auth 钩子：把场景化定制逻辑（key 加前缀、删后缀、查表转换）从 gateway 主体剥离，由业务方自己写 `.so` 接入，网关二进制无需为定制逻辑重编。
 
@@ -809,7 +755,7 @@ hooks:
     config: ""                          # 如 '{"prefix":"sk-customer-"}'
 ```
 
-#### 2.2.13 trace（进程级）
+#### 2.2.12 trace（进程级）
 
 OTel trace 链路与 OTLP traces 导出。与 `prompt_log` 相互独立（两通道四组合均支持）。
 
@@ -1012,7 +958,7 @@ curl -X POST http://localhost:4000/dashboard/api/admin/keys \
 
 ### 4.3 YAML 业务 section 是 seed，不是日常配置入口
 
-`model_list` / `plan_settings` / `client_blocklist` / `model_group_alias` / `workflow_settings` / `cost_templates` 在 YAML 中只用于**全新库首次启动导入**（业务表全空且无 seed 标记时一次性 seed，见 §0）。此后这些 section 完全 inert：
+`model_list` / `plan_settings` / `client_blocklist` / `model_group_alias` / `cost_templates` 在 YAML 中只用于**全新库首次启动导入**（业务表全空且无 seed 标记时一次性 seed，见 §0）。此后这些 section 完全 inert：
 
 - 手改 YAML + 热加载**不会生效**（日志会提示 inert，建议改用 Dashboard）；
 - Dashboard 删除的模型 / 套餐**不会**被重启复活（seed 标记防复活）；
@@ -1187,7 +1133,7 @@ curl -X POST http://localhost:4000/admin/config/reload \
 
 ### 5.4 业务配置走 Dashboard，进程配置走 YAML
 
-- **业务配置**（模型 / 别名 / 套餐 / 默认套餐 / 拦截规则 / workflow / 计费模板）：一律通过 Dashboard（或对应 Admin API）修改。写 DB + 直改内存，**立即可路由**；不写 YAML、不依赖 reload。改 YAML 业务段是无效操作（见 §0 / 4.3）。
+- **业务配置**（模型 / 别名 / 套餐 / 默认套餐 / 拦截规则 / 计费模板）：一律通过 Dashboard（或对应 Admin API）修改。写 DB + 直改内存，**立即可路由**；不写 YAML、不依赖 reload。改 YAML 业务段是无效操作（见 §0 / 4.3）。
 - **进程级配置**（server / router 调度参数 / prompt_log / trace / hooks）：改 YAML + 热加载。YAML 是版本可控的配置源，便于审计与回滚。
 - 改完 YAML **务必热加载**，否则改动不生效。
 - 需要 YAML 形式的业务配置快照（回滚 / 灾备 / 审计）时，用 Dashboard Config 页「导出」下载或「回写」刷新启动文件——这是手动操作，不是同步机制；回退二进制版本前建议先回写一次。

@@ -24,10 +24,6 @@ Scheduling policies are pluggable and hot-swappable (`router_settings.schedule_p
 - **Key affinity (`key_affinity`)**
   - Requests from the same key + model stick to the same node, maximizing upstream session-level cache reuse
   - Automatic migration and rebalancing when node load becomes uneven
-- **Semantic routing (`auto_router`)**
-  - Classifies requests by content (reasoning chains, code, tool calls, and other signals)
-  - Simple requests don't burn large-model capacity; complex ones aren't downgraded to a small model
-  - Built-in heuristics, or an external ML classification service with automatic local fallback
 - **Feedback-driven load balancing**
   - Node selection driven by real-time load and health — requests never pile onto hotspots
   - Dominant nodes hand off traffic automatically; overloaded nodes are bypassed automatically
@@ -60,7 +56,7 @@ Scheduling policies are pluggable and hot-swappable (`router_settings.schedule_p
 
 ## Gateway Fundamentals
 
-Unified access to 20+ upstream providers; litellm key-system compatibility; native Anthropic `/v1/messages` (works with Claude Code / opencode); OpenAI Responses API (`/v1/responses` + `/responses` alias — Codex CLI works out of the box: `namespace` tools auto-flattened, hosted built-ins dropped leniently with an `x-boom-dropped-tools` response header, stateful `previous_response_id` continuation); Direct Synthesis Workflow (fan out to multiple panel models, then aggregate into a standard OpenAI response); public models, model aliases, and `"*"` fallback routing; DB-authoritative business config (models / plans / aliases / block rules / workflows / cost templates are all managed via dashboard CRUD, effective immediately — YAML serves only as first-boot seed and rollback artifact); web dashboard (keys / models / plans / quotas / logs / real-time in-flight & stats); zero-downtime hot reload via SIGHUP / API / dashboard button.
+Unified access to 20+ upstream providers; litellm key-system compatibility; native Anthropic `/v1/messages` (works with Claude Code / opencode); OpenAI Responses API (`/v1/responses` + `/responses` alias — Codex CLI works out of the box: `namespace` tools auto-flattened, hosted built-ins dropped leniently with an `x-boom-dropped-tools` response header, stateful `previous_response_id` continuation); public models, model aliases, and `"*"` fallback routing; DB-authoritative business config (models / plans / aliases / block rules / cost templates are all managed via dashboard CRUD, effective immediately — YAML serves only as first-boot seed and rollback artifact); web dashboard (keys / models / plans / quotas / logs / real-time in-flight & stats); zero-downtime hot reload via SIGHUP / API / dashboard button.
 
 ---
 
@@ -205,7 +201,6 @@ gateway/
 │   ├── boom-provider/     LLM provider implementations (OpenAI / Anthropic / Bedrock, ...)
 │   ├── boom-routing/      DeploymentStore + AliasStore + scheduling policies
 │   ├── boom-kvindex/      KV prefix index (self-learning trie)
-│   ├── boom-fusion/       Workflow abstraction & Direct Synthesis orchestration
 │   ├── boom-flowcontrol/  Per-deployment flow control (VIP priority queue)
 │   ├── boom-limiter/      Sliding-window rate limiting + concurrency + PlanStore
 │   ├── boom-ctxaware/     Client-type detection & stats
@@ -246,7 +241,6 @@ gateway/
 | [docs/software-design.md](docs/software-design.md) | Software design: module responsibilities, feature inventory, DB schema |
 | [docs/architecture-overview.md](docs/architecture-overview.md) | Architecture overview |
 | [docs/internal-request-flow.md](docs/internal-request-flow.md) | Internal request flow in detail |
-| [docs/direct-synthesis-workflow-design.md](docs/direct-synthesis-workflow-design.md) | Direct Synthesis Workflow design |
 | [docs/kvc-aware-design.md](docs/kvc-aware-design.md) | Early KV-affinity routing design (ZMQ-subscription based; current behavior is the gateway-side self-learning trie — see software-design.md) |
 | [misc/LB/README.md](misc/LB/README.md) | Pingora load-balancer frontend |
 | [CLAUDE.md](CLAUDE.md) | Development guide & architecture principles |

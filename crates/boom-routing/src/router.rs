@@ -1,9 +1,7 @@
 use arc_swap::ArcSwap;
 use boom_core::provider::Provider;
-use boom_core::types::{Message, Tool};
 use std::sync::Arc;
 
-use crate::auto_router::AutoRouter;
 use crate::policy::{SchedulePolicy, Selection};
 use crate::{AliasStore, DeploymentStore};
 
@@ -19,21 +17,15 @@ impl std::ops::Deref for PolicyHolder {
     }
 }
 
-/// Type-erased classifier wrapper for ArcSwap compatibility.
-struct ClassifierHolder {
-    inner: Option<Arc<AutoRouter>>,
-}
-
 /// Unified routing decision engine.
 ///
-/// Owns references to DeploymentStore, AliasStore, a SchedulePolicy,
-/// and an optional AutoRouter classifier, providing a single entry
+/// Owns references to DeploymentStore, AliasStore and a SchedulePolicy,
+/// providing a single entry
 /// point for all routing logic.
 pub struct Router {
     deployment_store: Arc<DeploymentStore>,
     alias_store: Arc<AliasStore>,
     policy: ArcSwap<PolicyHolder>,
-    classifier: ArcSwap<ClassifierHolder>,
 }
 
 impl Router {
@@ -46,22 +38,6 @@ impl Router {
             deployment_store,
             alias_store,
             policy: ArcSwap::from_pointee(PolicyHolder { inner: policy }),
-            classifier: ArcSwap::from_pointee(ClassifierHolder { inner: None }),
-        }
-    }
-
-    /// Create a Router with an optional auto router classifier.
-    pub fn with_classifier(
-        deployment_store: Arc<DeploymentStore>,
-        alias_store: Arc<AliasStore>,
-        policy: Arc<dyn SchedulePolicy>,
-        classifier: Option<Arc<AutoRouter>>,
-    ) -> Self {
-        Self {
-            deployment_store,
-            alias_store,
-            policy: ArcSwap::from_pointee(PolicyHolder { inner: policy }),
-            classifier: ArcSwap::from_pointee(ClassifierHolder { inner: classifier }),
         }
     }
 
@@ -108,12 +84,6 @@ impl Router {
         self.policy.load().inner.affinity_binding_counts()
     }
 
-    /// Hot-swap the auto router classifier (e.g. on config reload).
-    pub fn set_classifier(&self, classifier: Option<Arc<AutoRouter>>) {
-        self.classifier
-            .store(Arc::new(ClassifierHolder { inner: classifier }));
-    }
-
     /// Resolve a model name through alias mapping.
     /// Returns the target model name if `model` is a registered alias.
     pub fn resolve_model(&self, model: &str) -> Option<String> {
@@ -131,36 +101,6 @@ impl Router {
             return target;
         }
         model.to_string()
-    }
-
-    /// Content-aware model resolution: auto router classification
-    /// followed by normal alias resolution.
-    ///
-    /// Returns the resolved model name for routing (provider selection,
-    /// inflight, logging). If the classifier is disabled or the model
-    /// doesn't match the virtual name, falls back to `resolve_model_name`.
-    pub async fn resolve_request_model(
-        &self,
-        model: &str,
-        messages: &[Message],
-        tools: &Option<Vec<Tool>>,
-    ) -> String {
-        let classifier = self.classifier.load();
-        if let Some(ref hr) = classifier.inner {
-            if let Some(target) = hr.classify(model, messages, tools).await {
-                return target;
-            }
-        }
-        self.resolve_model_name(model)
-    }
-
-    /// Check if a model name is the auto router's virtual model.
-    pub fn is_auto_virtual_model(&self, model: &str) -> bool {
-        self.classifier
-            .load()
-            .inner
-            .as_ref()
-            .map_or(false, |c| c.model_name() == model)
     }
 
     /// KV-cache aware routing: resolves candidates then delegates to
@@ -267,14 +207,6 @@ impl Router {
         for alias_name in self.alias_store.visible_names() {
             if !names.contains(&alias_name) {
                 names.push(alias_name);
-            }
-        }
-
-        // Include auto router virtual model name if enabled.
-        if let Some(ref hr) = self.classifier.load().inner {
-            let name = hr.model_name().to_string();
-            if !names.contains(&name) {
-                names.push(name);
             }
         }
 

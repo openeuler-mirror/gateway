@@ -3,13 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
 
-mod workflow;
-
-pub use workflow::{
-    DirectSynthesisRolesConfig, WorkflowDefinitionConfig, WorkflowModelInstanceConfig,
-    WorkflowNamespaces, WorkflowSettings,
-};
-
 /// Re-export of `boom_core::types::WindowLimit` — single source of truth.
 ///
 /// Defined in boom-core (the leaf crate) so both boom-config (YAML parse) and
@@ -35,8 +28,6 @@ pub struct Config {
     pub general_settings: GeneralSettings,
     #[serde(default)]
     pub router_settings: RouterSettings,
-    #[serde(default)]
-    pub workflow_settings: WorkflowSettings,
     #[serde(default)]
     pub server: ServerSettings,
     #[serde(default)]
@@ -871,9 +862,6 @@ pub struct RouterSettings {
     /// working for existing configs.)
     #[serde(default = "default_rebalance_threshold", alias = "key_affinity_rebalance_threshold")]
     pub rebalance_threshold: u8,
-    /// Content-based auto router (optional dynamic model alias).
-    #[serde(default)]
-    pub auto_router: Option<AutoRouterConfig>,
     /// KV-cache aware routing settings.
     #[serde(default)]
     pub kvc_aware: KvcAwareSettings,
@@ -889,17 +877,8 @@ pub struct RouterSettings {
     /// rolling out downstream so that downstream schedulers can read request priority.
     #[serde(default)]
     pub enable_priority_header: bool,
-    /// Workflow (direct-synthesis fusion) feature switch. Default false — the
-    /// feature is parked and must not activate: no workflow virtual models are
-    /// registered, workflow CRUD is rejected, and the YAML `workflow_settings`
-    /// section is not seeded into the DB. Flip to true in config.yaml + reload
-    /// to activate (the Dashboard Workflows page wiring is also commented out —
-    /// see index.html).
-    #[serde(default)]
-    pub enable_workflow: bool,
-    /// Maximum time a parent or workflow child request may wait in a
-    /// deployment flow-control queue. Omitted configs retain the historical
-    /// 1200-second behavior.
+    /// Maximum time a request may wait in a deployment flow-control queue.
+    /// Omitted configs retain the historical 1200-second behavior.
     #[serde(default)]
     pub flow_control_queue_timeout_secs: Option<u64>,
     /// Strip Claude Code's `x-anthropic-billing-header` attribution block from
@@ -1013,58 +992,6 @@ fn default_max_blocks() -> usize {
     500_000
 }
 
-/// Configuration for the content-based auto router.
-///
-/// When enabled, requesting the virtual `model_name` triggers content
-/// analysis which maps to a real model from `model_list`.
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct AutoRouterConfig {
-    /// Virtual model name that triggers classification (e.g. "auto").
-    pub model_name: String,
-    /// Classification strategy name. Default: "tier_classifier".
-    #[serde(default = "default_auto_strategy")]
-    pub strategy: String,
-    /// Default tier when classification is uncertain.
-    pub default_tier: String,
-    /// Tier name → tier definition.
-    #[serde(default)]
-    pub tiers: HashMap<String, AutoRouterTier>,
-    /// Settings for the `ml_service` strategy. Required when `strategy = "ml_service"`.
-    #[serde(default)]
-    pub ml_service: Option<MlServiceConfig>,
-}
-
-/// A single tier in the auto router configuration.
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct AutoRouterTier {
-    /// Target model_name in model_list to route to for this tier.
-    pub target_model: String,
-}
-
-/// Configuration for the `ml_service` classification strategy.
-///
-/// The gateway POSTs `{messages, tools, default_tier}` to `{url}/classify`
-/// and expects `{"tier": "..."}` back. On any failure (timeout, HTTP error,
-/// malformed JSON, unknown tier), the strategy falls back to `TierClassifier`.
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct MlServiceConfig {
-    /// Base URL of the ML service, e.g. `http://127.0.0.1:2345`.
-    /// The gateway appends `/classify`.
-    pub url: String,
-    /// Request timeout in milliseconds. Covers connect + write + read.
-    /// Default 100ms — ML service must be fast and local.
-    #[serde(default = "default_ml_timeout_ms")]
-    pub timeout_ms: u64,
-}
-
-fn default_ml_timeout_ms() -> u64 {
-    100
-}
-
-fn default_auto_strategy() -> String {
-    "tier_classifier".to_string()
-}
-
 fn default_schedule_policy() -> String {
     "round_robin".to_string()
 }
@@ -1085,11 +1012,9 @@ impl Default for RouterSettings {
             key_affinity_context_threshold: 0,
             key_affinity_ttl_secs: None,
             rebalance_threshold: default_rebalance_threshold(),
-            auto_router: None,
             kvc_aware: KvcAwareSettings::default(),
             rollback: RollbackSettings::default(),
             enable_priority_header: false,
-            enable_workflow: false,
             flow_control_queue_timeout_secs: None,
             strip_claude_code_attribution: false,
             forward_client_headers: Vec::new(),
@@ -1287,11 +1212,6 @@ impl Config {
                     .to_string(),
             ));
         }
-        // Workflow settings are NOT validated here: the check needs the
-        // routable model universe (deployments + aliases), which in DB mode
-        // diverges from this YAML document's (inert) model_list. Validation
-        // runs at fusion registration time against the live stores — see
-        // boom-main's register_fusion_models.
         Ok(())
     }
 
@@ -1394,7 +1314,7 @@ pub fn load_config(path: &str) -> Result<Config, GatewayError> {
 /// Build a minimal boot config from environment variables alone — the
 /// no-YAML startup path. Requires BOTH:
 ///   - `BOOM_MASTER_KEY`   — admin/auth bootstrap
-///   - `BOOM_DATABASE_URL` — business config source (models/plans/workflows)
+///   - `BOOM_DATABASE_URL` — business config source (models/plans)
 ///
 /// Optional: `BOOM_DASHBOARD_SESSION_SECRET` pins the dashboard session JWT
 /// signing key (must NOT be the master key); when absent the dashboard
@@ -1647,9 +1567,7 @@ pub const SECRET_MASK: &str = "****";
 fn is_freeform_map_path(path: &[&str]) -> bool {
     matches!(
         path,
-        ["prompt_log", "otlp", "headers"]
-            | ["trace", "otlp", "headers"]
-            | ["router_settings", "auto_router", "tiers"]
+        ["prompt_log", "otlp", "headers"] | ["trace", "otlp", "headers"]
     )
 }
 
@@ -1770,8 +1688,8 @@ fn merge_yaml_node(
 ///   `config.yaml` (e.g. `prompt_log.jsonl_export`, `server.instance_id`,
 ///   `trace.capture_tool_details`, `router_settings.rollback`) survive partial
 ///   form saves.
-/// - Free-form dictionary leaves (`*.otlp.headers`, `auto_router.tiers`)
-///   replace their key set so deleted entries are removed.
+/// - Free-form dictionary leaves (`*.otlp.headers`) replace their key set
+///   so deleted entries are removed.
 /// - Unedited `${VAR}` / `os.environ/VAR` references survive when the caller
 ///   echoes back the resolved runtime value from `GET /admin/config`.
 /// - Secret fields (`Authorization`, `master_key`, `api_key`, etc.) keep their
@@ -2313,32 +2231,6 @@ general_settings:
         assert!(!std::path::Path::exists(path.with_extension("yaml.tmp").as_ref()));
 
         let _ = std::fs::remove_file(&path);
-    }
-}
-
-#[cfg(test)]
-mod auto_router_config_tests {
-    use super::*;
-
-    #[test]
-    fn ml_service_section_parses() {
-        let yaml = r#"
-model_name: auto
-strategy: ml_service
-default_tier: medium
-tiers:
-  small:  { target_model: small-cup }
-  medium: { target_model: medium-cup }
-  large:  { target_model: large-cup }
-ml_service:
-  url: http://127.0.0.1:2345
-  timeout_ms: 50
-"#;
-        let cfg: AutoRouterConfig = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(cfg.strategy, "ml_service");
-        let ml = cfg.ml_service.expect("ml_service should be set");
-        assert_eq!(ml.url, "http://127.0.0.1:2345");
-        assert_eq!(ml.timeout_ms, 50);
     }
 }
 
@@ -2992,7 +2884,6 @@ trace:
     environment: prod
 router_settings:
   schedule_policy: round_robin
-  enable_workflow: true
   model_group_alias:
     gpt-4: gpt-4o
   rollback:
@@ -3060,10 +2951,6 @@ router_settings:
         assert_eq!(
             root["router_settings"]["model_group_alias"]["gpt-4"].as_str(),
             Some("gpt-4o")
-        );
-        assert_eq!(
-            root["router_settings"]["enable_workflow"].as_bool(),
-            Some(true)
         );
 
         // Partial sub-section update on jsonl_export flips only `enabled`

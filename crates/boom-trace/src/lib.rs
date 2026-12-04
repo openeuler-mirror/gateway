@@ -4,7 +4,7 @@
 //!
 //! **以 trace 为核心抽象**：一条客户端请求从入站到响应出站的全过程，
 //! 被记录为一条 `RequestSpan`（父 span）+ 若干子 span（每个上游 provider
-//! 调用、fusion 子调用、flow control 排队等阶段一个）。基于这条 trace
+//! 调用、flow control 排队等阶段一个）。基于这条 trace
 //! 数据，本模块衍生出多种应用：
 //!
 //! - **链路跟踪**：父/子 span 树，定位慢请求瓶颈在哪个阶段
@@ -17,7 +17,7 @@
 //! - **OTLP traces 导出**：把 span 树导出为 OpenTelemetry traces
 //!   （区别于 boom-promptlog 已有的 OTLP logs 导出）
 //!
-//! `trace` 是数据/能力集合名词，不是工具名 — 与 `boom-audit`/`boom-fusion`
+//! `trace` 是数据/能力集合名词，不是工具名 — 与 `boom-audit`
 //! 命名风格一致。本模块不限定 trace 的应用方式：可观测是 trace 的一种
 //! 应用，调试、回放、合规留痕、SLA 报表都是基于 trace 的应用。
 //!
@@ -81,7 +81,7 @@
 //! | boom-audit | 持久化由 boom-audit 的 `boom_request_log` 担任；本模块不读写 DB |
 //! | boom-promptlog | 互补：promptlog 管 prompt 内容 + OTLP logs 导出；本模块管 trace 链路 + OTLP traces 导出。body 通过 `Arc<serde_json::Value>` 共享单份内存 |
 //! | boom-stressmon | 互补：stressmon 是机器压力（1Hz 采样）；本模块是请求级延迟（per-request span） |
-//! | boom-provider / boom-fusion | 不直接依赖；gateway span 通过 `gateway_headers` 注入 `traceparent` 头，provider 已有 header 注入循环（openai.rs:89 / anthropic.rs:539）零改动应用 |
+//! | boom-provider | 不直接依赖；gateway span 通过 `gateway_headers` 注入 `traceparent` 头，provider 已有 header 注入循环（openai.rs:89 / anthropic.rs:539）零改动应用 |
 //! | boom-dashboard | 通过 `Arc<dyn TraceApi>` 只读 snapshot；不依赖本 crate |
 //! | boom-main | 组装层，在 routes.rs 关键阶段调 `start_request` / `with_span_mut` / `finalize_*` |
 

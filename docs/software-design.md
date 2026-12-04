@@ -52,7 +52,6 @@
 | plan | 限流套餐（并发/RPM/TPM/自定义窗口/累计 token/费用/时段覆盖） |
 | PlanCharge | 一次请求的配额占用状态机（peek→commit→settle） |
 | KVC | KV-cache 前缀亲和调度（kvc_aware），网关侧自学习前缀 trie |
-| fusion | 虚拟 Provider 编排（panel 多模型并行 + aggregator 聚合） |
 | 三数据源 | DB（唯一运行时权威）/ YAML（进程级配置 + 首次 seed + 回滚工件）/ 内存（DB 的缓存，路由唯一来源） |
 
 ---
@@ -77,7 +76,6 @@
 | **boom-provider** | 功能模块 | Provider 工厂（OpenAI/Anthropic/Bedrock/Gemini/Azure...）、上游 HTTP 协议实现 | core | 无 |
 | **boom-limiter** | 功能模块 | PlanStore、SlidingWindowLimiter、ConcurrencyGuard、PlanCharge、累计配额、配额增量同步协议（双值表示 + 水位幂等推送） | core, state | boom_rate_limit_state（复合主键） / boom_rate_limit_plan / boom_key_plan_assignment / boom_team_plan_assignment / boom_rate_limit_cumulative / boom_quota_delta |
 | **boom-routing** | 功能模块 | DeploymentStore、AliasStore、调度策略族、Rebalance/InFlight、计费费率 | core, state | boom_model_deployment / boom_model_alias |
-| **boom-fusion** | 功能模块 | DirectSynthesis 工作流（panel 并行 + aggregator 聚合）虚拟 Provider | core | 无 |
 | **boom-flowcontrol** | 功能模块 | per-deployment in-flight 队列、max_context、VIP 优先派发 | core | 无 |
 | **boom-kvindex** | 功能模块 | 自学习 token 前缀 trie（block 切块 + xxhash3）、LRU/TTL 驱逐 | core | 无 |
 | **boom-ctxaware** | 功能模块 | AgentStatsTracker 客户端类型统计（60min 环形） | core | 无 |
@@ -115,7 +113,7 @@ boom-trace      → leaf crate，Dashboard 经 boom-core::TraceApi（Arc<dyn Tra
 | 任务 | 周期 | 职责 |
 |------|------|------|
 | SIGHUP listener | 事件驱动 | 触发 reload（单槽 Mutex 防重入） |
-| admin_command_handler | channel 驱动 | 消费 AdminCommand（21 变体） |
+| admin_command_handler | channel 驱动 | 消费 AdminCommand（19 变体） |
 | 配额增量同步 | 默认 60s（30–600s 可配） | sync_delta_cycle：增量上推（水位幂等）+ shared 模式拉取全局基数 + cleanup_expired |
 | 实例心跳 | 15s | boom_state::spawn_instance_heartbeat |
 | 配置 revision watcher | 5s | 轮询 boom_config_revision，按 category 增量对账 |
@@ -181,18 +179,16 @@ boom-trace      → leaf crate，Dashboard 经 boom-core::TraceApi（Arc<dyn Tra
 | F3.1 | 模型访问控制 | key.models 白名单 → 别名展开 → `"*"` 兜底通配校验；public_models 对全部 key 开放 | boom-main / boom-routing | check_model_access（routes.rs:1590） |
 | F3.2 | 别名管理 | alias → target_model 精确单映射（无链式/通配）；hidden 别名不在 /v1/models 展示；YAML + Dashboard CRUD 双入口 | boom-routing | AliasStore + boom_model_alias |
 | F3.3 | `"*"` 兜底路由 | `serve_not_match=true` 的 deployment 同时注册到 `"*"`；仅对**完全未知**模型名生效（已配置但全部下线的模型不走兜底，显式报错） | boom-routing / boom-main | router.rs:173-195 |
-| F3.4 | auto_router 内容分类 | 虚拟模型按请求内容动态选 tier：`tier_classifier`（关键词 + 长度/代码块/推理/工具调用启发式评分 → small/medium/large）或 `ml_service`（外部 POST /classify，100ms 超时，任何失败回落本地分类） | boom-routing | AutoRouterConfig + TierClassifier |
 
 ### F4 模型部署与上游管理
 
 | 编号 | 子功能模块 | 功能描述 | 承载 | 关键实现 |
 |------|-----------|----------|------|----------|
-| F4.1 | DeploymentStore | model_name → Vec<Arc<dyn Provider>> 分组；quota_count_ratio 配额倍率；exclusive（fusion 独占）模型保护；内存直改 + DB 持久双轨 | boom-routing | deployment_store.rs（DEPLOYMENT_CORE_COLUMNS 24 列单一真相源） |
+| F4.1 | DeploymentStore | model_name → Vec<Arc<dyn Provider>> 分组；quota_count_ratio 配额倍率；内存直改 + DB 持久双轨 | boom-routing | deployment_store.rs（DEPLOYMENT_CORE_COLUMNS 24 列单一真相源） |
 | F4.2 | Provider 工厂 | `provider/model-id` 前缀自动探测（gpt-/claude-/gemini-/anthropic./amazon. 等）+ 显式指定；OpenAI 兼容 / Anthropic Native 两类协议；Bedrock AWS 凭证；自定义 per-request headers（值支持 env 展开）；timeout/temperature/max_tokens 覆盖 | boom-provider / boom-config | auto_detect_provider（lib.rs:440） |
 | F4.3 | deployment CRUD | 创建/更新/删除（Dashboard 经 AdminCommand）；update 用 COALESCE 保护凭据空值不覆盖；deployment_id 空自动生成 UUID；snapshot 必须含 disabled 行（防 YAML round-trip 变物理删除） | boom-routing / boom-main | create_db / update_db / delete_db |
 | F4.4 | 启用/禁用 | `enabled=false` 入 DB 可见但不进路由表；`auto_disabled` 自动摘除标记（与 F4.7 联动） | boom-routing | enabled 字段语义 |
 | F4.5 | 健康管理（三通道） | ① 主动巡检：探针 3s 超时，2xx/4xx 存活、5xx 故障，连续 failure_threshold 次 → auto_disable（DB 落库）；② 恢复探测：仅探测 auto_disabled 行，连续 recovery_threshold 次 → auto_enable；③ 请求级熔断：连续请求失败达阈值 → 下线，成功即清零 | boom-main | health_monitor.rs 三通道 |
-| F4.6 | Fusion 工作流 | `DirectSynthesis`：panel（≥2 实例，可各带 temperature）并行 + aggregator 聚合；panel_timeout_secs 超时即失败；一轮全无效自动二轮重试；仅 1 个有效降级直返；aggregator 失败 fallback 首个有效 panel 答案；子调用完整走分类/调度/流控/计费/trace 管线；workflow 模型独占命名空间（与现有 deployment/alias 冲突即启动失败）；支持流式 | boom-fusion / boom-main | workflow.rs + fusion.rs RoutingModelInvoker |
 | F4.7 | 计费费率 | per-deployment ModelCostRate（input/cached_input/output，USD/百万 token，Decimal 精度）；cost_templates 按名引用；cached_tokens 钳制不超 input；cached 单价 0 时按 input 价（legacy 行为） | boom-routing | compute_cost_breakdown |
 | F4.8 | 客户端类型标记 | `client_type_header`：向上游附加 X-BooM-Client-Type 头 | boom-core / boom-provider | Provider::client_type_header |
 
@@ -202,7 +198,7 @@ boom-trace      → leaf crate，Dashboard 经 boom-core::TraceApi（Arc<dyn Tra
 
 | 编号 | 子功能模块 | 功能描述 | 承载 | 关键实现 |
 |------|-----------|----------|------|----------|
-| F5.1 | Phase A 模型层解析 | requested model → 最终 model_name：auto_router 内容分类 → 别名解析 → 精确匹配 → `"*"` 兜底 | boom-routing | Router::resolve 链 |
+| F5.1 | Phase A 模型层解析 | requested model → 最终 model_name：别名解析 → 精确匹配 → `"*"` 兜底 | boom-routing | Router::resolve 链 |
 | F5.2 | Phase B 后端选择策略 trait | `SchedulePolicy::select / select_with_context`，Selection 携带 kv_hit_ratio / degraded 等 DFX 字段；策略 ArcSwap 热切换 | boom-routing | policy/mod.rs |
 | F5.3 | L0 round_robin | per-model 原子计数取模；单候选直返；顶分并列时也用它 tie-break | boom-routing | round_robin.rs |
 | F5.4 | L1 key_affinity | `{key_hash}:{model} → deployment_id` 粘滞；预热期（总量 < context_threshold）走最低负载；粘滞失效校验；负载差超 rebalance_threshold（默认 20，≥100 禁用）自动迁移并记 RebalanceMoveTracker | boom-routing | key_affinity.rs |
@@ -236,7 +232,7 @@ boom-trace      → leaf crate，Dashboard 经 boom-core::TraceApi（Arc<dyn Tra
 
 | 编号 | 子功能模块 | 功能描述 | 承载 | 关键实现 |
 |------|-----------|----------|------|----------|
-| F7.1 | in-flight 队列 | per-deployment `max_inflight_queue_len` 排队（默认 queue timeout 1200s，FlowControlError::Timeout）；NoSlot 容忍语义（fusion 子调用） | boom-flowcontrol | acquire_fc_guard |
+| F7.1 | in-flight 队列 | per-deployment `max_inflight_queue_len` 排队（默认 queue timeout 1200s，FlowControlError::Timeout）；NoSlot 容忍语义 | boom-flowcontrol | acquire_fc_guard |
 | F7.2 | 上下文总量限制 | per-deployment `max_context_len`：同时在飞 input 总量上限，超限立即拒（ContextExceeded） | boom-flowcontrol | model_context_limit / max_context_len |
 | F7.3 | VIP 优先 | key metadata.vip=true 进 VIP 队列优先派发；slot 释放贪婪填满；1s 周期派发防空闲滞留；客户端断连 AcquireCleanup 防计数泄漏 | boom-flowcontrol | SlotInner::dispatch |
 | F7.4 | 优先级透传 | `enable_priority_header`：网关注入 X-Gateway-Priority 上游头 | boom-config / boom-main | router_settings |
@@ -269,23 +265,23 @@ boom-trace      → leaf crate，Dashboard 经 boom-core::TraceApi（Arc<dyn Tra
 | F9.4 | 管理端 — 密钥与团队 | 密钥 CRUD/批量/导入/block、团队 CRUD、plan 分配（key/team） | boom-dashboard | /admin/keys、/admin/teams、/admin/assignments |
 | F9.5 | 管理端 — 配额运维 | plan CRUD、配额总览四视图、7 个重置端点、用量查询 | boom-dashboard | /admin/plans、/admin/quota/* |
 | F9.6 | 管理端 — 可观测 | 统计图表（时间窗 1h/4h/8h/24h/custom，1h 走内存 tracker 其余 SQL 聚合，百分位 percentile_cont）、日志、异常检测、压力时序、trace snapshot、prompt-log 查询与 OTLP 探活 | boom-dashboard | /admin/stats、/admin/logs、/trace/*、/prompt-log/* |
-| F9.7 | 写操作解耦 | 模型/配置/workflow/计费模板/promptlog 写经 AdminCommand（21 变体）mpsc → boom-main 执行（fusion 重建、cost_rate 重算等需要跨模块状态的写操作只能在这里做）；无任何自动 YAML 回写 | boom-dashboard / boom-main | AdminCommand enum + admin_command_handler |
-| F9.8 | 前端 SPA | 内嵌静态资源；用户页三视图（overview/chat 调试/logs）+ 管理页十一区（stats/models/workflows/plans/keys/quota/logs/config/stress/status/debug，hash 路由；客户端拦截规则卡片在 Config 页内）；en/zh 双语 i18n（data-i18n + localStorage）；统一写操作确认弹窗 | boom-dashboard | frontend/（index.html / app.js / i18n.js） |
+| F9.7 | 写操作解耦 | 模型/配置/计费模板/promptlog 写经 AdminCommand（19 变体）mpsc → boom-main 执行（cost_rate 重算等需要跨模块状态的写操作只能在这里做）；无任何自动 YAML 回写 | boom-dashboard / boom-main | AdminCommand enum + admin_command_handler |
+| F9.8 | 前端 SPA | 内嵌静态资源；用户页三视图（overview/chat 调试/logs）+ 管理页十区（stats/models/plans/keys/quota/logs/config/stress/status/debug，hash 路由；客户端拦截规则卡片在 Config 页内）；en/zh 双语 i18n（data-i18n + localStorage）；统一写操作确认弹窗 | boom-dashboard | frontend/（index.html / app.js / i18n.js） |
 | F9.9 | DB 池隔离 | Dashboard 专用 max=3 连接池，与转发主池（max=30）隔离，重型聚合查询不饿死转发 | boom-dashboard / boom-main | DashboardState.db_pool |
 
 ### F10 配置管理
 
 | 编号 | 子功能模块 | 功能描述 | 承载 | 关键实现 |
 |------|-----------|----------|------|----------|
-| F10.1 | YAML schema | 顶层：model_list / general_settings / router_settings / workflow_settings / server / rate_limit / plan_settings / cost_templates / deployment_health_check / prompt_log / trace / hooks（litellm proxy_server_config 格式兼容）。其中 model_list / workflow_settings / plan_settings / cost_templates / client_blocklist / model_group_alias 为 **seed-only**（仅全新库首次导入，此后 inert）；general_settings.store_model_in_db 已废弃 | boom-config | Config（lib.rs:31-65） |
+| F10.1 | YAML schema | 顶层：model_list / general_settings / router_settings / server / rate_limit / plan_settings / cost_templates / deployment_health_check / prompt_log / trace / hooks（litellm proxy_server_config 格式兼容）。其中 model_list / plan_settings / cost_templates / client_blocklist / model_group_alias 为 **seed-only**（仅全新库首次导入，此后 inert）；general_settings.store_model_in_db 已废弃 | boom-config | Config（lib.rs:31-65） |
 | F10.2 | 环境变量展开 | 双语法 `${VAR}` / `os.environ/VAR`；解析前全文展开 + 解析后敏感字段二次展开；`read_raw_yaml` **不展开**（Web 读-改-写保留 secret 引用不泄露磁盘） | boom-config | resolve_env_vars |
 | F10.3 | Secret 保护 | 14 个敏感字段名脱敏 `****`（null 保留区分未配置）；`write_yaml_atomic` truncate 原地写 + fsync（兼容容器 bind mount） | boom-config | mask_secrets_in_place |
-| F10.4 | 配置权威模型 | **三域模型**：私域配置（YAML，实例级：server/调度参数/prompt_log/OTLP endpoint——永不广播，各实例可异构）/ 全局配置（DB，集群级：模型/别名/套餐/拦截/workflow/计费模板/user_tag/开关——写必 bump，全实例 ≤5s 对账，广播集==DB 权威集）/ 运行时覆写（进程内存，单实例临时：Logs 页快捷开关——不持久不广播，重启回归权威源值）；DB=唯一运行时权威 + 首次 seed 源 + 回滚工件（业务 section 标记存在即 inert）；内存=DB 的缓存（路由唯一来源 + 最大服务兜底）；无 DB 模式（master-key-only）YAML 构建路径保留（部署形态选择） | 全局 | CLAUDE.md §7/§12 |
-| F10.5 | 热加载 | 触发：SIGHUP / POST /admin/config/reload / Dashboard 按钮 / UpdateConfigSection 后自动；60s 总超时 + catch_unwind（失败旧 inner 继续路由）；流程：重读 YAML 进程段（env bootstrap 模式保持当前进程配置）→ 重连 DB（如 URL 变）→ 业务配置**增量对账**（per-key diff，永不清空 store；对账失败中止 reload）→ kv_index 签名比对（不变保留学习成果，变了重建空 trie）→ 重建调度策略 → 注册 fusion → promptlog/OTLP 热更 → ArcSwap 原子换入；**不清除任何运行时计数器** | boom-main | reload_inner + config_reconcile.rs |
+| F10.4 | 配置权威模型 | **三域模型**：私域配置（YAML，实例级：server/调度参数/prompt_log/OTLP endpoint——永不广播，各实例可异构）/ 全局配置（DB，集群级：模型/别名/套餐/拦截/计费模板/user_tag/开关——写必 bump，全实例 ≤5s 对账，广播集==DB 权威集）/ 运行时覆写（进程内存，单实例临时：Logs 页快捷开关——不持久不广播，重启回归权威源值）；DB=唯一运行时权威 + 首次 seed 源 + 回滚工件（业务 section 标记存在即 inert）；内存=DB 的缓存（路由唯一来源 + 最大服务兜底）；无 DB 模式（master-key-only）YAML 构建路径保留（部署形态选择） | 全局 | CLAUDE.md §7/§12 |
+| F10.5 | 热加载 | 触发：SIGHUP / POST /admin/config/reload / Dashboard 按钮 / UpdateConfigSection 后自动；60s 总超时 + catch_unwind（失败旧 inner 继续路由）；流程：重读 YAML 进程段（env bootstrap 模式保持当前进程配置）→ 重连 DB（如 URL 变）→ 业务配置**增量对账**（per-key diff，永不清空 store；对账失败中止 reload）→ kv_index 签名比对（不变保留学习成果，变了重建空 trie）→ 重建调度策略 → promptlog/OTLP 热更 → ArcSwap 原子换入；**不清除任何运行时计数器** | boom-main | reload_inner + config_reconcile.rs |
 | F10.6 | CRUD 写路径（两步规范） | ① DB 写 → ② 直改内存（reload_model_deployments / store 内存方法，立即可路由）；无 YAML 回写、无 warning 字段、handler 不调 reload()；YAML 快照刷新是手动操作（见 F10.8） | boom-main / boom-dashboard | §5.4 详述 |
-| F10.7 | manifest 单一真相源 | FieldMeta（field/section/input_type/label_key/tip_key/**home**）登记 deployment/general/router/cost-template/workflow 全部字段；`home`（yaml/db）是 §7 权威拆分的字段级登记；`GET /admin/config/schema` 透出前端；编译期强制测试：结构体字段未注册 / SQL 漏列 / manifest 重复 / home 与权威拆分不符即编译失败 | boom-config / boom-routing | manifest.rs + deployment_store 测试 |
+| F10.7 | manifest 单一真相源 | FieldMeta（field/section/input_type/label_key/tip_key/**home**）登记 deployment/general/router/cost-template 全部字段；`home`（yaml/db）是 §7 权威拆分的字段级登记；`GET /admin/config/schema` 透出前端；编译期强制测试：结构体字段未注册 / SQL 漏列 / manifest 重复 / home 与权威拆分不符即编译失败 | boom-config / boom-routing | manifest.rs + deployment_store 测试 |
 | F10.8 | 配置快照工具（手动） | 导出按钮（GET config/export）：DB 快照 + 原始 YAML 未触碰 section（保留 `${VAR}`）→ 下载不落盘；回写按钮（POST config/writeback）：同管道写回启动文件（先 .bak 单槽备份；env bootstrap 模式在 cwd 生成新 config.yaml，0600，secrets 写成 `${BOOM_*}` 引用）；用途=回滚种子/灾备工件，非同步语义 | boom-main | export_config_yaml + persist_config_in_place |
-| F10.9 | 配置校验 | 分节 validate（KvcAwareSettings 语义校验：权重 ∈[0,1] 且和 ≤1、overload 1..=100、ttl 防 Duration panic；workflow 引用闭环；rebalance_threshold 1..=100；schedule 重叠检测） | boom-config / boom-limiter | validate() 族 |
+| F10.9 | 配置校验 | 分节 validate（KvcAwareSettings 语义校验：权重 ∈[0,1] 且和 ≤1、overload 1..=100、ttl 防 Duration panic；rebalance_threshold 1..=100；schedule 重叠检测） | boom-config / boom-limiter | validate() 族 |
 
 ### F11 运行与运维
 
@@ -311,8 +307,6 @@ boom-trace      → leaf crate，Dashboard 经 boom-core::TraceApi（Arc<dyn Tra
 | boom_team_table | boom-dashboard | 团队 | team_id、team_alias、models |
 | boom_model_deployment | boom-routing | 模型部署 | DEPLOYMENT_CORE_COLUMNS 24 用户列 + id/source(yaml\|db)/auto_disabled/created_at/updated_at |
 | boom_model_alias | boom-routing | 模型别名 | alias_name(PK)、target_model、hidden、source |
-| boom_workflow_definition | boom-routing | workflow 定义（DB 权威） | name(PK)、definition(JSONB, WorkflowDefinitionConfig)、created_at/updated_at |
-| boom_workflow_model | boom-routing | 客户端模型名→workflow 映射 | model_name(PK)、workflow_name、created_at/updated_at |
 | boom_cost_template | boom-routing | 计费模板（USD/1M tokens） | name(PK)、input/cached_input/output_cost_per_million_tokens、created_at/updated_at |
 | boom_rate_limit_plan | boom-limiter | 套餐定义 | name、type、member_plan、concurrency/rpm/tpm、window_limits、total_*、schedule、is_default + is_default_team（各带部分唯一索引） |
 | boom_key_plan_assignment | boom-limiter | key→plan（三态：NULL=显式无） | key_hash、plan_name |
@@ -335,7 +329,7 @@ AppState (Clone, 进程生命)
  ├─ inner: Arc<ArcSwap<AppStateInner>>     ① 热替换：config + auth + hooks + health
  ├─ db_pool(30) / dashboard_db_pool(3) / log_writer 池(8)   ② 跨 reload 存活
  ├─ deployment_store / alias_store / plan_store / limiter
- ├─ workflow_store / cost_template_store / block_rule_store
+ ├─ cost_template_store / block_rule_store
  ├─ router / inflight / flow_controller / request_count
  ├─ debug_store / prompt_log_writer / rebalance_move_tracker
  ├─ request_rate / agent_stats / stressmon / trace
@@ -345,7 +339,7 @@ AppState (Clone, 进程生命)
 ### 4.3 关键配置结构
 
 - **ProviderParams**：model（provider/model-id）、api_key/base、aws 凭证、rpm/tpm、timeout（默认 1200s）、headers、temperature/max_tokens。
-- **router_settings**：schedule_policy、model_group_alias（Simple/Extended{hidden}）、key_affinity_context_threshold（短上下文绕行阈值，低于它的请求走最低负载，0=始终亲和）、key_affinity_ttl_secs（key→部署绑定的空闲 TTL，0=永不过期）、rebalance_threshold、auto_router、kvc_aware{max_blocks/router_ttl_secs}（块大小为 512B 代码常量 `KV_BLOCK_SIZE`，非配置项）、enable_priority_header、flow_control_queue_timeout_secs、strip_claude_code_attribution、forward_client_headers。
+- **router_settings**：schedule_policy、model_group_alias（Simple/Extended{hidden}）、key_affinity_context_threshold（短上下文绕行阈值，低于它的请求走最低负载，0=始终亲和）、key_affinity_ttl_secs（key→部署绑定的空闲 TTL，0=永不过期）、rebalance_threshold、kvc_aware{max_blocks/router_ttl_secs}（块大小为 512B 代码常量 `KV_BLOCK_SIZE`，非配置项）、enable_priority_header、flow_control_queue_timeout_secs、strip_claude_code_attribution、forward_client_headers。
 - **plan_settings**：default_plan / default_team_plan / plans[]（含 schedule 时段）。
 - **deployment_health_check**：path、failure/recovery_threshold、检查间隔。
 - **trace / prompt_log**：OTLP 端点与采样/截断参数（共享 OtlpConfig）。
@@ -361,7 +355,7 @@ AppState (Clone, 进程生命)
  ① buffer_request_body（≤2MB 缓存）→ RequiredAuth：pre_auth 钩子 → authenticate
     （master key 常量比较 / SHA-256 → moka → DB → team 解析 → 特殊模型名 → blocked/expired/budget）
  ② prompt-log 采集判定 + traceparent 解析 + trace 过滤 + TraceGuard::start
- ③ check_model_access（白名单/public/别名/"*"）→ auto_router 内容分类 → 最终 model_name
+ ③ check_model_access（白名单/public/别名/"*"）→ 最终 model_name
  ④ check_plan_limits：team 层 peek → key 层 peek（并发 guard + 三维窗口 + 累计）→ PlanCharge
     （不通过 → 429，不进调度）
  ⑤ 调度：KvcOrchestrator.route（前缀序列化 → trie 查询 → 评分选择 → 异步学习记录）

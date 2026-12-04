@@ -19,8 +19,8 @@ pub const CATEGORY_AUTH: &str = "auth";
 /// the incremental push protocol).
 pub const CATEGORY_QUOTA: &str = "quota";
 /// Routing-plane config changed (`boom_model_deployment`, `boom_model_alias`,
-/// `boom_workflow_definition`/`boom_workflow_model`, `boom_cost_template`).
-/// One category for all four stores: the reconcile is a cheap idempotent
+/// `boom_cost_template`).
+/// One category for all three stores: the reconcile is a cheap idempotent
 /// diff, and ordering dependencies (cost templates feed deployment cost
 /// derivation) make a combined reconcile the safe shape. Runtime health
 /// writes (`auto_disable_db`/`auto_enable_db`) deliberately do NOT bump —
@@ -31,7 +31,7 @@ pub const CATEGORY_USER_TAG: &str = "user_tag";
 /// Cluster scheduling policy group changed (`boom_router_policy` single
 /// row: schedule_policy / key_affinity_* / rebalance_threshold /
 /// kvc router_ttl_secs / kvc max_blocks). Distinct from CATEGORY_ROUTING
-/// (model/alias/workflow/cost content): a policy flip also rebuilds the
+/// (model/alias/cost content): a policy flip also rebuilds the
 /// scheduling policy object and — on schedule_policy changes — the KV
 /// trie, so it gets its own reconcile arm. Non-flip changes (including
 /// max_blocks) preserve the learned trie: the capacity live-resizes via

@@ -4,7 +4,7 @@ use boom_flowcontrol::FlowController;
 use boom_limiter::{PlanStore, SlidingWindowLimiter};
 use boom_promptlog::PromptLogConfig;
 use boom_promptlog::PromptLogQueryApi;
-use boom_routing::{AliasStore, CostTemplateStore, DeploymentStore, InFlightTracker, KvcSchedulerStats, RebalanceMoveTracker, RequestRateTracker, WorkflowStore};
+use boom_routing::{AliasStore, CostTemplateStore, DeploymentStore, InFlightTracker, KvcSchedulerStats, RebalanceMoveTracker, RequestRateTracker};
 use boom_ctxaware::AgentStatsTracker;
 use dashmap::DashMap;
 use serde_json::Value;
@@ -61,30 +61,6 @@ pub enum AdminCommand {
     /// existing models are never overwritten). Boom-main owns the YAML
     /// parsing; the reply reports imported / skipped / failed model names.
     ImportModelsFromYaml {
-        reply: oneshot::Sender<Result<Value, String>>,
-    },
-    /// Save a workflow definition (create or replace). Boom-main parses the
-    /// raw definition JSON against `WorkflowDefinitionConfig`, validates the
-    /// resulting settings snapshot, writes DB, then re-registers fusion.
-    UpsertWorkflow {
-        req: crate::handlers_admin::UpsertWorkflowRequest,
-        reply: oneshot::Sender<Result<Value, String>>,
-    },
-    /// Delete a workflow definition. Rejected while model bindings still
-    /// reference it (boom-main checks the live store).
-    DeleteWorkflow {
-        name: String,
-        reply: oneshot::Sender<Result<Value, String>>,
-    },
-    /// Bind a virtual model name to a workflow (create or replace).
-    /// Validation runs against the scratch snapshot before any write.
-    UpsertWorkflowModel {
-        req: crate::handlers_admin::UpsertWorkflowModelRequest,
-        reply: oneshot::Sender<Result<Value, String>>,
-    },
-    /// Unbind a workflow model (tears down the exclusive deployment).
-    DeleteWorkflowModel {
-        model_name: String,
         reply: oneshot::Sender<Result<Value, String>>,
     },
     /// Save a cost template and re-derive the cost rate of every model
@@ -229,10 +205,6 @@ pub struct DashboardState {
     pub deployment_store: Arc<DeploymentStore>,
     /// Alias store for alias reads.
     pub alias_store: Arc<AliasStore>,
-    /// Workflow store — list reads + alias-delete guards (workflows can
-    /// reference aliases as panel/aggregator members). Writes go through
-    /// `AdminCommand` (fusion re-registration needs boom-main).
-    pub workflow_store: Arc<WorkflowStore>,
     /// Cost template store — list reads. Writes go through `AdminCommand`
     /// (re-rating affected models needs boom-main).
     pub cost_template_store: Arc<CostTemplateStore>,
@@ -322,7 +294,6 @@ impl DashboardState {
         limiter: Arc<SlidingWindowLimiter>,
         deployment_store: Arc<DeploymentStore>,
         alias_store: Arc<AliasStore>,
-        workflow_store: Arc<WorkflowStore>,
         cost_template_store: Arc<CostTemplateStore>,
         inflight: Arc<InFlightTracker>,
         flow_controller: Arc<FlowController>,
@@ -360,7 +331,6 @@ impl DashboardState {
             limiter,
             deployment_store,
             alias_store,
-            workflow_store,
             cost_template_store,
             inflight,
             flow_controller,

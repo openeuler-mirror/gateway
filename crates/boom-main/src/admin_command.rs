@@ -69,22 +69,6 @@ async fn process_command(state: &AppState, cmd: AdminCommand) {
             let result = handle_import_models_from_yaml(state).await;
             let _ = reply.send(result);
         }
-        AdminCommand::UpsertWorkflow { req, reply } => {
-            let result = handle_upsert_workflow(state, req).await;
-            let _ = reply.send(result);
-        }
-        AdminCommand::DeleteWorkflow { name, reply } => {
-            let result = handle_delete_workflow(state, name).await;
-            let _ = reply.send(result);
-        }
-        AdminCommand::UpsertWorkflowModel { req, reply } => {
-            let result = handle_upsert_workflow_model(state, req).await;
-            let _ = reply.send(result);
-        }
-        AdminCommand::DeleteWorkflowModel { model_name, reply } => {
-            let result = handle_delete_workflow_model(state, model_name).await;
-            let _ = reply.send(result);
-        }
         AdminCommand::UpsertCostTemplate { req, reply } => {
             let result = handle_upsert_cost_template(state, req).await;
             let _ = reply.send(result);
@@ -369,7 +353,6 @@ async fn handle_create_model(
     state: &AppState,
     req: boom_dashboard::handlers_admin::CreateDeploymentRequest,
 ) -> Result<Value, String> {
-    ensure_not_workflow_model(state, &req.model_name)?;
     let request_defaults = req.request_defaults.unwrap_or_default();
     boom_core::request_defaults::validate_for_model(&req.litellm_model, &request_defaults)?;
     let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
@@ -429,7 +412,6 @@ async fn handle_update_model(
     id: Uuid,
     req: boom_dashboard::handlers_admin::CreateDeploymentRequest,
 ) -> Result<Value, String> {
-    ensure_not_workflow_model(state, &req.model_name)?;
     let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
     let headers_json = serde_json::to_value(&req.headers).unwrap_or(json!({}));
     let visibility = parse_model_visibility(&req.visibility)?;
@@ -542,49 +524,12 @@ async fn handle_update_model(
     Ok(resp)
 }
 
-fn ensure_not_workflow_model(state: &AppState, model_name: &str) -> Result<(), String> {
-    if state.workflow_store.contains_model(model_name) {
-        return Err(format!(
-            "model '{}' is reserved by a workflow virtual model",
-            model_name
-        ));
-    }
-    Ok(())
-}
-
-/// Reject deleting a deployment name (or an alias target's model) still
-/// referenced by a workflow definition — the panel/aggregator would silently
-/// break at request time. Names the referencing workflow(s) so the operator
-/// knows what to fix first.
-fn ensure_not_workflow_child(state: &AppState, model_name: &str) -> Result<(), String> {
-    let referencing = state.workflow_store.workflows_referencing(model_name);
-    if referencing.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "model '{}' is referenced by workflow(s) [{}] — remove or edit the workflow(s) first",
-            model_name,
-            referencing.join(", ")
-        ))
-    }
-}
-
 // Controlled-deletion boundary: the dashboard `delete_model` route requires an
 // authenticated `AdminSession` before dispatching `AdminCommand::DeleteModel`
 // to this handler, the UI gates the action behind the `confirm.delete_model`
 // prompt, and a successful delete is logged below ("Model deployment deleted").
 async fn handle_delete_model(state: &AppState, id: Uuid) -> Result<Value, String> {
     let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
-
-    // Pre-check against the live workflow store (cheaper than post-delete
-    // repair: the row is gone from the DB the moment delete_db commits).
-    // Race window between check and delete is accepted — the workflow would
-    // degrade to a request-time child-routing error, never a boot failure.
-    match DeploymentStore::peek_model_name(db_pool, id).await {
-        Ok(Some(model_name)) => ensure_not_workflow_child(state, &model_name)?,
-        Ok(None) => {}
-        Err(e) => tracing::warn!("workflow child pre-check failed (proceeding): {}", e),
-    }
 
     // This is the authenticated, UI-confirmed AdminCommand path, not an external
     // tool entrypoint; the deletion is confirmed and its outcome is audit logged.
@@ -783,10 +728,6 @@ async fn handle_import_models_from_yaml(state: &AppState) -> Result<Value, Strin
     let mut imported: Vec<String> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
     for (name, entries) in &missing {
-        if let Err(e) = ensure_not_workflow_model(state, name) {
-            failed.push(json!({"model": name, "error": e}));
-            continue;
-        }
         let mut inserted = 0usize;
         for entry in entries {
             match DeploymentStore::insert_yaml_source_db(db_pool, entry).await {
@@ -949,187 +890,8 @@ pub async fn auto_enable_deployment(state: &AppState, deployment_id: &str) {
 }
 
 // ═══════════════════════════════════════════════════════════
-// Workflow + cost template CRUD (DB-authoritative, M4)
+// Cost template CRUD (DB-authoritative, M4)
 // ═══════════════════════════════════════════════════════════
-
-/// Validate a (possibly modified) workflow settings snapshot against the
-/// live model universe. Shared by all workflow CRUD handlers: build the
-/// scratch settings, run this, only then touch DB + memory + registration.
-/// A rejected edit leaves the previous registration routing.
-async fn validate_workflow_snapshot(
-    state: &AppState,
-    scratch: &boom_config::WorkflowSettings,
-) -> Result<(), String> {
-    let config = state.inner.load_full();
-    let namespaces = state.workflow_validation_namespaces(&config.config).await;
-    scratch
-        .validate_with_namespaces(&namespaces)
-        .map_err(|e| e.to_string())
-}
-
-/// Re-register fusion virtual models from the (already updated) workflow
-/// store. Called by every workflow CRUD handler after its DB write + memory
-/// update — the same registration path boot/reload use.
-async fn re_register_fusion(state: &AppState) -> Result<(), String> {
-    let config = state.inner.load_full();
-    state
-        .register_fusion_models(&config.config)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// Feature-parked gate for the workflow CRUD surface: while
-/// `router_settings.enable_workflow` is false (the default), writes are
-/// rejected instead of silently no-op'ing — a created binding would never
-/// route, so the caller deserves the error.
-fn ensure_workflow_enabled(state: &AppState) -> Result<(), String> {
-    if state
-        .inner
-        .load_full()
-        .config
-        .router_settings
-        .enable_workflow
-    {
-        Ok(())
-    } else {
-        Err(
-            "workflow feature is disabled — set router_settings.enable_workflow=true \
-             in config.yaml and reload to activate it"
-                .to_string(),
-        )
-    }
-}
-
-async fn handle_upsert_workflow(
-    state: &AppState,
-    req: boom_dashboard::handlers_admin::UpsertWorkflowRequest,
-) -> Result<Value, String> {
-    ensure_workflow_enabled(state)?;
-    let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
-
-    let definition: boom_config::WorkflowDefinitionConfig =
-        serde_json::from_value(req.definition.clone())
-            .map_err(|e| format!("invalid workflow definition: {}", e))?;
-
-    // Scratch settings = current + this upsert; validate before any mutation.
-    let mut scratch = state.workflow_store.settings();
-    scratch
-        .workflows
-        .insert(req.name.clone(), definition.clone());
-    validate_workflow_snapshot(state, &scratch).await?;
-
-    // Authenticated AdminCommand write: the definition is validated before any
-    // mutation, and the saved outcome is audit logged below.
-    state
-        .workflow_store
-        .upsert_definition_db(db_pool, &req.name, &definition)
-        .await
-        .map_err(|e| format!("DB write failed: {}", e))?;
-
-    re_register_fusion(state).await?;
-    tracing::info!(workflow = %req.name, "Workflow definition saved");
-    Ok(json!({"ok": true}))
-}
-
-async fn handle_delete_workflow(state: &AppState, name: String) -> Result<Value, String> {
-    ensure_workflow_enabled(state)?;
-    let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
-
-    // Reject while bindings reference the definition — deleting it would
-    // leave dangling rows that the reconciler then skips with warns.
-    let referencing: Vec<String> = state
-        .workflow_store
-        .settings()
-        .models
-        .iter()
-        .filter(|(_, w)| *w == &name)
-        .map(|(m, _)| m.clone())
-        .collect();
-    if !referencing.is_empty() {
-        return Err(format!(
-            "workflow '{}' is still bound to model(s) [{}] — delete the bindings first",
-            name,
-            referencing.join(", ")
-        ));
-    }
-
-    let existed = state
-        .workflow_store
-        .delete_definition_db(db_pool, &name)
-        .await
-        .map_err(|e| format!("DB delete failed: {}", e))?;
-    if !existed {
-        return Err(format!("workflow '{}' not found", name));
-    }
-
-    // No bindings changed → no registration change needed.
-    tracing::info!(workflow = %name, "Workflow definition deleted");
-    Ok(json!({"ok": true}))
-}
-
-async fn handle_upsert_workflow_model(
-    state: &AppState,
-    req: boom_dashboard::handlers_admin::UpsertWorkflowModelRequest,
-) -> Result<Value, String> {
-    ensure_workflow_enabled(state)?;
-    let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
-
-    if !state
-        .workflow_store
-        .settings()
-        .workflows
-        .contains_key(&req.workflow_name)
-    {
-        return Err(format!(
-            "unknown workflow '{}' — create the definition first",
-            req.workflow_name
-        ));
-    }
-
-    // Scratch settings = current + this binding; validate before any
-    // mutation (catches name conflicts with deployments/aliases).
-    let mut scratch = state.workflow_store.settings();
-    scratch
-        .models
-        .insert(req.model_name.clone(), req.workflow_name.clone());
-    validate_workflow_snapshot(state, &scratch).await?;
-
-    state
-        .workflow_store
-        .upsert_model_db(db_pool, &req.model_name, &req.workflow_name)
-        .await
-        .map_err(|e| format!("DB write failed: {}", e))?;
-
-    re_register_fusion(state).await?;
-    tracing::info!(
-        model = %req.model_name,
-        workflow = %req.workflow_name,
-        "Workflow model binding saved"
-    );
-    Ok(json!({"ok": true}))
-}
-
-async fn handle_delete_workflow_model(
-    state: &AppState,
-    model_name: String,
-) -> Result<Value, String> {
-    ensure_workflow_enabled(state)?;
-    let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
-
-    let existed = state
-        .workflow_store
-        .delete_model_db(db_pool, &model_name)
-        .await
-        .map_err(|e| format!("DB delete failed: {}", e))?;
-    if !existed {
-        return Err(format!("workflow model '{}' not found", model_name));
-    }
-
-    // Registration teardown removes the exclusive deployment.
-    re_register_fusion(state).await?;
-    tracing::info!(model = %model_name, "Workflow model binding deleted");
-    Ok(json!({"ok": true}))
-}
 
 async fn handle_upsert_cost_template(
     state: &AppState,

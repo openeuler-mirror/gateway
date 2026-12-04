@@ -73,9 +73,6 @@ pub struct PromptLogEntry {
     /// `boom-gateway.llm_response` attribute.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response: Option<Arc<serde_json::Value>>,
-    /// Internal Fusion Panel/Aggregator calls for the parent request.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fusion: Option<serde_json::Value>,
     /// Raw upstream response before any gateway format conversion.
     /// Only populated when `capture_raw_upstream` is enabled and the endpoint
     /// performs format conversion (e.g., `/v1/messages`).
@@ -162,7 +159,6 @@ impl PromptLogEntry {
         512
             + self.request.as_ref().map_or(0, |v| approx_value_size(v))
             + self.response.as_ref().map_or(0, |v| approx_value_size(v))
-            + self.fusion.as_ref().map_or(0, approx_value_size)
             + self.raw_upstream_response.as_ref().map_or(0, |v| approx_value_size(v))
             + self.bg_request.as_ref().map_or(0, |s| s.len() + 16)
             + self.raw_response.as_ref().map_or(0, |s| s.len() + 16)
@@ -214,7 +210,6 @@ impl PromptLogEntry {
             status_code: None,
             duration_ms: None,
             response: None,
-            fusion: None,
             raw_upstream_response: None,
             bg_request: None,
             raw_response: None,
@@ -244,7 +239,6 @@ impl PromptLogEntry {
             status_code: None,
             duration_ms: None,
             response: None,
-            fusion: None,
             raw_upstream_response: None,
             bg_request: None,
             raw_response: None,
@@ -255,10 +249,6 @@ impl PromptLogEntry {
 
     pub fn set_response(&mut self, response: Arc<serde_json::Value>) {
         self.response = Some(response);
-    }
-
-    pub fn set_fusion(&mut self, fusion: serde_json::Value) {
-        self.fusion = Some(fusion);
     }
 
     pub fn set_raw_upstream_response(&mut self, raw: Arc<serde_json::Value>) {

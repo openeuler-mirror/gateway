@@ -3,15 +3,15 @@
 开发者测试（DT）工程：**直接调用 boom-\* lib crate 的 pub API**（path 依赖源码级
 链接、进程内执行），由 cargo-llvm-cov 统计功能源码覆盖率。不拉子进程、不测黑盒。
 
-> **用例 ↔ AR 验收项映射**见 [AR_MAPPING.md](AR_MAPPING.md)（566 用例 → 5 条 AR，
+> **用例 ↔ AR 验收项映射**见 [AR_MAPPING.md](AR_MAPPING.md)（483 用例 → 5 条 AR，
 > 含 kvc 调度两 AR 的函数级清单与覆盖缺口说明）。
 
 ## 覆盖范围（如实三档）
 
 DT 的实际覆盖状态分三档（判定依据 = lcov 报告里出现且被用例驱动过的 crate）：
 
-1. **已覆盖（13 个 lib crate）**：boom-core / config / auth / provider / limiter /
-   routing / ctxaware / flowcontrol / fusion / kvindex / trace / stressmon / alert。
+1. **已覆盖（12 个 lib crate）**：boom-core / config / auth / provider / limiter /
+   routing / ctxaware / flowcontrol / kvindex / trace / stressmon / alert。
 2. **显式排除**：
    - **boom-main** —— 纯 bin crate（组装层），外部无法进程内链接，逻辑由 crate
      内已有单测覆盖（显式决策，不是遗漏）。
@@ -47,8 +47,8 @@ dt-test/
     ├── smoke.rs        冒烟：配置解析 / provider 调用链 / 路由存储
     ├── harness.rs      DT harness 自身（free_port / MockUpstream / TestServer）
     ├── core.rs config.rs auth.rs provider.rs limiter.rs routing*.rs
-    ├── ctxaware.rs flowcontrol.rs fusion.rs kvindex.rs trace*.rs
-    ├── stressmon.rs alert.rs anthropic.rs azure.rs ml_service.rs …
+    ├── ctxaware.rs flowcontrol.rs kvindex.rs trace*.rs
+    ├── stressmon.rs alert.rs anthropic.rs azure.rs …
 
 仓库根：
 ├── .config/nextest.toml   nextest 配置（ci profile 出 JUnit XML）
@@ -101,8 +101,7 @@ cargo nextest run -p boom-dt --profile ci
 - **report 数字异常暴涨（分母翻数倍、出现整片 0.00% 的 boom-main/dashboard
   文件）时**：说明 `target/llvm-cov-target` 里残留了裸跑编译的对象。自愈三连：
   `rm -rf target/llvm-cov-target && cargo llvm-cov nextest -p boom-dt`，再出报告。
-  （另：裸跑还会撞上 boom-routing 存量失败单测
-  `auto_router::tests::code_request_routes_to_large`，属 master 已知问题。）
+  （另：裸跑会把不属于 DT 的 crate 编进插桩缓存，报告口径失真。）
 - **报告必须用 `--lcov` / `--html` 输出**。cargo-llvm-cov 的终端汇总表只显示
   `-p` 选中的包（boom-dt 自己），boom-\* 的覆盖数据在 lcov/HTML 报告里才完整
   （当前版本工具的行为）。
@@ -113,8 +112,7 @@ cargo nextest run -p boom-dt --profile ci
 
 - **各源文件内的 `#[cfg(test)] mod tests { ... }` 天然不参与统计**。boom-\* 作为
   依赖被 boom-dt 链接编译时 `cfg(test)` 是关闭的，测试模块整块不参与编译、不被
-  插桩、不出现在 lcov 数据里。（已实测验证：`ml_service_client.rs` 501 行中
-  268 行起是测试模块，lcov 数据行号止于 265。）
+  插桩、不出现在 lcov 数据里。
 - **dt-test 自身的 harness/用例代码**（`dt-test/src/`、`dt-test/tests/`）也不应
   计入功能覆盖率。统计时按路径过滤：只取 `SF:` 以 `/crates/boom-` 开头的条目；
   终端表则用 `--ignore-filename-regex 'dt-test/src'` 排除。
@@ -123,9 +121,11 @@ cargo nextest run -p boom-dt --profile ci
   boom-\* 的覆盖数据在同一份 profdata 里，第二步 `cargo llvm-cov report`（不带
   `-p`）才展开全量表。harness 自身由 `tests/harness.rs` 的 `DT-HAR-*` 7 例覆盖
   （98.77% lines，仅剩 1 行 `expect` 的 panic 分支）。
-- 当前基准（566 用例，2026-09，已同步 master !101）：终端全量表 TOTAL Lines
+- 上一基准（566 用例，2026-09，已同步 master !101）：终端全量表 TOTAL Lines
   含脚手架 85.87%，`--ignore-filename-regex 'dt-test/src'` 排除后 **85.77%**
-  （达标口径 ≥85%）。残余缺口分类见 AR_MAPPING.md"覆盖缺口"第 5 条
+  （达标口径 ≥85%）。2026-12 删除 fusion/workflow/auto_router 废弃特性后用例数
+  降为 483（fusion 相关 99 例随之移除），覆盖率百分比待下次流水线重测，达标线
+  不变。残余缺口分类见 AR_MAPPING.md"覆盖缺口"第 5 条
   （gemini 硬编码 URL / DB 路径 / 纯竞态分支 / 防御性死代码，均经 lcov 逐行核对）。
 - 增量覆盖率 = lcov 与 git 变更文件列表求交（流水线侧做）。
 

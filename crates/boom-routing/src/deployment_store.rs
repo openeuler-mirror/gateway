@@ -1,5 +1,4 @@
 use boom_core::provider::Provider;
-use boom_core::GatewayError;
 use dashmap::DashMap;
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -114,8 +113,6 @@ pub struct DeploymentStore {
     quota_ratios: DashMap<String, u64>,
     /// model_name → cost rates for billing.
     cost_rates: DashMap<String, ModelCostRate>,
-    /// model_name → provider name for models whose candidate set is exclusive.
-    exclusive_providers: DashMap<String, String>,
     /// model_name → unified access-control state (see [`VisibilityState`]).
     /// Absent = Normal. Mirrors the per-row `visibility` + `allowed_teams`
     /// columns at model_name granularity: the newest row carrying a non-normal
@@ -439,7 +436,6 @@ impl DeploymentStore {
             rr_counters: DashMap::new(),
             quota_ratios: DashMap::new(),
             cost_rates: DashMap::new(),
-            exclusive_providers: DashMap::new(),
             model_visibility: DashMap::new(),
             rollback_targets: DashMap::new(),
         }
@@ -707,14 +703,6 @@ impl DeploymentStore {
         model_name: String,
         providers: Vec<Arc<dyn Provider>>,
     ) -> bool {
-        if let Some(expected) = self.exclusive_providers.get(&model_name) {
-            tracing::error!(
-                model = %model_name,
-                exclusive_provider = %expected.value(),
-                "refused to replace an exclusive model deployment"
-            );
-            return false;
-        }
         self.rr_counters.remove(&model_name);
         self.deployments.insert(model_name, providers);
         true
@@ -722,60 +710,11 @@ impl DeploymentStore {
 
     /// Add a single deployment to an existing model group (or create it).
     pub fn add_deployment(&self, model_name: &str, provider: Arc<dyn Provider>) -> bool {
-        if let Some(expected) = self.exclusive_providers.get(model_name) {
-            tracing::error!(
-                model = model_name,
-                provider = provider.name(),
-                exclusive_provider = %expected.value(),
-                "refused to add a deployment to an exclusive model"
-            );
-            return false;
-        }
         self.deployments
             .entry(model_name.to_string())
             .or_default()
             .push(provider);
         true
-    }
-
-    /// Register a model whose candidate set must remain owned by one virtual
-    /// provider. Fails instead of replacing any existing deployment.
-    pub fn set_exclusive_deployment(
-        &self,
-        model_name: String,
-        provider: Arc<dyn Provider>,
-    ) -> Result<(), GatewayError> {
-        if self.deployments.contains_key(&model_name)
-            || self.exclusive_providers.contains_key(&model_name)
-        {
-            return Err(GatewayError::ConfigError(format!(
-                "exclusive model '{}' conflicts with an existing deployment",
-                model_name
-            )));
-        }
-        let provider_name = provider.name().to_string();
-        self.rr_counters.remove(&model_name);
-        self.deployments.insert(model_name.clone(), vec![provider]);
-        self.exclusive_providers.insert(model_name, provider_name);
-        Ok(())
-    }
-
-    pub fn is_exclusive_model(&self, model_name: &str) -> bool {
-        self.exclusive_providers.contains_key(model_name)
-    }
-
-    /// Remove all exclusive (workflow-fusion) registrations: the provider
-    /// lists and the exclusivity markers. Only fusion uses
-    /// `set_exclusive_deployment`, so every exclusive model here is a
-    /// workflow virtual model being re-registered — `remove_deployments`
-    /// refuses them by design (they are not DB-managed) and a full `clear()`
-    /// would also drop the DB-backed deployments.
-    pub fn clear_exclusive_deployments(&self) {
-        for entry in self.exclusive_providers.iter() {
-            self.rr_counters.remove(entry.key());
-            self.deployments.remove(entry.key());
-        }
-        self.exclusive_providers.clear();
     }
 
     /// Set the unified access-control state for a model. `Normal` clears the
@@ -828,14 +767,6 @@ impl DeploymentStore {
     /// model existed. Flow-control slots and rate series are keyed by
     /// deployment_id and are released by the caller.
     pub fn remove_deployments(&self, model_name: &str) -> bool {
-        if let Some(expected) = self.exclusive_providers.get(model_name) {
-            tracing::error!(
-                model = model_name,
-                exclusive_provider = %expected.value(),
-                "refused to remove an exclusive model deployment"
-            );
-            return false;
-        }
         self.rr_counters.remove(model_name);
         self.model_visibility.remove(model_name);
         self.quota_ratios.remove(model_name);
@@ -849,7 +780,6 @@ impl DeploymentStore {
         self.deployments.clear();
         self.quota_ratios.clear();
         self.cost_rates.clear();
-        self.exclusive_providers.clear();
         self.model_visibility.clear();
     }
 
@@ -1044,27 +974,6 @@ impl DeploymentStore {
         .await
     }
 
-    /// Model names from the given list that already exist as deployment rows
-    /// (enabled or not) — workflow namespace validation. The DB is the
-    /// runtime authority, so every row counts, regardless of source.
-    pub async fn model_name_conflicts(
-        pool: &sqlx::PgPool,
-        model_names: &[String],
-    ) -> Result<Vec<String>, sqlx::Error> {
-        if model_names.is_empty() {
-            return Ok(Vec::new());
-        }
-        sqlx::query_scalar::<_, String>(
-            r#"SELECT DISTINCT model_name
-               FROM boom_model_deployment
-               WHERE model_name = ANY($1)
-               ORDER BY model_name"#,
-        )
-        .bind(model_names)
-        .fetch_all(pool)
-        .await
-    }
-
     /// Load all deployment rows that can be probed by the health monitor.
     pub async fn list_health_check_targets(pool: &sqlx::PgPool) -> Result<Vec<DeploymentHealthTarget>, sqlx::Error> {
         sqlx::query_as::<_, DeploymentHealthTarget>(
@@ -1135,19 +1044,6 @@ impl DeploymentStore {
         .bind(template_name)
         .fetch_all(pool)
         .await?;
-        Ok(rows.into_iter().map(|(n,)| n).collect())
-    }
-
-    /// All distinct model_names in the DB, INCLUDING disabled rows — the
-    /// "known model universe" for workflow validation. A disabled panel /
-    /// aggregator is a runtime 502 by design (the fusion runtime resolves
-    /// children per request), not a boot-time config error, so validation
-    /// must see disabled names too.
-    pub async fn all_model_names_db(pool: &sqlx::PgPool) -> Result<Vec<String>, sqlx::Error> {
-        let rows: Vec<(String,)> =
-            sqlx::query_as(r#"SELECT DISTINCT model_name FROM boom_model_deployment"#)
-                .fetch_all(pool)
-                .await?;
         Ok(rows.into_iter().map(|(n,)| n).collect())
     }
 
@@ -1336,21 +1232,6 @@ impl DeploymentStore {
         .fetch_optional(conn)
         .await?;
         Ok(result.map(|row| row.get::<Option<String>, _>("old_model_name")).flatten())
-    }
-
-    /// Fetch only the model_name of a deployment row — pre-delete reference
-    /// checks (workflow child guard) use this to reject before mutating.
-    pub async fn peek_model_name(
-        pool: &sqlx::PgPool,
-        id: uuid::Uuid,
-    ) -> Result<Option<String>, sqlx::Error> {
-        let row: Option<(String,)> = sqlx::query_as(
-            r#"SELECT model_name FROM boom_model_deployment WHERE id = $1"#,
-        )
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
-        Ok(row.map(|(name,)| name))
     }
 
     /// Delete a deployment from DB by ID. Returns (model_name, deployment_id) of the deleted row.

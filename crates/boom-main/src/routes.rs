@@ -8,9 +8,7 @@ use axum::Json;
 use boom_core::anthropic::{
     anthropic_request_to_openai, openai_response_to_anthropic, AnthropicStreamTranscoder,
 };
-use boom_core::provider::{
-    ProviderBilling, ProviderCallContext, ProviderCost, SharedProviderPromptTrace,
-};
+use boom_core::provider::{ProviderBilling, ProviderCallContext, ProviderCost};
 use boom_core::types::*;
 use boom_core::responses::{
     normalize_input_items, openai_chat_to_responses_with_custom_tools,
@@ -48,7 +46,6 @@ fn write_prompt_log_error(
     client_ip: &str,
     headers: Option<&std::collections::HashMap<String, String>>,
     error: &GatewayError,
-    prompt_trace: Option<&SharedProviderPromptTrace>,
     raw_capture: Option<&boom_core::provider::SharedRawCapture>,
     start: Instant,
     trace_guard: Option<&mut boom_trace::TraceGuard>,
@@ -117,12 +114,6 @@ fn write_prompt_log_error(
         }
     }
     response_entry.set_response(Arc::new(openai_error_body(error)));
-    if let Some(trace) = prompt_trace {
-        trace.finalize();
-        if let Some(fusion) = trace.snapshot() {
-            response_entry.set_fusion(fusion);
-        }
-    }
     response_entry.set_status(error.status_code() as i32, start.elapsed().as_millis() as u64);
     let error_code = match error {
         GatewayError::ModelNotFound(_) | GatewayError::ModelNotAllowed(_) => {
@@ -1262,10 +1253,8 @@ async fn chat_completions_inner(
             GatewayErrorReply(e, false)
         })?;
 
-    // 1b. Content-aware model resolution (auto router).
-    let resolved_model = state.router.resolve_request_model(
-        &req.model, &req.messages, &req.tools,
-    ).await;
+    // 1b. Resolve the request model through alias mapping.
+    let resolved_model = state.router.resolve_model_name(&req.model);
 
     // 2. Plan-based or default rate limiting.
     let rate_limit_cfg = state.plan_store.fallback();
@@ -1463,14 +1452,12 @@ async fn chat_completions_inner(
         }
     }
     let provider_billing = ProviderBilling::default();
-    let provider_prompt_trace = prompt_log_should.then(|| provider.create_prompt_trace()).flatten();
     let provider_context = ProviderCallContext {
         key_hash: identity.key_hash.clone(),
         key_alias: identity.key_alias.clone(),
         is_vip,
         api_path: api_path.to_string(),
         billing: provider_billing.clone(),
-        prompt_trace: provider_prompt_trace.clone(),
     };
 
     // Capture request body for debug recording if debug mode is enabled.
@@ -1540,7 +1527,6 @@ async fn chat_completions_inner(
             &client_ip,
             prompt_log_headers.as_ref(),
             &rb_final,
-            provider_prompt_trace.as_ref(),
             prompt_log_raw_capture.as_ref(),
             start,
             trace_guard.as_mut(),
@@ -1721,21 +1707,14 @@ async fn chat_completions_inner(
                 // The enricher runs after the wrapper's Drop assembled the
                 // response: stamp the upstream response id (chatcmpl-…)
                 // captured from the chunks over the request-uuid placeholder,
-                // then inject provider-owned metadata (fusion trace snapshot,
-                // raw upstream exchange) — AFTER the inner stream's Drop so
-                // trace finalization side effects and the final captured
-                // frames are visible.
+                // then inject provider-owned metadata (raw upstream
+                // exchange) — AFTER the inner stream's Drop so trace
+                // finalization side effects and the final captured frames
+                // are visible.
                 let stamp = stamp_streamed_response_id(response_id_slot);
-                let trace = provider_prompt_trace.clone();
                 let raw_capture = prompt_log_raw_capture.clone();
                 prompt_logged = prompt_logged.with_entry_enricher(Arc::new(move |entry| {
                     stamp(entry);
-                    if let Some(trace) = trace.as_ref() {
-                        trace.finalize();
-                        if let Some(fusion) = trace.snapshot() {
-                            entry.set_fusion(fusion);
-                        }
-                    }
                     if let Some(cap) = raw_capture.as_ref() {
                         entry.set_raw_exchange(cap.take_request_body(), cap.take_response_body());
                     }
@@ -1939,12 +1918,6 @@ async fn chat_completions_inner(
                 let mut response_entry = PromptLogEntry::new_response_from(&request_entry);
                 if let Some(ra) = resp_arc.clone() {
                     response_entry.set_response(ra);
-                }
-                if let Some(trace) = provider_prompt_trace.as_ref() {
-                    trace.finalize();
-                    if let Some(fusion) = trace.snapshot() {
-                        response_entry.set_fusion(fusion);
-                    }
                 }
                 if let Some(cap) = prompt_log_raw_capture.as_ref() {
                     response_entry.set_raw_exchange(cap.take_request_body(), cap.take_response_body());
@@ -2633,7 +2606,6 @@ fn check_client_block_rules(
         header_snapshot.as_ref(),
         &err,
         None,
-        None,
         start,
         None,
     );
@@ -2794,16 +2766,6 @@ fn check_model_access(
     // Not in key_models — check if it's a configured model or a wildcard case
     let has_wildcard = identity.models.iter().any(|m| m == "*");
     let model_configured = router.is_model_configured(model);
-    let is_virtual = router.is_auto_virtual_model(model);
-
-    // Virtual model (auto router) — always allow, it resolves to a real model later.
-    if is_virtual {
-        tracing::debug!(
-            "check_model_access: key={:?}, model={}, result=allow (auto virtual model)",
-            identity.key_name, model
-        );
-        return Ok(());
-    }
 
     if model_configured {
         tracing::debug!(
@@ -4175,10 +4137,8 @@ pub async fn messages(
             AnthropicErrorReply(e, is_stream)
         })?;
 
-    // 1b. Content-aware model resolution (auto router).
-    let resolved_model = state.router.resolve_request_model(
-        &openai_req.model, &openai_req.messages, &openai_req.tools,
-    ).await;
+    // 1b. Resolve the request model through alias mapping.
+    let resolved_model = state.router.resolve_model_name(&openai_req.model);
 
     // 2. Plan-based or default rate limiting.
     let rate_limit_cfg = state.plan_store.fallback();
@@ -4418,7 +4378,6 @@ pub async fn messages(
             &client_ip,
             prompt_log_headers.as_ref(),
             &rb_final,
-            None,
             prompt_log_raw_capture.as_ref(),
             start,
             trace_guard.as_mut(),
@@ -5238,10 +5197,8 @@ pub async fn responses(
         ResponsesErrorReply(e)
     })?;
 
-    // 1b. Content-aware model resolution (auto router).
-    let resolved_model = state.router.resolve_request_model(
-        &openai_req.model, &openai_req.messages, &openai_req.tools,
-    ).await;
+    // 1b. Resolve the request model through alias mapping.
+    let resolved_model = state.router.resolve_model_name(&openai_req.model);
 
     // 2. Plan-based or default rate limiting.
     let rate_limit_cfg = state.plan_store.fallback();
@@ -5516,7 +5473,6 @@ pub async fn responses(
             &client_ip,
             prompt_log_headers.as_ref(),
             &rb_final,
-            None,
             prompt_log_raw_capture.as_ref(),
             start,
             trace_guard.as_mut(),

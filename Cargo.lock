@@ -412,7 +412,6 @@ dependencies = [
  "boom-core",
  "boom-ctxaware",
  "boom-flowcontrol",
- "boom-fusion",
  "boom-kvindex",
  "boom-limiter",
  "boom-otlp",
@@ -445,20 +444,6 @@ dependencies = [
  "futures",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "boom-fusion"
-version = "1.1.3-RC2"
-dependencies = [
- "async-trait",
- "boom-core",
- "futures",
- "hex",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
 ]
 
 [[package]]
@@ -672,7 +657,6 @@ dependencies = [
  "boom-core",
  "boom-ctxaware",
  "boom-flowcontrol",
- "boom-fusion",
  "boom-state",
  "chrono",
  "dashmap",
