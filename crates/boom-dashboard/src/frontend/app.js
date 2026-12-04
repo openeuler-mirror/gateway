@@ -7371,7 +7371,7 @@
       <div class="modal-actions">
         <button class="btn-small btn-inline" onclick="hideModal()">${t("action.cancel")}</button>
         <button class="btn-small btn-primary" id="br-save">${t("action.save")}</button>
-      </div>`);
+      </div>`, { drawer: true });
 
     const condsEl = document.getElementById("br-conds");
     condsEl.addEventListener("click", (e) => {
@@ -7450,28 +7450,31 @@
     }
   }
 
-  // ── Config page: sidebar + main-panel layout ─────────────────
-  // The three groups (Runtime / Traffic / Routing) and their 9 cards map
-  // to a 2-column layout: a sticky left sidebar listing every card as a
-  // nav link, and a right main panel that shows exactly one card at a
-  // time. Clicking a link is pure DOM toggle (no HTTP); the active section
-  // is persisted in sessionStorage so a refresh keeps you on the same card.
-  // On narrow viewports (<960px) the sidebar hides and a <select> takes
-  // over so mobile users can still switch cards.
+  // ── Config page: grouped horizontal tabs + workspace panel ────
+  // Reference layout: three group cards (Runtime / Traffic / Routing) sit
+  // side by side above the workspace; each group holds underline-style tab
+  // buttons. Below them one full-width panel shows the active section with
+  // a head (title + description), content body, and a draft footer.
+  // Clicking a tab is pure DOM toggle (no HTTP); the active section is
+  // persisted in sessionStorage so a refresh keeps you on the same card.
   function renderConfigPage(cfg, liveRetention) {
+    // kind maps a panel to its save dispatch in saveConfigSectionKind —
+    // panels without a kind (cost templates / model list) are CRUD or
+    // jump-only and get no draft footer. desc is the i18n key for the
+    // one-line description under the workspace head.
     const items = [
-      { group: "runtime", section: "runtime-server",       label: t("config.section.server"),                icon: "server",       html: renderCardServer(cfg.server || {}) },
-      { group: "runtime", section: "runtime-general",      label: t("config.section.general_settings"),     icon: "general",       html: renderCardGeneral(cfg.general_settings || {}, cfg.router_settings || {}) },
-      { group: "runtime", section: "runtime-health",       label: t("config.section.deployment_health_check"), icon: "health",     html: renderCardHealthCheck(cfg.deployment_health_check || {}) },
-      { group: "runtime", section: "runtime-prompt-log",   label: t("config.section.prompt_log"),            icon: "prompt-log",   html: renderCardPromptLog(cfg.prompt_log || {}, liveRetention) },
-      { group: "runtime", section: "runtime-trace",        label: t("config.section.trace"),                 icon: "trace",        html: renderCardTrace(cfg.trace || {}) },
-      { group: "traffic", section: "traffic-rate-limit",   label: t("config.section.rate_limit"),            icon: "rate-limit",    html: renderCardRateLimit(cfg.rate_limit || {}) },
-      { group: "traffic", section: "traffic-blockrules",  label: t("config.section.client_blocklist"),       icon: "blockrules",    html: renderCardBlockRules(cfg.client_blocklist || {}) },
-      { group: "traffic", section: "traffic-plans",       label: t("config.section.plan_settings"),          icon: "plans",         html: renderCardPlanSettings(cfg.plan_settings || {}, cfg) },
-      { group: "routing", section: "routing-router",      label: t("config.section.router_settings"),       icon: "router",        html: renderCardRouter(cfg.router_settings || {}) },
-      { group: "routing", section: "routing-cost",        label: t("config.section.cost_templates"),        icon: "cost",          html: renderCardCostTemplates(cfg.cost_templates || []) },
-      { group: "routing", section: "routing-model-list",  label: t("config.section.model_list"),            icon: "model-list",    html: renderCardModelList(cfg.model_list || []) },
-      { group: "routing", section: "routing-responses",  label: t("config.section.responses"),              icon: "trace",         html: renderCardResponses(cfg.general_settings || {}) },
+      { group: "runtime", section: "runtime-server",       kind: "server",          desc: "server",          label: t("config.section.server"),                    html: renderCardServer(cfg.server || {}) },
+      { group: "runtime", section: "runtime-general",      kind: "general",         desc: "general",         label: t("config.section.general_settings"),         html: renderCardGeneral(cfg.general_settings || {}, cfg.router_settings || {}) },
+      { group: "runtime", section: "runtime-health",       kind: "health_check",    desc: "health",          label: t("config.section.deployment_health_check"),  html: renderCardHealthCheck(cfg.deployment_health_check || {}) },
+      { group: "runtime", section: "runtime-prompt-log",   kind: "prompt_log",      desc: "prompt_log",      label: t("config.section.prompt_log"),                html: renderCardPromptLog(cfg.prompt_log || {}, liveRetention) },
+      { group: "runtime", section: "runtime-trace",        kind: "trace",           desc: "trace",           label: t("config.section.trace"),                     html: renderCardTrace(cfg.trace || {}) },
+      { group: "traffic", section: "traffic-rate-limit",   kind: "rate_limit",      desc: "rate_limit",      label: t("config.section.rate_limit"),                html: renderCardRateLimit(cfg.rate_limit || {}) },
+      { group: "traffic", section: "traffic-blockrules",  kind: "client_blocklist", desc: "blockrules",      label: t("config.section.client_blocklist"),          html: renderCardBlockRules(cfg.client_blocklist || {}) },
+      { group: "traffic", section: "traffic-plans",       kind: "plan_defaults",   desc: "plans",           label: t("config.section.plan_settings"),             html: renderCardPlanSettings(cfg.plan_settings || {}, cfg) },
+      { group: "routing", section: "routing-router",      kind: "router",          desc: "router",          label: t("config.section.router_settings"),           html: renderCardRouter(cfg.router_settings || {}) },
+      { group: "routing", section: "routing-cost",                               desc: "cost",            label: t("config.section.cost_templates"),            html: renderCardCostTemplates(cfg.cost_templates || []) },
+      { group: "routing", section: "routing-model-list",                         desc: "model_list",      label: t("config.section.model_list"),                html: renderCardModelList(cfg.model_list || []) },
+      { group: "routing", section: "routing-responses",  kind: "responses",        desc: "responses",       label: t("config.section.responses"),                 html: renderCardResponses(cfg.general_settings || {}) },
     ];
     const groupLabels = {
       runtime: t("config.group.runtime"),
@@ -7479,52 +7482,41 @@
       routing: t("config.group.routing"),
     };
     const groups = ["runtime", "traffic", "routing"];
-    const sidebarGroups = groups.map((g) => {
-      const links = items.filter((i) => i.group === g).map((i) => `
-        <a class="config-side-link" data-config-section="${i.section}" href="#${i.section}">
-          ${configSideIcon(i.icon)}
+    const tabGroups = groups.map((g) => {
+      const tabs = items.filter((i) => i.group === g).map((i) => `
+        <button type="button" class="config-side-link" data-config-section="${i.section}" aria-pressed="false">
           <span>${esc(i.label)}</span>
-        </a>`).join("");
+          <i class="cfg-dirty-dot" hidden aria-hidden="true"></i>
+        </button>`).join("");
       return `<div class="config-side-group">
-        <div class="config-side-group-title">${esc(groupLabels[g])}</div>
-        ${links}
+        <h2 class="config-side-group-title">${esc(groupLabels[g])}</h2>
+        <div class="cfg-child-tabs" role="group" aria-label="${esc(groupLabels[g])}">${tabs}</div>
       </div>`;
-    }).join("");
-    const selectOpts = groups.map((g) => {
-      const opts = items.filter((i) => i.group === g)
-        .map((i) => `<option value="${i.section}">${esc(i.label)}</option>`).join("");
-      return `<optgroup label="${esc(groupLabels[g])}">${opts}</optgroup>`;
     }).join("");
     const panels = items.map((i) => `
       <div class="config-main-section" data-config-section="${i.section}" hidden>
-        ${i.html}
+        <div class="cfg-section-head">
+          <div>
+            <h3>${esc(i.label)}</h3>
+            <p class="cfg-description">${esc(t("config.desc." + i.desc))}</p>
+          </div>
+        </div>
+        <div class="cfg-content">${i.html}</div>
+        ${i.kind ? `
+        <div class="cfg-footer" data-cfg-kind="${i.kind}">
+          <span class="cfg-footer-status" role="status">${esc(t("config.dirty.none"))}</span>
+          <div class="cfg-footer-actions">
+            <button type="button" class="btn-small btn-secondary" data-cfg-revert disabled>${esc(t("config.dirty.revert"))}</button>
+            <button type="button" class="btn-primary btn-small" data-cfg-review disabled>${esc(t("config.dirty.review"))}</button>
+          </div>
+        </div>` : ""}
       </div>`).join("");
     return `
       <div class="config-page">
-        <select id="cfg-side-select" class="config-side-select" aria-label="${esc(t("config.group.runtime"))}">${selectOpts}</select>
-        <aside class="config-side">${sidebarGroups}</aside>
+        <nav class="cfg-all-tabs" aria-label="${esc(t("config.title"))}">${tabGroups}</nav>
         <main class="config-main">${panels}</main>
       </div>
     `;
-  }
-
-  // Inline SVG icons for the config sidebar. 14x14, currentColor stroke,
-  // matches the visual weight of the existing top-level sidebar icons.
-  function configSideIcon(name) {
-    const paths = {
-      "server": '<rect x="2" y="3" width="12" height="4" rx="1"/><rect x="2" y="9" width="12" height="4" rx="1"/><path d="M4 5h.01M4 11h.01"/>',
-      "general": '<circle cx="8" cy="8" r="6.5"/><path d="M8 5v3M8 11h.01"/>',
-      "health": '<path d="M1.5 8h3l1.5-4 3 8 1.5-4h3.5"/>',
-      "prompt-log": '<rect x="2" y="2" width="12" height="12" rx="1.5"/><path d="M5 5h6M5 8h6M5 11h3"/>',
-      "trace": '<path d="M2 8h3l2-4 3 8 2-4h2"/>',
-      "rate-limit": '<circle cx="8" cy="8" r="6.5"/><path d="M8 4.5V8l2.5 1.5"/>',
-      "blockrules": '<circle cx="8" cy="8" r="6"/><path d="M4.6 4.6l6.8 6.8"/>',
-      "plans": '<rect x="2" y="2" width="12" height="12" rx="1.5"/><path d="M5 5h6M5 8h4M5 11h2"/>',
-      "router": '<circle cx="4" cy="4" r="2"/><circle cx="12" cy="8" r="2"/><circle cx="4" cy="12" r="2"/><path d="M6 4h2M8 8h2M6 12h2"/>',
-      "cost": '<path d="M3 2h7l3 3v9H3z"/><path d="M5 7h6M5 10h4"/>',
-      "model-list": '<path d="M2 4l6-3 6 3-6 3z M2 8l6 3 6-3 M2 12l6 3 6-3"/>',
-    };
-    return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${paths[name] || ""}</svg>`;
   }
 
   function fieldTipHTML(opts) {
@@ -7538,7 +7530,10 @@
   }
   function fieldNum(id, label, value, opts = {}) {
     const v = value === null || value === undefined ? "" : String(value);
-    return `<div class="form-group${opts.full ? " field-full" : ""}"><label for="${id}">${esc(label)}${fieldTipHTML(opts)}</label><input id="${id}" type="number" value="${esc(v)}" ${opts.min !== undefined ? `min="${opts.min}"` : ""} ${opts.step ? `step="${opts.step}"` : ""}></div>`;
+    const input = `<input id="${id}" type="number" value="${esc(v)}" ${opts.min !== undefined ? `min="${opts.min}"` : ""} ${opts.step ? `step="${opts.step}"` : ""}>`;
+    // Unit suffix chip (seconds / MB / …) — opts.unit is an i18n key.
+    const unit = opts.unit ? `<div class="cfg-input-unit">${input}<span class="cfg-unit">${esc(t(opts.unit))}</span></div>` : input;
+    return `<div class="form-group${opts.full ? " field-full" : ""}"><label for="${id}">${esc(label)}${fieldTipHTML(opts)}</label>${unit}</div>`;
   }
   function fieldCheckbox(id, label, checked, opts = {}) {
     const note = opts.note ? `<div class="field-note-danger">${esc(opts.note)}</div>` : "";
@@ -7566,9 +7561,6 @@
         ${fieldNum("cfg-server-port", t("config.field.port"), s.port, { min: 1 })}
         ${fieldNum("cfg-server-workers", t("config.field.workers"), s.workers, { min: 1 })}
       </div>
-      <div class="form-card-actions">
-        <button class="btn-primary btn-small" data-save="server">${t("action.save")}</button>
-      </div>
     </div>`;
   }
 
@@ -7585,9 +7577,6 @@
         ${fieldFullList("cfg-gen-forward-hdrs", t("config.field.forward_client_headers"), router.forward_client_headers || [], {})}
       </div>
       <p class="modal-hint">${t("config.tip.master_key_readonly")}</p>
-      <div class="form-card-actions">
-        <button class="btn-primary btn-small" data-save="general">${t("action.save")}</button>
-      </div>
     </div>`;
   }
 
@@ -7607,9 +7596,6 @@
         ${fieldTextarea("cfg-rl-windows", t("config.field.window_limits"), r.window_limits || [], { rows: 2 })}
       </div>
       <p class="modal-hint">${t("config.tip.rate_limit_scope")}</p>
-      <div class="form-card-actions">
-        <button class="btn-primary btn-small" data-save="rate_limit">${t("action.save")}</button>
-      </div>
     </div>`;
   }
 
@@ -7623,9 +7609,6 @@
         ${fieldSelect("cfg-ps-default-team-plan", t("config.field.default_team_plan"), planOptions, p.default_team_plan || "", {})}
       </div>
       <p class="modal-hint">${t("config.tip.manage_plans_on_plans_page")}</p>
-      <div class="form-card-actions">
-        <button class="btn-primary btn-small" data-save="plan_defaults">${t("action.save")}</button>
-      </div>
     </div>`;
   }
 
@@ -7638,13 +7621,10 @@
         ${fieldText("cfg-hc-path", t("config.field.path"), h.path, {})}
         ${fieldNum("cfg-hc-failure-thr", t("config.field.failure_threshold"), h.failure_threshold, { min: 1 })}
         ${fieldNum("cfg-hc-recovery-thr", t("config.field.recovery_threshold"), h.recovery_threshold, { min: 1 })}
-        ${fieldNum("cfg-hc-offline-int", t("config.field.offline_check_interval_secs"), h.offline_check_interval_secs, { min: 1 })}
-        ${fieldNum("cfg-hc-recovery-int", t("config.field.recovery_check_interval_secs"), h.recovery_check_interval_secs, { min: 1 })}
+        ${fieldNum("cfg-hc-offline-int", t("config.field.offline_check_interval_secs"), h.offline_check_interval_secs, { min: 1, unit: "config.unit.seconds" })}
+        ${fieldNum("cfg-hc-recovery-int", t("config.field.recovery_check_interval_secs"), h.recovery_check_interval_secs, { min: 1, unit: "config.unit.seconds" })}
         ${fieldCheckbox("cfg-hc-req-fail-auto", t("config.field.request_failure_auto_offline_enabled"), h.request_failure_auto_offline_enabled, {})}
         ${fieldNum("cfg-hc-req-fail-thr", t("config.field.request_failure_threshold"), h.request_failure_threshold, { min: 1 })}
-      </div>
-      <div class="form-card-actions">
-        <button class="btn-primary btn-small" data-save="health_check">${t("action.save")}</button>
       </div>
     </div>`;
   }
@@ -7657,11 +7637,8 @@
       <div class="form-card-title">${t("config.section.responses")}</div>
       <div class="form-card-grid">
         ${fieldCheckbox("cfg-resp-enabled", t("responses.enabled"), rs.enabled !== false, { tip: t("tip.responses.enabled") })}
-        ${fieldNum("cfg-resp-ttl", t("responses.ttl"), rs.ttl_secs ?? 2592000, { min: 60, tip: t("tip.responses.ttl") })}
+        ${fieldNum("cfg-resp-ttl", t("responses.ttl"), rs.ttl_secs ?? 2592000, { min: 60, tip: t("tip.responses.ttl"), unit: "config.unit.seconds" })}
         ${fieldNum("cfg-resp-max-items", t("responses.max_items"), rs.max_history_items ?? 1000, { min: 1, tip: t("tip.responses.max_items") })}
-      </div>
-      <div class="form-card-actions">
-        <button class="btn-primary btn-small" data-save="responses">${t("action.save")}</button>
       </div>
     </div>`;
   }
@@ -7686,45 +7663,44 @@
 
       <div class="form-card-subtitle">${t("config.section.prompt_log_segment")}</div>
       <div class="form-card-grid">
-        ${fieldNum("cfg-pl-seg-max-mb", t("config.field.seg_max_mb"), seg.max_segment_mb ?? 512, { min: 16, tip: t("config.tip.seg_max_mb") })}
+        ${fieldNum("cfg-pl-seg-max-mb", t("config.field.seg_max_mb"), seg.max_segment_mb ?? 512, { min: 16, tip: t("config.tip.seg_max_mb"), unit: "config.unit.mb" })}
       </div>
 
       <div class="form-card-subtitle">${t("config.section.prompt_log_retention")}</div>
       <div class="form-card-grid">
         ${fieldCheckbox("cfg-pl-ret-enabled", t("config.field.ret_enabled"), !!r.enabled, { tip: t("config.tip.ret_enabled") })}
-        ${fieldNum("cfg-pl-ret-max-age", t("config.field.ret_max_age"), r.max_age_days ?? 7, { min: 0, tip: t("config.tip.ret_max_age") })}
-        ${fieldNum("cfg-pl-ret-max-total-gb", t("config.field.ret_max_total_gb"), r.max_total_gb ?? 0, { min: 0, tip: t("config.tip.ret_max_total_gb") })}
-        ${fieldNum("cfg-pl-ret-disk-pct", t("config.field.ret_disk_pct"), r.disk_pct_watermark ?? 90, { min: 0, tip: t("config.tip.ret_disk_pct") })}
+        ${fieldNum("cfg-pl-ret-max-age", t("config.field.ret_max_age"), r.max_age_days ?? 7, { min: 0, tip: t("config.tip.ret_max_age"), unit: "config.unit.days" })}
+        ${fieldNum("cfg-pl-ret-max-total-gb", t("config.field.ret_max_total_gb"), r.max_total_gb ?? 0, { min: 0, tip: t("config.tip.ret_max_total_gb"), unit: "config.unit.gb" })}
+        ${fieldNum("cfg-pl-ret-disk-pct", t("config.field.ret_disk_pct"), r.disk_pct_watermark ?? 90, { min: 0, tip: t("config.tip.ret_disk_pct"), unit: "config.unit.pct" })}
       </div>
 
-      <div class="form-card-subtitle">${t("config.section.prompt_log_otlp")}</div>
-      <div class="form-card-grid">
-        ${fieldCheckbox("cfg-pl-otlp-enabled", t("config.field.otlp_enabled"), o.enabled, { tip: t("config.tip.prompt_log_otlp") })}
-        <div class="form-group field-full">
-          <label>${t("config.field.otlp_endpoint")} ${tip(t("config.tip.otlp_endpoint"))}</label>
-          <div id="cfg-pl-otlp-ping" class="otlp-ping-row" data-state="unknown">
-            <span class="otlp-ping-dot"></span>
-            <span class="otlp-ping-text">${t("config.tip.otlp_ping_unknown")}</span>
+      <details class="form-card-collapsible cfg-advanced" id="cfg-pl-advanced">
+        <summary><span>${t("config.advanced")}</span></summary>
+        <div class="form-card-subtitle">${t("config.section.prompt_log_otlp")}</div>
+        <div class="form-card-grid">
+          ${fieldCheckbox("cfg-pl-otlp-enabled", t("config.field.otlp_enabled"), o.enabled, { tip: t("config.tip.prompt_log_otlp") })}
+          <div class="form-group field-full">
+            <label>${t("config.field.otlp_endpoint")} ${tip(t("config.tip.otlp_endpoint"))}</label>
+            <div id="cfg-pl-otlp-ping" class="otlp-ping-row" data-state="unknown">
+              <span class="otlp-ping-dot"></span>
+              <span class="otlp-ping-text">${t("config.tip.otlp_ping_unknown")}</span>
+            </div>
+            <div class="otlp-endpoint-row">
+              <input id="cfg-pl-otlp-endpoint" type="text" value="${esc(o.endpoint || "")}" placeholder="http://otel-collector:4318">
+              <button type="button" id="cfg-pl-otlp-test" class="btn-small btn-secondary">${t("action.test")}</button>
+            </div>
           </div>
-          <div class="otlp-endpoint-row">
-            <input id="cfg-pl-otlp-endpoint" type="text" value="${esc(o.endpoint || "")}" placeholder="http://otel-collector:4318">
-            <button type="button" id="cfg-pl-otlp-test" class="btn-small btn-secondary">${t("action.test")}</button>
-          </div>
+          ${fieldText("cfg-pl-otlp-service-name", t("config.field.otlp_service_name"), o.service_name, { placeholder: "boom-gateway", tip: t("config.tip.otlp_service_name") })}
+          ${fieldText("cfg-pl-otlp-service-version", t("config.field.otlp_service_version"), o.service_version || "", { placeholder: t("config.tip.otlp_service_version_default"), tip: t("config.tip.otlp_service_version_default") })}
+          ${fieldNum("cfg-pl-otlp-timeout-secs", t("config.field.otlp_timeout_secs"), o.timeout_secs, { min: 1, tip: t("config.tip.otlp_timeout_secs"), unit: "config.unit.seconds" })}
+          ${fieldNum("cfg-pl-otlp-batch-size", t("config.field.otlp_batch_size"), o.batch_size, { min: 1, tip: t("config.tip.otlp_batch_size") })}
+          ${fieldNum("cfg-pl-otlp-flush-interval-secs", t("config.field.otlp_flush_interval_secs"), o.flush_interval_secs, { min: 1, tip: t("config.tip.otlp_flush_interval_secs"), unit: "config.unit.seconds" })}
+          ${fieldNum("cfg-pl-otlp-max-attribute-bytes", t("config.field.otlp_max_attribute_bytes"), o.max_attribute_bytes, { min: 256, step: 256, tip: t("config.tip.otlp_max_attribute_bytes") })}
+          ${fieldNum("cfg-pl-otlp-max-queue-size", t("config.field.otlp_max_queue_size"), o.max_queue_size, { min: 100, step: 100, tip: t("config.tip.otlp_max_queue_size") })}
+          ${fieldNum("cfg-pl-otlp-max-queue-bytes", t("config.field.otlp_max_queue_bytes"), o.max_queue_bytes ?? 67108864, { min: 0, step: 1048576, tip: t("config.tip.otlp_max_queue_bytes") })}
+          ${fieldTextarea("cfg-pl-otlp-headers", t("config.field.otlp_headers"), o.headers || {}, { rows: 3, tip: t("config.tip.otlp_headers") })}
         </div>
-        ${fieldText("cfg-pl-otlp-service-name", t("config.field.otlp_service_name"), o.service_name, { placeholder: "boom-gateway", tip: t("config.tip.otlp_service_name") })}
-        ${fieldText("cfg-pl-otlp-service-version", t("config.field.otlp_service_version"), o.service_version || "", { placeholder: t("config.tip.otlp_service_version_default"), tip: t("config.tip.otlp_service_version_default") })}
-        ${fieldNum("cfg-pl-otlp-timeout-secs", t("config.field.otlp_timeout_secs"), o.timeout_secs, { min: 1, tip: t("config.tip.otlp_timeout_secs") })}
-        ${fieldNum("cfg-pl-otlp-batch-size", t("config.field.otlp_batch_size"), o.batch_size, { min: 1, tip: t("config.tip.otlp_batch_size") })}
-        ${fieldNum("cfg-pl-otlp-flush-interval-secs", t("config.field.otlp_flush_interval_secs"), o.flush_interval_secs, { min: 1, tip: t("config.tip.otlp_flush_interval_secs") })}
-        ${fieldNum("cfg-pl-otlp-max-attribute-bytes", t("config.field.otlp_max_attribute_bytes"), o.max_attribute_bytes, { min: 256, step: 256, tip: t("config.tip.otlp_max_attribute_bytes") })}
-        ${fieldNum("cfg-pl-otlp-max-queue-size", t("config.field.otlp_max_queue_size"), o.max_queue_size, { min: 100, step: 100, tip: t("config.tip.otlp_max_queue_size") })}
-        ${fieldNum("cfg-pl-otlp-max-queue-bytes", t("config.field.otlp_max_queue_bytes"), o.max_queue_bytes ?? 67108864, { min: 0, step: 1048576, tip: t("config.tip.otlp_max_queue_bytes") })}
-        ${fieldTextarea("cfg-pl-otlp-headers", t("config.field.otlp_headers"), o.headers || {}, { rows: 3, tip: t("config.tip.otlp_headers") })}
-      </div>
-
-      <div class="form-card-actions">
-        <button class="btn-primary btn-small" data-save="prompt_log">${t("action.save")}</button>
-      </div>
+      </details>
     </div>`;
   }
 
@@ -7755,44 +7731,43 @@
         </div>
       </div>
 
-      <div id="cfg-tr-filter-section"${p.enabled ? "" : " hidden"}>
-        <div class="form-card-subtitle">${t("config.section.trace_filter")}</div>
-        <div class="form-card-grid">
-          ${fieldFullList("cfg-tr-filter-keys", t("config.field.trace_tracestate_keys"), f.tracestate_keys || [], {})}
-          ${fieldText("cfg-tr-filter-regex", t("config.field.trace_trace_id_regex"), f.trace_id_regex || "", { full: true, tip: t("config.tip.trace_trace_id_regex") })}
-        </div>
-      </div>
-
-      <div id="cfg-tr-otlp-section"${p.enabled ? "" : " hidden"}>
-        <div class="form-card-subtitle">${t("config.section.trace_otlp")}</div>
-        <div class="form-card-grid">
-          ${fieldCheckbox("cfg-tr-otlp-enabled", t("config.field.otlp_enabled"), o.enabled, { tip: t("config.tip.trace_otlp") })}
-          <div class="form-group field-full">
-            <label>${t("config.field.otlp_endpoint")} ${tip(t("config.tip.otlp_endpoint"))}</label>
-            <div id="cfg-tr-otlp-ping" class="otlp-ping-row" data-state="unknown">
-              <span class="otlp-ping-dot"></span>
-              <span class="otlp-ping-text">${t("config.tip.otlp_ping_unknown")}</span>
-            </div>
-            <div class="otlp-endpoint-row">
-              <input id="cfg-tr-otlp-endpoint" type="text" value="${esc(o.endpoint || "")}" placeholder="http://otel-collector:4318">
-              <button type="button" id="cfg-tr-otlp-test" class="btn-small btn-secondary">${t("action.test")}</button>
-            </div>
+      <details class="form-card-collapsible cfg-advanced" id="cfg-tr-advanced"${p.enabled ? "" : " hidden"}>
+        <summary><span>${t("config.advanced")}</span></summary>
+        <div id="cfg-tr-filter-section"${p.enabled ? "" : " hidden"}>
+          <div class="form-card-subtitle">${t("config.section.trace_filter")}</div>
+          <div class="form-card-grid">
+            ${fieldFullList("cfg-tr-filter-keys", t("config.field.trace_tracestate_keys"), f.tracestate_keys || [], {})}
+            ${fieldText("cfg-tr-filter-regex", t("config.field.trace_trace_id_regex"), f.trace_id_regex || "", { full: true, tip: t("config.tip.trace_trace_id_regex") })}
           </div>
-          ${fieldText("cfg-tr-otlp-service-name", t("config.field.otlp_service_name"), o.service_name, { placeholder: "boom-gateway", tip: t("config.tip.otlp_service_name") })}
-          ${fieldText("cfg-tr-otlp-service-version", t("config.field.otlp_service_version"), o.service_version || "", { placeholder: t("config.tip.otlp_service_version_default"), tip: t("config.tip.otlp_service_version_default") })}
-          ${fieldNum("cfg-tr-otlp-timeout-secs", t("config.field.otlp_timeout_secs"), o.timeout_secs, { min: 1, tip: t("config.tip.otlp_timeout_secs") })}
-          ${fieldNum("cfg-tr-otlp-batch-size", t("config.field.otlp_batch_size"), o.batch_size, { min: 1, tip: t("config.tip.otlp_batch_size") })}
-          ${fieldNum("cfg-tr-otlp-flush-interval-secs", t("config.field.otlp_flush_interval_secs"), o.flush_interval_secs, { min: 1, tip: t("config.tip.otlp_flush_interval_secs") })}
-          ${fieldNum("cfg-tr-otlp-max-attribute-bytes", t("config.field.otlp_max_attribute_bytes"), o.max_attribute_bytes, { min: 256, step: 256, tip: t("config.tip.otlp_max_attribute_bytes") })}
-          ${fieldNum("cfg-tr-otlp-max-queue-size", t("config.field.otlp_max_queue_size"), o.max_queue_size, { min: 100, step: 100, tip: t("config.tip.otlp_max_queue_size") })}
-          ${fieldNum("cfg-tr-otlp-max-queue-bytes", t("config.field.otlp_max_queue_bytes"), o.max_queue_bytes ?? 67108864, { min: 0, step: 1048576, tip: t("config.tip.otlp_max_queue_bytes") })}
-          ${fieldTextarea("cfg-tr-otlp-headers", t("config.field.otlp_headers"), o.headers || {}, { rows: 3, tip: t("config.tip.otlp_headers") })}
         </div>
-      </div>
 
-      <div class="form-card-actions">
-        <button class="btn-primary btn-small" data-save="trace">${t("action.save")}</button>
-      </div>
+        <div id="cfg-tr-otlp-section"${p.enabled ? "" : " hidden"}>
+          <div class="form-card-subtitle">${t("config.section.trace_otlp")}</div>
+          <div class="form-card-grid">
+            ${fieldCheckbox("cfg-tr-otlp-enabled", t("config.field.otlp_enabled"), o.enabled, { tip: t("config.tip.trace_otlp") })}
+            <div class="form-group field-full">
+              <label>${t("config.field.otlp_endpoint")} ${tip(t("config.tip.otlp_endpoint"))}</label>
+              <div id="cfg-tr-otlp-ping" class="otlp-ping-row" data-state="unknown">
+                <span class="otlp-ping-dot"></span>
+                <span class="otlp-ping-text">${t("config.tip.otlp_ping_unknown")}</span>
+              </div>
+              <div class="otlp-endpoint-row">
+                <input id="cfg-tr-otlp-endpoint" type="text" value="${esc(o.endpoint || "")}" placeholder="http://otel-collector:4318">
+                <button type="button" id="cfg-tr-otlp-test" class="btn-small btn-secondary">${t("action.test")}</button>
+              </div>
+            </div>
+            ${fieldText("cfg-tr-otlp-service-name", t("config.field.otlp_service_name"), o.service_name, { placeholder: "boom-gateway", tip: t("config.tip.otlp_service_name") })}
+            ${fieldText("cfg-tr-otlp-service-version", t("config.field.otlp_service_version"), o.service_version || "", { placeholder: t("config.tip.otlp_service_version_default"), tip: t("config.tip.otlp_service_version_default") })}
+            ${fieldNum("cfg-tr-otlp-timeout-secs", t("config.field.otlp_timeout_secs"), o.timeout_secs, { min: 1, tip: t("config.tip.otlp_timeout_secs"), unit: "config.unit.seconds" })}
+            ${fieldNum("cfg-tr-otlp-batch-size", t("config.field.otlp_batch_size"), o.batch_size, { min: 1, tip: t("config.tip.otlp_batch_size") })}
+            ${fieldNum("cfg-tr-otlp-flush-interval-secs", t("config.field.otlp_flush_interval_secs"), o.flush_interval_secs, { min: 1, tip: t("config.tip.otlp_flush_interval_secs"), unit: "config.unit.seconds" })}
+            ${fieldNum("cfg-tr-otlp-max-attribute-bytes", t("config.field.otlp_max_attribute_bytes"), o.max_attribute_bytes, { min: 256, step: 256, tip: t("config.tip.otlp_max_attribute_bytes") })}
+            ${fieldNum("cfg-tr-otlp-max-queue-size", t("config.field.otlp_max_queue_size"), o.max_queue_size, { min: 100, step: 100, tip: t("config.tip.otlp_max_queue_size") })}
+            ${fieldNum("cfg-tr-otlp-max-queue-bytes", t("config.field.otlp_max_queue_bytes"), o.max_queue_bytes ?? 67108864, { min: 0, step: 1048576, tip: t("config.tip.otlp_max_queue_bytes") })}
+            ${fieldTextarea("cfg-tr-otlp-headers", t("config.field.otlp_headers"), o.headers || {}, { rows: 3, tip: t("config.tip.otlp_headers") })}
+          </div>
+        </div>
+      </details>
     </div>`;
   }
 
@@ -7813,9 +7788,9 @@
         ${fieldSelect("cfg-rs-policy", t("config.field.schedule_policy"), buildPolicyOptions(),
           r.schedule_policy || "round_robin", { tip: t("tip.config.schedule_policy") })}
         ${fieldNum("cfg-rs-affinity-ctx", t("config.field.key_affinity_context_threshold"), r.key_affinity_context_threshold || 0, { min: 0, tip: t("tip.config.key_affinity_context_threshold") })}
-        ${fieldNum("cfg-rs-affinity-ttl", t("config.field.key_affinity_ttl_secs"), r.key_affinity_ttl_secs || 3600, { min: 0, step: 1, tip: t("tip.config.key_affinity_ttl_secs") })}
+        ${fieldNum("cfg-rs-affinity-ttl", t("config.field.key_affinity_ttl_secs"), r.key_affinity_ttl_secs || 3600, { min: 0, step: 1, tip: t("tip.config.key_affinity_ttl_secs"), unit: "config.unit.seconds" })}
         ${fieldNum("cfg-rs-affinity-rebal", t("config.field.rebalance_threshold"), r.rebalance_threshold || 20, { min: 1, step: 1, tip: t("tip.config.rebalance_threshold") })}
-        ${fieldNum("cfg-rs-flow-timeout", t("config.field.flow_control_queue_timeout_secs"), r.flow_control_queue_timeout_secs || 1200, { min: 1, step: 1, tip: t("tip.config.flow_control_queue_timeout_secs") })}
+        ${fieldNum("cfg-rs-flow-timeout", t("config.field.flow_control_queue_timeout_secs"), r.flow_control_queue_timeout_secs || 1200, { min: 1, step: 1, tip: t("tip.config.flow_control_queue_timeout_secs"), unit: "config.unit.seconds" })}
       </div>
       <details class="form-card-collapsible" id="cfg-kvc-details">
         <summary>
@@ -7824,12 +7799,9 @@
         <p class="modal-hint">${t("config.tip.kvc_aware")}</p>
         <div class="form-card-grid">
           ${fieldNum("cfg-kvc-max-blocks", t("config.field.max_blocks"), (r.kvc_aware || {}).max_blocks, { min: 1 })}
-          ${fieldNum("cfg-kvc-ttl", t("config.field.router_ttl_secs"), (r.kvc_aware || {}).router_ttl_secs, { min: 0, step: 1 })}
+          ${fieldNum("cfg-kvc-ttl", t("config.field.router_ttl_secs"), (r.kvc_aware || {}).router_ttl_secs, { min: 0, step: 1, unit: "config.unit.seconds" })}
         </div>
       </details>
-      <div class="form-card-actions">
-        <button class="btn-primary btn-small" data-save="router">${t("action.save")}</button>
-      </div>
     </div>`;
   }
 
@@ -7874,7 +7846,6 @@
       <div id="blockrules-table-wrap" style="margin-bottom:12px"><p class="loading">${t("common.loading")}</p></div>
       <div class="form-card-actions">
         <button class="btn-small" id="btn-new-blockrule">${t("blockrules.add")}</button>
-        <button class="btn-primary btn-small" data-save="client_blocklist">${t("action.save")}</button>
       </div>
     </div>`;
   }
@@ -7900,15 +7871,10 @@
     document.getElementById("cfg-tr-metrics-field").hidden = !traceEnabled;
     document.getElementById("cfg-tr-filter-section").hidden = !traceEnabled;
     document.getElementById("cfg-tr-otlp-section").hidden = !traceEnabled;
+    document.getElementById("cfg-tr-advanced").hidden = !traceEnabled;
   }
 
-  function wireConfigPage(cfg) {
-    document.querySelectorAll("[data-save]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const kind = btn.getAttribute("data-save");
-        saveConfigSectionKind(kind, cfg);
-      });
-    });
+  async function wireConfigPage(cfg) {
     document.getElementById("cfg-tr-enabled").addEventListener("change", syncTraceFields);
     document.getElementById("cfg-tr-capture-body").addEventListener("change", syncTraceFields);
     // Selecting the L2 policy auto-expands the KV-cache parameter card —
@@ -7954,20 +7920,28 @@
       }
     });
     wireConfigSidebar();
-    wireDirtyTracking();
     const testBtn = document.getElementById("cfg-pl-otlp-test");
     if (testBtn) testBtn.addEventListener("click", otlpPingOnce);
     const traceTestBtn = document.getElementById("cfg-tr-otlp-test");
     if (traceTestBtn) traceTestBtn.addEventListener("click", traceOtlpPingOnce);
     const btnBlockRule = document.getElementById("btn-new-blockrule");
     if (btnBlockRule) btnBlockRule.addEventListener("click", () => showBlockRuleModal(null));
-    loadBlockRules();
+    // Snapshot AFTER loadBlockRules: that fetch syncs the blocklist switch
+    // from the DB value, and the sync must land in the snapshot or the
+    // section would instantly report dirty.
+    await loadBlockRules();
+    buildConfigSearchIndex();
+    wireConfigSearch();
+    takeConfigSnapshots();
+    wireConfigDirtyListeners();
+    refreshConfigDirty();
+    wireConfigFooters(cfg);
   }
 
-  // ── Config page sidebar (Runtime/Traffic/Routing sub-items) ────
-  // The sidebar persists the active section in sessionStorage so a page
-  // refresh keeps you on the same card. Switching cards is pure DOM toggle
-  // (no HTTP), but if the current card has unsaved edits we confirm first.
+  // ── Config page tabs (Runtime/Traffic/Routing sub-items) ────
+  // The active section is persisted in sessionStorage so a page refresh
+  // keeps you on the same card. Switching cards is pure DOM toggle (no
+  // HTTP), but if the current card has unsaved edits we confirm first.
   const CONFIG_SECTION_KEY = "boom-config-active-section";
   const CONFIG_SECTION_DEFAULT = "runtime-server";
   function wireConfigSidebar() {
@@ -7976,28 +7950,15 @@
     const saved = sessionStorage.getItem(CONFIG_SECTION_KEY) || CONFIG_SECTION_DEFAULT;
     selectConfigSection(saved, /*scrollIntoView=*/true);
     root.querySelectorAll(".config-side-link").forEach((link) => {
-      link.addEventListener("click", (e) => {
-        e.preventDefault();
+      link.addEventListener("click", () => {
         const target = link.getAttribute("data-config-section");
         if (!target || target === currentConfigSection()) return;
-        if (!leaveCurrentSectionIfDirty()) return;
-        selectConfigSection(target, /*scrollIntoView=*/false);
+        (async () => {
+          if (!(await leaveCurrentSectionIfDirty())) return;
+          selectConfigSection(target, /*scrollIntoView=*/false);
+        })();
       });
     });
-    // Narrow-viewport fallback: a <select> mirrors the sidebar so users on
-    // mobile or sub-960px viewports can still switch cards.
-    const select = document.getElementById("cfg-side-select");
-    if (select) {
-      select.value = saved;
-      select.addEventListener("change", () => {
-        if (!leaveCurrentSectionIfDirty()) {
-          // Revert the select back to current — user cancelled the switch.
-          select.value = currentConfigSection();
-          return;
-        }
-        selectConfigSection(select.value, /*scrollIntoView=*/false);
-      });
-    }
   }
   function currentConfigSection() {
     const active = document.querySelector(".config-side-link.is-active");
@@ -8006,35 +7967,270 @@
   function selectConfigSection(sectionId, scrollIntoView) {
     const links = document.querySelectorAll(".config-side-link");
     const panels = document.querySelectorAll(".config-main-section");
-    links.forEach((l) => l.classList.toggle("is-active", l.getAttribute("data-config-section") === sectionId));
+    links.forEach((l) => {
+      const match = l.getAttribute("data-config-section") === sectionId;
+      l.classList.toggle("is-active", match);
+      l.setAttribute("aria-pressed", String(match));
+    });
     panels.forEach((p) => {
       const match = p.getAttribute("data-config-section") === sectionId;
       p.toggleAttribute("hidden", !match);
     });
     sessionStorage.setItem(CONFIG_SECTION_KEY, sectionId);
-    const sel = document.getElementById("cfg-side-select");
-    if (sel && sel.value !== sectionId) sel.value = sectionId;
     if (scrollIntoView) {
       const link = document.querySelector(`.config-side-link[data-config-section="${sectionId}"]`);
       if (link) link.scrollIntoView({ block: "nearest", behavior: "auto" });
     }
   }
-  function wireDirtyTracking() {
-    document.querySelectorAll(".config-main-section input, .config-main-section textarea, .config-main-section select").forEach((el) => {
-      el.addEventListener("input", () => { el.dataset.dirty = "true"; });
-      el.addEventListener("change", () => { el.dataset.dirty = "true"; });
+  // ── Config draft model: per-section snapshot + live dirty diff ──
+  // Each panel is snapshotted right after render (post loadBlockRules sync).
+  // The footer shows a live diff count against that snapshot; "revert" rolls
+  // the DOM back, "review & save" shows a before/after diff modal and then
+  // dispatches the EXISTING per-kind save channel (dedicated endpoints
+  // first, batched YAML PUT second). After a successful save,
+  // loadConfigPage() re-renders everything and rebuilds snapshots.
+  let configSnapshots = {};   // { sectionId: { fieldId: value } }
+  let configSearchIndex = { sections: [], fields: [] };
+
+  function configFieldValue(el) {
+    return el.type === "checkbox" ? el.checked : el.value;
+  }
+  function configSectionFields(panel) {
+    return [...panel.querySelectorAll("input[id], textarea[id], select[id]")];
+  }
+  // Label text of a config field, with the "?" tip chip excluded — used for
+  // diff rows and search hits.
+  function configFieldLabel(el) {
+    const panel = el.closest(".config-main-section");
+    if (!panel) return "";
+    const label = panel.querySelector(`label[for="${el.id}"]`);
+    if (!label) return "";
+    const clone = label.cloneNode(true);
+    clone.querySelectorAll(".field-tip").forEach((n) => n.remove());
+    return clone.textContent.replace(/\s+/g, " ").trim();
+  }
+  function configSectionLabel(sectionId) {
+    const link = document.querySelector(`.config-side-link[data-config-section="${sectionId}"]`);
+    const span = link && link.querySelector("span");
+    return span ? span.textContent.trim() : sectionId;
+  }
+  function takeConfigSnapshots() {
+    configSnapshots = {};
+    document.querySelectorAll(".config-main-section").forEach((panel) => {
+      const snap = {};
+      configSectionFields(panel).forEach((el) => { snap[el.id] = configFieldValue(el); });
+      configSnapshots[panel.getAttribute("data-config-section")] = snap;
     });
   }
-  function leaveCurrentSectionIfDirty() {
+  function configDirtyCount(sectionId) {
+    const snap = configSnapshots[sectionId];
+    if (!snap) return 0;
+    let n = 0;
+    for (const [id, val] of Object.entries(snap)) {
+      const el = document.getElementById(id);
+      if (el && configFieldValue(el) !== val) n++;
+    }
+    return n;
+  }
+  function refreshConfigDirty() {
+    document.querySelectorAll(".config-main-section").forEach((panel) => {
+      const sectionId = panel.getAttribute("data-config-section");
+      const n = configDirtyCount(sectionId);
+      const footer = panel.querySelector(".cfg-footer");
+      if (footer) {
+        const status = footer.querySelector(".cfg-footer-status");
+        if (status) status.textContent = n > 0
+          ? t("config.dirty.count", { section: configSectionLabel(sectionId), n })
+          : t("config.dirty.none");
+        const revert = footer.querySelector("[data-cfg-revert]");
+        const review = footer.querySelector("[data-cfg-review]");
+        if (revert) revert.disabled = n === 0;
+        if (review) review.disabled = n === 0;
+        footer.classList.toggle("is-dirty", n > 0);
+      }
+      const dot = document.querySelector(`.config-side-link[data-config-section="${sectionId}"] .cfg-dirty-dot`);
+      if (dot) dot.hidden = n === 0;
+    });
+  }
+  function wireConfigDirtyListeners() {
+    document.querySelectorAll(".config-main-section input[id], .config-main-section textarea[id], .config-main-section select[id]").forEach((el) => {
+      el.addEventListener("input", refreshConfigDirty);
+      el.addEventListener("change", refreshConfigDirty);
+    });
+  }
+  function revertConfigSection(sectionId) {
+    const snap = configSnapshots[sectionId];
+    if (!snap) return;
+    for (const [id, val] of Object.entries(snap)) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      if (el.type === "checkbox") el.checked = val;
+      else el.value = val;
+    }
+    // Reverting a trace toggle restores the visibility of dependent rows.
+    if (document.getElementById("cfg-tr-enabled")) syncTraceFields();
+    refreshConfigDirty();
+  }
+  function configDiffDisplay(val) {
+    if (val === true) return t("config.diff.on");
+    if (val === false) return t("config.diff.off");
+    if (val === "" || val === null || val === undefined) return t("config.diff.unset");
+    return String(val);
+  }
+  function showConfigDiffModal(sectionId, onConfirm) {
+    const snap = configSnapshots[sectionId] || {};
+    const rows = Object.entries(snap).filter(([id, val]) => {
+      const el = document.getElementById(id);
+      return el && configFieldValue(el) !== val;
+    }).map(([id, val]) => {
+      const el = document.getElementById(id);
+      return `<tr>
+        <td class="cfg-diff-label">${esc(configFieldLabel(el) || id)}</td>
+        <td class="cfg-diff-val">${esc(configDiffDisplay(val))}</td>
+        <td class="cfg-diff-val is-new">${esc(configDiffDisplay(configFieldValue(el)))}</td>
+      </tr>`;
+    }).join("");
+    showModal(`
+      <h3>${esc(t("config.diff.title"))} · ${esc(configSectionLabel(sectionId))}</h3>
+      <div class="cfg-diff-table-wrap">
+        <table class="cfg-diff-table">
+          <thead><tr><th>${esc(t("config.diff.field"))}</th><th>${esc(t("config.diff.before"))}</th><th>${esc(t("config.diff.after"))}</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+      <div class="modal-actions">
+        <button class="btn-secondary btn-inline" id="cfg-diff-back">${esc(t("config.diff.back"))}</button>
+        <button class="btn-primary" id="cfg-diff-save">${esc(t("config.diff.confirm"))}</button>
+      </div>`);
+    document.getElementById("cfg-diff-back").addEventListener("click", hideModal);
+    document.getElementById("cfg-diff-save").addEventListener("click", () => { hideModal(); onConfirm(); });
+  }
+  function wireConfigFooters(cfg) {
+    document.querySelectorAll(".cfg-footer").forEach((footer) => {
+      const panel = footer.closest(".config-main-section");
+      if (!panel) return;
+      const sectionId = panel.getAttribute("data-config-section");
+      const kind = footer.getAttribute("data-cfg-kind");
+      const revertBtn = footer.querySelector("[data-cfg-revert]");
+      const reviewBtn = footer.querySelector("[data-cfg-review]");
+      if (revertBtn) revertBtn.addEventListener("click", () => revertConfigSection(sectionId));
+      if (reviewBtn) reviewBtn.addEventListener("click", () => {
+        showConfigDiffModal(sectionId, () => saveConfigSectionKind(kind, cfg, { skipConfirm: true }));
+      });
+    });
+  }
+  async function leaveCurrentSectionIfDirty() {
     const current = document.querySelector(".config-main-section:not([hidden])");
     if (!current) return true;
-    const dirty = current.querySelector('[data-dirty="true"]');
-    if (!dirty) return true;
-    return confirm(t("common.dirty_confirm"));
+    const sectionId = current.getAttribute("data-config-section");
+    if (configDirtyCount(sectionId) === 0) return true;
+    return uiConfirm(t("common.dirty_confirm"));
   }
-  // (Note: after a successful save, saveConfigSection() calls loadConfigPage()
-  // which re-renders the whole config page — DOM is replaced, so dirty flags
-  // are gone. No explicit clearDirtyFlags needed.)
+
+  // ── Config search: section titles + field labels → jump ──────────
+  // The toolbar input/results live in static index.html markup (outside the
+  // re-rendered wrap), so listeners attach once; the index itself is rebuilt
+  // on every render to pick up the current language's labels.
+  function buildConfigSearchIndex() {
+    const sections = [];
+    const fields = [];
+    document.querySelectorAll(".config-side-link").forEach((link) => {
+      const section = link.getAttribute("data-config-section");
+      const span = link.querySelector("span");
+      const groupEl = link.closest(".config-side-group");
+      const groupTitle = groupEl ? groupEl.querySelector(".config-side-group-title") : null;
+      sections.push({
+        section,
+        label: span ? span.textContent.trim() : section,
+        group: groupTitle ? groupTitle.textContent.trim() : "",
+      });
+    });
+    const labelBySection = {};
+    sections.forEach((s) => { labelBySection[s.section] = s.label; });
+    document.querySelectorAll(".config-main-section").forEach((panel) => {
+      const section = panel.getAttribute("data-config-section");
+      const sec = sections.find((s) => s.section === section);
+      configSectionFields(panel).forEach((el) => {
+        const label = configFieldLabel(el);
+        if (!label) return;
+        fields.push({ section, sectionLabel: labelBySection[section] || section, group: sec ? sec.group : "", id: el.id, label });
+      });
+    });
+    configSearchIndex = { sections, fields };
+  }
+  function wireConfigSearch() {
+    const input = document.getElementById("cfg-search-input");
+    const results = document.getElementById("cfg-search-results");
+    if (!input || !results) return;
+    if (wireConfigSearch._wired) return;   // static elements — attach once
+    wireConfigSearch._wired = true;
+    const close = () => { results.hidden = true; };
+    const run = () => {
+      const q = (input.value || "").trim().toLowerCase();
+      if (!q) { close(); return; }
+      const hits = [];
+      // Section-title hits first …
+      configSearchIndex.sections.forEach((s) => {
+        if (s.label.toLowerCase().includes(q)) hits.push({ ...s, id: null });
+      });
+      // … then field-label / field-id hits.
+      configSearchIndex.fields.forEach((f) => {
+        if (hits.length >= 12) return;
+        if (f.label.toLowerCase().includes(q) || f.id.toLowerCase().includes(q)) hits.push(f);
+      });
+      const shown = hits.slice(0, 12);
+      results.innerHTML = shown.length === 0
+        ? `<div class="cfg-search-empty">${esc(t("config.search.no_hits"))}</div>`
+        : shown.map((h) => `
+          <button type="button" class="cfg-search-hit" data-hit-section="${h.section}"${h.id ? ` data-hit-field="${h.id}"` : ""}>
+            <span class="cfg-search-hit-label">${esc(h.label)}</span>
+            <span class="cfg-search-hit-path">${esc(h.id ? h.group + " · " + h.sectionLabel : h.group)}</span>
+          </button>`).join("");
+      results.hidden = false;
+    };
+    input.addEventListener("input", run);
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { input.value = ""; close(); input.blur(); }
+    });
+    results.addEventListener("click", (e) => {
+      const btn = e.target.closest(".cfg-search-hit");
+      if (!btn) return;
+      const section = btn.getAttribute("data-hit-section");
+      const fieldId = btn.getAttribute("data-hit-field");
+      input.value = "";
+      close();
+      selectConfigSection(section, /*scrollIntoView=*/false);
+      const panel = document.querySelector(`.config-main-section[data-config-section="${section}"]`);
+      if (!panel) return;
+      const flashEl = (el) => {
+        el.classList.add("cfg-flash");
+        setTimeout(() => el.classList.remove("cfg-flash"), 1400);
+      };
+      if (fieldId) {
+        const field = document.getElementById(fieldId);
+        if (field) {
+          // Reveal ancestor collapsibles (advanced blocks) — content inside
+          // a closed <details> is not focusable.
+          let det = field.closest("details");
+          while (det) { det.open = true; det = det.parentElement ? det.parentElement.closest("details") : null; }
+          // Fields behind conditional rows (e.g. trace OTLP while trace is
+          // off) can't be revealed — fall back to the card title.
+          if (field.offsetParent !== null) {
+            field.scrollIntoView({ block: "center", behavior: "smooth" });
+            field.focus({ preventScroll: true });
+            flashEl(field);
+            return;
+          }
+        }
+      }
+      const title = panel.querySelector(".form-card-title") || panel;
+      title.scrollIntoView({ block: "start", behavior: "smooth" });
+      flashEl(title);
+    });
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest(".cfg-find")) close();
+    });
+  }
 
   // ── OTLP endpoint connectivity indicator ────────────────
   // Manual Test button: no auto-polling. The operator clicks Test, we send
@@ -8229,7 +8425,10 @@
     return Number.isFinite(n) ? n : fallback;
   }
 
-  async function saveConfigSectionKind(kind, cfg) {
+  // opts.skipConfirm: the draft-footer diff modal already collected consent —
+  // suppress the per-kind native confirm (the batched saveConfigSections
+  // calls inside already pass skipConfirm:true for the same reason).
+  async function saveConfigSectionKind(kind, cfg, opts = {}) {
     try {
       const $ = (id) => document.getElementById(id);
       if (kind === "server") {
@@ -8237,7 +8436,7 @@
           ["server.host", $("cfg-server-host").value],
           ["server.port", numOr($("cfg-server-port"), 4000)],
           ["server.workers", numOr($("cfg-server-workers"), 4)],
-        ]);
+        ], { skipConfirm: opts.skipConfirm });
       } else if (kind === "general") {
         // Both channels on this card are DB-authoritative and cluster-scoped:
         // user_tag_headers (boom_user_tag_config) and the router behavior
@@ -8252,7 +8451,7 @@
         if (tagHeaders.length > 3) {
           throw new Error(t("config.error.user_tag_max_headers"));
         }
-        if (!confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
+        if (!opts.skipConfirm && !confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
         await api("/admin/user-tag-headers", {
           method: "PUT", skipConfirm: true,
           body: JSON.stringify({ headers: tagHeaders }),
@@ -8282,12 +8481,12 @@
           ["general_settings.responses_store.enabled", $("cfg-resp-enabled").checked],
           ["general_settings.responses_store.ttl_secs", numOr($("cfg-resp-ttl"), 2592000)],
           ["general_settings.responses_store.max_history_items", numOr($("cfg-resp-max-items"), 1000)],
-        ]);
+        ], { skipConfirm: opts.skipConfirm });
       } else if (kind === "rate_limit") {
         // Fallback limits are DB-backed (boom_config KV, CATEGORY_PLAN
         // broadcast) — counters are cluster-shared, so thresholds must be.
         // Immediate effect + ≤5s peer propagation, no YAML write.
-        if (!confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
+        if (!opts.skipConfirm && !confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
         const tpmRaw = $("cfg-rl-default-tpm").value;
         await api("/admin/rate-limit-fallback", {
           method: "PUT", skipConfirm: true,
@@ -8304,7 +8503,7 @@
         // Only the global switch is a config field here; rules are managed
         // via the dedicated CRUD endpoints. The switch itself is DB-backed
         // (boom_client_blocklist_state) — immediate effect, no YAML write.
-        if (!confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
+        if (!opts.skipConfirm && !confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
         await api("/admin/blocklist/enabled", {
           method: "PUT", skipConfirm: true,
           body: JSON.stringify({ enabled: $("cfg-bl-enabled").checked }),
@@ -8314,7 +8513,7 @@
       } else if (kind === "plan_defaults") {
         // default_plan / default_team_plan are DB flag columns on
         // boom_rate_limit_plan — swapped via the dedicated endpoint, no YAML.
-        if (!confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
+        if (!opts.skipConfirm && !confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
         const dp = $("cfg-ps-default-plan").value;
         const dtp = $("cfg-ps-default-team-plan").value;
         await api("/admin/plans/default", {
@@ -8338,7 +8537,7 @@
           ["deployment_health_check.recovery_check_interval_secs", numOr($("cfg-hc-recovery-int"), 60)],
           ["deployment_health_check.request_failure_auto_offline_enabled", $("cfg-hc-req-fail-auto").checked],
           ["deployment_health_check.request_failure_threshold", numOr($("cfg-hc-req-fail-thr"), 3)],
-        ]);
+        ], { skipConfirm: opts.skipConfirm });
       } else if (kind === "prompt_log") {
         // Retention is DB-authoritative (boom_config KV + CATEGORY_PROMPTLOG
         // broadcast) — direct PUT to the dedicated endpoint, immediate
@@ -8346,7 +8545,7 @@
         // YAML write below carries the values (YAML is the authority there).
         // Unexposed sub-trees (jsonl_export, segment.max_segment_age_secs,
         // segment.block_bytes, otlp.environment) remain untouched in YAML.
-        if (!confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
+        if (!opts.skipConfirm && !confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
         const retention = {
           enabled: $("cfg-pl-ret-enabled").checked,
           max_age_days: numOr($("cfg-pl-ret-max-age"), 7),
@@ -8387,7 +8586,7 @@
         // to the dedicated endpoint, immediate effect. The rest of the trace
         // section is process-level YAML; unexposed fields such as
         // capture_tool_details and otlp.environment remain untouched.
-        if (!confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
+        if (!opts.skipConfirm && !confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
         const metricsOn = $("cfg-tr-metrics-enabled").checked;
         try {
           await api("/admin/trace/metrics-enabled", {
@@ -8429,7 +8628,7 @@
         // change) and bumps CATEGORY_ROUTER_POLICY. Only fields owned by this
         // card are patched into YAML, leaving rollback, model_group_alias,
         // auto_router, enable_workflow, and General-card switches untouched.
-        if (!confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
+        if (!opts.skipConfirm && !confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
         const dbPolicy = {
           schedule_policy: $("cfg-rs-policy").value,
           key_affinity_context_threshold: numOr($("cfg-rs-affinity-ctx"), 0),
@@ -8503,7 +8702,7 @@
         <button class="btn-secondary btn-inline" onclick="hideModal()">${t("action.cancel")}</button>
         <button class="btn-primary" id="ct-save">${isEdit ? t("action.save") : t("action.create")}</button>
       </div>
-    `);
+    `, { drawer: true });
     document.getElementById("ct-save").addEventListener("click", async () => {
       const nameVal = document.getElementById("ct-name").value.trim();
       if (!nameVal) { alert(t("common.error_prefix", { message: t("config.field.name") })); return; }
@@ -8880,6 +9079,9 @@
     content.innerHTML = html;
     content.classList.toggle("modal-wide", opts.wide || false);
     content.classList.toggle("modal-xwide", opts.xwide || false);
+    // Drawer variant (config-domain row editors): panel slides in from the
+    // right edge instead of a centered dialog.
+    content.classList.toggle("modal--drawer", opts.drawer || false);
     document.getElementById("modal-overlay").classList.remove("hidden");
   }
 
@@ -8888,6 +9090,7 @@
     const content = document.getElementById("modal-content");
     content.classList.remove("modal-wide");
     content.classList.remove("modal-xwide");
+    content.classList.remove("modal--drawer");
   }
   window.hideModal = hideModal;
 
@@ -9761,11 +9964,17 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
       window._teamPlanState = { default_team_plan: defaultTeamPlan, assignments };
       // Cache teams list for the key-creation modal dropdown.
       window._teams = data.teams || [];
+      // Cache the no-team rollup for the unassigned detail metrics strip.
+      window._noTeamRollup = data.no_team || {};
       // Cache the team-plan names list once for the plan dropdowns.
+      // On fetch failure stay uncached — a transient error (session race,
+      // instance restart) must not poison the dropdowns until page reload.
       if (!window._teamPlanNames) {
-        try {
-          window._teamPlanNames = await getTeamPlanNames();
-        } catch { window._teamPlanNames = []; }
+        try { window._teamPlanNames = await getTeamPlanNames(); } catch { /* retry next load */ }
+      }
+      // Cache model names once for the toolbar model filter + card controls.
+      if (!window._allModelNames) {
+        try { window._allModelNames = await getModelNames(); } catch { /* retry next load */ }
       }
       renderQuotaOverview(data);
     } catch (err) {
@@ -9810,32 +10019,18 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
     });
   }
 
-  // Render team plan spec as a single line of compact tags.
-  // Every plan-configurable dimension is shown; unset ones display "∞"
-  // so the operator can distinguish "unlimited" from "not applicable".
-  // `planName` is merged into the block title so the operator sees the plan
-  // name and its limits as one unit instead of a detached badge in the header.
-  function renderTeamEffectiveLimits(el, planName, planExplicit) {
+  // Render the team's effective limits as a compact tag strip. The plan name
+  // itself lives in the card's plan dropdown (summary line), so this block
+  // carries only the numeric spec. Unset dimensions show "∞" so the operator
+  // can tell "unlimited" apart from "not applicable".
+  function renderTeamEffectiveLimits(el) {
     const INF = "∞";
     const fmtOrInf = (v, fmt) => (v == null ? INF : fmt(v));
     const fmtNum = (v) => formatNumber(Number(v));
     const fmtCost = (v) => "¥" + (Number(v) || 0).toLocaleString(undefined, { maximumFractionDigits: 2 });
 
-    // Title line: "套餐规格 · <planName>" or "套餐规格 · 默认/无套餐".
-    // planExplicit=false means the team is falling back to the default team plan
-    // (or has no plan at all) — we render that state in the title so the operator
-    // doesn't have to infer it from the absence of a badge.
-    let title = t("quota.team_limits_title");
-    if (planName) {
-      const tag = planExplicit ? "" : ` <span class="team-limits-suffix">${esc(t("quota.team_plan_default"))}</span>`;
-      title += ` · <strong class="${planExplicit ? "team-limits-name-explicit" : "team-limits-name-implicit"}">${esc(planName)}</strong>${tag}`;
-    } else {
-      title += ` · <span class="team-limits-suffix">${esc(t("quota.team_plan_none"))}</span>`;
-    }
-
     if (!el) {
       return `<div class="team-limits-block">
-        <div class="team-limits-title">${title}</div>
         <div class="plan-tags"><span class="muted">${esc(t("quota.team_limits_empty") || "—")}</span></div>
       </div>`;
     }
@@ -9880,41 +10075,200 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
     tags.push(`<span class="plan-tag"><span class="plan-tag-label">${esc(t("plan.dim.total_cost") || "Total Cost")}</span><span class="plan-tag-value">${fmtOrInf(el.total_cost_limit, fmtCost)}</span></span>`);
 
     return `<div class="team-limits-block">
-      <div class="team-limits-title">${title}</div>
       <div class="plan-tags">${tags.join("")}</div>
     </div>`;
   }
 
-  // Render the team's allowed-models list as chips. `models` comes straight
-  // from boom_team_table.models. Per project convention (CLAUDE.md): an empty
-  // array OR ["all-team-models"] means full access to all models — both must
-  // render as the "all models" chip. Only an explicit list of model_names
-  // limits the team to those entries.
-  function renderTeamModels(models) {
-    const list = Array.isArray(models) ? models : [];
-    let body;
-    if (list.length === 0 || list.includes("all-team-models")) {
-      body = `<span class="model-chip model-chip-all">${esc(t("quota.team_models_all"))}</span>`;
-    } else {
-      body = list.map((m) => `<span class="model-chip">${esc(m)}</span>`).join("");
+  // ── Team page: client-side view state ──────────────────
+  // Teams are a small set (tens, not thousands) — filter/sort/pagination run
+  // entirely client-side by toggling card visibility; no server round-trip.
+  const quotaTeamView = { query: "", sort: "default", plan: "", model: "", page: 1 };
+  const quotaTeamPageSize = 20;
+  let teamControlSeq = 0;
+  const teamNameOrder = new Intl.Collator("zh-CN", { numeric: true });
+
+  // Pinyin initial for the team avatar chip. Latin letters pass through
+  // uppercased; CJK characters walk pinyin-family boundaries with the
+  // zh-CN pinyin collator (each boundary char starts a syllable family).
+  function teamInitial(name) {
+    const first = String(name || "").trim().charAt(0);
+    if (!first) return "T";
+    if (/[a-z]/i.test(first)) return first.toUpperCase();
+    if (/[一-鿿]/.test(first)) {
+      const collator = new Intl.Collator("zh-CN-u-co-pinyin");
+      const starts = ["阿","八","擦","搭","蛾","发","噶","哈","击","喀","垃","妈","拿","哦","啪","期","然","撒","塌","挖","昔","压","匝"];
+      const letters = "ABCDEFGHJKLMNOPQRSTWXYZ";
+      let result = "A";
+      starts.forEach((v, i) => { if (collator.compare(first, v) >= 0) result = letters[i]; });
+      return result;
     }
-    return `<div class="team-models-block">
-      <div class="team-models-title">${esc(t("quota.team_models_title"))}</div>
-      <div class="team-models-list">${body}</div>
-    </div>`;
+    return first;
   }
 
-  // Render a <select> for plan choice. value="" = use default_team_plan.
-  function renderTeamPlanSelect(teamId, currentPlan, isExplicit) {
-    const names = window._teamPlanNames || [];
-    const opts = [`<option value="">${esc(t("quota.team_plan_default"))}</option>`];
-    names.forEach((n) => {
-      const sel = (isExplicit && n === currentPlan) ? "selected" : "";
-      opts.push(`<option value="${esc(n)}" ${sel}>${esc(n)}</option>`);
+  function teamChevron() {
+    return '<svg class="team-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>';
+  }
+
+  function teamDisplayName(tm) {
+    return tm.team_alias || tm.team_id;
+  }
+
+  // Styled replacement for the native confirm() — used by this page's card
+  // actions only (menu items, inline control changes). All other pages keep
+  // the native confirm() inside api().
+  function uiConfirm(message, opts = {}) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const overlay = document.getElementById("modal-overlay");
+      const settle = (v) => {
+        if (settled) return;
+        settled = true;
+        overlay.removeEventListener("click", onOverlay);
+        resolve(v);
+      };
+      showModal(`
+        <h3>${esc(opts.title || t("action.confirm"))}</h3>
+        <p class="ui-confirm-message">${message}</p>
+        <div class="modal-actions">
+          <button class="btn-secondary btn-inline" id="ui-confirm-cancel">${esc(t("action.cancel"))}</button>
+          <button class="${opts.danger ? "btn-danger" : "btn-primary"}" id="ui-confirm-ok">${esc(opts.confirmLabel || t("action.confirm"))}</button>
+        </div>
+      `);
+      document.getElementById("ui-confirm-cancel").addEventListener("click", () => { hideModal(); settle(false); });
+      document.getElementById("ui-confirm-ok").addEventListener("click", () => { hideModal(); settle(true); });
+      // The overlay click dismisses the modal via the existing handler —
+      // hook it so the promise settles false instead of hanging forever.
+      const onOverlay = () => setTimeout(() => {
+        if (document.getElementById("modal-overlay").classList.contains("hidden")) settle(false);
+      }, 0);
+      overlay.addEventListener("click", onOverlay);
     });
-    return `<select class="search-input" style="max-width:160px" onchange="window._changeTeamPlan('${esc(teamId)}', this.value)">
-      ${opts.join("")}
-    </select>`;
+  }
+
+  function teamDefaultPlanLabel() {
+    const tps = window._teamPlanState || { default_team_plan: null };
+    return t("quota.team_plan_default") + (tps.default_team_plan ? " (" + tps.default_team_plan + ")" : "");
+  }
+
+  // Allowed-models multi-select (details/summary popup — pure CSS, no JS
+  // positioning). Full access = empty models array OR ["all-team-models"]
+  // (litellm semantic, CLAUDE.md); submits [] for full access, else the
+  // checked model list.
+  function teamModelsControlHTML(tm) {
+    const models = Array.isArray(tm.models) ? tm.models : [];
+    const isFull = models.length === 0 || models.includes("all-team-models");
+    const allNames = window._allModelNames || [];
+    const label = isFull ? t("quota.team_models_all") : models.join(", ");
+    return `<details class="team-model-select" data-team="${esc(tm.team_id)}">
+      <summary class="team-value" aria-label="${esc(t("quota.team_models_title"))}"><span title="${esc(label)}">${esc(label)}</span>${teamChevron()}</summary>
+      <div class="team-model-options">
+        <label><input type="checkbox" value="all-team-models" ${isFull ? "checked" : ""}><span>${esc(t("quota.team_models_all"))}</span></label>
+        <div class="team-dropdown-divider"></div>
+        ${allNames.map((n) => `<label><input type="checkbox" value="${esc(n)}" ${!isFull && models.includes(n) ? "checked" : ""}><span>${esc(n)}</span></label>`).join("")}
+      </div>
+    </details>`;
+  }
+
+  // Reset a models control back to `models` (server truth) — used when the
+  // user cancels the change confirmation or the PUT fails.
+  function restoreTeamModelChecks(control, models) {
+    const list = Array.isArray(models) ? models : [];
+    const isFull = list.length === 0 || list.includes("all-team-models");
+    const allCb = control.querySelector('input[value="all-team-models"]');
+    allCb.checked = isFull;
+    control.querySelectorAll('input[type="checkbox"]:not([value="all-team-models"])').forEach((cb) => {
+      cb.checked = !isFull && list.includes(cb.value);
+      cb.disabled = isFull;
+    });
+    const label = control.querySelector("summary > span");
+    const text = isFull ? t("quota.team_models_all") : list.join(", ");
+    label.textContent = text;
+    label.title = text;
+  }
+
+  // Plan radio dropdown. value="" = follow default_team_plan.
+  function teamPlanControlHTML(tm) {
+    const names = [...(window._teamPlanNames || [])];
+    const explicit = !!(tm.plan_explicit && tm.plan_name);
+    if (explicit && !names.includes(tm.plan_name)) names.push(tm.plan_name);
+    const radioName = "team-plan-" + ++teamControlSeq;
+    const display = explicit ? tm.plan_name : teamDefaultPlanLabel();
+    return `<details class="team-plan-dropdown" data-team="${esc(tm.team_id)}">
+      <summary class="team-value" aria-label="${esc(t("teams.col.plan"))}"><span title="${esc(display)}">${esc(display)}</span>${teamChevron()}</summary>
+      <div class="team-plan-options" role="group" aria-label="${esc(t("teams.col.plan"))}">
+        <label><input type="radio" name="${radioName}" value="" ${explicit ? "" : "checked"}><span>${esc(teamDefaultPlanLabel())}</span></label>
+        ${names.map((n) => `<label><input type="radio" name="${radioName}" value="${esc(n)}" ${explicit && n === tm.plan_name ? "checked" : ""}><span>${esc(n)}</span></label>`).join("")}
+      </div>
+    </details>`;
+  }
+
+  function teamCardHTML(tm) {
+    const displayName = teamDisplayName(tm);
+    const tokens = Number(tm.total_input_tokens || 0) + Number(tm.total_output_tokens || 0);
+    const keyCount = Number(tm.key_count || 0);
+    const isExcluded = (window._promptLogExcludedTeams || []).includes(tm.team_id);
+    const menuDots = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="2.2" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="2.2" fill="currentColor" stroke="none"/></svg>';
+    return `<section class="team-card" data-team="${esc(tm.team_id)}">
+      <div class="team-card-head">
+        <span class="team-symbol" aria-hidden="true">${esc(teamInitial(displayName))}</span>
+        <div class="team-card-title">
+          <button type="button" class="team-name" data-team-action="detail" title="${esc(tm.team_id)}">${esc(displayName)}</button>
+          ${tm.team_alias ? `<p class="team-card-id">${esc(tm.team_id)}</p>` : ""}
+        </div>
+        <details class="team-menu">
+          <summary aria-label="${esc(displayName)} · ${esc(t("quota.menu.operations"))}">${menuDots}</summary>
+          <div class="team-menu-pop">
+            <button type="button" data-team-action="detail">${esc(t("quota.menu.detail"))}</button>
+            <button type="button" data-team-action="rename">${esc(t("quota.menu.rename"))}</button>
+            <button type="button" data-team-action="log" role="switch" aria-checked="${isExcluded ? "false" : "true"}"><span>${esc(t("quota.menu.prompt_log"))}</span><span class="team-switch${isExcluded ? "" : " on"}"></span></button>
+            <details class="team-operations">
+              <summary>${esc(t("quota.menu.operations"))}<span aria-hidden="true">›</span></summary>
+              <div>
+                <button type="button" data-team-action="reset_cumulative">${esc(t("quota.reset_cumulative"))}</button>
+                <button type="button" data-team-action="reset_windows">${esc(t("quota.reset_windows"))}</button>
+                <button type="button" data-team-action="reset_all">${esc(t("quota.reset_all"))}</button>
+              </div>
+            </details>
+            <button type="button" data-team-action="delete" class="team-danger"${keyCount > 0 ? ` disabled title="${esc(t("alert.cannot_delete_team", { count: keyCount }))}"` : ""}>${esc(t("quota.menu.delete"))}</button>
+          </div>
+        </details>
+      </div>
+      <div class="team-card-body">
+        <div class="team-metrics">
+          <div><span>${esc(t("quota.card_keys"))}</span><strong>${keyCount}</strong></div>
+          <div><span>${esc(t("quota.col.tokens"))}</span><strong title="${esc(tokens.toLocaleString())}">${esc(formatNumber(tokens))}</strong></div>
+          <div><span>${esc(t("quota.col.cost"))}</span><strong>$${esc(tm.total_cost || "0")}</strong></div>
+        </div>
+        <div class="team-config"><span class="team-label">${esc(t("quota.team_models_title"))}</span>${teamModelsControlHTML(tm)}</div>
+        <div class="team-config"><span class="team-label">${esc(t("teams.col.plan"))}</span>${teamPlanControlHTML(tm)}</div>
+        ${renderTeamEffectiveLimits(tm.effective_limits)}
+      </div>
+    </section>`;
+  }
+
+  function teamToolbarDropdown(field, label, entries) {
+    const selected = quotaTeamView[field];
+    const current = entries.find(([v]) => v === selected);
+    const display = current ? current[1] : entries[0][1];
+    return `<details class="team-toolbar-dropdown" data-team-field="${field}">
+      <summary aria-label="${esc(label)}"><span>${esc(display)}</span>${teamChevron()}</summary>
+      <div class="team-dropdown-options" role="group" aria-label="${esc(label)}">
+        ${entries.map(([value, text]) => `<button type="button" data-team-option="${esc(value)}" aria-pressed="${value === selected}">${esc(text)}</button>`).join("")}
+      </div>
+    </details>`;
+  }
+
+  function teamPagerHTML(page, count) {
+    if (!count) return "";
+    const pages = Math.ceil(count / quotaTeamPageSize);
+    const info = `<span class="team-page-count">${esc(t("quota.pager_info", { from: (page - 1) * quotaTeamPageSize + 1, to: Math.min(page * quotaTeamPageSize, count), count }))}</span>`;
+    if (pages <= 1) return info;
+    const btn = (value, label, extra = "") => `<button type="button" data-team-page="${value}"${extra}>${esc(label)}</button>`;
+    const numbers = Array.from({ length: pages }, (_, i) => btn(i + 1, i + 1, i + 1 === page ? ' aria-current="page"' : "")).join("");
+    return info + `<div class="team-page-buttons">
+      ${btn(page - 1, t("quota.pager_prev"), page === 1 ? " disabled" : "")}${numbers}
+      ${btn(page + 1, t("quota.pager_next"), page === pages ? " disabled" : "")}
+    </div>`;
   }
 
   function renderQuotaOverview(data) {
@@ -9923,75 +10277,301 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
     const noTeam = data.no_team || {};
     renderTeamsSummary(teams, noTeam);
 
-    const teamCard = (t1) => {
-      const tokens = Number(t1.total_input_tokens || 0) + Number(t1.total_output_tokens || 0);
-      const isExcluded = (window._promptLogExcludedTeams || []).includes(t1.team_id);
-      const promptLogBtn = `<button class="btn-small ${isExcluded ? "btn-secondary" : "btn-primary"}" onclick="window._toggleTeamPromptLog('${esc(t1.team_id)}', ${isExcluded})">${isExcluded ? t("quota.prompt_log_off") : t("quota.prompt_log_on")}</button>`;
-      const planSelect = renderTeamPlanSelect(t1.team_id, t1.plan_name, t1.plan_explicit);
-      const limitsHtml = renderTeamEffectiveLimits(t1.effective_limits, t1.plan_name, t1.plan_explicit);
-      const modelsHtml = renderTeamModels(t1.models);
-      return `<div class="quota-card">
-        <div class="quota-card-header">
-          <strong>${esc(t1.team_alias || t1.team_id)}</strong>
+    const planEntries = [["", t("quota.filter.all_plans")], ...(window._teamPlanNames || []).map((n) => [n, n])];
+    const modelEntries = [["", t("quota.filter.all_models")], ...(window._allModelNames || []).map((n) => [n, n])];
+    const sortEntries = [
+      ["default", t("quota.sort.default")],
+      ["name", t("quota.sort.name")],
+      ["keys", t("quota.sort.keys")],
+      ["cost", t("quota.sort.cost")],
+    ];
+
+    const ntTokens = Number(noTeam.total_input_tokens || 0) + Number(noTeam.total_output_tokens || 0);
+    wrap.innerHTML = `
+      <div class="team-toolbar">
+        <input type="search" id="team-search" class="search-input team-search" placeholder="${esc(t("quota.search_placeholder"))}" value="${esc(quotaTeamView.query)}" aria-label="${esc(t("quota.search_placeholder"))}">
+        ${teamToolbarDropdown("plan", t("quota.filter_plan"), planEntries)}
+        ${teamToolbarDropdown("model", t("quota.filter_model"), modelEntries)}
+        ${teamToolbarDropdown("sort", t("quota.filter_sort"), sortEntries)}
+        <span id="team-count" class="team-count" role="status"></span>
+        <button type="button" class="btn-primary team-add" id="team-add">${esc(t("quota.create_team"))}</button>
+      </div>
+      <div class="team-grid" id="team-grid">${teams.map(teamCardHTML).join("")}</div>
+      <div id="team-pagination" class="team-pagination" hidden></div>
+      <section class="team-empty" id="team-empty" hidden></section>
+      <section class="team-card team-card-unassigned">
+        <div class="team-card-head">
+          <span class="team-symbol team-symbol-muted" aria-hidden="true">∅</span>
+          <div class="team-card-title"><button type="button" class="team-name" data-team-action="unassigned">${esc(t("quota.no_team_header"))}</button></div>
         </div>
-        <div class="quota-card-stats">
-          <div><span class="muted">${esc(t("teams.col.keys_count") || "Keys")}</span> <strong>${t1.key_count || 0}</strong></div>
-          <div><span class="muted">${esc(t("quota.col.tokens"))}</span> <strong>${formatNumber(tokens)}</strong></div>
-          <div><span class="muted">${esc(t("quota.col.cost"))}</span> <strong>$${esc(t1.total_cost || "0")}</strong></div>
+        <div class="team-card-body">
+          <div class="team-metrics">
+            <div><span>${esc(t("quota.card_keys"))}</span><strong>${Number(noTeam.key_count || 0)}</strong></div>
+            <div><span>${esc(t("quota.col.tokens"))}</span><strong title="${esc(ntTokens.toLocaleString())}">${esc(formatNumber(ntTokens))}</strong></div>
+            <div><span>${esc(t("quota.col.cost"))}</span><strong>$${esc(noTeam.total_cost || "0")}</strong></div>
+          </div>
+          <div class="team-card-actions">
+            <button class="btn-small" onclick="location.hash='#/admin/quota/unassigned'">${esc(t("quota.view_detail"))}</button>
+          </div>
         </div>
-        ${modelsHtml}
-        ${limitsHtml}
-        <div class="quota-card-actions">
-          <button class="btn-small" onclick="window._editTeam('${esc(t1.team_id)}')">${t("action.edit")}</button>
-          <button class="btn-small" onclick="location.hash='#/admin/quota/team/${encodeURIComponent(t1.team_id)}'">${t("quota.view_detail")}</button>
-          ${planSelect}
-          ${promptLogBtn}
-          <button class="btn-danger btn-small" onclick="window._deleteTeam('${esc(t1.team_id)}', ${t1.key_count || 0})">${t("action.delete")}</button>
-          <select class="search-input" style="max-width:140px" onchange="window._quotaTeamAction('${esc(t1.team_id)}', this.value); this.value=''">
-            <option value="">${esc(t("quota.actions_label"))}</option>
-            <option value="cumulative">${esc(t("quota.reset_cumulative"))}</option>
-            <option value="windows">${esc(t("quota.reset_windows"))}</option>
-            <option value="all">${esc(t("quota.reset_all"))}</option>
-          </select>
-        </div>
-      </div>`;
+      </section>`;
+    bindQuotaTeamPage();
+  }
+
+  // Filter/sort/paginate by toggling card visibility — the cards Map keeps
+  // DOM nodes stable so open dropdowns/checkbox state survive filtering.
+  function bindQuotaTeamPage() {
+    const wrap = document.getElementById("quota-overview-wrap");
+    const grid = document.getElementById("team-grid");
+    if (!wrap || !grid) return;
+    const cards = new Map([...grid.children].map((card) => [card.dataset.team, card]));
+    const paginationEl = document.getElementById("team-pagination");
+    const countEl = document.getElementById("team-count");
+    const emptyEl = document.getElementById("team-empty");
+
+    const updateTeamView = () => {
+      const teams = window._teams || [];
+      const tps = window._teamPlanState || { default_team_plan: null };
+      const query = quotaTeamView.query.trim().toLocaleLowerCase();
+      const list = teams.filter((tm) => {
+        if (query) {
+          const alias = String(tm.team_alias || "").toLocaleLowerCase();
+          const id = String(tm.team_id).toLocaleLowerCase();
+          if (!alias.includes(query) && !id.includes(query)) return false;
+        }
+        if (quotaTeamView.plan) {
+          const eff = tm.plan_explicit ? tm.plan_name : (tps.default_team_plan || "");
+          if (eff !== quotaTeamView.plan) return false;
+        }
+        if (quotaTeamView.model) {
+          const models = Array.isArray(tm.models) ? tm.models : [];
+          const full = models.length === 0 || models.includes("all-team-models");
+          if (!full && !models.includes(quotaTeamView.model)) return false;
+        }
+        return true;
+      });
+      if (quotaTeamView.sort === "name") {
+        list.sort((a, b) => teamNameOrder.compare(teamDisplayName(a), teamDisplayName(b)));
+      } else if (quotaTeamView.sort === "keys") {
+        list.sort((a, b) => (b.key_count || 0) - (a.key_count || 0));
+      } else if (quotaTeamView.sort === "cost") {
+        list.sort((a, b) => (Number(b.total_cost) || 0) - (Number(a.total_cost) || 0));
+      }
+      const pages = Math.max(1, Math.ceil(list.length / quotaTeamPageSize));
+      quotaTeamView.page = Math.min(quotaTeamView.page, pages);
+      const pageItems = list.slice((quotaTeamView.page - 1) * quotaTeamPageSize, quotaTeamView.page * quotaTeamPageSize);
+      const visible = new Set(pageItems.map((tm) => tm.team_id));
+      cards.forEach((card, id) => { card.hidden = !visible.has(id); });
+      pageItems.forEach((tm) => grid.appendChild(cards.get(tm.team_id)));
+      countEl.textContent = (query || quotaTeamView.plan || quotaTeamView.model)
+        ? t("quota.count_shown", { shown: list.length, total: teams.length })
+        : "";
+      const empty = list.length === 0;
+      emptyEl.hidden = !empty;
+      if (empty) emptyEl.innerHTML = `<p>${esc(teams.length ? t("quota.empty_filtered") : t("quota.empty_teams"))}</p>`;
+      paginationEl.hidden = empty;
+      paginationEl.innerHTML = empty ? "" : teamPagerHTML(quotaTeamView.page, list.length);
     };
 
-    let html = "";
-    if (teams.length > 0) {
-      html += `<h3 class="quota-section-title">${t("quota.teams_header")}</h3>`;
-      html += `<div class="quota-grid">${teams.map(teamCard).join("")}</div>`;
-    }
+    document.getElementById("team-search").addEventListener("input", (e) => {
+      quotaTeamView.query = e.target.value;
+      quotaTeamView.page = 1;
+      updateTeamView();
+    });
+    wrap.querySelectorAll(".team-toolbar-dropdown").forEach((dropdown) => {
+      const trigger = dropdown.querySelector("summary");
+      const options = dropdown.querySelectorAll("[data-team-option]");
+      options.forEach((option) => option.addEventListener("click", () => {
+        quotaTeamView[dropdown.dataset.teamField] = option.dataset.teamOption;
+        quotaTeamView.page = 1;
+        trigger.firstElementChild.textContent = option.textContent;
+        options.forEach((item) => item.setAttribute("aria-pressed", String(item === option)));
+        dropdown.open = false;
+        trigger.focus();
+        updateTeamView();
+      }));
+    });
+    paginationEl.addEventListener("click", (e) => {
+      const button = e.target.closest("[data-team-page]");
+      if (!button || button.disabled || button.hasAttribute("aria-current")) return;
+      quotaTeamView.page = Number(button.dataset.teamPage);
+      updateTeamView();
+      paginationEl.querySelector('[aria-current="page"]')?.focus({ preventScroll: true });
+      grid.scrollIntoView({ block: "start" });
+    });
+    document.getElementById("team-add").addEventListener("click", () => showCreateTeamModal());
 
-    // No-team card.
-    const ntTokens = Number(noTeam.total_input_tokens || 0) + Number(noTeam.total_output_tokens || 0);
-    html += `<h3 class="quota-section-title">${t("quota.no_team_header")}</h3>`;
-    html += `<div class="quota-grid"><div class="quota-card">
-      <div class="quota-card-header">
-        <strong>${t("quota.no_team_header")}</strong>
-      </div>
-      <div class="quota-card-stats">
-        <div><span class="muted">${esc(t("teams.col.keys_count") || "Keys")}</span> <strong>${noTeam.key_count || 0}</strong></div>
-        <div><span class="muted">${esc(t("quota.col.tokens"))}</span> <strong>${formatNumber(ntTokens)}</strong></div>
-        <div><span class="muted">${esc(t("quota.col.cost"))}</span> <strong>$${esc(noTeam.total_cost || "0")}</strong></div>
-      </div>
-      <div class="quota-card-actions">
-        <button class="btn-small" onclick="location.hash='#/admin/quota/unassigned'">${t("quota.view_detail")}</button>
-      </div>
-    </div></div>`;
-
-    wrap.innerHTML = html;
+    bindTeamModelControls(updateTeamView);
+    bindTeamPlanControls();
+    updateTeamView();
   }
+
+  // Inline allowed-models editing: checkbox change → styled confirm →
+  // PUT /admin/teams/{id} {models} (partial update, alias untouched via
+  // COALESCE). On cancel/failure the control rolls back to server truth.
+  function bindTeamModelControls(updateTeamView) {
+    document.querySelectorAll(".team-model-select").forEach((control) => {
+      const teamId = control.dataset.team;
+      const allCb = control.querySelector('input[value="all-team-models"]');
+      const modelCbs = [...control.querySelectorAll('input[type="checkbox"]:not([value="all-team-models"])')];
+      if (allCb.checked) modelCbs.forEach((cb) => (cb.disabled = true));
+      control.addEventListener("change", async () => {
+        const team = (window._teams || []).find((x) => x.team_id === teamId);
+        const selected = modelCbs.filter((cb) => cb.checked).map((cb) => cb.value);
+        // Full access (all-models checked or nothing checked) submits []
+        // per litellm semantic — an empty selection is NOT "no models".
+        const newValue = (allCb.checked || selected.length === 0) ? [] : selected;
+        modelCbs.forEach((cb) => (cb.disabled = allCb.checked));
+        const label = control.querySelector("summary > span");
+        const preview = (allCb.checked || selected.length === 0) ? t("quota.team_models_all") : selected.join(", ");
+        label.textContent = preview;
+        label.title = preview;
+        const ok = await uiConfirm(
+          t("quota.confirm.change_models", { team: team ? teamDisplayName(team) : teamId }),
+          { title: t("quota.team_models_title"), confirmLabel: t("action.save") }
+        );
+        if (!ok) { restoreTeamModelChecks(control, team ? team.models : []); return; }
+        try {
+          await api("/admin/teams/" + encodeURIComponent(teamId), {
+            method: "PUT",
+            body: JSON.stringify({ models: newValue }),
+            skipConfirm: true,
+          });
+          // Models-only PUT changes no server-side aggregates; patch the
+          // cache in place so the model filter stays truthful without a
+          // full refetch.
+          if (team) team.models = newValue;
+          if (quotaTeamView.model) updateTeamView();
+        } catch (err) {
+          alert(t("common.error_prefix", { message: err.message }));
+          restoreTeamModelChecks(control, team ? team.models : []);
+        }
+      });
+    });
+  }
+
+  // Inline plan editing: radio change → styled confirm → POST/DELETE
+  // /admin/team-assignments (window._changeTeamPlan reloads the overview —
+  // effective limits come from the server and can't be patched locally).
+  function bindTeamPlanControls() {
+    document.querySelectorAll(".team-plan-dropdown").forEach((control) => {
+      const teamId = control.dataset.team;
+      const radios = [...control.querySelectorAll('input[type="radio"]')];
+      const label = control.querySelector("summary > span");
+      let lastChecked = radios.find((r) => r.checked);
+      const revert = () => {
+        if (lastChecked) lastChecked.checked = true;
+        const text = lastChecked && lastChecked.value ? lastChecked.value : teamDefaultPlanLabel();
+        label.textContent = text;
+        label.title = text;
+      };
+      radios.forEach((radio) => radio.addEventListener("change", async () => {
+        if (!radio.checked) return;
+        const team = (window._teams || []).find((x) => x.team_id === teamId);
+        const planDisp = radio.value || teamDefaultPlanLabel();
+        const ok = await uiConfirm(
+          t("quota.confirm.change_plan", { team: team ? teamDisplayName(team) : teamId, plan: planDisp }),
+          { title: t("teams.col.plan"), confirmLabel: t("action.save") }
+        );
+        if (!ok) { revert(); return; }
+        const success = await window._changeTeamPlan(teamId, radio.value);
+        if (success) lastChecked = radio;
+        else revert();
+      }));
+    });
+  }
+
+  // Registered ONCE at load: #quota-overview-wrap persists across renders —
+  // a per-render listener would stack and fire duplicate confirms. Covers
+  // team cards (menu items, name link) and the unassigned card.
+  document.getElementById("quota-overview-wrap").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-team-action]");
+    if (!btn) return;
+    const action = btn.dataset.teamAction;
+    if (action === "unassigned") { location.hash = "#/admin/quota/unassigned"; return; }
+    const card = btn.closest("[data-team]");
+    if (!card) return;
+    const teamId = card.dataset.team;
+    const team = (window._teams || []).find((x) => x.team_id === teamId);
+    const displayName = team ? teamDisplayName(team) : teamId;
+    const menu = btn.closest(".team-menu");
+    if (menu) menu.open = false;
+
+    if (action === "detail") {
+      location.hash = "#/admin/quota/team/" + encodeURIComponent(teamId);
+      return;
+    }
+    if (action === "rename") { window._renameTeam(teamId); return; }
+    if (action === "log") {
+      const isExcluded = (window._promptLogExcludedTeams || []).includes(teamId);
+      const stateKey = isExcluded ? "quota.confirm.toggle_log_on" : "quota.confirm.toggle_log_off";
+      const ok = await uiConfirm(
+        t("quota.confirm.toggle_log", { state: t(stateKey), team: displayName }),
+        { confirmLabel: t(stateKey) }
+      );
+      if (!ok) return;
+      try {
+        await api("/admin/prompt-log/team", {
+          method: "POST",
+          body: JSON.stringify({ team_id: teamId, excluded: !isExcluded }),
+          skipConfirm: true,
+        });
+        loadQuotaOverview();
+      } catch (err) { alert(t("common.error_prefix", { message: err.message })); }
+      return;
+    }
+    if (action === "reset_cumulative" || action === "reset_windows" || action === "reset_all") {
+      const scope = action.replace("reset_", "");
+      const ok = await uiConfirm(t("quota.confirm_reset_team_" + scope), { danger: scope === "all" });
+      if (!ok) return;
+      const suffix = scope === "all" ? "" : "/" + scope;
+      try {
+        await api(`/admin/quota/reset/team/${encodeURIComponent(teamId)}${suffix}`, { method: "POST", skipConfirm: true });
+        loadQuotaOverview();
+      } catch (err) { alert(t("common.error_prefix", { message: err.message })); }
+      return;
+    }
+    if (action === "delete") {
+      const keyCount = Number((team && team.key_count) || 0);
+      if (keyCount > 0) { alert(t("alert.cannot_delete_team", { count: keyCount })); return; }
+      const ok = await uiConfirm(
+        t("quota.confirm.delete_team", { team: displayName }),
+        { danger: true, confirmLabel: t("action.delete") }
+      );
+      if (!ok) return;
+      try {
+        await api("/admin/teams/" + encodeURIComponent(teamId), { method: "DELETE", skipConfirm: true });
+        loadQuotaOverview();
+      } catch (err) { alert(t("common.error_prefix", { message: err.message })); }
+      return;
+    }
+  });
+
+  // Close any open card menu / dropdown when clicking elsewhere or pressing
+  // Escape (details popups are pure CSS; registered once at load).
+  document.addEventListener("click", (e) => {
+    document.querySelectorAll(".team-menu[open], .team-toolbar-dropdown[open], .team-model-select[open], .team-plan-dropdown[open]").forEach((d) => {
+      if (!d.contains(e.target)) d.open = false;
+    });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    document.querySelectorAll(".team-menu[open], .team-toolbar-dropdown[open], .team-model-select[open], .team-plan-dropdown[open]").forEach((d) => {
+      d.open = false;
+      const s = d.querySelector("summary");
+      if (s) s.focus();
+    });
+  });
 
   async function renderQuotaTeamDetail(teamId) {
     await _renderQuotaKeysView({ teamId, titleSuffix: t("quota.teams_header") });
   }
 
-  // Totals strip above the quota overview — ps-card shape, same as plans and
-  // keys. Lifetime口径, fleet-wide: the value sums include the no-team
-  // rollup (most keys are unassigned; a "总量" card that silently skips
-  // them would read 0 on a busy fleet). The feet then break out the
-  // unassigned share.
+  // Totals strip above the quota overview — team-stat-card shape (icon chip
+  // + main value + breakdown foot). Lifetime口径, fleet-wide: the value sums
+  // include the no-team rollup (most keys are unassigned; a "总量" card that
+  // silently skips them would read 0 on a busy fleet). The feet then break
+  // out the unassigned share.
   function renderTeamsSummary(teams, noTeam) {
     const wrap = document.getElementById("teams-summary-wrap");
     if (!wrap) return;
@@ -10009,36 +10589,52 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
     inTok += Number(noTeam.total_input_tokens || 0);
     outTok += Number(noTeam.total_output_tokens || 0);
     cost += unassignedCost;
+    const icons = {
+      count: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+      spend: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z"/><path d="M8.5 6.5 12 12l3.5-5.5"/><path d="M8.5 12h7M8.5 15h7M12 12v6"/></svg>',
+      tokens: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>',
+    };
     const cards = [
       {
-        key: "count", value: String(teams.length), title: String(teams.length),
-        foot: t("teams.summary.count_foot", { keys: keyCount, unassigned: unassignedKeys }),
-        icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+        key: "count", value: String(teams.length),
+        foot: t("teams.summary.count_foot", { keys: formatNumber(keyCount), unassigned: formatNumber(unassignedKeys) }),
       },
       {
         key: "spend", value: "¥" + (cost >= 1e4 ? fmtCompact(cost) : cost.toLocaleString(undefined, { maximumFractionDigits: 2 })),
         title: "¥" + cost.toLocaleString(undefined, { maximumFractionDigits: 2 }),
         foot: t("teams.summary.spend_foot", { cost: unassignedCost.toLocaleString(undefined, { maximumFractionDigits: 2 }) }),
-        icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z"/><path d="M8.5 6.5 12 12l3.5-5.5"/><path d="M8.5 12h7M8.5 15h7M12 12v6"/></svg>',
       },
       {
         key: "tokens", value: fmtCompact(inTok + outTok), title: (inTok + outTok).toLocaleString(),
         foot: t("teams.summary.tokens_foot", { input: fmtCompact(inTok), output: fmtCompact(outTok) }),
-        icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>',
       },
     ];
-    wrap.innerHTML = cards.map((c, i) =>
-      '<section class="ps-card ps-card-' + ["blue", "violet", "orange"][i] + '">' +
-        '<div class="ps-card-main"><span>' + esc(t("teams.summary." + c.key)) + '</span>' +
-        '<strong title="' + esc(c.title || c.value) + '">' + esc(c.value) + "</strong></div>" +
-        '<div class="ps-card-icon" aria-hidden="true">' + c.icon + "</div>" +
-        "<small>" + esc(c.foot) + "</small>" +
-      "</section>"
-    ).join("");
+    wrap.innerHTML = cards.map((c) => `
+      <article class="team-stat-card">
+        <div class="team-stat-head"><span>${esc(t("teams.summary." + c.key))}</span><span class="team-stat-icon" aria-hidden="true">${icons[c.key]}</span></div>
+        <div class="team-stat-value"><strong title="${esc(c.title || c.value)}">${esc(c.value)}</strong></div>
+        <div class="team-stat-foot">${esc(c.foot)}</div>
+      </article>`).join("");
   }
 
   async function renderQuotaUnassigned() {
     await _renderQuotaKeysView({ teamId: null, titleSuffix: t("quota.no_team_header") });
+  }
+
+  // Warm the overview caches (teams list, no-team rollup, plan state) for
+  // deep links that land on a detail view before the overview ever loaded.
+  async function warmQuotaCaches() {
+    try {
+      const data = await api("/admin/quota/overview");
+      window._teams = data.teams || [];
+      window._noTeamRollup = data.no_team || {};
+      const assignments = {};
+      (data.teams || []).forEach((tm) => {
+        if (tm.plan_explicit && tm.plan_name) assignments[tm.team_id] = tm.plan_name;
+      });
+      window._teamPlanState = { default_team_plan: data.default_team_plan || null, assignments };
+      return data;
+    } catch { return null; }
   }
 
   async function _renderQuotaKeysView({ teamId, titleSuffix }) {
@@ -10047,13 +10643,43 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
     quotaKeysPage = 1;
     quotaKeysSearch = "";
 
-    const backHref = "#/admin/quota";
+    const needFetch = teamId
+      ? !(window._teams || []).some((x) => x.team_id === teamId)
+      : !window._noTeamRollup || Object.keys(window._noTeamRollup).length === 0;
+    if (needFetch) await warmQuotaCaches();
+    const src = teamId
+      ? (window._teams || []).find((x) => x.team_id === teamId) || null
+      : window._noTeamRollup || null;
+
+    const headingHtml = (() => {
+      if (!teamId) {
+        return `<div class="team-detail-heading"><div><h1>${esc(titleSuffix)}</h1></div></div>`;
+      }
+      const name = src ? (src.team_alias || src.team_id) : teamId;
+      const tps = window._teamPlanState || { default_team_plan: null };
+      const planDisp = src ? (src.plan_explicit ? src.plan_name : (tps.default_team_plan || t("quota.team_plan_default"))) : "";
+      const models = src ? (Array.isArray(src.models) ? src.models : []) : [];
+      const isFull = models.length === 0 || models.includes("all-team-models");
+      const modelsDisp = isFull ? t("quota.team_models_all") : models.join(", ");
+      const sub = src ? `${esc(t("teams.col.plan"))}: ${esc(planDisp)} · ${esc(t("quota.team_models_title"))}: ${esc(modelsDisp)}` : "";
+      return `<div class="team-detail-heading">
+        <span class="team-symbol" aria-hidden="true">${esc(teamInitial(name))}</span>
+        <div><h1>${esc(name)}</h1>${sub ? `<p>${sub}</p>` : ""}</div>
+      </div>`;
+    })();
+
+    const metricsHtml = src ? `
+      <div class="team-metrics team-detail-metrics">
+        <div><span>${esc(t("quota.card_keys"))}</span><strong>${Number(src.key_count || 0)}</strong></div>
+        <div><span>${esc(t("quota.col.tokens"))}</span><strong>${esc(formatNumber(Number(src.total_input_tokens || 0) + Number(src.total_output_tokens || 0)))}</strong></div>
+        <div><span>${esc(t("quota.col.cost"))}</span><strong>$${esc(src.total_cost || "0")}</strong></div>
+      </div>` : "";
+
     wrap.innerHTML = `
-      <div class="section-header">
-        <h3>${esc(titleSuffix)} ${teamId ? "· " + esc(teamId) : ""}</h3>
-        <a href="${backHref}" class="btn-small" style="text-decoration:none;display:inline-block">${t("quota.back_to_overview")}</a>
-      </div>
-      <div class="keys-toolbar" style="margin-bottom:12px">
+      <a href="#/admin/quota" class="team-back">${esc(t("quota.back_to_overview"))}</a>
+      ${headingHtml}
+      ${metricsHtml}
+      <div class="keys-toolbar">
         <input type="text" id="quota-keys-search" placeholder="${esc(t("keys.search_placeholder"))}" class="search-input">
         <select id="quota-keys-sort" class="search-input" style="max-width:160px">
           <option value="cost">${t("quota.sort.cost")}</option>
@@ -10267,9 +10893,13 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
 
   window._quotaTeamAction = async (teamId, scope) => {
     if (!scope) return;
+    // Same styled-confirm contract as the card "..." menu — the native
+    // confirm() inside api() would double-prompt.
+    const ok = await uiConfirm(t("quota.confirm_reset_team_" + scope), { danger: scope === "all" });
+    if (!ok) return;
     const suffix = scope === "all" ? "" : `/${scope}`;
     try {
-      await api(`/admin/quota/reset/team/${encodeURIComponent(teamId)}${suffix}`, { method: "POST" });
+      await api(`/admin/quota/reset/team/${encodeURIComponent(teamId)}${suffix}`, { method: "POST", skipConfirm: true });
       // Refresh either detail page (if on team detail) or overview (if on overview).
       if (location.hash.includes("/admin/quota/team/")) {
         _loadQuotaKeys(teamId);
@@ -10282,12 +10912,6 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
   };
 
   // ── Admin: Team helpers (cards live in quota overview) ──
-  function formatTeamModels(models) {
-    if (!models || models.length === 0) return "all-team-models";
-    if (models.includes("all-team-models")) return "all-team-models";
-    return models.join(", ");
-  }
-
   window.showCreateTeamModal = function(prefill) {
     const p = prefill || {};
     // Explicit plan state cached from last quota_overview load.
@@ -10338,17 +10962,20 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
           team_alias: document.getElementById("m-team-alias").value.trim() || null,
           // Team full-access submits `[]` (empty array) per litellm semantic.
           // Legacy rows with ["all-team-models"] still render as full-access
-          // via renderTeamModels/formatTeamModels — no migration needed.
+          // via teamModelsControlHTML — no migration needed.
           models: modelsVal || [],
         };
         const selectedPlan = document.getElementById("m-team-plan").value;
         if (p.team_id) {
+          // The modal is itself the explicit intent — skip the native
+          // confirm() that api() would show on writes.
           await api("/admin/teams/" + encodeURIComponent(p.team_id), {
             method: "PUT",
             body: JSON.stringify({
               team_alias: body.team_alias,
               models: body.models,
             }),
+            skipConfirm: true,
           });
           // Follow-up team-assignment calls are part of the same user-initiated
           // save — skipConfirm avoids re-prompting (PUT above already confirmed).
@@ -10365,7 +10992,7 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
             });
           }
         } else {
-          await api("/admin/teams", { method: "POST", body: JSON.stringify(body) });
+          await api("/admin/teams", { method: "POST", body: JSON.stringify(body), skipConfirm: true });
           if (selectedPlan) {
             await api("/admin/team-assignments", {
               method: "POST",
@@ -10380,59 +11007,66 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
     });
   };
 
-  // Plan dropdown onchange: POST or DELETE the team-assignment.
-  // value="" means "use default_team_plan" (delete explicit assignment).
+  // Plan radio change (card inline control): POST or DELETE the
+  // team-assignment. value="" means "use default_team_plan" (delete
+  // explicit assignment). Confirm + skipConfirm — the styled confirm already
+  // ran in the caller (bindTeamPlanControls).
   window._changeTeamPlan = async (teamId, value) => {
     try {
       if (value) {
         await api("/admin/team-assignments", {
           method: "POST",
           body: JSON.stringify({ team_id: teamId, plan_name: value }),
+          skipConfirm: true,
         });
       } else {
         await api("/admin/team-assignments/" + encodeURIComponent(teamId), {
           method: "DELETE",
+          skipConfirm: true,
         });
       }
+      // Effective limits are server-computed — reload to refresh them.
       loadQuotaOverview();
-    } catch (err) { alert(t("common.error_prefix", { message: err.message })); }
+      return true;
+    } catch (err) {
+      alert(t("common.error_prefix", { message: err.message }));
+      return false;
+    }
   };
 
-  // Edit entry for the team card: prefills showCreateTeamModal with the
-  // team's current fields. Modal handles id (readonly), alias, models, and
-  // explicit plan assignment (the only four editable fields on a team).
-  window._editTeam = (teamId) => {
+  // Rename modal ("..." menu → Rename). PUT is a partial update — alias only,
+  // models untouched via COALESCE.
+  window._renameTeam = (teamId) => {
     const team = (window._teams || []).find((x) => x.team_id === teamId);
-    if (!team) {
-      alert(t("common.error_prefix", { message: "team not found in cache" }));
-      return;
-    }
-    showCreateTeamModal({
-      team_id: team.team_id,
-      team_alias: team.team_alias,
-      models: Array.isArray(team.models) ? team.models : [],
-    });
-  };
-
-  window._deleteTeam = async (teamId, keyCount) => {
-    if (keyCount > 0) {
-      alert(t("alert.cannot_delete_team", { count: keyCount }));
-      return;
-    }
-    try {
-      await api("/admin/teams/" + encodeURIComponent(teamId), { method: "DELETE" });
-      loadQuotaOverview();
-    } catch (err) { alert(t("common.error_prefix", { message: err.message })); }
-  };
-
-  window._toggleTeamPromptLog = async (teamId, isExcluded) => {
-    try {
-      await api('/admin/prompt-log/team', {
-        method: 'POST',
-        body: JSON.stringify({ team_id: teamId, excluded: !isExcluded }),
-      });
-      loadQuotaOverview();
-    } catch (err) { alert(t("common.error_prefix", { message: err.message })); }
+    if (!team) return;
+    showModal(`
+      <h3>${esc(t("quota.rename.title"))}</h3>
+      <div class="form-group">
+        <label>${esc(t("quota.rename.label"))}</label>
+        <input id="m-rename-alias" value="${esc(team.team_alias || "")}" maxlength="80">
+      </div>
+      <div class="modal-actions">
+        <button class="btn-secondary btn-inline" id="m-rename-cancel">${esc(t("action.cancel"))}</button>
+        <button class="btn-primary" id="m-rename-submit">${esc(t("action.save"))}</button>
+      </div>
+    `);
+    const input = document.getElementById("m-rename-alias");
+    input.focus();
+    input.select();
+    document.getElementById("m-rename-cancel").addEventListener("click", hideModal);
+    const submit = async () => {
+      try {
+        await api("/admin/teams/" + encodeURIComponent(teamId), {
+          method: "PUT",
+          body: JSON.stringify({ team_alias: input.value.trim() || null }),
+          skipConfirm: true,
+        });
+        hideModal();
+        loadQuotaOverview();
+      } catch (err) { alert(t("common.error_prefix", { message: err.message })); }
+    };
+    document.getElementById("m-rename-submit").addEventListener("click", submit);
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submit(); } });
   };
 
   // ── Admin: Logs ──────────────────────────────────────

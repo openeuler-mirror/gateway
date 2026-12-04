@@ -651,10 +651,16 @@
           <section id="admin-config" class="section">
             <div class="section-header">
               <h2 data-i18n="config.title">Configuration</h2>
-              <div>
-                <button class="btn-small" id="btn-export-config" data-i18n="action.export_config">Export Config</button>
-                <button class="btn-small" id="btn-writeback-config" data-i18n="action.writeback_config">Write Back Config</button>
-                <button class="btn-small" id="btn-reload-config-page" data-i18n="action.reload_config">Reload Config</button>
+            </div>
+            <div class="config-toolbar">
+              <div class="cfg-find">
+                <input type="search" id="cfg-search-input" data-i18n-ph="config.search.placeholder" placeholder="Search settings…" aria-label="Search settings">
+                <div class="cfg-search-results" id="cfg-search-results" hidden></div>
+              </div>
+              <div class="cfg-file-actions">
+                <button class="btn-small" id="btn-export-config"><svg class="cfg-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4"/></svg><span data-i18n="action.export_config">Export Config</span></button>
+                <button class="btn-small btn-primary" id="btn-writeback-config"><svg class="cfg-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h12l3 3v13H4V4h1Zm3 0v6h8V4M8 20v-6h8v6"/></svg><span data-i18n="action.writeback_config">Write Back Config</span></button>
+                <button class="btn-small" id="btn-reload-config-page"><svg class="cfg-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 5v5h-5m5 0a8 8 0 1 0 0 5"/></svg><span data-i18n="action.reload_config">Reload Config</span></button>
               </div>
             </div>
             <p class="modal-hint" data-i18n="config.intro">All settings live in config.yaml. Edits here write back in place and trigger a hot-reload.</p>
@@ -749,7 +755,6 @@
           <section id="admin-quota" class="section">
             <div class="section-header">
               <h2 data-i18n="quota.title">Quota Management</h2>
-              <button class="btn-small" id="btn-create-team" onclick="showCreateTeamModal()" data-i18n="quota.create_team">Create Team</button>
             </div>
             <div class="plans-summary" id="teams-summary-wrap"></div>
             <div id="quota-decision-base-wrap"></div>
