@@ -55,23 +55,31 @@ pub fn enforce_once(store: &SegmentStore, cfg: &RetentionConfig) -> io::Result<A
 
     if cfg.max_total_gb > 0 {
         let cap = cfg.max_total_gb * 1024 * 1024 * 1024;
-        loop {
-            let metas = store.sealed_metas();
-            let total: u64 = metas.iter().map(|m| m.bytes).sum();
-            if total <= cap || metas.is_empty() {
+        // Walk an oldest-first snapshot instead of re-reading the registry in
+        // a `loop { delete oldest }`: a candidate the validation chain keeps
+        // rejecting (corrupted segment, a segment left in the previous `dir`
+        // after a `dir` change, a racing external unlink) is never removed
+        // from the registry, so "delete the oldest" would select it again and
+        // again and spin forever. Each candidate is now tried at most once and
+        // a skipped one costs only its own bytes — the next older-than-cap
+        // candidate still gets deleted.
+        let mut total: u64 = store.sealed_metas().iter().map(|m| m.bytes).sum();
+        for meta in store.sealed_metas() {
+            if total <= cap {
                 break;
             }
-            delete_one(store, &metas[0], &mut report, "total-size cap");
+            if delete_one(store, &meta, &mut report, "total-size cap") {
+                total = total.saturating_sub(meta.bytes);
+            }
         }
     }
 
     if cfg.disk_pct_watermark > 0 {
         let dir = store.current_dir();
-        loop {
-            let metas = store.sealed_metas();
-            if metas.is_empty() {
-                break;
-            }
+        // Same bounded walk as above: the used-percentage is re-read per
+        // candidate, but a candidate that cannot be deleted no longer makes
+        // the pass retry it forever.
+        for meta in store.sealed_metas() {
             let Ok(avail) = fs2::available_space(&dir) else {
                 break;
             };
@@ -81,25 +89,28 @@ pub fn enforce_once(store: &SegmentStore, cfg: &RetentionConfig) -> io::Result<A
             if total == 0 {
                 break;
             }
-            let used_pct = (total - avail) * 100 / total;
+            let used_pct = total.saturating_sub(avail) * 100 / total;
             if used_pct < cfg.disk_pct_watermark as u64 {
                 break;
             }
-            delete_one(store, &metas[0], &mut report, "disk watermark");
+            delete_one(store, &meta, &mut report, "disk watermark");
         }
     }
 
     Ok(report)
 }
 
-fn delete_one(store: &SegmentStore, meta: &SealedMeta, report: &mut AgingReport, reason: &str) {
+/// Delete one candidate. Returns `true` only when the segment was actually
+/// removed (registry + disk); a rejected or failed candidate returns `false`
+/// so the caller's bounded loops can move on instead of retrying it forever.
+fn delete_one(store: &SegmentStore, meta: &SealedMeta, report: &mut AgingReport, reason: &str) -> bool {
     if let Err(why) = validate_candidate(store, meta) {
         tracing::warn!(
             path = ?meta.path,
             %why,
             "retention candidate rejected by the validation chain; skipping"
         );
-        return;
+        return false;
     }
     match store.remove_sealed(meta) {
         Ok(()) => {
@@ -113,9 +124,11 @@ fn delete_one(store: &SegmentStore, meta: &SealedMeta, report: &mut AgingReport,
                 reason,
                 "deleted sealed segment (retention)"
             );
+            true
         }
         Err(e) => {
             tracing::warn!(path = ?meta.path, error = %e, "retention delete failed; will retry next pass");
+            false
         }
     }
 }
@@ -239,6 +252,64 @@ mod tests {
         let report = enforce_once(&store, &cfg).unwrap();
         assert_eq!(report.deleted_segments, 1);
         assert_eq!(store.stats().sealed_segments, 0);
+    }
+
+    /// A registry-listed candidate whose content no longer verifies (bit rot,
+    /// truncated segment, a file left in the previous `dir` after a dir
+    /// change) can never be removed. Retention must finish the pass instead of
+    /// re-selecting it forever.
+    #[test]
+    fn enforce_once_terminates_when_candidate_cannot_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        store.append_entry(&entry("r1")).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(store.seal_active()).unwrap();
+        assert_eq!(store.stats().sealed_segments, 1);
+        std::fs::write(&store.sealed_metas()[0].path, b"corrupted").unwrap();
+
+        let cfg = crate::config::RetentionConfig {
+            enabled: true,
+            max_age_days: 0,
+            max_total_gb: 0,
+            disk_pct_watermark: 1, // always above → the loop wants to delete
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store2 = store.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(enforce_once(&store2, &cfg).map(|r| r.deleted_segments));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(deleted)) => assert_eq!(deleted, 0, "undeletable candidate must not be counted"),
+            Ok(Err(e)) => panic!("unexpected error: {e}"),
+            Err(_) => panic!("enforce_once still spinning after 5s (infinite retry loop)"),
+        }
+        assert_eq!(store.stats().sealed_segments, 1);
+    }
+
+    /// An undeletable candidate must not block the ones behind it: the pass
+    /// skips it and keeps deleting what it can.
+    #[test]
+    fn enforce_once_skips_undeletable_candidate_and_deletes_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for id in ["r1", "r2"] {
+            store.append_entry(&entry(id)).unwrap();
+            rt.block_on(store.seal_active()).unwrap();
+        }
+        assert_eq!(store.stats().sealed_segments, 2);
+        std::fs::write(&store.sealed_metas()[0].path, b"corrupted").unwrap();
+
+        let cfg = crate::config::RetentionConfig {
+            enabled: true,
+            max_age_days: 0,
+            max_total_gb: 0,
+            disk_pct_watermark: 1,
+        };
+        let report = enforce_once(&store, &cfg).unwrap();
+        assert_eq!(report.deleted_segments, 1, "the intact segment must still go");
+        assert_eq!(store.stats().sealed_segments, 1, "only the corrupt one remains");
     }
 
     #[test]
