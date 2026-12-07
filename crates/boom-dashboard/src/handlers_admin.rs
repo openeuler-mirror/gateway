@@ -3657,11 +3657,14 @@ pub async fn list_logs(
             let msg = e.to_string();
             tracing::error!("Dashboard list_logs query failed: {}", msg);
             if msg.contains("statement timeout") || msg.contains("canceling statement") {
-                return Json(json!({
-                    "error": "query timeout",
-                    "timeout_hint": true,
-                }))
-                .into_response();
+                return (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    Json(json!({
+                        "error": "query timeout",
+                        "timeout_hint": true,
+                    })),
+                )
+                    .into_response();
             }
             return (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
