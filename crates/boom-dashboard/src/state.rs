@@ -8,7 +8,7 @@ use boom_routing::{AliasStore, CostTemplateStore, DeploymentStore, InFlightTrack
 use boom_ctxaware::AgentStatsTracker;
 use dashmap::DashMap;
 use serde_json::Value;
-use sqlx::PgPool;
+use boom_db::DbPool;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
@@ -198,7 +198,7 @@ pub type AdminTx = mpsc::Sender<AdminCommand>;
 pub struct DashboardState {
     /// Dashboard-only DB pool (max=3), isolated from the forwarding path's
     /// pool (max=30). Heavy stats aggregations cannot starve request forwarding.
-    pub db_pool: Option<PgPool>,
+    pub db_pool: Option<DbPool>,
     pub plan_store: Arc<PlanStore>,
     pub limiter: Arc<SlidingWindowLimiter>,
     /// Deployment store for model reads.
@@ -289,7 +289,7 @@ pub struct DashboardState {
 
 impl DashboardState {
     pub fn new(
-        db_pool: Option<PgPool>,
+        db_pool: Option<DbPool>,
         plan_store: Arc<PlanStore>,
         limiter: Arc<SlidingWindowLimiter>,
         deployment_store: Arc<DeploymentStore>,

@@ -9,7 +9,7 @@
 
 use std::sync::RwLock;
 
-use sqlx::PgPool;
+use boom_db::DbPool;
 
 /// Parse a JSONB `headers` value (array of strings). Returns `None` on
 /// malformed data — callers treat that as "use the empty list" rather than
@@ -49,10 +49,10 @@ impl UserTagStore {
     /// No `ON CONFLICT` (GaussDB/openGauss don't support it): the insert race
     /// with a concurrently-booting instance is handled by re-reading the row
     /// when the insert loses — same tolerance philosophy as
-    /// `boom_core::gaussdb_upsert!`.
+    /// `boom_db::gaussdb_upsert!`.
     pub async fn adopt_headers_db(
         &self,
-        pool: &PgPool,
+        pool: &DbPool,
         yaml_default: Option<Vec<String>>,
     ) -> Result<Vec<String>, sqlx::Error> {
         let current: Option<serde_json::Value> =
@@ -112,11 +112,11 @@ impl UserTagStore {
     /// DB first, memory only on success).
     pub async fn set_headers_db(
         &self,
-        pool: &PgPool,
+        pool: &DbPool,
         headers: Vec<String>,
     ) -> Result<(), sqlx::Error> {
         let json = serde_json::to_value(&headers).unwrap_or(serde_json::json!([]));
-        boom_core::gaussdb_upsert!(
+        boom_db::gaussdb_upsert!(
             pool,
             || sqlx::query(
                 "UPDATE boom_user_tag_config SET headers = $1, updated_at = NOW() WHERE id = 1",

@@ -2,7 +2,7 @@
 //! boom_request_log 的全部 SQL。Dashboard 的日志/DFX 页通过本模块查询,
 //! 不再手写他人表的 SQL。
 
-use sqlx::PgPool;
+use boom_db::DbPool;
 
 /// 上限:有界精确计数的截断值。计数子查询取到该值即止(成本 O(cap)),
 /// 总数达到上限时返回 total_capped,UI 显示"1000+ pages"。
@@ -85,12 +85,10 @@ fn escape_like(v: &str) -> String {
     v.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
 
-async fn begin_with_timeout(pool: &PgPool) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET LOCAL statement_timeout = '10s'")
-        .execute(&mut *tx)
-        .await?;
-    Ok(tx)
+async fn begin_with_timeout(
+    pool: &DbPool,
+) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, sqlx::Error> {
+    boom_db::begin_with_timeout(pool).await
 }
 
 /// 日志查询(带列筛选 + 分页 + 有界计数)。
@@ -99,7 +97,7 @@ async fn begin_with_timeout(pool: &PgPool) -> Result<sqlx::Transaction<'_, sqlx:
 /// - 列筛选:ILIKE 子串(值经 escape_like),stream 是静态 WHERE
 /// - 取 per_page+1 探测 has_next;计数子查询截断在 LOGS_COUNT_CAP
 /// - 主/计数双查询跑在同一事务内,10s statement_timeout 防全表扫挂死
-pub async fn list_logs(pool: &PgPool, query: LogsQuery) -> Result<LogsPage, sqlx::Error> {
+pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, sqlx::Error> {
     let (page, per_page) = normalize_pagination(query.page, query.per_page);
     let offset = (page - 1) * per_page;
 
@@ -325,7 +323,7 @@ pub fn has_next(page: &LogsPage) -> bool {
 /// 用户密钥日志(用户面板"我的请求"页):单 key 分页 + 有界计数。
 /// 返回的 LogRow 只填用户面板需要的列,其余为默认 None/0。
 pub async fn list_logs_for_key(
-    pool: &PgPool,
+    pool: &DbPool,
     key_hash: &str,
     page: i64,
     per_page: i64,

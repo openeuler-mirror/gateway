@@ -6,7 +6,7 @@
 //! read the switch, seeding the row from the YAML default when absent).
 
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use boom_db::DbPool;
 
 use crate::BlockRuleStore;
 use boom_config::{BlockAction, BlockRule, MatchCondition};
@@ -114,7 +114,7 @@ impl BlockRuleStore {
     }
 
     /// List all rules from DB (dashboard table view).
-    pub async fn list_all_db(pool: &PgPool) -> Result<Vec<BlockRuleRow>, sqlx::Error> {
+    pub async fn list_all_db(pool: &DbPool) -> Result<Vec<BlockRuleRow>, sqlx::Error> {
         sqlx::query_as::<_, BlockRuleRow>(
             r#"SELECT rule_name, enabled, conditions, action, source, updated_at
                FROM boom_client_block_rule ORDER BY rule_name"#,
@@ -127,8 +127,8 @@ impl BlockRuleStore {
     /// The caller (dashboard handler) is expected to have run `compile_rule`
     /// for input validation already; a late compile failure here only skips
     /// the memory update (warned) — the DB row still wins on next reload.
-    pub async fn create_db(&self, pool: &PgPool, input: &BlockRuleInput) -> Result<(), sqlx::Error> {
-        boom_core::gaussdb_upsert!(
+    pub async fn create_db(&self, pool: &DbPool, input: &BlockRuleInput) -> Result<(), sqlx::Error> {
+        boom_db::gaussdb_upsert!(
             pool,
             || sqlx::query(
                 r#"UPDATE boom_client_block_rule
@@ -155,7 +155,7 @@ impl BlockRuleStore {
     /// Update a rule in DB and memory. Returns false when the rule doesn't exist.
     pub async fn update_db(
         &self,
-        pool: &PgPool,
+        pool: &DbPool,
         rule_name: &str,
         input: &BlockRuleInput,
     ) -> Result<bool, sqlx::Error> {
@@ -188,7 +188,7 @@ impl BlockRuleStore {
     }
 
     /// Delete a rule from DB and memory. Returns true if it existed.
-    pub async fn delete_db(&self, pool: &PgPool, rule_name: &str) -> Result<bool, sqlx::Error> {
+    pub async fn delete_db(&self, pool: &DbPool, rule_name: &str) -> Result<bool, sqlx::Error> {
         let result = sqlx::query(r#"DELETE FROM boom_client_block_rule WHERE rule_name = $1"#)
             .bind(rule_name)
             .execute(pool)
@@ -226,8 +226,8 @@ impl BlockRuleStore {
     /// No `ON CONFLICT` (GaussDB/openGauss don't support it): the insert
     /// race with a concurrently-booting instance is handled by re-reading
     /// the row when the insert loses — same tolerance philosophy as
-    /// `boom_core::gaussdb_upsert!`.
-    pub async fn adopt_enabled_db(&self, pool: &PgPool, yaml_default: bool) -> Result<bool, sqlx::Error> {
+    /// `boom_db::gaussdb_upsert!`.
+    pub async fn adopt_enabled_db(&self, pool: &DbPool, yaml_default: bool) -> Result<bool, sqlx::Error> {
         let current: Option<bool> = sqlx::query_scalar::<_, bool>(
             r#"SELECT enabled FROM boom_client_blocklist_state WHERE id = 1"#,
         )
@@ -265,8 +265,8 @@ impl BlockRuleStore {
     }
 
     /// Flip the global `enabled` switch in DB and memory.
-    pub async fn set_enabled_db(&self, pool: &PgPool, enabled: bool) -> Result<(), sqlx::Error> {
-        boom_core::gaussdb_upsert!(
+    pub async fn set_enabled_db(&self, pool: &DbPool, enabled: bool) -> Result<(), sqlx::Error> {
+        boom_db::gaussdb_upsert!(
             pool,
             || sqlx::query(
                 r#"UPDATE boom_client_blocklist_state

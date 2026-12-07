@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 boom-core = { path = "../boom-core" }
+boom-db = { path = "../boom-db" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }

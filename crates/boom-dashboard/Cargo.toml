@@ -9,6 +9,7 @@ debug-tools = []
 
 [dependencies]
 boom-core = { path = "../boom-core" }
+boom-db = { path = "../boom-db" }
 boom-flowcontrol = { path = "../boom-flowcontrol" }
 boom-limiter = { path = "../boom-limiter" }
 boom-routing = { path = "../boom-routing" }

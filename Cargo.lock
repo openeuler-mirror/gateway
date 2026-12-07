@@ -299,6 +299,7 @@ version = "1.1.3-RC2"
 dependencies = [
  "arc-swap",
  "boom-core",
+ "boom-db",
  "boom-state",
  "chrono",
  "serde",
@@ -314,6 +315,7 @@ version = "1.1.3-RC2"
 dependencies = [
  "async-trait",
  "boom-core",
+ "boom-db",
  "chrono",
  "hex",
  "moka",
@@ -353,7 +355,6 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
- "sqlx",
  "thiserror",
  "tokio",
  "uuid",
@@ -376,6 +377,7 @@ dependencies = [
  "boom-audit",
  "boom-core",
  "boom-ctxaware",
+ "boom-db",
  "boom-flowcontrol",
  "boom-gatekeeper",
  "boom-limiter",
@@ -396,6 +398,15 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "boom-db"
+version = "1.1.3-RC2"
+dependencies = [
+ "sqlx",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -452,6 +463,7 @@ version = "1.1.3-RC2"
 dependencies = [
  "boom-config",
  "boom-core",
+ "boom-db",
  "boom-state",
  "chrono",
  "regex",
@@ -494,6 +506,7 @@ dependencies = [
  "async-trait",
  "boom-config",
  "boom-core",
+ "boom-db",
  "boom-state",
  "chrono",
  "dashmap",
@@ -522,6 +535,7 @@ dependencies = [
  "boom-core",
  "boom-ctxaware",
  "boom-dashboard",
+ "boom-db",
  "boom-flowcontrol",
  "boom-gatekeeper",
  "boom-hooks-sdk",
@@ -628,6 +642,7 @@ name = "boom-responses"
 version = "1.1.3-RC2"
 dependencies = [
  "boom-core",
+ "boom-db",
  "serde",
  "serde_json",
  "sqlx",
@@ -656,6 +671,7 @@ dependencies = [
  "boom-config",
  "boom-core",
  "boom-ctxaware",
+ "boom-db",
  "boom-flowcontrol",
  "boom-state",
  "chrono",
@@ -678,6 +694,7 @@ name = "boom-state"
 version = "1.1.3-RC2"
 dependencies = [
  "boom-core",
+ "boom-db",
  "chrono",
  "libc",
  "sqlx",
@@ -690,6 +707,7 @@ version = "1.1.3-RC2"
 dependencies = [
  "async-trait",
  "boom-core",
+ "boom-db",
  "chrono",
  "serde",
  "sqlx",

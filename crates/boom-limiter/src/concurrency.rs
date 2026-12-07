@@ -424,7 +424,7 @@ impl PlanStore {
     /// first would collide. `None` clears the default without setting a new
     /// one. Returns Ok(false) when the target plan does not exist.
     pub async fn set_default_db(
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         plan_store: &PlanStore,
         name: Option<&str>,
     ) -> Result<bool, sqlx::Error> {
@@ -433,7 +433,7 @@ impl PlanStore {
 
     /// Team-plan variant — swaps `is_default_team` the same way.
     pub async fn set_default_team_db(
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         plan_store: &PlanStore,
         name: Option<&str>,
     ) -> Result<bool, sqlx::Error> {
@@ -441,7 +441,7 @@ impl PlanStore {
     }
 
     async fn set_default_flag_db(
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         plan_store: &PlanStore,
         name: Option<&str>,
         team: bool,
@@ -939,8 +939,31 @@ impl PlanStore {
         Ok(plans.len())
     }
 
+    /// Adopt-pass backfill of the default_team_plan pointer for databases
+    /// from the dual-source era: the old sync persisted is_default (key
+    /// plans) but default_team_plan lived only in memory + YAML. Clears
+    /// any existing flag rows, then sets the named plan; returns rows
+    /// affected by the set (0 = plan name not in DB — caller warns).
+    /// Runs on the caller's transaction connection (`seed_if_empty`),
+    /// before the seed marker lands (exactly-once).
+    pub async fn adopt_default_team_plan_db(
+        conn: &mut sqlx::PgConnection,
+        plan_name: &str,
+    ) -> Result<u64, sqlx::Error> {
+        sqlx::query("UPDATE boom_rate_limit_plan SET is_default_team = false WHERE is_default_team")
+            .execute(&mut *conn)
+            .await?;
+        let adopted = sqlx::query(
+            "UPDATE boom_rate_limit_plan SET is_default_team = true, updated_at = NOW() WHERE name = $1",
+        )
+        .bind(plan_name)
+        .execute(&mut *conn)
+        .await?;
+        Ok(adopted.rows_affected())
+    }
+
     /// Restore key→plan assignments from DB.
-    pub async fn restore_assignments_from_db(&self, pool: &sqlx::PgPool) {
+    pub async fn restore_assignments_from_db(&self, pool: &boom_db::DbPool) {
         match sqlx::query_as::<_, (String, Option<String>)>(
             r#"SELECT key_hash, plan_name FROM boom_key_plan_assignment"#,
         )
@@ -961,7 +984,7 @@ impl PlanStore {
     }
 
     /// Restore team→plan assignments from DB.
-    pub async fn restore_team_assignments_from_db(&self, pool: &sqlx::PgPool) {
+    pub async fn restore_team_assignments_from_db(&self, pool: &boom_db::DbPool) {
         match sqlx::query_as::<_, (String, String)>(
             r#"SELECT team_id, plan_name FROM boom_team_plan_assignment"#,
         )
@@ -988,7 +1011,7 @@ impl PlanStore {
     /// reading the survivors, so admission decisions continue on the old
     /// state while the diff applies. Explicit no-plan rows
     /// (plan_name NULL → Some(None)) keep their three-state meaning.
-    pub async fn reconcile_assignments_from_db(&self, pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    pub async fn reconcile_assignments_from_db(&self, pool: &boom_db::DbPool) -> Result<(), sqlx::Error> {
         let rows = sqlx::query_as::<_, (String, Option<String>)>(
             r#"SELECT key_hash, plan_name FROM boom_key_plan_assignment"#,
         )
@@ -1044,7 +1067,7 @@ impl PlanStore {
     }
 
     /// Upsert a plan in DB (source='db') and update memory.
-    pub async fn upsert_plan_db(&self, pool: &sqlx::PgPool, plan: &RateLimitPlan) -> Result<(), sqlx::Error> {
+    pub async fn upsert_plan_db(&self, pool: &boom_db::DbPool, plan: &RateLimitPlan) -> Result<(), sqlx::Error> {
         let wl = serde_json::to_value(&plan.window_limits).unwrap_or(serde_json::json!([]));
         let schedule_json = serde_json::to_value(
             plan.schedule.iter().map(|s| serde_json::json!({
@@ -1059,7 +1082,7 @@ impl PlanStore {
         let name = &plan.name;
         let type_str = match plan.r#type { PlanType::Key => "key", PlanType::Team => "team" };
 
-        boom_core::gaussdb_upsert!(
+        boom_db::gaussdb_upsert!(
             pool,
             || sqlx::query(
                 r#"UPDATE boom_rate_limit_plan
@@ -1113,7 +1136,7 @@ impl PlanStore {
     /// referencing the plan are removed in the same call — orphaned
     /// assignments must not survive the delete (they would resurrect as
     /// silent default-plan followers on the next restore).
-    pub async fn delete_plan_db(&self, pool: &sqlx::PgPool, name: &str) -> Result<bool, sqlx::Error> {
+    pub async fn delete_plan_db(&self, pool: &boom_db::DbPool, name: &str) -> Result<bool, sqlx::Error> {
         let result = sqlx::query(r#"DELETE FROM boom_rate_limit_plan WHERE name = $1"#)
             .bind(name)
             .execute(pool)
@@ -1150,7 +1173,7 @@ impl PlanStore {
     /// cannot dirty the `boom_key_plan_assignment` table. The in-memory
     /// `assign_key` call after the DB write is a no-op type-wise (already
     /// validated); it just applies the assignment to memory.
-    pub async fn assign_key_db(&self, pool: &sqlx::PgPool, key_hash: &str, plan_name: &str) -> Result<(), String> {
+    pub async fn assign_key_db(&self, pool: &boom_db::DbPool, key_hash: &str, plan_name: &str) -> Result<(), String> {
         self.validate_plan_for_key(plan_name, key_hash)?;
         // GaussDB-compatible upsert: UPDATE → INSERT → UPDATE (no ON CONFLICT support).
         let updated = sqlx::query(
@@ -1216,7 +1239,7 @@ impl PlanStore {
     /// that disappears on restart.
     pub async fn assign_key_no_plan_db(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         key_hash: &str,
     ) -> Result<(), String> {
         let updated = sqlx::query(
@@ -1268,7 +1291,7 @@ impl PlanStore {
     }
 
     /// Unassign a key from its plan in DB and memory.
-    pub async fn unassign_key_db(&self, pool: &sqlx::PgPool, key_hash: &str) -> Result<bool, String> {
+    pub async fn unassign_key_db(&self, pool: &boom_db::DbPool, key_hash: &str) -> Result<bool, String> {
         let result = sqlx::query(r#"DELETE FROM boom_key_plan_assignment WHERE key_hash = $1"#)
             .bind(key_hash)
             .execute(pool)
@@ -1292,7 +1315,7 @@ impl PlanStore {
     ///
     /// Type check runs first — before any DB write — so a type=key plan
     /// cannot dirty the `boom_team_plan_assignment` table.
-    pub async fn assign_team_db(&self, pool: &sqlx::PgPool, team_id: &str, plan_name: &str) -> Result<(), String> {
+    pub async fn assign_team_db(&self, pool: &boom_db::DbPool, team_id: &str, plan_name: &str) -> Result<(), String> {
         self.validate_plan_for_team(plan_name, team_id)?;
         let updated = sqlx::query(
             r#"UPDATE boom_team_plan_assignment SET plan_name = $2 WHERE team_id = $1"#,
@@ -1332,7 +1355,7 @@ impl PlanStore {
     }
 
     /// Unassign a team from its plan in DB and memory.
-    pub async fn unassign_team_db(&self, pool: &sqlx::PgPool, team_id: &str) -> Result<bool, String> {
+    pub async fn unassign_team_db(&self, pool: &boom_db::DbPool, team_id: &str) -> Result<bool, String> {
         let result = sqlx::query(r#"DELETE FROM boom_team_plan_assignment WHERE team_id = $1"#)
             .bind(team_id)
             .execute(pool)
@@ -1352,7 +1375,7 @@ impl PlanStore {
     }
 
     /// Snapshot all plans from DB (for config export).
-    pub async fn snapshot_plans_db(pool: &sqlx::PgPool) -> Result<Vec<PlanRow>, sqlx::Error> {
+    pub async fn snapshot_plans_db(pool: &boom_db::DbPool) -> Result<Vec<PlanRow>, sqlx::Error> {
         sqlx::query_as::<_, PlanRow>(PLAN_SNAPSHOT_SELECT_SQL)
             .fetch_all(pool)
             .await

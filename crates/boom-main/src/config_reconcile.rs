@@ -27,7 +27,7 @@ use boom_limiter::{PlanStore, RateLimitPlan};
 use boom_routing::{
     AliasStore, CostTemplateStore, DeploymentStore, DeploymentInput, RequestRateTracker,
 };
-use sqlx::PgPool;
+use boom_db::DbPool;
 
 // ═══════════════════════════════════════════════════════════
 // Seed (boot-time, one-shot, marker-guarded)
@@ -62,7 +62,7 @@ pub struct SeedOutcome {
 /// as the imports. A crash mid-seed leaves the marker absent and partially
 /// filled tables — the next boot re-runs the per-table empty checks and only
 /// fills the gaps.
-pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<SeedOutcome> {
+pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<SeedOutcome> {
     let mut tx = pool
         .begin()
         .await
@@ -200,19 +200,11 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
         // persisted is_default (key plans) but default_team_plan lived only
         // in memory + YAML. Backfill the flag exactly once, before the
         // marker lands. is_default needs no adopt — the old sync maintained
-        // it on every boot.
-        sqlx::query("UPDATE boom_rate_limit_plan SET is_default_team = false WHERE is_default_team")
-            .execute(&mut *tx)
+        // it on every boot. SQL lives in boom-limiter (§3 table ownership).
+        let adopted = PlanStore::adopt_default_team_plan_db(&mut tx, dtp)
             .await
             .map_err(|e| anyhow::anyhow!("seed: adopt default_team_plan: {}", e))?;
-        let adopted = sqlx::query(
-            "UPDATE boom_rate_limit_plan SET is_default_team = true, updated_at = NOW() WHERE name = $1",
-        )
-        .bind(dtp)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed: adopt default_team_plan: {}", e))?;
-        if adopted.rows_affected() == 0 {
+        if adopted == 0 {
             tracing::warn!(
                 plan = %dtp,
                 "default_team_plan not found in DB — team default will be unset"
@@ -259,7 +251,7 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
 /// Stores the reconciler needs. Cost templates reconcile FIRST because
 /// deployment cost-rate derivation resolves through the CostTemplateStore.
 pub struct ReconcileDeps<'a> {
-    pub pool: &'a PgPool,
+    pub pool: &'a DbPool,
     pub deployment_store: &'a Arc<DeploymentStore>,
     pub alias_store: &'a Arc<AliasStore>,
     pub plan_store: &'a Arc<PlanStore>,
@@ -369,7 +361,7 @@ async fn reconcile_deployments(deps: &ReconcileDeps<'_>) -> anyhow::Result<()> {
 /// No wildcard reload — callers batching several models (reconcile) reload
 /// the wildcard once at the end instead of per model.
 pub async fn apply_model_rows_from_db(
-    pool: &PgPool,
+    pool: &DbPool,
     model_name: &str,
     deployment_store: &Arc<DeploymentStore>,
     flow_controller: &Arc<FlowController>,
@@ -475,7 +467,7 @@ pub async fn apply_model_rows_from_db(
 /// in DB. Called after per-model applies so the wildcard stays in sync
 /// without a full store clear+rebuild.
 pub async fn reload_wildcard_deployments(
-    pool: &PgPool,
+    pool: &DbPool,
     deployment_store: &Arc<DeploymentStore>,
 ) {
     let rows = match DeploymentStore::load_wildcard_rows(pool).await {
@@ -743,7 +735,7 @@ pub(crate) fn deployment_inputs_from_config(config: &Config) -> Vec<DeploymentIn
 /// An absent YAML section seeds ENABLED: with rules living in DB, "no YAML
 /// section" must not silently switch blocking off.
 pub async fn adopt_blocklist_enabled_db(
-    pool: &PgPool,
+    pool: &DbPool,
     store: &BlockRuleStore,
     config: &Config,
 ) -> Result<(), sqlx::Error> {
@@ -761,7 +753,7 @@ pub async fn adopt_blocklist_enabled_db(
 /// contact (fresh DB). After that the row is authoritative — the YAML value
 /// only provides the initial seed.
 pub async fn adopt_user_tag_headers_db(
-    pool: &PgPool,
+    pool: &DbPool,
     store: &boom_audit::UserTagStore,
     config: &Config,
 ) -> Result<(), sqlx::Error> {
@@ -777,7 +769,7 @@ pub async fn adopt_user_tag_headers_db(
 /// malformed row falls back to the seed value (the next dashboard PUT
 /// heals the row).
 pub async fn adopt_rate_limit_fallback_db(
-    pool: &PgPool,
+    pool: &DbPool,
     plan_store: &boom_limiter::PlanStore,
     config: &Config,
 ) -> Result<(), sqlx::Error> {
@@ -844,7 +836,7 @@ impl RouterBehavior {
 /// authoritative — the YAML fields are seed-only. A malformed row falls back
 /// to the seed value wholesale (the next dashboard PUT heals the row).
 pub async fn adopt_router_behavior_db(
-    pool: &PgPool,
+    pool: &DbPool,
     config: &mut Config,
 ) -> Result<(), sqlx::Error> {
     let seed = RouterBehavior::from_settings(&config.router_settings);
@@ -875,7 +867,7 @@ pub async fn adopt_router_behavior_db(
 /// shared policy against its own local segment directory). A malformed row
 /// falls back to the seed value wholesale (the next dashboard PUT heals it).
 pub async fn adopt_prompt_log_retention_db(
-    pool: &PgPool,
+    pool: &DbPool,
     prompt_log: &mut boom_promptlog::PromptLogConfig,
 ) -> Result<(), sqlx::Error> {
     let seed = prompt_log.retention.clone();

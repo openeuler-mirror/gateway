@@ -12,7 +12,7 @@
 pub mod migrations;
 
 use serde_json::Value;
-use sqlx::PgPool;
+use boom_db::DbPool;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResponseStoreError {
@@ -67,7 +67,7 @@ pub struct PersistTurn {
 /// the handler surfaces that as the P0-style 400 for `previous_response_id`.
 #[derive(Clone)]
 pub struct ResponseStore {
-    pool: Option<PgPool>,
+    pool: Option<DbPool>,
     /// Last-seen tunables from the boom_config general_settings row,
     /// refreshed by every mirror sync (boot / reload). Reads stay cheap and
     /// lock-free.
@@ -75,7 +75,7 @@ pub struct ResponseStore {
 }
 
 impl ResponseStore {
-    pub fn new(pool: Option<PgPool>) -> Self {
+    pub fn new(pool: Option<DbPool>) -> Self {
         Self { pool, settings: Default::default() }
     }
 
@@ -249,7 +249,7 @@ mod tests {
     /// production (fd97457: the upsert conflict clause; 2026-10: the PG 9.4
     /// interval-builder function in the persist INSERT). This self-scan
     /// fails the build if any construct the 9.2 kernel lacks is
-    /// reintroduced. Upserts must use `boom_core::gaussdb_upsert!`; interval
+    /// reintroduced. Upserts must use `boom_db::gaussdb_upsert!`; interval
     /// math must use `INTERVAL '..'` literals.
     #[test]
     fn sql_avoids_gaussdb_missing_constructs() {
@@ -265,7 +265,7 @@ mod tests {
             assert!(
                 !src.contains(b.as_str()),
                 "SQL construct `{b}` is not available on the GaussDB (PG 9.2) \
-                 deployment target — use boom_core::gaussdb_upsert! for upserts \
+                 deployment target — use boom_db::gaussdb_upsert! for upserts \
                  and `INTERVAL '..'` literals for interval math",
             );
         }
@@ -273,9 +273,9 @@ mod tests {
 
     /// DB-backed tests run only when a test database is provided; otherwise
     /// they soft-skip (local runs without PG stay green).
-    async fn test_pool() -> Option<PgPool> {
+    async fn test_pool() -> Option<DbPool> {
         let url = std::env::var("BOOM_RESPONSES_TEST_DATABASE_URL").ok()?;
-        match sqlx::PgPool::connect(&url).await {
+        match boom_db::DbPool::connect(&url).await {
             Ok(pool) => {
                 migrations::run(&pool).await.expect("migrations");
                 // Each run starts from a clean slate for its own ids.

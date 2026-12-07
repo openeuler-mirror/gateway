@@ -10,7 +10,8 @@
 //! by older binaries before the column existed → the "unknown" bucket.
 
 use serde::Serialize;
-use sqlx::{FromRow, PgPool};
+use sqlx::FromRow;
+use boom_db::DbPool;
 
 use crate::daily_stats::StatsRange;
 
@@ -74,7 +75,7 @@ pub struct InstanceSnapshot {
 /// Aggregate the per-instance breakdown for one range window.
 pub async fn query_instances(
     range: StatsRange,
-    pool: &PgPool,
+    pool: &DbPool,
 ) -> Result<InstanceSnapshot, sqlx::Error> {
     let (since, _, _) = range.window();
 

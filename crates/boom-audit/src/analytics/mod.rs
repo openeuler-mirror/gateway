@@ -26,11 +26,17 @@ use std::{
 use arc_swap::ArcSwapOption;
 use chrono::Utc;
 
+mod admin_stats;
 mod consumption;
 mod instance;
 mod model;
 mod schedule;
 
+pub use admin_stats::{
+    query_agent_buckets, query_anomaly_scan, query_deployment_summary_24h,
+    query_kvc_calibration, query_request_rate_buckets, AgentBucketRow, AnomalyDim, CenterRow,
+    DeploymentSummaryRow, GroupRow, KvcCalibAgg, KvcCalibCell, KvcCalibration, RateBucketRow,
+};
 pub use consumption::{
     query_consumption, query_key_consumption_detail, ConsumptionSeriesPoint, ConsumptionSnapshot,
     IpAgg, KeyAgg, KeyConsumptionDetail, KeySeriesPoint, TagAgg, TeamAgg,

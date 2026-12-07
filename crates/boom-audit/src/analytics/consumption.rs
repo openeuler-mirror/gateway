@@ -14,7 +14,8 @@
 //! index.
 
 use serde::Serialize;
-use sqlx::{FromRow, PgPool};
+use sqlx::FromRow;
+use boom_db::DbPool;
 
 use crate::daily_stats::StatsRange;
 
@@ -213,7 +214,7 @@ pub struct KeyConsumptionDetail {
 /// All queries share `WHERE created_at >= $1`.
 pub async fn query_consumption(
     range: StatsRange,
-    pool: &PgPool,
+    pool: &DbPool,
 ) -> Result<ConsumptionSnapshot, sqlx::Error> {
     let (since, bucket, total_slots) = range.window();
 
@@ -401,7 +402,7 @@ pub async fn query_consumption(
 pub async fn query_key_consumption_detail(
     key_hash: &str,
     range: StatsRange,
-    pool: &PgPool,
+    pool: &DbPool,
 ) -> Result<KeyConsumptionDetail, sqlx::Error> {
     let (since, bucket, total_slots) = range.window();
 

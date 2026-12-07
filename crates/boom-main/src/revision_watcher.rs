@@ -17,7 +17,7 @@
 //!   reconcile withholds its revision (retried next poll) and a periodic
 //!   full re-assertion bounds the staleness of any lost signal.
 
-use sqlx::PgPool;
+use boom_db::DbPool;
 use tokio::sync::broadcast::Receiver;
 
 use crate::config_reconcile::ReconcileDeps;
@@ -405,7 +405,7 @@ pub fn spawn_revision_watcher(state: AppState, mut shutdown: Receiver<()>) {
 /// an idempotent diff to memory. Errors propagate to the caller, which
 /// withholds the baseline — the retry happens on the next poll, not on
 /// the next bump of the category.
-async fn dispatch(category: &str, state: &AppState, pool: &PgPool) -> anyhow::Result<()> {
+async fn dispatch(category: &str, state: &AppState, pool: &DbPool) -> anyhow::Result<()> {
     let deps = ReconcileDeps {
         pool,
         deployment_store: &state.deployment_store,

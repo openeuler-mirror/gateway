@@ -4,7 +4,7 @@ use boom_core::types::AuthIdentity;
 use boom_core::GatewayError;
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use boom_db::DbPool;
 use std::collections::HashMap;
 use std::time::Duration;
 use tracing;
@@ -31,7 +31,7 @@ struct CachedToken {
 ///    `boom_team_table`, then cache the combined result
 /// 5. Validate: not blocked, not expired, budget OK
 pub struct DbAuthenticator {
-    db: Option<PgPool>,
+    db: Option<DbPool>,
     /// Master key for admin access (plain text, compared with constant-time comparison).
     master_key: Option<String>,
     /// Cache: hashed_token → CachedToken (token row + resolved team).
@@ -39,7 +39,7 @@ pub struct DbAuthenticator {
 }
 
 impl DbAuthenticator {
-    pub fn new(db: Option<PgPool>, master_key: Option<String>) -> Self {
+    pub fn new(db: Option<DbPool>, master_key: Option<String>) -> Self {
         Self {
             db,
             master_key,
@@ -201,7 +201,7 @@ impl DbAuthenticator {
     /// Called only on token-cache misses (results live in the CachedToken).
     async fn lookup_team(
         &self,
-        db: &PgPool,
+        db: &DbPool,
         team_id: &str,
     ) -> Result<(Vec<String>, Option<String>), GatewayError> {
 

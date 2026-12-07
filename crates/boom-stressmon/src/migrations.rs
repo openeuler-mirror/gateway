@@ -1,4 +1,4 @@
-use sqlx::PgPool;
+use boom_db::DbPool;
 
 /// One row per (instance, 10s bucket). PK gives idempotent placement for
 /// re-finalized buckets; the secondary index serves the incremental
@@ -22,7 +22,7 @@ pub fn stress_sample_ts_index_ddl() -> &'static str {
 CREATE INDEX IF NOT EXISTS idx_boom_stress_sample_ts ON boom_stress_sample (ts_secs)"#
 }
 
-pub async fn run(pool: &PgPool) -> Result<(), sqlx::Error> {
+pub async fn run(pool: &DbPool) -> Result<(), sqlx::Error> {
     sqlx::query(stress_sample_ddl()).execute(pool).await?;
     sqlx::query(stress_sample_ts_index_ddl()).execute(pool).await?;
     Ok(())

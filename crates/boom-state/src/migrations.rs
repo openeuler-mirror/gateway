@@ -1,4 +1,4 @@
-use sqlx::PgPool;
+use boom_db::DbPool;
 
 /// One row per live gateway process. `snapshot` is a JSON blob (TEXT,
 /// serialized by the caller) carrying coarse telemetry for the cluster
@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS boom_config_revision (
 "#
 }
 
-pub async fn run(pool: &PgPool) -> Result<(), sqlx::Error> {
+pub async fn run(pool: &DbPool) -> Result<(), sqlx::Error> {
     sqlx::query(instance_state_ddl()).execute(pool).await?;
     sqlx::query(config_revision_ddl()).execute(pool).await?;
     Ok(())

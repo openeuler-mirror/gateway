@@ -1,7 +1,7 @@
 use dashmap::DashMap;
 use dashmap::DashSet;
 use serde::Serialize;
-use sqlx::PgPool;
+use boom_db::DbPool;
 
 /// Column list for the alias upsert INSERT. Kept as a named const so the
 /// manifest cross-check test (tests::alias_sql_columns_match_manifest_fields)
@@ -133,7 +133,7 @@ impl AliasStore {
     }
 
     /// List all aliases from DB (for dashboard).
-    pub async fn list_all_db(pool: &PgPool) -> Result<Vec<AliasRow>, sqlx::Error> {
+    pub async fn list_all_db(pool: &DbPool) -> Result<Vec<AliasRow>, sqlx::Error> {
         sqlx::query_as::<_, AliasRow>(
             r#"SELECT alias_name, target_model, hidden, source, updated_at
                FROM boom_model_alias ORDER BY alias_name"#,
@@ -143,8 +143,8 @@ impl AliasStore {
     }
 
     /// Create or upsert an alias in DB (source='db') and update memory.
-    pub async fn create_db(&self, pool: &PgPool, input: &AliasInput) -> Result<(), sqlx::Error> {
-        boom_core::gaussdb_upsert!(
+    pub async fn create_db(&self, pool: &DbPool, input: &AliasInput) -> Result<(), sqlx::Error> {
+        boom_db::gaussdb_upsert!(
             pool,
             || sqlx::query(
                 r#"UPDATE boom_model_alias
@@ -171,7 +171,7 @@ impl AliasStore {
     }
 
     /// Update an alias in DB and memory.
-    pub async fn update_db(&self, pool: &PgPool, alias_name: &str, input: &AliasInput) -> Result<bool, sqlx::Error> {
+    pub async fn update_db(&self, pool: &DbPool, alias_name: &str, input: &AliasInput) -> Result<bool, sqlx::Error> {
         let result = sqlx::query(
             r#"UPDATE boom_model_alias
                SET target_model = $2, hidden = $3, updated_at = NOW()
@@ -199,7 +199,7 @@ impl AliasStore {
     }
 
     /// Delete an alias from DB and memory. Returns true if existed.
-    pub async fn delete_db(&self, pool: &PgPool, alias_name: &str) -> Result<bool, sqlx::Error> {
+    pub async fn delete_db(&self, pool: &DbPool, alias_name: &str) -> Result<bool, sqlx::Error> {
         let result = sqlx::query(
             r#"DELETE FROM boom_model_alias WHERE alias_name = $1"#,
         )
@@ -218,7 +218,7 @@ impl AliasStore {
     }
 
     /// Snapshot all aliases from DB (for config export).
-    pub async fn snapshot_db(pool: &PgPool) -> Result<Vec<(String, String)>, sqlx::Error> {
+    pub async fn snapshot_db(pool: &DbPool) -> Result<Vec<(String, String)>, sqlx::Error> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             r#"SELECT alias_name, target_model FROM boom_model_alias ORDER BY alias_name"#,
         )

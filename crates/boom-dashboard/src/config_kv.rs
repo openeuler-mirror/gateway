@@ -10,9 +10,9 @@
 //! after which the DB value is authoritative and the YAML field is inert.
 //! Dashboard writes go through `set_*` (DB first, memory second via the
 //! caller). GaussDB has no `ON CONFLICT` — upserts use
-//! `boom_core::gaussdb_upsert!`.
+//! `boom_db::gaussdb_upsert!`.
 
-use sqlx::PgPool;
+use boom_db::DbPool;
 
 /// Metrics channel switch (`trace.metrics.enabled` YAML field is seed-only).
 pub const TRACE_METRICS_ENABLED: &str = "trace_metrics_enabled";
@@ -57,13 +57,13 @@ fn value_to_bool(v: serde_json::Value) -> Option<bool> {
 
 /// Read a boolean KV entry. `None` when the key is absent or the value is
 /// not a JSON bool (caller decides whether to seed or warn).
-pub async fn get_bool(pool: &PgPool, key: &str) -> Result<Option<bool>, sqlx::Error> {
+pub async fn get_bool(pool: &DbPool, key: &str) -> Result<Option<bool>, sqlx::Error> {
     Ok(get_value(pool, key).await?.and_then(value_to_bool))
 }
 
 /// Read an arbitrary JSON KV entry. `None` when the key is absent.
 pub async fn get_value(
-    pool: &PgPool,
+    pool: &DbPool,
     key: &str,
 ) -> Result<Option<serde_json::Value>, sqlx::Error> {
     sqlx::query_scalar::<_, serde_json::Value>("SELECT value FROM boom_config WHERE key = $1")
@@ -73,17 +73,17 @@ pub async fn get_value(
 }
 
 /// Write a boolean KV entry (UPDATE → INSERT race-tolerant upsert).
-pub async fn set_bool(pool: &PgPool, key: &str, value: bool) -> Result<(), sqlx::Error> {
+pub async fn set_bool(pool: &DbPool, key: &str, value: bool) -> Result<(), sqlx::Error> {
     set_value(pool, key, serde_json::Value::Bool(value)).await
 }
 
 /// Write an arbitrary JSON KV entry (UPDATE → INSERT race-tolerant upsert).
 pub async fn set_value(
-    pool: &PgPool,
+    pool: &DbPool,
     key: &str,
     json: serde_json::Value,
 ) -> Result<(), sqlx::Error> {
-    boom_core::gaussdb_upsert!(
+    boom_db::gaussdb_upsert!(
         pool,
         || {
             sqlx::query("UPDATE boom_config SET value = $1, updated_at = NOW() WHERE key = $2")
@@ -102,7 +102,7 @@ pub async fn set_value(
 /// value) on first boot when the row is absent. A malformed stored value is
 /// treated as absent — the next `set_bool` heals it. An insert race with a
 /// concurrently-booting instance resolves by re-reading the winner's row.
-pub async fn adopt_bool(pool: &PgPool, key: &str, seed: bool) -> Result<bool, sqlx::Error> {
+pub async fn adopt_bool(pool: &DbPool, key: &str, seed: bool) -> Result<bool, sqlx::Error> {
     if let Some(v) = get_bool(pool, key).await? {
         return Ok(v);
     }
@@ -115,7 +115,7 @@ pub async fn adopt_bool(pool: &PgPool, key: &str, seed: bool) -> Result<bool, sq
 /// typed struct; a malformed row should be treated by the caller as "use the
 /// seed" (the next `set_value` heals it).
 pub async fn adopt_value(
-    pool: &PgPool,
+    pool: &DbPool,
     key: &str,
     seed: serde_json::Value,
 ) -> Result<serde_json::Value, sqlx::Error> {

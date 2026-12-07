@@ -22,6 +22,7 @@ members = [
     "crates/boom-gatekeeper",
     "crates/boom-state",
     "crates/boom-otlp",
+    "crates/boom-db",
     "crates/example-hooks",
     "crates/boom-responses",
     "dt-test",

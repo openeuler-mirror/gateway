@@ -29,7 +29,7 @@ CREATE INDEX IF NOT EXISTS idx_request_log_model ON boom_request_log(model);
 /// Run the request_log migration on a single connection (DDL is idempotent).
 ///
 /// The caller is expected to have set `lock_timeout` on `conn` already —
-/// `boom_dashboard::migrations::run_migrations` does this for the whole
+/// boom-main's `run_all_migrations` does this for the whole
 /// migration sequence. All `boom_request_log` DDL lives here, the sole owner
 /// of that table per the architecture rules.
 pub async fn run_request_log_migration(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {

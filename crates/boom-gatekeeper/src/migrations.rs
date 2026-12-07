@@ -1,6 +1,6 @@
 //! DDL for the `boom_client_block_rule` table and the
 //! `boom_client_blocklist_state` single-row table (owned by this crate,
-//! applied centrally by `boom_dashboard::migrations::run_migrations`).
+//! applied centrally by boom-main's `migrations.rs` orchestrator).
 
 /// Idempotent DDL — `CREATE TABLE IF NOT EXISTS`, executed on a connection
 /// that already holds the dashboard migration lock.

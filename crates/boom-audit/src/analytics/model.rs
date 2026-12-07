@@ -10,7 +10,8 @@
 //! GaussDB constraints: CASE-based conditional aggregation only.
 
 use serde::Serialize;
-use sqlx::{FromRow, PgPool};
+use sqlx::FromRow;
+use boom_db::DbPool;
 
 use crate::daily_stats::StatsRange;
 
@@ -136,7 +137,7 @@ pub struct ModelDetailSnapshot {
 pub async fn query_model_detail(
     model: &str,
     range: StatsRange,
-    pool: &PgPool,
+    pool: &DbPool,
 ) -> Result<ModelDetailSnapshot, sqlx::Error> {
     let (since, bucket, total_slots) = range.window();
 

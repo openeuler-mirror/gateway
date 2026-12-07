@@ -21,6 +21,7 @@ otlp = ["boom-promptlog/otlp", "boom-trace/otlp", "dep:boom-otlp"]
 
 [dependencies]
 boom-core = { path = "../boom-core" }
+boom-db = { path = "../boom-db" }
 boom-config = { path = "../boom-config" }
 boom-auth = { path = "../boom-auth" }
 boom-provider = { path = "../boom-provider" }

@@ -22,7 +22,8 @@
 //! - `cached_tokens` / `input_tokens` — provider-side prompt cache.
 
 use serde::Serialize;
-use sqlx::{FromRow, PgPool};
+use sqlx::FromRow;
+use boom_db::DbPool;
 
 use crate::daily_stats::StatsRange;
 
@@ -143,7 +144,7 @@ pub struct ScheduleSnapshot {
 /// All queries share `WHERE created_at >= $1`.
 pub async fn query_schedule(
     range: StatsRange,
-    pool: &PgPool,
+    pool: &DbPool,
 ) -> Result<ScheduleSnapshot, sqlx::Error> {
     let (since, bucket, total_slots) = range.window();
 

@@ -16,7 +16,7 @@ use boom_limiter::RateLimitPlan;
 /// and ignores it entirely once a plan applies. The dashboard mirrors that rule
 /// so a key capped at 1 is not shown as "unlimited" in the no-plan state.
 async fn key_max_parallel_requests(
-    db_pool: Option<&sqlx::PgPool>,
+    db_pool: Option<&boom_db::DbPool>,
     key_hash: &str,
 ) -> Option<u32> {
     let pool = db_pool?;

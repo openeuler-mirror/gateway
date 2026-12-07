@@ -29,7 +29,7 @@
 
 use std::time::Duration;
 
-use sqlx::PgPool;
+use boom_db::DbPool;
 
 use crate::INSTANCE_TTL_SECS;
 
@@ -183,7 +183,7 @@ type InstanceReadTuple = (
 /// the check runs in one transaction with `FOR UPDATE`; a boot that loses
 /// a concurrent insert race gets a unique violation, re-reads the row, and
 /// reports the winner as the holder.
-pub async fn register(pool: &PgPool, info: &InstanceInfo) -> Result<Registration, RegisterError> {
+pub async fn register(pool: &DbPool, info: &InstanceInfo) -> Result<Registration, RegisterError> {
     let mut tx = pool.begin().await.map_err(RegisterError::Db)?;
 
     let existing: Option<InstanceReadTuple> = sqlx::query_as::<_, InstanceReadTuple>(
@@ -297,7 +297,7 @@ fn dead_holder(stale: bool, row_hostname: &str, row_pid: i64, our_hostname: &str
 
 /// Read one instance row (+ DB-side staleness verdict).
 async fn fetch_instance(
-    pool: &PgPool,
+    pool: &DbPool,
     instance_id: &str,
 ) -> Result<Option<InstanceRead>, sqlx::Error> {
     let row: Option<InstanceReadTuple> = sqlx::query_as::<_, InstanceReadTuple>(
@@ -416,7 +416,7 @@ pub enum Heartbeat {
 /// instance or resurrect a dead one. No error-code classification: every
 /// branch is decided by row counts, so this is GaussDB-safe.
 pub async fn heartbeat(
-    pool: &PgPool,
+    pool: &DbPool,
     info: &InstanceInfo,
     snapshot: Option<&str>,
 ) -> Result<Heartbeat, sqlx::Error> {
@@ -484,7 +484,7 @@ pub async fn heartbeat(
 /// the DB clock. Stale rows are NOT deleted here — cleanup is a separate
 /// maintenance concern; this query only decides who counts as live.
 pub async fn live_instances(
-    pool: &PgPool,
+    pool: &DbPool,
     ttl: Duration,
 ) -> Result<Vec<InstanceRow>, sqlx::Error> {
     let rows = sqlx::query_as::<_, InstanceTuple>(
@@ -515,6 +515,25 @@ pub async fn live_instances(
             }
         })
         .collect())
+}
+
+/// (instance_id, uptime_secs) for live instances, computed DB-clock-side
+/// (NOW() - started_at) — started_at is rewritten on every takeover, so it
+/// tracks the current incarnation. Same liveness cutoff as
+/// `live_instances` (heartbeat TTL). Consumers overlay their own
+/// self-process uptime (exact) on top.
+pub async fn live_instance_uptimes(
+    pool: &DbPool,
+    ttl: Duration,
+) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    sqlx::query_as::<_, (String, i64)>(
+        r#"SELECT instance_id, EXTRACT(EPOCH FROM (NOW() - started_at))::bigint
+           FROM boom_instance_state
+           WHERE heartbeat_at >= NOW() - ($1 * interval '1 second')"#,
+    )
+    .bind(ttl.as_secs() as i64)
+    .fetch_all(pool)
+    .await
 }
 
 #[cfg(test)]

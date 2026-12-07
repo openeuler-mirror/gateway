@@ -11,7 +11,7 @@ use boom_routing::{AliasStore, CostTemplateStore, DeploymentStore, InFlightTrack
 use boom_ctxaware::AgentStatsTracker;
 use boom_promptlog::PromptLogWriter;
 use boom_provider;
-use sqlx::PgPool;
+use boom_db::DbPool;
 use dashmap::DashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64};
@@ -44,10 +44,10 @@ pub struct AppState {
     /// Hot-swappable inner state (config + auth + health only).
     pub inner: Arc<ArcSwap<AppStateInner>>,
     /// DB pool survives reloads (avoids reconnection).
-    pub db_pool: Option<PgPool>,
+    pub db_pool: Option<DbPool>,
     /// Dashboard-only DB pool with tiny max_connections so heavy stats
     /// aggregations can never starve the forwarding path. max=3, acquire_timeout=10s.
-    pub dashboard_db_pool: Option<PgPool>,
+    pub dashboard_db_pool: Option<DbPool>,
     /// Audit log writer — single-task, batch INSERT, dedicated pool.
     /// Cross-reload (DB pool itself survives). None only when no DB configured.
     pub log_writer: Option<Arc<crate::request_log::LogWriter>>,
@@ -217,18 +217,7 @@ impl AppState {
         let db_pool = match &config.general_settings.database_url {
             Some(url) => {
                 tracing::info!("Connecting to database...");
-                let pool = pool_with_timeout_guards(
-                    sqlx::postgres::PgPoolOptions::new()
-                        .max_connections(30)
-                        .acquire_timeout(std::time::Duration::from_secs(10))
-                        .idle_timeout(std::time::Duration::from_secs(600))
-                        .max_lifetime(std::time::Duration::from_secs(1800)),
-                    "15s",   // statement_timeout
-                    "5s",    // lock_timeout
-                    Some(60), // idle_in_transaction_session_timeout (secs)
-                )
-                .connect(url)
-                .await?;
+                let pool = boom_db::connect_main_pool(url).await?;
                 tracing::info!("Database connected");
                 Some(pool)
             }
@@ -242,20 +231,7 @@ impl AppState {
         // forwarding (which uses `db_pool` above with max=30). Same DSN, separate
         // connection set; the forwarding path never touches this pool.
         let dashboard_db_pool = match &config.general_settings.database_url {
-            Some(url) => Some(
-                pool_with_timeout_guards(
-                    sqlx::postgres::PgPoolOptions::new()
-                        .max_connections(3)
-                        .acquire_timeout(std::time::Duration::from_secs(10))
-                        .idle_timeout(std::time::Duration::from_secs(600))
-                        .max_lifetime(std::time::Duration::from_secs(1800)),
-                    "60s", // statement_timeout — analytics aggregations are legitimately slow
-                    "5s",  // lock_timeout
-                    None,
-                )
-                .connect(url)
-                .await?,
-            ),
+            Some(url) => Some(boom_db::connect_dashboard_pool(url).await?),
             None => None,
         };
 
@@ -291,18 +267,7 @@ impl AppState {
         // dropped logs at high QPS (5s timeout fired more than warn! revealed).
         let log_writer = match &config.general_settings.database_url {
             Some(url) => {
-                let log_pool = pool_with_timeout_guards(
-                    sqlx::postgres::PgPoolOptions::new()
-                        .max_connections(8)
-                        .acquire_timeout(std::time::Duration::from_secs(10))
-                        .idle_timeout(std::time::Duration::from_secs(600))
-                        .max_lifetime(std::time::Duration::from_secs(1800)),
-                    "10s", // statement_timeout — batch INSERTs only
-                    "5s",  // lock_timeout
-                    None,
-                )
-                .connect(url)
-                .await?;
+                let log_pool = boom_db::connect_log_pool(url).await?;
                 Some(crate::request_log::start_log_writer(
                     log_pool,
                     instance_id.clone(),
@@ -379,30 +344,17 @@ impl AppState {
         // None = no-DB mode, fall back to the YAML value below.
         let mut metrics_switch: Option<bool> = None;
         if let Some(ref pool) = db_pool {
-            // Run migrations. boom_dashboard::run_migrations calls
-            // boom_audit::run_request_log_migration internally (with
-            // lock_timeout set on its connection).
+            // Run all migrations (boom-main's migrations.rs orchestrates
+            // every crate's DDL providers on a single lock-timeout-guarded
+            // connection; boom-db supplies the execution primitives).
             //
             // Failures are fatal: with the DB as the runtime authority,
             // seed/reconcile below hard-depends on every table existing.
             // Swallowing the error here would only resurface it later as an
             // unrelated "relation does not exist" from the seed. Optional
             // DDL (lock_timeout, DISTRIBUTE BY on GaussDB) already degrades
-            // to warn inside run_migrations.
-            boom_dashboard::migrations::run_migrations(pool).await?;
-            // Response store DDL (boom-responses owns boom_response* tables).
-            if let Err(e) = boom_responses::migrations::run(pool).await {
-                tracing::error!("Failed to run responses-store migration: {}", e);
-            }
-            // Cross-instance mechanism tables (boom-state owns
-            // boom_instance_state / boom_config_revision). Fatal like the
-            // dashboard migrations: the revision watcher and heartbeat
-            // depend on them existing.
-            boom_state::migrations::run(pool).await?;
-            // System-pressure point store (boom-stressmon owns
-            // boom_stress_sample). Fatal too: the sampler would otherwise
-            // warn on every 10s persist for the process's whole lifetime.
-            boom_stressmon::migrations::run(pool).await?;
+            // to warn inside the migration sequence.
+            crate::migrations::run_all_migrations(pool).await?;
 
             // Register the stable instance id BEFORE any heartbeat or
             // traffic: a duplicate id (copy-paste YAML, loopback + same
@@ -434,8 +386,6 @@ impl AppState {
             // Stable id ⇒ the watermark namespace spans boots: continue the
             // push sequence after the last committed row (MAX(seq)).
             limiter.hydrate_push_seq(pool).await?;
-
-            crate::migrations::ensure_config_meta_table(pool).await?;
 
             let seed = crate::config_reconcile::seed_if_empty(pool, &config).await?;
             if !seed.imported {
@@ -865,20 +815,7 @@ impl AppState {
         let db_pool = if old_db_url != new_config.general_settings.database_url {
             tracing::info!("Database URL changed, reconnecting...");
             match &new_config.general_settings.database_url {
-                Some(url) => Some(
-                    pool_with_timeout_guards(
-                        sqlx::postgres::PgPoolOptions::new()
-                            .max_connections(30)
-                            .acquire_timeout(std::time::Duration::from_secs(10))
-                            .idle_timeout(std::time::Duration::from_secs(600))
-                            .max_lifetime(std::time::Duration::from_secs(1800)),
-                        "15s",   // statement_timeout
-                        "5s",    // lock_timeout
-                        Some(60), // idle_in_transaction_session_timeout (secs)
-                    )
-                    .connect(url)
-                    .await?,
-                ),
+                Some(url) => Some(boom_db::connect_main_pool(url).await?),
                 None => None,
             }
         } else {
@@ -1447,7 +1384,7 @@ impl AppState {
     fn build_inner(
         config: Config,
         hooks: Arc<crate::hooks::HookRegistry>,
-        db_pool: &Option<PgPool>,
+        db_pool: &Option<DbPool>,
         started_at: chrono::DateTime<chrono::Utc>,
         reload_count: u64,
     ) -> Result<AppStateInner, anyhow::Error> {
@@ -2568,94 +2505,9 @@ fn normalize_window_limits(raw: &serde_json::Value) -> Vec<serde_json::Value> {
     }
 }
 
-/// Apply per-connection timeout guards to a pool builder (every pool this
-/// process opens goes through here).
-///
-/// Root-cause fix for the "config page loading forever" class: pools had
-/// `acquire_timeout` (bounded checkout) but NO statement/lock timeout, so a
-/// GaussDB row-lock wait or a wedged statement held its caller forever —
-/// and with the (formerly) all-commands AdminCommand lane, one such command
-/// froze the whole control plane.
-///
-/// - `statement_timeout` bounds any single query AFTER a connection is
-///   acquired; the error surfaces to the caller instead of hanging.
-/// - `lock_timeout` turns "wait forever for another transaction's row lock"
-///   (multi-instance hotspot rows: `boom_router_policy`, `boom_config` KV)
-///   into a fast failure the dashboard can show.
-/// - `idle_in_transaction_session_timeout` (main pool only) releases locks
-///   held by an in-process zombie transaction.
-///
-/// Lenient on unsupported parameters: GaussDB compat mode may reject the
-/// newer GUCs; the SET failure warns once (first connection) and the
-/// connection still comes up — same downgrade posture as the seed advisory
-/// lock. Without the guard, that deployment simply keeps the old
-/// hang-unbounded behavior.
-fn pool_with_timeout_guards(
-    opts: sqlx::postgres::PgPoolOptions,
-    statement_timeout: &str,
-    lock_timeout: &str,
-    idle_in_transaction_secs: Option<u64>,
-) -> sqlx::postgres::PgPoolOptions {
-    let statement_timeout = statement_timeout.to_string();
-    let lock_timeout = lock_timeout.to_string();
-    opts.after_connect(move |conn, _meta| {
-        let statement_timeout = statement_timeout.clone();
-        let lock_timeout = lock_timeout.clone();
-        let idle_in_transaction_secs = idle_in_transaction_secs;
-        Box::pin(async move {
-            if let Err(e) = sqlx::query("SELECT set_config('statement_timeout', $1, false)")
-                .bind(&statement_timeout)
-                .execute(&mut *conn)
-                .await
-            {
-                warn_timeout_guard_rejected("statement_timeout", &statement_timeout, &e);
-            }
-            if let Err(e) = sqlx::query("SELECT set_config('lock_timeout', $1, false)")
-                .bind(&lock_timeout)
-                .execute(&mut *conn)
-                .await
-            {
-                warn_timeout_guard_rejected("lock_timeout", &lock_timeout, &e);
-            }
-            if let Some(secs) = idle_in_transaction_secs {
-                let v = format!("{secs}s");
-                if let Err(e) = sqlx::query(
-                    "SELECT set_config('idle_in_transaction_session_timeout', $1, false)",
-                )
-                .bind(&v)
-                .execute(&mut *conn)
-                .await
-                {
-                    warn_timeout_guard_rejected(
-                        "idle_in_transaction_session_timeout",
-                        &v,
-                        &e,
-                    );
-                }
-            }
-            Ok(())
-        })
-    })
-}
-
-/// Warn once per process when the DB rejects a timeout guard — per-connection
-/// spam would hide the first, actionable occurrence.
-fn warn_timeout_guard_rejected(name: &str, value: &str, e: &sqlx::Error) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static ANY_WARNED: AtomicBool = AtomicBool::new(false);
-    if !ANY_WARNED.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            param = name,
-            value = value,
-            error = %e,
-            "database rejected a pool timeout guard — statements on this \
-             deployment can hang unbounded (GaussDB compat mode?)"
-        );
-    }
-}
 
 /// (model_list, router_settings.model_group_alias, plan_settings).
-pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_json::Value, sqlx::Error> {
+pub(crate) async fn build_config_snapshot_value(pool: &DbPool) -> Result<serde_json::Value, sqlx::Error> {
     // ── Model list (delegated to DeploymentStore) ──
     let model_rows = DeploymentStore::snapshot_db(pool).await?;
 

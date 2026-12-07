@@ -333,7 +333,7 @@ impl SlidingWindowLimiter {
     /// down > 2h) restarting from 0 is safe: the pruned namespace cannot
     /// collide, and boot-time mirror restoration comes from the counter
     /// rows, not from the watermark.
-    pub async fn hydrate_push_seq(&self, pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    pub async fn hydrate_push_seq(&self, pool: &boom_db::DbPool) -> Result<(), sqlx::Error> {
         let instance_id = match self.instance_id.read() {
             Ok(guard) => guard.clone(),
             Err(_) => None,
@@ -1168,7 +1168,7 @@ pub struct SyncStats {
 
 impl SlidingWindowLimiter {
     /// Restore active window counters + cumulative counters from DB.
-    pub async fn restore_counters_from_db(&self, pool: &sqlx::PgPool) {
+    pub async fn restore_counters_from_db(&self, pool: &boom_db::DbPool) {
         // Windows: load non-expired rows from boom_rate_limit_state.
         // The tokens/costs_micros columns are new — old rows have them as NULL
         // (defaults to 0), which is correct: pre-migration counters were
@@ -1242,7 +1242,7 @@ impl SlidingWindowLimiter {
     ///
     /// Single-instance deployments run the exact same path: the deltas land
     /// on rows nobody else touches and pulls read back our own writes.
-    pub async fn sync_delta_cycle(&self, pool: &sqlx::PgPool) -> Result<SyncStats, sqlx::Error> {
+    pub async fn sync_delta_cycle(&self, pool: &boom_db::DbPool) -> Result<SyncStats, sqlx::Error> {
         let mut stats = SyncStats::default();
 
         // 0a. Purge fully-expired window rows — unbounded-growth guard. The
@@ -1409,7 +1409,7 @@ impl SlidingWindowLimiter {
             // concurrent first-push race (unique violation on INSERT) from
             // aborting the whole batch — with delta semantics (value =
             // value + δ) both orders land correctly.
-            boom_core::gaussdb_upsert_tx!(
+            boom_db::gaussdb_upsert_tx!(
                 tx,
                 || sqlx::query(
                     r#"UPDATE boom_rate_limit_state
@@ -1439,7 +1439,7 @@ impl SlidingWindowLimiter {
         }
 
         for d in &cum_deltas {
-            boom_core::gaussdb_upsert_tx!(
+            boom_db::gaussdb_upsert_tx!(
                 tx,
                 || sqlx::query(
                     r#"UPDATE boom_rate_limit_cumulative
@@ -1458,7 +1458,7 @@ impl SlidingWindowLimiter {
         }
 
         for (k, v) in &snapshot_writes {
-            boom_core::gaussdb_upsert_tx!(
+            boom_db::gaussdb_upsert_tx!(
                 tx,
                 || sqlx::query(
                     r#"UPDATE boom_rate_limit_cumulative
@@ -1645,7 +1645,7 @@ impl CumulativeDb {
 
 /// One key's cumulative display dims from `boom_rate_limit_cumulative`.
 pub async fn peek_cumulative_db(
-    pool: &sqlx::PgPool,
+    pool: &boom_db::DbPool,
     key_hash: &str,
 ) -> Result<CumulativeSnapshot, sqlx::Error> {
     let scope = QuotaScope::Key {
@@ -1660,7 +1660,7 @@ pub async fn peek_cumulative_db(
 /// table scans). Returns an entry for every requested scope, defaulting
 /// when no rows exist.
 pub async fn peek_cumulative_batch_db(
-    pool: &sqlx::PgPool,
+    pool: &boom_db::DbPool,
     scopes: &[QuotaScope],
 ) -> Result<HashMap<QuotaScope, CumulativeDb>, sqlx::Error> {
     let mut key_lookup: HashMap<String, (QuotaScope, CumulativeKind)> = HashMap::new();
@@ -1713,7 +1713,7 @@ pub async fn peek_cumulative_batch_db(
 /// `__plan__` namespace — the same scope the in-memory
 /// `get_usage_for_key` / `peek_key_windows` reads serve.
 pub async fn peek_key_windows_db(
-    pool: &sqlx::PgPool,
+    pool: &boom_db::DbPool,
     key_hash: &str,
 ) -> Result<Vec<WindowUsage>, sqlx::Error> {
     let now = now_epoch_secs();
@@ -1746,7 +1746,7 @@ pub async fn peek_key_windows_db(
 /// to their owning key hash (extracted from the cache_key; hashes are hex,
 /// so `:__plan__:` cannot occur inside one).
 pub async fn peek_plan_windows_db(
-    pool: &sqlx::PgPool,
+    pool: &boom_db::DbPool,
     key_hashes: &[String],
 ) -> Result<HashMap<String, Vec<WindowUsage>>, sqlx::Error> {
     if key_hashes.is_empty() {
@@ -1794,7 +1794,7 @@ impl SlidingWindowLimiter {
     /// Returns pre-reset cumulative snapshot.
     pub async fn clear_key_all(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         key_hash: &str,
     ) -> Result<CumulativeSnapshot, sqlx::Error> {
         let key_scope = QuotaScope::Key {
@@ -1821,7 +1821,7 @@ impl SlidingWindowLimiter {
     /// Reset a team's cumulative + windows to zero, cascading to all member keys.
     pub async fn reset_team_all(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         team_id: &str,
         member_keys: &[String],
     ) -> Result<(), sqlx::Error> {
@@ -1857,7 +1857,7 @@ impl SlidingWindowLimiter {
     /// values from the team rollup so team = Σ members stays consistent.
     pub async fn clear_key_cumulative_db(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         key_hash: &str,
         team_id: Option<&str>,
     ) -> Result<CumulativeSnapshot, sqlx::Error> {
@@ -1911,7 +1911,7 @@ impl SlidingWindowLimiter {
     /// Clear ONLY a key's windows (memory + DB), cumulative untouched.
     pub async fn clear_key_windows_db(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         key_hash: &str,
     ) -> Result<usize, sqlx::Error> {
         let removed = self.clear_for_key(key_hash);
@@ -1926,7 +1926,7 @@ impl SlidingWindowLimiter {
     /// windows untouched.
     pub async fn clear_team_cumulative_db(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         team_id: &str,
         member_keys: &[String],
     ) -> Result<TeamRecomputeResult, sqlx::Error> {
@@ -1949,7 +1949,7 @@ impl SlidingWindowLimiter {
     /// cumulative untouched.
     pub async fn clear_team_windows_db(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         team_id: &str,
         member_keys: &[String],
     ) -> Result<usize, sqlx::Error> {

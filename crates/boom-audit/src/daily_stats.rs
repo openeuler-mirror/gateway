@@ -20,7 +20,8 @@ use std::sync::Arc;
 use arc_swap::ArcSwapOption;
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use serde::Serialize;
-use sqlx::{FromRow, PgPool};
+use sqlx::FromRow;
+use boom_db::DbPool;
 
 /// Dashboard timezone for "today 00:00" boundaries. Fixed UTC+8 (same
 /// convention as the limiter's Beijing-time day key) — no tz-database
@@ -235,7 +236,7 @@ impl DailyStatsTracker {
     pub async fn snapshot_for(
         &self,
         range: StatsRange,
-        pool: &PgPool,
+        pool: &DbPool,
         max_age_secs: i64,
         force: bool,
     ) -> Result<Arc<DailySnapshot>, sqlx::Error> {
@@ -258,7 +259,7 @@ impl DailyStatsTracker {
 /// Run the three aggregate queries and assemble the snapshot.
 async fn query_snapshot(
     range: StatsRange,
-    pool: &PgPool,
+    pool: &DbPool,
 ) -> Result<DailySnapshot, sqlx::Error> {
     let (since, bucket, total_slots) = range.window();
 

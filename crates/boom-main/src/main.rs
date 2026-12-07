@@ -517,7 +517,7 @@ fn spawn_stressmon_sampler(
     collector: std::sync::Arc<boom_stressmon::StressmonCollector>,
     inflight: std::sync::Arc<boom_routing::InFlightTracker>,
     instance_id: std::sync::Arc<str>,
-    pool: Option<sqlx::PgPool>,
+    pool: Option<boom_db::DbPool>,
     mut shutdown: tokio::sync::broadcast::Receiver<()>,
 ) {
     tokio::spawn(async move {

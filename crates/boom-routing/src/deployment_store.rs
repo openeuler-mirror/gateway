@@ -3,7 +3,7 @@ use dashmap::DashMap;
 use rust_decimal::Decimal;
 use serde::Serialize;
 use sqlx::Row;
-use sqlx::PgPool;
+use boom_db::DbPool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -496,7 +496,7 @@ impl DeploymentStore {
     /// All targets from DB (config export / write-back snapshot — the
     /// disaster-recovery artifact must carry them, design §3.2).
     pub async fn rollback_targets_db(
-        pool: &PgPool,
+        pool: &DbPool,
     ) -> Result<Vec<(String, String)>, sqlx::Error> {
         sqlx::query_as(
             r#"SELECT model_name, target_model FROM boom_model_rollback_target
@@ -550,7 +550,7 @@ impl DeploymentStore {
     /// In-memory `deployment_count` is NOT this: an all-disabled group keeps
     /// 0 live providers while its rows (and re-enable path) still exist.
     pub async fn model_group_exists_db(
-        pool: &PgPool,
+        pool: &DbPool,
         model_name: &str,
     ) -> Result<bool, sqlx::Error> {
         let row: Option<(i64,)> = sqlx::query_as(
@@ -565,7 +565,7 @@ impl DeploymentStore {
     /// Full reload from DB (small table — no incremental need). Called by the
     /// boot/reload reconciler and the CATEGORY_ROUTING watcher branch after a
     /// peer writes a target. Replaces the map wholesale: DB is the authority.
-    pub async fn reload_rollback_targets_db(&self, pool: &PgPool) -> Result<(), sqlx::Error> {
+    pub async fn reload_rollback_targets_db(&self, pool: &DbPool) -> Result<(), sqlx::Error> {
         let rows: Vec<(String, String, i32)> = sqlx::query_as(
             r#"SELECT model_name, target_model, priority FROM boom_model_rollback_target
                ORDER BY model_name, priority, target_model"#,
@@ -605,7 +605,7 @@ impl DeploymentStore {
     /// construction.
     pub async fn set_rollback_targets_db(
         &self,
-        pool: &PgPool,
+        pool: &DbPool,
         model_name: &str,
         targets: &[String],
     ) -> Result<(), sqlx::Error> {
@@ -665,7 +665,7 @@ impl DeploymentStore {
     /// cleaned, for the delete/rename reply (non-silent operator feedback).
     pub async fn cleanup_rollback_targets_db(
         &self,
-        pool: &PgPool,
+        pool: &DbPool,
         gone_model: &str,
     ) -> Result<Vec<String>, sqlx::Error> {
         // Names of models that referenced the gone model (report BEFORE deleting).
@@ -951,7 +951,7 @@ impl DeploymentStore {
 
     /// Load every enabled deployment row (provider creation happens in
     /// caller). The DB is the runtime authority — no source filter.
-    pub async fn load_all_enabled_rows(pool: &sqlx::PgPool) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
+    pub async fn load_all_enabled_rows(pool: &boom_db::DbPool) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
         sqlx::query_as::<_, DeploymentProviderRow>(&format!(
             r#"SELECT {PROVIDER_ROW_COLUMNS}
                FROM boom_model_deployment
@@ -966,7 +966,7 @@ impl DeploymentStore {
     /// reconcile removal diff uses this — a model whose rows are all disabled
     /// must keep an EMPTY provider list ("configured but all down"), not be
     /// removed from the store ("never configured" falls through to '*').
-    pub async fn distinct_model_names(pool: &sqlx::PgPool) -> Result<Vec<String>, sqlx::Error> {
+    pub async fn distinct_model_names(pool: &boom_db::DbPool) -> Result<Vec<String>, sqlx::Error> {
         sqlx::query_scalar::<_, String>(
             r#"SELECT DISTINCT model_name FROM boom_model_deployment ORDER BY model_name"#,
         )
@@ -975,7 +975,7 @@ impl DeploymentStore {
     }
 
     /// Load all deployment rows that can be probed by the health monitor.
-    pub async fn list_health_check_targets(pool: &sqlx::PgPool) -> Result<Vec<DeploymentHealthTarget>, sqlx::Error> {
+    pub async fn list_health_check_targets(pool: &boom_db::DbPool) -> Result<Vec<DeploymentHealthTarget>, sqlx::Error> {
         sqlx::query_as::<_, DeploymentHealthTarget>(
             r#"SELECT model_name, deployment_id, api_base, enabled, auto_disabled
                FROM boom_model_deployment
@@ -990,7 +990,7 @@ impl DeploymentStore {
     /// (`enabled=false AND auto_disabled=true`). This is the alert
     /// reconciler's source of truth: manual disables have
     /// `auto_disabled=false` and are excluded.
-    pub async fn list_auto_disabled(pool: &sqlx::PgPool) -> Result<Vec<DeploymentHealthTarget>, sqlx::Error> {
+    pub async fn list_auto_disabled(pool: &boom_db::DbPool) -> Result<Vec<DeploymentHealthTarget>, sqlx::Error> {
         sqlx::query_as::<_, DeploymentHealthTarget>(
             r#"SELECT model_name, deployment_id, api_base, enabled, auto_disabled
                FROM boom_model_deployment
@@ -1002,7 +1002,7 @@ impl DeploymentStore {
     }
 
     /// Load enabled deployment rows for a specific model (for reload after update/delete).
-    pub async fn load_model_rows(pool: &sqlx::PgPool, model_name: &str) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
+    pub async fn load_model_rows(pool: &boom_db::DbPool, model_name: &str) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
         sqlx::query_as::<_, DeploymentProviderRow>(&format!(
             r#"SELECT {PROVIDER_ROW_COLUMNS}
                FROM boom_model_deployment
@@ -1019,7 +1019,7 @@ impl DeploymentStore {
     /// wildcard reload after a per-model CRUD rebuilds "*" from this set
     /// instead of leaving stale Arc<dyn Provider> entries pointing at removed
     /// deployments.
-    pub async fn load_wildcard_rows(pool: &sqlx::PgPool) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
+    pub async fn load_wildcard_rows(pool: &boom_db::DbPool) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
         sqlx::query_as::<_, DeploymentProviderRow>(&format!(
             r#"SELECT {PROVIDER_ROW_COLUMNS}
                FROM boom_model_deployment
@@ -1034,7 +1034,7 @@ impl DeploymentStore {
     /// template — the re-rate set after a template CRUD. Includes disabled
     /// rows: cost metadata survives enable/disable flips.
     pub async fn models_using_cost_template(
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         template_name: &str,
     ) -> Result<Vec<String>, sqlx::Error> {
         let rows: Vec<(String,)> = sqlx::query_as(
@@ -1053,7 +1053,7 @@ impl DeploymentStore {
     /// requires a non-empty deployment_id to register a slot, so without this
     /// auto-generation, web-configured `max_inflight` / `max_context` would
     /// silently no-op (the root cause of stats page showing no inflight data).
-    pub async fn create_db(pool: &sqlx::PgPool, input: &DeploymentInput) -> Result<uuid::Uuid, sqlx::Error> {
+    pub async fn create_db(pool: &boom_db::DbPool, input: &DeploymentInput) -> Result<uuid::Uuid, sqlx::Error> {
         let deployment_id: String = match &input.deployment_id {
             Some(d) if !d.is_empty() => d.clone(),
             _ => uuid::Uuid::new_v4().to_string(),
@@ -1099,7 +1099,7 @@ impl DeploymentStore {
     /// [`Self::create_db`] but keeps the yaml provenance so imported rows are
     /// distinguishable from web-CRUD rows, matching what the boot seed writes.
     pub async fn insert_yaml_source_db(
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         input: &DeploymentInput,
     ) -> Result<uuid::Uuid, sqlx::Error> {
         let deployment_id: String = match &input.deployment_id {
@@ -1235,7 +1235,7 @@ impl DeploymentStore {
     }
 
     /// Delete a deployment from DB by ID. Returns (model_name, deployment_id) of the deleted row.
-    pub async fn delete_db(pool: &sqlx::PgPool, id: uuid::Uuid) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    pub async fn delete_db(pool: &boom_db::DbPool, id: uuid::Uuid) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
         // Get info before deleting.
         let info: Option<(String, Option<String>)> = sqlx::query_as(
             r#"SELECT model_name, deployment_id FROM boom_model_deployment WHERE id = $1"#,
@@ -1264,7 +1264,7 @@ impl DeploymentStore {
     /// Deliberately NO revision bump: this is a runtime health event from
     /// this instance's connectivity view, not a config edit — peers keep
     /// their own health judgment (only the CRUD methods broadcast).
-    pub async fn auto_disable_db(pool: &sqlx::PgPool, deployment_id: &str) -> Result<Option<String>, sqlx::Error> {
+    pub async fn auto_disable_db(pool: &boom_db::DbPool, deployment_id: &str) -> Result<Option<String>, sqlx::Error> {
         let row: Option<(String,)> = sqlx::query_as(
             r#"UPDATE boom_model_deployment
                SET enabled = false, auto_disabled = true, updated_at = NOW()
@@ -1286,7 +1286,7 @@ impl DeploymentStore {
     /// Auto-enable: set enabled=true, auto_disabled=false. Returns the
     /// model_name of the re-enabled deployment, or None if not found.
     /// Deliberately NO revision bump (health event, see auto_disable_db).
-    pub async fn auto_enable_db(pool: &sqlx::PgPool, deployment_id: &str) -> Result<Option<String>, sqlx::Error> {
+    pub async fn auto_enable_db(pool: &boom_db::DbPool, deployment_id: &str) -> Result<Option<String>, sqlx::Error> {
         let row: Option<(String,)> = sqlx::query_as(
             r#"UPDATE boom_model_deployment
                SET enabled = true, auto_disabled = false, updated_at = NOW()
@@ -1313,7 +1313,7 @@ impl DeploymentStore {
     /// Returns the model_name(s) of the updated rows (empty = not found).
     #[cfg(debug_assertions)]
     pub async fn set_enabled_db(
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         deployment_id: &str,
         enabled: bool,
     ) -> Result<Vec<String>, sqlx::Error> {
@@ -1333,7 +1333,7 @@ impl DeploymentStore {
         Ok(rows.into_iter().map(|(name,)| name).collect())
     }
 
-    pub async fn list_all_db(pool: &sqlx::PgPool) -> Result<Vec<DeploymentRow>, sqlx::Error> {
+    pub async fn list_all_db(pool: &boom_db::DbPool) -> Result<Vec<DeploymentRow>, sqlx::Error> {
         sqlx::query_as::<_, DeploymentRow>(&format!(
             "SELECT {} FROM boom_model_deployment ORDER BY model_name, created_at",
             DEPLOYMENT_ROW_SELECT_COLUMNS,
@@ -1348,7 +1348,7 @@ impl DeploymentStore {
     /// state — turning "disable" into "delete" on export/re-seed. Routing
     /// exclusion is handled by the loader, which filters disabled rows for
     /// the in-memory routing table.
-    pub async fn snapshot_db(pool: &sqlx::PgPool) -> Result<Vec<DeploymentRow>, sqlx::Error> {
+    pub async fn snapshot_db(pool: &boom_db::DbPool) -> Result<Vec<DeploymentRow>, sqlx::Error> {
         sqlx::query_as::<_, DeploymentRow>(SNAPSHOT_DB_SQL)
             .fetch_all(pool)
             .await

@@ -18,7 +18,7 @@
 //! convenience.
 
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use boom_db::DbPool;
 
 /// The DB-authoritative scheduling policy group. Field names mirror the
 /// YAML `router_settings` counterparts (`kvc_router_ttl_secs` /
@@ -135,13 +135,13 @@ impl RouterPolicy {
 /// group on first contact (fresh DB). After that the row is authoritative —
 /// the YAML values are seed-only. No `ON CONFLICT` (GaussDB): a lost insert
 /// race with a concurrently-booting instance is resolved by re-reading the
-/// winner's row, same tolerance as `boom_core::gaussdb_upsert!`.
+/// winner's row, same tolerance as `boom_db::gaussdb_upsert!`.
 ///
 /// A row whose `kvc_max_blocks` is NULL predates the column (one-time
 /// migration window): backfill it from the seed's value so the operator's
 /// pre-migration setting survives instead of being reset to the default.
 pub async fn read_or_seed(
-    pool: &PgPool,
+    pool: &DbPool,
     seed: &RouterPolicy,
 ) -> Result<RouterPolicy, sqlx::Error> {
     if let Some((row, max_blocks_raw)) = read_row_with_raw_max_blocks(pool).await? {
@@ -201,7 +201,7 @@ pub async fn read_or_seed(
 }
 
 async fn backfill_max_blocks_db(
-    pool: &PgPool,
+    pool: &DbPool,
     kvc_max_blocks: usize,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -216,12 +216,12 @@ async fn backfill_max_blocks_db(
 /// Validate + persist + broadcast. The bump lives here (store write-method
 /// pattern, CLAUDE.md §12): callers cannot forget it. Memory application
 /// (policy/trie rebuild) is the caller's job — it needs boom-main state.
-pub async fn write_policy_db(pool: &PgPool, policy: &RouterPolicy) -> Result<(), String> {
+pub async fn write_policy_db(pool: &DbPool, policy: &RouterPolicy) -> Result<(), String> {
     policy
         .validate()
         .map_err(|e| format!("invalid router policy: {e}"))?;
     let upsert = async {
-        boom_core::gaussdb_upsert!(
+        boom_db::gaussdb_upsert!(
             pool,
             || {
                 sqlx::query(
@@ -273,7 +273,7 @@ pub async fn write_policy_db(pool: &PgPool, policy: &RouterPolicy) -> Result<(),
 /// The returned `RouterPolicy` carries the sanitized max_blocks (default on
 /// NULL/dirty); the raw value is authoritative for the backfill decision.
 async fn read_row_with_raw_max_blocks(
-    pool: &PgPool,
+    pool: &DbPool,
 ) -> Result<Option<(RouterPolicy, Option<i64>)>, sqlx::Error> {
     let row = sqlx::query_as::<_, (String, i64, Option<i64>, i16, f64, Option<i64>)>(
         r#"SELECT schedule_policy, key_affinity_context_threshold,
@@ -308,7 +308,7 @@ async fn read_row_with_raw_max_blocks(
     ))
 }
 
-async fn insert_row(pool: &PgPool, policy: &RouterPolicy) -> Result<(), sqlx::Error> {
+async fn insert_row(pool: &DbPool, policy: &RouterPolicy) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"INSERT INTO boom_router_policy
            (id, schedule_policy, key_affinity_context_threshold,

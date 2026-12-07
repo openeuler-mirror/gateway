@@ -174,7 +174,7 @@ fn budget_plan_conflict(
 
 /// Current stored `max_budget` for a key (update payloads use COALESCE
 /// semantics — an absent field leaves the stored value in force).
-async fn state_key_budget(db_pool: &sqlx::PgPool, token_hash: &str) -> Option<f64> {
+async fn state_key_budget(db_pool: &boom_db::DbPool, token_hash: &str) -> Option<f64> {
     sqlx::query_scalar::<_, Option<f64>>(
         r#"SELECT max_budget FROM "boom_verification_token" WHERE token = $1"#,
     )
@@ -186,7 +186,7 @@ async fn state_key_budget(db_pool: &sqlx::PgPool, token_hash: &str) -> Option<f6
 }
 
 /// Current stored `team_id` for a key (None row → None; NULL column → None).
-async fn state_key_team(db_pool: &sqlx::PgPool, token_hash: &str) -> Option<String> {
+async fn state_key_team(db_pool: &boom_db::DbPool, token_hash: &str) -> Option<String> {
     sqlx::query_scalar::<_, Option<String>>(
         r#"SELECT team_id FROM "boom_verification_token" WHERE token = $1"#,
     )
@@ -205,7 +205,7 @@ async fn state_key_team(db_pool: &sqlx::PgPool, token_hash: &str) -> Option<Stri
 /// Returns `true` when the row is gone (deleted now or already absent) and
 /// `false` when the DELETE failed. Callers must surface the `false` case:
 /// the orphan token is still a valid, unlimited key and needs manual cleanup.
-async fn rollback_inserted_key(pool: &sqlx::PgPool, token_hash: &str) -> bool {
+async fn rollback_inserted_key(pool: &boom_db::DbPool, token_hash: &str) -> bool {
     match sqlx::query(r#"DELETE FROM "boom_verification_token" WHERE token = $1"#)
         .bind(token_hash)
         .execute(pool)
@@ -2189,7 +2189,7 @@ pub struct AssignTeamRequest {
 /// Reject assigning a team plan when member keys carry a live budget — the
 /// fallback-only policy would silently disable every one of them (same rule
 /// as the per-key paths, applied at the team layer).
-async fn team_has_budgeted_members(db_pool: &sqlx::PgPool, team_id: &str) -> i64 {
+async fn team_has_budgeted_members(db_pool: &boom_db::DbPool, team_id: &str) -> i64 {
     sqlx::query_scalar::<_, i64>(
         r#"SELECT COUNT(*) FROM "boom_verification_token"
             WHERE team_id = $1 AND max_budget IS NOT NULL AND max_budget > 0"#,
@@ -2371,7 +2371,7 @@ enum CreateOutcome {
 /// batch endpoint and the file-import endpoint stay in lockstep.
 async fn insert_single_key(
     state: &DashboardState,
-    db_pool: &sqlx::PgPool,
+    db_pool: &boom_db::DbPool,
     req: CreateKeyRequest,
 ) -> CreateOutcome {
     // Validate prefix and tag up front so batch/import paths reject bad
@@ -4517,22 +4517,9 @@ fn aggregate_dispatched_keys(keys: Option<&Vec<boom_flowcontrol::DispatchedKeyEn
 // Deployment 24h Summary (off the auto-refresh path)
 // ═══════════════════════════════════════════════════════════
 
-#[derive(Debug, sqlx::FromRow)]
-struct DeploymentSummaryRow {
-    deployment_id: String,
-    total_requests: i64,
-    input_count: i64,
-    sum_input_tokens: i64,
-    output_count: i64,
-    sum_output_tokens: i64,
-    ttft_count: i64,
-    sum_ttft_ms: i64,
-    sum_cached_tokens: i64,
-    sum_cache_input_tokens: i64,
-}
-
 /// GET /admin/stats/deployments/summary — 24h per-deployment aggregates.
 /// Computed on demand (page load + Refresh button), NOT on the 3s auto-poll.
+/// SQL lives in boom-audit (§3 table ownership).
 pub async fn get_deployment_summary_24h(
     _session: AdminSession,
     Extension(state): Extension<Arc<DashboardState>>,
@@ -4542,33 +4529,7 @@ pub async fn get_deployment_summary_24h(
         None => return Json(json!({"error": "Database not available"})).into_response(),
     };
 
-    let rows_res = async {
-        let mut tx = begin_with_timeout(pool).await?;
-        let rows = sqlx::query_as::<_, DeploymentSummaryRow>(
-            r#"SELECT
-                 deployment_id,
-                 COUNT(*)::bigint AS total_requests,
-                 COUNT(input_tokens)::bigint AS input_count,
-                 COALESCE(SUM(input_tokens), 0)::bigint AS sum_input_tokens,
-                 COUNT(output_tokens)::bigint AS output_count,
-                 COALESCE(SUM(output_tokens), 0)::bigint AS sum_output_tokens,
-                 COUNT(ttft_ms)::bigint AS ttft_count,
-                 COALESCE(SUM(ttft_ms), 0)::bigint AS sum_ttft_ms,
-                 COALESCE(SUM(CASE WHEN cached_tokens IS NOT NULL AND COALESCE(input_tokens, 0) > 0 THEN cached_tokens END), 0)::bigint AS sum_cached_tokens,
-                 COALESCE(SUM(CASE WHEN cached_tokens IS NOT NULL AND COALESCE(input_tokens, 0) > 0 THEN input_tokens END), 0)::bigint AS sum_cache_input_tokens
-               FROM boom_request_log
-               WHERE created_at >= NOW() - INTERVAL '24 hours'
-                 AND deployment_id IS NOT NULL
-                 AND status_code >= 200 AND status_code < 300
-               GROUP BY deployment_id"#,
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok::<_, sqlx::Error>(rows)
-    }.await;
-
-    let rows = match rows_res {
+    let rows = match boom_audit::analytics::query_deployment_summary_24h(pool).await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("Failed to query deployment summary: {}", e);
@@ -4905,40 +4866,6 @@ pub async fn get_kvc_scheduler_stats(
 // KVC Hit Calibration (predicted trie hit vs actual cached_tokens)
 // ═══════════════════════════════════════════════════════════
 
-/// One cell of the 10×10 joint distribution: requests whose predicted
-/// (trie) hit ratio fell into `pred_bin` and actual (backend cached_tokens)
-/// ratio into `actual_bin`. Bins are deciles — bin 0 = [0%,10%), bin 9 =
-/// [90%,100%].
-#[derive(Debug, sqlx::FromRow)]
-struct KvcCalibCell {
-    pred_bin: i32,
-    actual_bin: i32,
-    n: i64,
-}
-
-/// Exact aggregates over the same population as the grid. Ratios are kept as
-/// raw sums so the frontend gets precise averages (bin midpoints would lose
-/// precision). over/under use the ±10pt threshold on the exact per-request
-/// ratios; diag (|diff| ≤ 10pt) = n − over − under.
-#[derive(Debug, sqlx::FromRow)]
-struct KvcCalibAgg {
-    n: i64,
-    sum_pred_hit: Option<i64>,
-    sum_pred_input: Option<i64>,
-    sum_actual_hit: Option<i64>,
-    sum_actual_input: Option<i64>,
-    over_n: Option<i64>,
-    under_n: Option<i64>,
-}
-
-/// Count of kvc-decision requests excluded from the calibration (no usable
-/// backend token numbers — no response, or the backend reported no usage).
-/// Surfaced as a footnote so "n" is never silently smaller than expected.
-#[derive(Debug, sqlx::FromRow)]
-struct KvcCalibExcluded {
-    excluded: i64,
-}
-
 pub async fn get_kvc_calibration(
     _session: AdminSession,
     Extension(state): Extension<Arc<DashboardState>>,
@@ -4949,7 +4876,8 @@ pub async fn get_kvc_calibration(
         Err(e) => return Json(json!({"error": e})).into_response(),
     };
     // Calibration is a DB aggregation — the 1h in-memory shortcut does not
-    // apply (logs live in boom_request_log only).
+    // apply (logs live in boom_request_log only). SQL lives in boom-audit
+    // (§3 table ownership).
     let window = parsed.resolved.to_window();
     let pool = match &state.db_pool {
         Some(p) => p,
@@ -4958,78 +4886,14 @@ pub async fn get_kvc_calibration(
     let from = window.from;
     let to = window.to;
 
-    let res = async {
-        let mut tx = begin_with_timeout(pool).await?;
-
-        // Joint 10×10 grid. kv_input_blocks > 0 selects exactly the requests
-        // where the kvc policy made a real decision with at least one prefix
-        // block (degraded/short-prefix requests have 0 and carry no
-        // comparable prediction).
-        let cells = sqlx::query_as::<_, KvcCalibCell>(
-            r#"SELECT
-                 LEAST(FLOOR(kv_hit_blocks::float * 10 / kv_input_blocks), 9)::int AS pred_bin,
-                 LEAST(FLOOR(cached_tokens::float * 10 / input_tokens), 9)::int AS actual_bin,
-                 COUNT(*)::bigint AS n
-               FROM boom_request_log
-               WHERE created_at >= $1 AND created_at < $2
-                 AND kv_input_blocks > 0
-                 AND input_tokens > 0
-                 AND cached_tokens IS NOT NULL
-               GROUP BY 1, 2"#,
-        )
-        .bind(from)
-        .bind(to)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let agg = sqlx::query_as::<_, KvcCalibAgg>(
-            r#"SELECT
-                 COUNT(*)::bigint AS n,
-                 SUM(kv_hit_blocks)::bigint AS sum_pred_hit,
-                 SUM(kv_input_blocks)::bigint AS sum_pred_input,
-                 SUM(cached_tokens)::bigint AS sum_actual_hit,
-                 SUM(input_tokens)::bigint AS sum_actual_input,
-                 SUM(CASE WHEN kv_hit_blocks::float / kv_input_blocks
-                            - cached_tokens::float / input_tokens > 0.10
-                          THEN 1 ELSE 0 END)::bigint AS over_n,
-                 SUM(CASE WHEN cached_tokens::float / input_tokens
-                            - kv_hit_blocks::float / kv_input_blocks > 0.10
-                          THEN 1 ELSE 0 END)::bigint AS under_n
-               FROM boom_request_log
-               WHERE created_at >= $1 AND created_at < $2
-                 AND kv_input_blocks > 0
-                 AND input_tokens > 0
-                 AND cached_tokens IS NOT NULL"#,
-        )
-        .bind(from)
-        .bind(to)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        let excluded = sqlx::query_as::<_, KvcCalibExcluded>(
-            r#"SELECT COUNT(*)::bigint AS excluded
-               FROM boom_request_log
-               WHERE created_at >= $1 AND created_at < $2
-                 AND kv_input_blocks > 0
-                 AND (input_tokens IS NULL OR input_tokens = 0 OR cached_tokens IS NULL)"#,
-        )
-        .bind(from)
-        .bind(to)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-        Ok::<_, sqlx::Error>((cells, agg, excluded))
-    }
-    .await;
-
-    let (cells, agg, excluded) = match res {
+    let calib = match boom_audit::analytics::query_kvc_calibration(pool, from, to).await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("Failed to query kvc calibration: {}", e);
             return Json(json!({"error": e.to_string()})).into_response();
         }
     };
+    let (cells, agg, excluded) = (calib.cells, calib.agg, calib.excluded);
 
     let n = agg.n.max(0) as u64;
     let avg_pred = if agg.sum_pred_input.unwrap_or(0) > 0 {
@@ -5061,7 +4925,7 @@ pub async fn get_kvc_calibration(
             "under_n": under,
             "diag_n": diag,
         },
-        "excluded": excluded.excluded.max(0) as u64,
+        "excluded": excluded.max(0) as u64,
     }))
     .into_response()
 }
@@ -5093,42 +4957,12 @@ pub async fn get_audit_log_stats(
 
 use crate::stats_timeseries::{ResolvedRange, StatsRangeQuery, TimeWindow};
 
-#[derive(Debug, sqlx::FromRow)]
-struct AgentBucketRow {
-    bucket_epoch: i64,
-    total: i64,
-    anthropic: i64,
-    input_tokens_total: i64,
-    input_tokens_anthropic: i64,
-    output_tokens_total: i64,
-    output_tokens_anthropic: i64,
-}
-
-#[derive(Debug, sqlx::FromRow)]
-struct RateBucketRow {
-    bucket_epoch: i64,
-    model_name: String,
-    deployment_id: String,
-    total: i64,
-}
-
 fn window_json(w: &TimeWindow) -> serde_json::Value {
     json!({
         "from": w.from.to_rfc3339(),
         "to": w.to.to_rfc3339(),
         "bucket_secs": w.bucket_secs,
     })
-}
-
-/// Begin a dashboard-query transaction with a hard `statement_timeout`.
-/// SET LOCAL scopes the timeout to this transaction only, so it never leaks
-/// into other queries sharing the dashboard pool.
-pub(crate) async fn begin_with_timeout(pool: &sqlx::PgPool) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET LOCAL statement_timeout = '10s'")
-        .execute(&mut *tx)
-        .await?;
-    Ok(tx)
 }
 
 pub async fn get_request_rate_stats(
@@ -5289,29 +5123,15 @@ pub async fn get_request_rate_stats(
     let to = window.to;
     let from_epoch = from.timestamp();
 
-    let rows_res = async {
-        let mut tx = begin_with_timeout(pool).await?;
-        let rows = sqlx::query_as::<_, RateBucketRow>(
-            r#"SELECT
-                 (FLOOR((EXTRACT(EPOCH FROM created_at) - $1) / $2) * $2 + $1)::bigint AS bucket_epoch,
-                 COALESCE(model_name, '-') AS model_name,
-                 COALESCE(deployment_id, '_unknown') AS deployment_id,
-                 COUNT(*)::bigint AS total
-               FROM boom_request_log
-               WHERE created_at >= $3 AND created_at < $4
-                 AND status_code = 200
-               GROUP BY 1, 2, 3
-               ORDER BY 2, 3, 1"#,
-        )
-        .bind(from_epoch)
-        .bind(bucket_secs)
-        .bind(from)
-        .bind(to)
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok::<_, sqlx::Error>(rows)
-    }.await;
+    // SQL lives in boom-audit (§3 table ownership).
+    let rows_res = boom_audit::analytics::query_request_rate_buckets(
+        pool,
+        from_epoch,
+        bucket_secs,
+        from,
+        to,
+    )
+    .await;
 
     let rows = match rows_res {
         Ok(r) => r,
@@ -5462,32 +5282,9 @@ pub async fn get_agent_stats(
     let to = window.to;
     let from_epoch = from.timestamp();
 
-    let rows_res = async {
-        let mut tx = begin_with_timeout(pool).await?;
-        let rows = sqlx::query_as::<_, AgentBucketRow>(
-            r#"SELECT
-                 (FLOOR((EXTRACT(EPOCH FROM created_at) - $1) / $2) * $2 + $1)::bigint AS bucket_epoch,
-                 COUNT(*)::bigint AS total,
-                 COUNT(CASE WHEN api_path LIKE '/v1/messages%' THEN 1 END)::bigint AS anthropic,
-                 COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens_total,
-                 COALESCE(SUM(CASE WHEN api_path LIKE '/v1/messages%' THEN input_tokens END), 0)::bigint AS input_tokens_anthropic,
-                 COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens_total,
-                 COALESCE(SUM(CASE WHEN api_path LIKE '/v1/messages%' THEN output_tokens END), 0)::bigint AS output_tokens_anthropic
-               FROM boom_request_log
-               WHERE created_at >= $3 AND created_at < $4
-                 AND status_code = 200
-               GROUP BY 1
-               ORDER BY 1"#,
-        )
-        .bind(from_epoch)
-        .bind(bucket_secs)
-        .bind(from)
-        .bind(to)
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok::<_, sqlx::Error>(rows)
-    }.await;
+    // SQL lives in boom-audit (§3 table ownership).
+    let rows_res =
+        boom_audit::analytics::query_agent_buckets(pool, from_epoch, bucket_secs, from, to).await;
 
     let rows = match rows_res {
         Ok(r) => r,
@@ -5497,7 +5294,8 @@ pub async fn get_agent_stats(
         }
     };
 
-    let by_epoch: std::collections::HashMap<i64, AgentBucketRow> = rows.into_iter()
+    let by_epoch: std::collections::HashMap<i64, boom_audit::analytics::AgentBucketRow> =
+        rows.into_iter()
         .map(|r| (r.bucket_epoch, r))
         .collect();
 
@@ -7395,19 +7193,14 @@ pub async fn get_stress_history(
     let meta = state.stressmon.timeseries(0).await;
 
     // Per-instance uptime for the uptime strip. Self comes from process
-    // meta (exact); peers are derived from the registry's started_at,
-    // computed DB-clock-side (NOW() - started_at) — started_at is
-    // rewritten on every takeover, so it tracks the current incarnation.
-    // Same liveness cutoff as boom_state::live_instances (heartbeat TTL).
+    // meta (exact); peers from boom-state's registry API (§3: the
+    // boom_instance_state SQL lives in boom-state).
     let mut uptimes = serde_json::Map::new();
     if let Some(pool) = &state.db_pool {
-        if let Ok(rows) = sqlx::query_as::<_, (String, i64)>(
-            r#"SELECT instance_id, EXTRACT(EPOCH FROM (NOW() - started_at))::bigint
-               FROM boom_instance_state
-               WHERE heartbeat_at >= NOW() - ($1 * interval '1 second')"#,
+        if let Ok(rows) = boom_state::registry::live_instance_uptimes(
+            pool,
+            std::time::Duration::from_secs(boom_state::INSTANCE_TTL_SECS),
         )
-        .bind(boom_state::INSTANCE_TTL_SECS as i64)
-        .fetch_all(pool)
         .await
         {
             for (id, secs) in rows {
@@ -7492,58 +7285,10 @@ fn default_anomaly_dim() -> String {
     "key_hash".to_string()
 }
 
-/// Whitelisted dimension column. The string is used directly as a SQL
-/// identifier after matching against this enum, so any caller-supplied
-/// value MUST pass through `parse_dim` before interpolation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnomalyDim {
-    KeyHash,
-    Model,
-    DeploymentId,
-    TeamId,
-}
-
-impl AnomalyDim {
-    /// The column name to GROUP BY. Lives in `boom_request_log` directly —
-    /// no JOIN needed for any of the four dimensions.
-    fn column(&self) -> &'static str {
-        match self {
-            AnomalyDim::KeyHash => "key_hash",
-            AnomalyDim::Model => "model",
-            AnomalyDim::DeploymentId => "deployment_id",
-            AnomalyDim::TeamId => "team_id",
-        }
-    }
-
-    /// Optional LEFT JOIN + alias column to surface a human-readable name
-    /// for the grouped id. Returns (join_clause, alias_column_select).
-    /// `join_clause` uses `rlog` as the alias for boom_request_log.
-    /// None for model/deployment_id — those columns already store the
-    /// human-facing name directly (no extra mapping layer).
-    fn alias_join(&self) -> Option<(&'static str, &'static str)> {
-        match self {
-            AnomalyDim::KeyHash => Some((
-                r##"LEFT JOIN "boom_verification_token" bvt ON bvt.token = rlog.key_hash"##,
-                "bvt.key_alias",
-            )),
-            AnomalyDim::TeamId => Some((
-                r##"LEFT JOIN "boom_team_table" bt ON bt.team_id = rlog.team_id"##,
-                "bt.team_alias",
-            )),
-            AnomalyDim::Model | AnomalyDim::DeploymentId => None,
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "key_hash" => Some(AnomalyDim::KeyHash),
-            "model" => Some(AnomalyDim::Model),
-            "deployment_id" => Some(AnomalyDim::DeploymentId),
-            "team_id" => Some(AnomalyDim::TeamId),
-            _ => None,
-        }
-    }
-}
+/// Whitelisted dimension for the anomaly GROUP BY — `boom_audit::analytics::
+/// AnomalyDim` (the interpolated column names belong to the audit query).
+/// Display-name resolution for hash-like dims runs here (see
+/// `fetch_anomaly_aliases`): the alias tables' DDL is homed in dashboard.
 
 /// Convert `range=1d|3d|7d` to seconds. Defaults to 1 day on any
 /// unrecognised input (the frontend only sends those three).
@@ -7650,37 +7395,32 @@ impl IqrBox {
     }
 }
 
-#[derive(Debug, sqlx::FromRow)]
-struct CenterRow {
-    duration_p25: Option<f64>,
-    duration_p75: Option<f64>,
-    ttft_p25: Option<f64>,
-    ttft_p75: Option<f64>,
-    queue_p25: Option<f64>,
-    queue_p75: Option<f64>,
-    input_p25: Option<f64>,
-    input_p75: Option<f64>,
-    hit_rate_p25: Option<f64>,
-    hit_rate_p75: Option<f64>,
-    err_rate_avg: Option<f64>,
-}
-
-#[derive(Debug, sqlx::FromRow)]
-struct GroupRow {
-    group_key: Option<String>,
-    alias: Option<String>,
-    req_count: i64,
-    duration_avg: Option<f64>,
-    ttft_avg: Option<f64>,
-    queue_avg: Option<f64>,
-    input_avg: Option<f64>,
-    hit_rate_avg: Option<f64>,
-    err_rate: Option<f64>,
+/// Fetch (id → alias) for the anomaly display-name resolution. Empty map on
+/// any error — the page stays functional with raw keys (display-only
+/// decoration; same degradation the old LEFT JOIN had when the alias was
+/// unset). The SQL targets the alias tables whose DDL is homed in this
+/// crate (boom_verification_token / boom_team_table).
+async fn fetch_anomaly_aliases(
+    pool: &boom_db::DbPool,
+    sql: &str,
+    keys: &[String],
+) -> std::collections::HashMap<String, Option<String>> {
+    match sqlx::query_as::<_, (String, Option<String>)>(sql)
+        .bind(keys)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(e) => {
+            tracing::warn!("anomaly alias lookup failed (falling back to raw keys): {}", e);
+            Default::default()
+        }
+    }
 }
 
 /// `GET /dashboard/api/admin/debug/anomalies?range=1d&dim=key_hash`
 ///
-/// IQR-based outlier scan. Two SQL passes inside one transaction:
+/// IQR-based outlier scan. Two SQL passes in one audit-side query:
 ///   1. Compute population P25/P75 (and err-rate avg) for six metrics.
 ///   2. GROUP BY `dim`, compute per-group averages; require ≥10 requests
 ///      per group so a one-off request can't single-handedly flag a key.
@@ -7697,7 +7437,7 @@ pub async fn get_anomalies(
     Extension(state): Extension<Arc<DashboardState>>,
     Query(q): Query<AnomalyQuery>,
 ) -> Response {
-    let dim = match AnomalyDim::parse(&q.dim) {
+    let dim = match boom_audit::analytics::AnomalyDim::parse(&q.dim) {
         Some(d) => d,
         None => {
             return Json(json!({
@@ -7720,95 +7460,11 @@ pub async fn get_anomalies(
 
     let dim_col = dim.column();
 
-    let res: Result<(CenterRow, Vec<GroupRow>), sqlx::Error> = async {
-        let mut tx = begin_with_timeout(pool).await?;
-
-        // SQL 1: population IQR. percentile_cont ignores NULL inputs,
-        // so the CASE-wrapped hit-rate ratio skips rows without input_tokens.
-        let center = sqlx::query_as::<_, CenterRow>(
-            r#"SELECT
-                 percentile_cont(0.25) WITHIN GROUP (ORDER BY duration_ms)::float8   AS duration_p25,
-                 percentile_cont(0.75) WITHIN GROUP (ORDER BY duration_ms)::float8   AS duration_p75,
-                 percentile_cont(0.25) WITHIN GROUP (ORDER BY ttft_ms)::float8       AS ttft_p25,
-                 percentile_cont(0.75) WITHIN GROUP (ORDER BY ttft_ms)::float8       AS ttft_p75,
-                 percentile_cont(0.25) WITHIN GROUP (ORDER BY queue_wait_ms)::float8 AS queue_p25,
-                 percentile_cont(0.75) WITHIN GROUP (ORDER BY queue_wait_ms)::float8 AS queue_p75,
-                 percentile_cont(0.25) WITHIN GROUP (ORDER BY input_tokens)::float8 AS input_p25,
-                 percentile_cont(0.75) WITHIN GROUP (ORDER BY input_tokens)::float8 AS input_p75,
-                 percentile_cont(0.25) WITHIN GROUP (
-                   ORDER BY CASE WHEN cached_tokens IS NOT NULL AND input_tokens > 0
-                                 THEN cached_tokens::float8 / input_tokens
-                                 ELSE NULL END
-                 )::float8 AS hit_rate_p25,
-                 percentile_cont(0.75) WITHIN GROUP (
-                   ORDER BY CASE WHEN cached_tokens IS NOT NULL AND input_tokens > 0
-                                 THEN cached_tokens::float8 / input_tokens
-                                 ELSE NULL END
-                 )::float8 AS hit_rate_p75,
-                 avg(CASE WHEN status_code != 200 THEN 1.0::float8 ELSE 0.0::float8 END)::float8 AS err_rate_avg
-               FROM boom_request_log
-               WHERE created_at >= $1 AND created_at < $2"#,
-        )
-        .bind(from)
-        .bind(to)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        // SQL 2: per-group averages. `dim_col` is whitelisted via AnomalyDim.
-        // HAVING COUNT(*) >= 10 filters out low-volume groups so a one-shot
-        // slow request can't produce a misleading outlier.
-        //
-        // LEFT JOIN optional alias table (boom_verification_token / boom_team_table)
-        // so the frontend can display a human-readable name instead of the
-        // raw hash / team_id. COALESCE falls back to the raw value when the
-        // alias is unset. For model/deployment_id dims there is no extra
-        // mapping layer — the column already stores the human-facing name,
-        // so no JOIN is emitted and alias = group_key.
-        let alias_join = dim.alias_join();
-        let (join_clause, alias_select, group_by_extra) = match alias_join {
-            Some((jc, ac)) => (
-                jc,
-                format!("COALESCE({ac}, rlog.{dim_col}) AS alias"),
-                format!(", {ac}"),
-            ),
-            None => (
-                "",
-                format!("rlog.{dim_col} AS alias"),
-                String::new(),
-            ),
-        };
-        let groups_sql = format!(
-            r#"SELECT
-                 rlog.{dim_col} AS group_key,
-                 {alias_select},
-                 COUNT(*)::bigint AS req_count,
-                 avg(rlog.duration_ms)::float8 AS duration_avg,
-                 avg(rlog.ttft_ms)::float8     AS ttft_avg,
-                 avg(rlog.queue_wait_ms)::float8 AS queue_avg,
-                 avg(rlog.input_tokens)::float8 AS input_avg,
-                 avg(CASE WHEN rlog.cached_tokens IS NOT NULL AND rlog.input_tokens > 0
-                          THEN rlog.cached_tokens::float8 / rlog.input_tokens
-                          ELSE NULL END)::float8 AS hit_rate_avg,
-                 avg(CASE WHEN rlog.status_code != 200 THEN 1.0::float8 ELSE 0.0::float8 END)::float8 AS err_rate
-               FROM boom_request_log rlog
-               {join_clause}
-               WHERE rlog.created_at >= $1 AND rlog.created_at < $2
-                 AND rlog.{dim_col} IS NOT NULL
-               GROUP BY rlog.{dim_col}{group_by_extra}
-               HAVING COUNT(*) >= 10"#
-        );
-        let groups = sqlx::query_as::<_, GroupRow>(&groups_sql)
-            .bind(from)
-            .bind(to)
-            .fetch_all(&mut *tx)
-            .await?;
-
-        tx.commit().await?;
-        Ok::<_, sqlx::Error>((center, groups))
-    }
-    .await;
-
-    let (center, groups) = match res {
+    // SQL lives in boom-audit (§3 table ownership). The original inline
+    // query LEFT JOINed the alias tables for display names; that resolution
+    // now runs as a separate post-pass below — the alias tables' DDL is
+    // homed in dashboard, so audit aggregates its own table alone.
+    let (center, groups) = match boom_audit::analytics::query_anomaly_scan(pool, from, to, dim).await {
         Ok(v) => v,
         Err(e) => {
             let msg = e.to_string();
@@ -7820,6 +7476,33 @@ pub async fn get_anomalies(
             }))
             .into_response();
         }
+    };
+
+    // Display-name resolution: current alias for key_hash / team_id groups,
+    // from the alias tables homed in this crate. COALESCE semantics — a
+    // missing row or NULL alias falls back to the raw key. For
+    // model/deployment_id dims the column already stores the human-facing
+    // name, so no lookup and alias = group_key.
+    let keys: Vec<String> = groups.iter().filter_map(|g| g.group_key.clone()).collect();
+    let aliases: std::collections::HashMap<String, Option<String>> = match dim {
+        boom_audit::analytics::AnomalyDim::KeyHash => {
+            fetch_anomaly_aliases(
+                pool,
+                r#"SELECT token, key_alias FROM "boom_verification_token" WHERE token = ANY($1)"#,
+                &keys,
+            )
+            .await
+        }
+        boom_audit::analytics::AnomalyDim::TeamId => {
+            fetch_anomaly_aliases(
+                pool,
+                r#"SELECT team_id, team_alias FROM boom_team_table WHERE team_id = ANY($1)"#,
+                &keys,
+            )
+            .await
+        }
+        boom_audit::analytics::AnomalyDim::Model
+        | boom_audit::analytics::AnomalyDim::DeploymentId => Default::default(),
     };
 
     let duration_box = IqrBox::build(center.duration_p25, center.duration_p75);
@@ -7898,9 +7581,14 @@ pub async fn get_anomalies(
         }
 
         if !metrics.is_empty() {
+            let alias = g
+                .group_key
+                .as_ref()
+                .and_then(|k| aliases.get(k).cloned().flatten())
+                .or_else(|| g.group_key.clone());
             outliers.push(json!({
                 "group_key": g.group_key,
-                "alias": g.alias,
+                "alias": alias,
                 "req_count": g.req_count,
                 "metrics": metrics,
                 "severity": severity_sum,

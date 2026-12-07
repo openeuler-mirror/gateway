@@ -296,7 +296,7 @@ pub(crate) fn routing_policy_label(router: &Router) -> String {
 /// as the independent `boom_request_log.user_tag1/2/3` columns. Slot i holds
 /// the value of configured header i — stable slot positions, so reordering
 /// the header list changes which slot a value lands in.
-pub(crate) type UserTags = [Option<String>; 3];
+pub(crate) use boom_core::UserTags;
 
 /// Extract the per-user attribution tags from the configured headers.
 ///

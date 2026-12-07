@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use sqlx::PgPool;
+use boom_db::DbPool;
 
 /// Plan definitions changed (`boom_rate_limit_plan`).
 pub const CATEGORY_PLAN: &str = "plan";
@@ -68,8 +68,8 @@ pub const CATEGORY_PROMPTLOG: &str = "promptlog";
 /// the next bump of that category (or the next periodic full reconcile,
 /// which re-asserts every category regardless of the counters) — the
 /// local instance already applied the change in memory, only peers lag.
-pub async fn bump(pool: &PgPool, category: &str) -> Result<(), sqlx::Error> {
-    boom_core::gaussdb_upsert!(
+pub async fn bump(pool: &DbPool, category: &str) -> Result<(), sqlx::Error> {
+    boom_db::gaussdb_upsert!(
         pool,
         || sqlx::query(
             r#"UPDATE boom_config_revision
@@ -88,7 +88,7 @@ pub async fn bump(pool: &PgPool, category: &str) -> Result<(), sqlx::Error> {
 /// Current revision counters. Watchers diff this against their last-seen
 /// snapshot; any category whose counter moved triggers a reconcile of
 /// that category (idempotent — a redundant trigger is harmless).
-pub async fn snapshot(pool: &PgPool) -> Result<HashMap<String, i64>, sqlx::Error> {
+pub async fn snapshot(pool: &DbPool) -> Result<HashMap<String, i64>, sqlx::Error> {
     let rows =
         sqlx::query_as::<_, (String, i64)>(r#"SELECT category, revision FROM boom_config_revision"#)
             .fetch_all(pool)
@@ -99,7 +99,7 @@ pub async fn snapshot(pool: &PgPool) -> Result<HashMap<String, i64>, sqlx::Error
 /// Bump after a successful business write; log-and-continue on failure.
 /// The business write and local memory update already succeeded — a
 /// failed bump only delays peer propagation until the next bump.
-pub async fn bump_best_effort(pool: &PgPool, category: &str) {
+pub async fn bump_best_effort(pool: &DbPool, category: &str) {
     if let Err(e) = bump(pool, category).await {
         tracing::warn!(error = %e, category, "revision bump failed — peer propagation delayed");
     }

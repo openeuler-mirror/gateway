@@ -7,7 +7,7 @@
 
 use boom_config::CostTemplate;
 use dashmap::DashMap;
-use sqlx::PgPool;
+use boom_db::DbPool;
 
 /// Guard-test anchors: the statements below must mention every column.
 pub const COST_TEMPLATE_UPSERT_SQL: &str = r#"
@@ -124,15 +124,15 @@ impl CostTemplateStore {
     }
 
     /// Load all rows (reconcile source of truth).
-    pub async fn list_all_db(pool: &PgPool) -> Result<Vec<CostTemplateRow>, sqlx::Error> {
+    pub async fn list_all_db(pool: &DbPool) -> Result<Vec<CostTemplateRow>, sqlx::Error> {
         sqlx::query_as::<_, CostTemplateRow>(COST_TEMPLATE_SELECT_SQL)
             .fetch_all(pool)
             .await
     }
 
     /// Upsert in DB and memory.
-    pub async fn upsert_db(&self, pool: &PgPool, template: &CostTemplate) -> Result<(), sqlx::Error> {
-        boom_core::gaussdb_upsert!(
+    pub async fn upsert_db(&self, pool: &DbPool, template: &CostTemplate) -> Result<(), sqlx::Error> {
+        boom_db::gaussdb_upsert!(
             pool,
             || {
                 sqlx::query(COST_TEMPLATE_UPSERT_SQL)
@@ -156,7 +156,7 @@ impl CostTemplateStore {
     }
 
     /// Delete from DB and memory. Returns true if it existed.
-    pub async fn delete_db(&self, pool: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
+    pub async fn delete_db(&self, pool: &DbPool, name: &str) -> Result<bool, sqlx::Error> {
         let result = sqlx::query("DELETE FROM boom_cost_template WHERE name = $1")
             .bind(name)
             .execute(pool)

@@ -532,6 +532,14 @@ pub struct Choice {
     pub logprobs: Option<serde_json::Value>,
 }
 
+/// Header values extracted from the configured user_tag_headers (up to 3,
+/// one slot per header in list order) — per-user attribution when one key
+/// is shared by multiple users. NULL slot = header unconfigured or absent.
+///
+/// Owned here (not boom-main) so boom-audit's RequestLog row type can carry
+/// it without an upward dependency; the extractor stays in boom-main.
+pub type UserTags = [Option<String>; 3];
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
     /// Aligned with the streaming StreamUsage leniency: a non-standard
