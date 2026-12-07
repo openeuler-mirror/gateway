@@ -297,6 +297,14 @@ fn build_router(state: AppState) -> Router {
             get(routes::internal_prompt_log_entry),
         );
 
+    // Debug-only test knob: master-key deployment enable/disable. Compiled
+    // out of release builds (route absent → 404).
+    #[cfg(debug_assertions)]
+    let admin_routes = admin_routes.route(
+        "/admin/deployments/{deployment_id}/enabled",
+        put(routes::admin_set_deployment_enabled),
+    );
+
     // Dashboard router (Web UI + dashboard API).
     // Returns Router<()> — state injected via Extension<Arc<DashboardState>>.
     let inner = state.inner.load();

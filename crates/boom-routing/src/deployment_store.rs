@@ -1305,6 +1305,34 @@ impl DeploymentStore {
         }
         Ok(row.map(|(name,)| name))
     }
+    /// Debug-test knob: unconditionally set `enabled` by deployment_id
+    /// (operator semantics — enabling clears `auto_disabled`, disabling
+    /// preserves it, mirroring update_db's CASE). Unlike the auto_* health
+    /// events this is a config-style edit, so it bumps CATEGORY_ROUTING.
+    /// Compiled out of release builds together with its only caller.
+    /// Returns the model_name(s) of the updated rows (empty = not found).
+    #[cfg(debug_assertions)]
+    pub async fn set_enabled_db(
+        pool: &sqlx::PgPool,
+        deployment_id: &str,
+        enabled: bool,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"UPDATE boom_model_deployment
+               SET enabled = $2,
+                   auto_disabled = CASE WHEN $2 THEN false ELSE auto_disabled END,
+                   updated_at = NOW()
+               WHERE deployment_id = $1
+               RETURNING model_name"#,
+        )
+        .bind(deployment_id)
+        .bind(enabled)
+        .fetch_all(pool)
+        .await?;
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
+        Ok(rows.into_iter().map(|(name,)| name).collect())
+    }
+
     pub async fn list_all_db(pool: &sqlx::PgPool) -> Result<Vec<DeploymentRow>, sqlx::Error> {
         sqlx::query_as::<_, DeploymentRow>(&format!(
             "SELECT {} FROM boom_model_deployment ORDER BY model_name, created_at",

@@ -2307,6 +2307,66 @@ fn require_master(identity: &AuthIdentity) -> Result<(), GatewayErrorReply> {
 }
 
 // ============================================================
+// Admin (debug builds only): deployment enable/disable test knob
+// ============================================================
+
+/// PUT /admin/deployments/{deployment_id}/enabled — body {"enabled": bool}.
+///
+/// Test hook for debug/e2e runs: flip a deployment's `enabled` flag by
+/// deployment_id without going through the dashboard. Operator semantics
+/// (enabling clears auto_disabled); the write bumps CATEGORY_ROUTING so
+/// peer instances converge, and this instance reloads the affected model
+/// groups (incl. the "*" wildcard) immediately. Compiled out of release
+/// builds — the route is absent there and answers 404.
+#[cfg(debug_assertions)]
+#[derive(serde::Deserialize)]
+pub(crate) struct SetDeploymentEnabledRequest {
+    pub enabled: bool,
+}
+
+#[cfg(debug_assertions)]
+pub async fn admin_set_deployment_enabled(
+    State(state): State<AppState>,
+    auth: RequiredAuth,
+    Path(deployment_id): Path<String>,
+    Json(body): Json<SetDeploymentEnabledRequest>,
+) -> Result<Json<serde_json::Value>, GatewayErrorReply> {
+    require_master(auth.identity())?;
+    let pool = state.db_pool.as_ref().ok_or_else(|| {
+        GatewayErrorReply(
+            GatewayError::ConfigError("test endpoint requires a database".to_string()),
+            false,
+        )
+    })?;
+    let models = boom_routing::DeploymentStore::set_enabled_db(pool, &deployment_id, body.enabled)
+        .await
+        .map_err(|e| {
+            GatewayErrorReply(GatewayError::ConfigError(format!("DB update failed: {e}")), false)
+        })?;
+    if models.is_empty() {
+        return Err(GatewayErrorReply(
+            GatewayError::ConfigError(format!("deployment_id '{deployment_id}' not found")),
+            false,
+        ));
+    }
+    for model in &models {
+        crate::admin_command::reload_model_deployments(&state, model).await;
+    }
+    tracing::info!(
+        deployment_id = %deployment_id,
+        enabled = body.enabled,
+        models = ?models,
+        "[debug] deployment enabled flag set"
+    );
+    Ok(Json(serde_json::json!({
+        "status": "ok",
+        "deployment_id": deployment_id,
+        "enabled": body.enabled,
+        "models": models,
+    })))
+}
+
+// ============================================================
 // Internal: cross-instance prompt-log entry fetch
 // ============================================================
 
