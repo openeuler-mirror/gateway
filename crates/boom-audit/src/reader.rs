@@ -16,6 +16,10 @@ const LOGS_TOTAL_BUDGET: Duration = Duration::from_secs(10);
 const LOGS_COUNT_MAX_TIMEOUT: Duration = Duration::from_secs(3);
 /// 剩余预算低于该阈值时直接跳过计数查询，降级返回下界总数。
 const LOGS_COUNT_MIN_REMAINING: Duration = Duration::from_millis(500);
+/// 递归 Loose Index Scan 最多枚举的不同模型数；超过该值说明基数异常高，直接回退原 ILIKE。
+const MAX_LOOSE_SCAN_MODELS: usize = 500;
+/// 模型子串反查下推 `rl.model = ANY($N)` 的上限；超出时回退原 ILIKE。
+const MAX_MODEL_PUSHDOWN: usize = 50;
 
 #[derive(Debug, Clone, Default)]
 pub struct LogsQuery {
@@ -23,13 +27,7 @@ pub struct LogsQuery {
     pub per_page: i64,
     pub range_from: Option<chrono::DateTime<chrono::Utc>>,
     pub key_hash: Option<String>,
-    /// 由上层通过 `boom_verification_token` 反查得到的精确 key_hash 列表，
-    /// 存在时直接下推 `rl.key_hash = $N / ANY($N)` 命中已有复合索引 `idx_request_log_key_created`。
-    pub key_hashes: Option<Vec<String>>,
     pub model: Option<String>,
-    /// 由上层通过内存 `DeploymentStore`/`AliasStore` 反查得到的精确 model 列表，
-    /// 存在时直接下推 `rl.model = $N / ANY($N)` 命中已有复合索引 `idx_request_log_model_created`。
-    pub models: Option<Vec<String>>,
     pub status: Option<String>,
     pub request_id: Option<String>,
     pub key_alias: Option<String>,
@@ -251,8 +249,99 @@ fn push_text_clause(
     clauses.push(pred);
 }
 
+/// 通过 Loose Index Scan 对 `boom_request_log.model` 存量索引去重反查后的决策。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModelIndexResolution {
+    /// 全表去重模型均不匹配该关键字：可直接短路返回空页，无需扫表。
+    NoMatch,
+    /// 命中 1..=MAX_MODEL_PUSHDOWN 个精确模型名（同时包含在线与已下线历史模型）。
+    Exact(Vec<String>),
+    /// 无需或无法走反查（如 `=exact`、基数过高、命中过多或数据库不支持），回退原条件。
+    Fallback,
+}
+
+/// 将 `model` 筛选词与索引去重得到的全量模型列表比对，语义与 `rl.model ILIKE '%...%'` 保持一致。
+fn match_models_against_filter(
+    distinct_models: &[String],
+    raw: &str,
+    exhaustive: bool,
+) -> ModelIndexResolution {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('=') {
+        return ModelIndexResolution::Fallback;
+    }
+    let inner = trimmed.trim_matches(|c| c == '*' || c == '%');
+    if inner.is_empty() {
+        return ModelIndexResolution::Fallback;
+    }
+    let needle = inner.to_lowercase();
+    let matched: Vec<String> = distinct_models
+        .iter()
+        .filter(|m| m.to_lowercase().contains(&needle))
+        .cloned()
+        .collect();
+    if matched.is_empty() {
+        if exhaustive {
+            ModelIndexResolution::NoMatch
+        } else {
+            ModelIndexResolution::Fallback
+        }
+    } else if !exhaustive || matched.len() > MAX_MODEL_PUSHDOWN {
+        ModelIndexResolution::Fallback
+    } else {
+        ModelIndexResolution::Exact(matched)
+    }
+}
+
+/// 利用存量索引 `idx_request_log_model` / `idx_request_log_model_created` 执行递归
+/// Loose Index Scan（每次迭代仅做一次 Index Only Scan），以毫秒级取出全表（含已下线模型）的
+/// 去重 `model` 列表，避免遗漏历史模型，也无需新增任何索引。
+async fn resolve_models_via_loose_index_scan(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    raw_model: &str,
+) -> ModelIndexResolution {
+    let trimmed = raw_model.trim();
+    if trimmed.is_empty() || trimmed.starts_with('=') {
+        return ModelIndexResolution::Fallback;
+    }
+    let fetch_limit = (MAX_LOOSE_SCAN_MODELS + 1) as i64;
+    let res: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+        r#"WITH RECURSIVE dm AS (
+               (SELECT model FROM boom_request_log ORDER BY model ASC LIMIT 1)
+               UNION ALL
+               SELECT (
+                   SELECT rl.model
+                   FROM boom_request_log rl
+                   WHERE rl.model > dm.model
+                   ORDER BY rl.model ASC
+                   LIMIT 1
+               )
+               FROM dm
+               WHERE dm.model IS NOT NULL
+           )
+           SELECT model FROM dm WHERE model IS NOT NULL LIMIT $1"#,
+    )
+    .bind(fetch_limit)
+    .fetch_all(&mut **tx)
+    .await;
+
+    match res {
+        Ok(models) => {
+            let exhaustive = models.len() <= MAX_LOOSE_SCAN_MODELS;
+            match_models_against_filter(&models, trimmed, exhaustive)
+        }
+        Err(e) => {
+            tracing::debug!(
+                "boom_audit::list_logs loose index scan for model failed (falling back): {}",
+                e
+            );
+            ModelIndexResolution::Fallback
+        }
+    }
+}
+
 impl LogsFilterPlan {
-    fn build(query: &LogsQuery) -> Self {
+    fn build(query: &LogsQuery, resolved_models: Option<&[String]>) -> Self {
         let mut clauses: Vec<String> = Vec::new();
         let mut binds: Vec<FilterBind> = Vec::new();
 
@@ -268,24 +357,13 @@ impl LogsFilterPlan {
                 clauses.push(format!("rl.key_hash = ${i}"));
             }
         }
-        if let Some(ref hashes) = query.key_hashes {
-            if hashes.len() == 1 {
-                binds.push(FilterBind::Text(hashes[0].clone()));
-                let i = binds.len() as u32;
-                clauses.push(format!("rl.key_hash = ${i}"));
-            } else if !hashes.is_empty() {
-                binds.push(FilterBind::TextArray(hashes.clone()));
-                let i = binds.len() as u32;
-                clauses.push(format!("rl.key_hash = ANY(${i})"));
-            }
-        }
-        if let Some(ref models) = query.models {
+        if let Some(models) = resolved_models {
             if models.len() == 1 {
                 binds.push(FilterBind::Text(models[0].clone()));
                 let i = binds.len() as u32;
                 clauses.push(format!("rl.model = ${i}"));
             } else if !models.is_empty() {
-                binds.push(FilterBind::TextArray(models.clone()));
+                binds.push(FilterBind::TextArray(models.to_vec()));
                 let i = binds.len() as u32;
                 clauses.push(format!("rl.model = ANY(${i})"));
             }
@@ -546,10 +624,24 @@ fn lower_bound_total(offset: i64, row_count: usize) -> i64 {
     offset + row_count as i64
 }
 
+/// 跳过或计数超时降级时，基于已取到的行数返回安全的下界分页结果（`total_capped = true`），
+/// 避免直接返回 50,000 导致前端显示虚高的 `1000+ 页`。
+fn lower_bound_page(logs: Vec<LogRow>, page: i64, per_page: i64, offset: i64) -> LogsPage {
+    let total = lower_bound_total(offset, logs.len());
+    LogsPage {
+        logs,
+        page,
+        per_page,
+        total,
+        total_capped: true,
+    }
+}
+
 /// 日志查询(带列筛选 + 分页 + 有界计数)。
 ///
 /// 优化要点：
-/// - 高频列按精确/前缀生成可走索引的谓词，支持 `=` / `*` 显式覆盖
+/// - `model` 模糊筛选通过 Loose Index Scan 反查全表（含已下线模型）精确模型名，复用 `idx_request_log_model_created`
+/// - 高频标识符列按精确/前缀生成谓词，支持 `=` / `*` 显式覆盖
 /// - 主查询已无下一页或 `skip_count=true` 时跳过第二条 `COUNT(*)`
 /// - 主/计数查询共享 10s 总预算，计数查询上限 3s，超时则降级返回下界总数而非整请求失败
 /// - 客户端中止请求时通过 `PgCancelGuard` 异步发送 `pg_cancel_backend`
@@ -557,13 +649,33 @@ pub async fn list_logs(pool: &PgPool, query: LogsQuery) -> Result<LogsPage, sqlx
     let (page, per_page) = normalize_pagination(query.page, query.per_page);
     let offset = (page - 1) * per_page;
 
-    let plan = LogsFilterPlan::build(&query);
-    let list_sql = plan.build_list_sql();
-    let count_sql = plan.build_count_sql();
-
     let started = Instant::now();
     let (mut tx, pid) = begin_with_timeout(pool, LOGS_TOTAL_BUDGET).await?;
     let mut cancel_guard = PgCancelGuard::new(pool.clone(), pid);
+
+    let resolved_models = if let Some(ref raw_model) = query.model {
+        match resolve_models_via_loose_index_scan(&mut tx, raw_model).await {
+            ModelIndexResolution::NoMatch => {
+                cancel_guard.disarm();
+                let _ = tx.commit().await;
+                return Ok(LogsPage {
+                    logs: Vec::new(),
+                    page,
+                    per_page,
+                    total: 0,
+                    total_capped: false,
+                });
+            }
+            ModelIndexResolution::Exact(models) => Some(models),
+            ModelIndexResolution::Fallback => None,
+        }
+    } else {
+        None
+    };
+
+    let plan = LogsFilterPlan::build(&query, resolved_models.as_deref());
+    let list_sql = plan.build_list_sql();
+    let count_sql = plan.build_count_sql();
 
     let q = bind_filters!(sqlx::query_as::<_, LogRow>(&list_sql), &plan.binds)
         .bind(per_page + 1)
@@ -594,14 +706,7 @@ pub async fn list_logs(pool: &PgPool, query: LogsQuery) -> Result<LogsPage, sqlx
     if query.skip_count {
         cancel_guard.disarm();
         let _ = tx.commit().await;
-        let lb = lower_bound_total(offset, rows.len());
-        return Ok(LogsPage {
-            logs: rows,
-            page,
-            per_page,
-            total: lb,
-            total_capped: true,
-        });
+        return Ok(lower_bound_page(rows, page, per_page, offset));
     }
 
     // 3. 共享总超时预算：若剩余时间不足，降级返回下界总数，避免两条慢查询叠加至 20s。
@@ -609,14 +714,7 @@ pub async fn list_logs(pool: &PgPool, query: LogsQuery) -> Result<LogsPage, sqlx
     if remaining < LOGS_COUNT_MIN_REMAINING {
         cancel_guard.disarm();
         let _ = tx.commit().await;
-        let lb = lower_bound_total(offset, rows.len());
-        return Ok(LogsPage {
-            logs: rows,
-            page,
-            per_page,
-            total: lb,
-            total_capped: true,
-        });
+        return Ok(lower_bound_page(rows, page, per_page, offset));
     }
 
     let count_timeout = remaining.min(LOGS_COUNT_MAX_TIMEOUT);
@@ -642,7 +740,7 @@ pub async fn list_logs(pool: &PgPool, query: LogsQuery) -> Result<LogsPage, sqlx
                 count_timeout
             );
             let _ = tx.rollback().await;
-            (lower_bound_total(offset, rows.len()), true)
+            return Ok(lower_bound_page(rows, page, per_page, offset));
         }
         Err(e) => return Err(e),
     };
@@ -664,13 +762,14 @@ pub fn has_next(page: &LogsPage) -> bool {
 }
 
 /// 用户密钥日志(用户面板"我的请求"页):单 key 分页 + 有界计数。
-/// 返回的 LogRow 只填用户面板需要的列,其余为默认 None/0。
+/// 返回统一的 `LogsPage`；计数超时或预算不足时返回基于已探测行数的下界总数
+/// (`offset + rows.len()`, `total_capped = true`)，避免虚高显示 `1000+ 页`。
 pub async fn list_logs_for_key(
     pool: &PgPool,
     key_hash: &str,
     page: i64,
     per_page: i64,
-) -> Result<(Vec<LogRow>, i64), sqlx::Error> {
+) -> Result<LogsPage, sqlx::Error> {
     let (page, per_page) = normalize_pagination(page, per_page);
     let offset = (page - 1) * per_page;
     let started = Instant::now();
@@ -710,14 +809,20 @@ pub async fn list_logs_for_key(
     if let Some(exact_total) = exact_total_without_count(offset, per_page, rows.len()) {
         cancel_guard.disarm();
         let _ = tx.commit().await;
-        return Ok((rows, exact_total));
+        return Ok(LogsPage {
+            logs: rows,
+            page,
+            per_page,
+            total: exact_total,
+            total_capped: false,
+        });
     }
 
     let remaining = LOGS_TOTAL_BUDGET.saturating_sub(started.elapsed());
     if remaining < LOGS_COUNT_MIN_REMAINING {
         cancel_guard.disarm();
         let _ = tx.commit().await;
-        return Ok((rows, LOGS_COUNT_CAP));
+        return Ok(lower_bound_page(rows, page, per_page, offset));
     }
     let count_timeout = remaining.min(LOGS_COUNT_MAX_TIMEOUT);
     if let Err(e) = set_local_statement_timeout(&mut tx, count_timeout).await {
@@ -736,19 +841,27 @@ pub async fn list_logs_for_key(
     .await;
     cancel_guard.disarm();
 
-    let total = match count_res {
+    match count_res {
         Ok(t) => {
             tx.commit().await?;
-            t
+            Ok(LogsPage {
+                logs: rows,
+                page,
+                per_page,
+                total: t,
+                total_capped: t >= LOGS_COUNT_CAP,
+            })
         }
         Err(e) if is_statement_timeout(&e) => {
+            tracing::debug!(
+                "boom_audit::list_logs_for_key count query timed out after {:?}; falling back to lower bound",
+                count_timeout
+            );
             let _ = tx.rollback().await;
-            LOGS_COUNT_CAP
+            Ok(lower_bound_page(rows, page, per_page, offset))
         }
-        Err(e) => return Err(e),
-    };
-
-    Ok((rows, total))
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -778,7 +891,7 @@ mod tests {
         let mut q = empty_query();
         q.request_id = Some("550e8400-e29b-41d4-a716-446655440000".into());
         q.client_ip = Some("122.242.232.185".into());
-        let plan = LogsFilterPlan::build(&q);
+        let plan = LogsFilterPlan::build(&q, None);
         assert!(plan.where_sql.contains("rl.request_id = $1"));
         assert!(plan.where_sql.contains("rl.client_ip = $2"));
         assert_eq!(
@@ -792,7 +905,7 @@ mod tests {
         let mut prefix_q = empty_query();
         prefix_q.request_id = Some("req_abc".into());
         prefix_q.client_ip = Some("122.242.".into());
-        let plan = LogsFilterPlan::build(&prefix_q);
+        let plan = LogsFilterPlan::build(&prefix_q, None);
         assert!(plan.where_sql.contains("rl.request_id LIKE $1"));
         assert!(plan.where_sql.contains("rl.client_ip LIKE $2"));
         assert_eq!(
@@ -805,47 +918,86 @@ mod tests {
     }
 
     #[test]
-    fn key_hashes_and_models_pushdown_uses_equality_or_any_for_existing_indexes() {
-        let mut single = empty_query();
-        single.key_hashes = Some(vec!["hash-single".into()]);
-        single.models = Some(vec!["MAAS-DeepSeek-V4-0731-CD".into()]);
-        let plan = LogsFilterPlan::build(&single);
-        assert!(plan.where_sql.contains("rl.key_hash = $1"));
-        assert!(plan.where_sql.contains("rl.model = $2"));
+    fn resolved_models_pushdown_uses_equality_or_any_and_includes_retired_models() {
+        let distinct = vec![
+            "deepseek-v1-retired".to_string(),
+            "deepseek-v2-online".to_string(),
+            "qwen-3".to_string(),
+        ];
         assert_eq!(
-            plan.binds,
-            vec![
-                FilterBind::Text("hash-single".into()),
-                FilterBind::Text("MAAS-DeepSeek-V4-0731-CD".into()),
-            ]
+            match_models_against_filter(&distinct, "deepseek", true),
+            ModelIndexResolution::Exact(vec![
+                "deepseek-v1-retired".to_string(),
+                "deepseek-v2-online".to_string(),
+            ])
+        );
+        assert_eq!(
+            match_models_against_filter(&distinct, "nonexistent", true),
+            ModelIndexResolution::NoMatch
+        );
+        // Non-exhaustive scan must never short-circuit to NoMatch or partial Exact.
+        assert_eq!(
+            match_models_against_filter(&distinct, "nonexistent", false),
+            ModelIndexResolution::Fallback
+        );
+        assert_eq!(
+            match_models_against_filter(&distinct, "deepseek", false),
+            ModelIndexResolution::Fallback
+        );
+        // Explicit `=exact` skips loose scan and goes straight to rl.model = $N.
+        assert_eq!(
+            match_models_against_filter(&distinct, "=deepseek-v2-online", true),
+            ModelIndexResolution::Fallback
         );
 
-        let mut multi = empty_query();
-        multi.key_hashes = Some(vec!["h1".into(), "h2".into()]);
-        multi.models = Some(vec!["m1".into(), "m2".into()]);
-        let plan = LogsFilterPlan::build(&multi);
-        assert!(plan.where_sql.contains("rl.key_hash = ANY($1)"));
-        assert!(plan.where_sql.contains("rl.model = ANY($2)"));
+        let single_models = vec!["deepseek-v2-online".to_string()];
+        let plan = LogsFilterPlan::build(&empty_query(), Some(&single_models));
+        assert!(plan.where_sql.contains("rl.model = $1"));
         assert_eq!(
             plan.binds,
-            vec![
-                FilterBind::TextArray(vec!["h1".into(), "h2".into()]),
-                FilterBind::TextArray(vec!["m1".into(), "m2".into()]),
-            ]
+            vec![FilterBind::Text("deepseek-v2-online".into())]
         );
+
+        let multi_models = vec![
+            "deepseek-v1-retired".to_string(),
+            "deepseek-v2-online".to_string(),
+        ];
+        let plan = LogsFilterPlan::build(&empty_query(), Some(&multi_models));
+        assert!(plan.where_sql.contains("rl.model = ANY($1)"));
+        assert_eq!(
+            plan.binds,
+            vec![FilterBind::TextArray(multi_models)]
+        );
+    }
+
+    #[test]
+    fn key_alias_strictly_filters_log_row_while_key_hash_uses_exact_equality() {
+        let mut by_alias = empty_query();
+        by_alias.key_alias = Some("001".into());
+        let plan = LogsFilterPlan::build(&by_alias, None);
+        assert!(plan
+            .where_sql
+            .contains("(rl.key_alias ILIKE $1 OR rl.key_name ILIKE $1)"));
+        assert!(!plan.where_sql.contains("key_hash"));
+
+        let mut by_hash = empty_query();
+        by_hash.key_hash = Some("hash-exact".into());
+        let plan = LogsFilterPlan::build(&by_hash, None);
+        assert!(plan.where_sql.contains("rl.key_hash = $1"));
+        assert_eq!(plan.binds, vec![FilterBind::Text("hash-exact".into())]);
     }
 
     #[test]
     fn model_fallback_supports_substring_default_and_exact_override() {
         let mut q = empty_query();
         q.model = Some("DeepSeek-V4".into());
-        let plan = LogsFilterPlan::build(&q);
+        let plan = LogsFilterPlan::build(&q, None);
         assert!(plan.where_sql.contains("rl.model ILIKE $1"));
         assert_eq!(plan.binds, vec![FilterBind::Text("%DeepSeek-V4%".into())]);
 
         let mut exact_q = empty_query();
         exact_q.model = Some("=DeepSeek-V4-Flash".into());
-        let plan = LogsFilterPlan::build(&exact_q);
+        let plan = LogsFilterPlan::build(&exact_q, None);
         assert!(plan.where_sql.contains("rl.model = $1"));
         assert_eq!(
             plan.binds,
@@ -854,7 +1006,7 @@ mod tests {
 
         let mut wild_q = empty_query();
         wild_q.model = Some("*Flash*".into());
-        let plan = LogsFilterPlan::build(&wild_q);
+        let plan = LogsFilterPlan::build(&wild_q, None);
         assert!(plan.where_sql.contains("rl.model ILIKE $1"));
         assert_eq!(plan.binds, vec![FilterBind::Text("%Flash%".into())]);
     }
@@ -865,7 +1017,7 @@ mod tests {
         q.status = Some("error".into());
         q.status_code = Some(502);
         q.error = Some("timeout".into());
-        let plan = LogsFilterPlan::build(&q);
+        let plan = LogsFilterPlan::build(&q, None);
         assert!(plan.where_sql.contains("rl.status_code != 200"));
         assert!(plan
             .where_sql
@@ -886,13 +1038,13 @@ mod tests {
     fn count_sql_never_joins_team_table_and_team_alias_uses_subquery() {
         let mut q = empty_query();
         q.model = Some("Qwen".into());
-        let plan = LogsFilterPlan::build(&q);
+        let plan = LogsFilterPlan::build(&q, None);
         let count_sql = plan.build_count_sql();
         assert!(!count_sql.contains("boom_team_table"));
 
         let mut team_q = empty_query();
         team_q.team_alias = Some("platform".into());
-        let team_plan = LogsFilterPlan::build(&team_q);
+        let team_plan = LogsFilterPlan::build(&team_q, None);
         assert!(team_plan
             .where_sql
             .contains("rl.team_id IN (SELECT team_id FROM boom_team_table WHERE team_alias ILIKE $1)"));
@@ -907,13 +1059,13 @@ mod tests {
     fn api_path_uses_prefix_when_rooted_and_contains_otherwise() {
         let mut rooted = empty_query();
         rooted.api_path = Some("/v1/chat".into());
-        let plan = LogsFilterPlan::build(&rooted);
+        let plan = LogsFilterPlan::build(&rooted, None);
         assert!(plan.where_sql.contains("rl.api_path LIKE $1"));
         assert_eq!(plan.binds, vec![FilterBind::Text("/v1/chat%".into())]);
 
         let mut partial = empty_query();
         partial.api_path = Some("completions".into());
-        let plan = LogsFilterPlan::build(&partial);
+        let plan = LogsFilterPlan::build(&partial, None);
         assert!(plan.where_sql.contains("rl.api_path ILIKE $1"));
         assert_eq!(plan.binds, vec![FilterBind::Text("%completions%".into())]);
     }
@@ -932,5 +1084,17 @@ mod tests {
         assert_eq!(exact_total_without_count(100, 50, 12), Some(112));
         // Page 3 (offset 100), 0 rows (jumped past last page) -> don't guess 100
         assert_eq!(exact_total_without_count(100, 50, 0), None);
+    }
+
+    #[test]
+    fn lower_bound_page_does_not_inflate_total_to_count_cap() {
+        let page = lower_bound_page(Vec::new(), 1, 50, 0);
+        assert_eq!(page.total, 0);
+        assert!(page.total_capped);
+        assert!(page.total < LOGS_COUNT_CAP);
+
+        // Simulate page 1 (offset 0) with 51 probed rows -> lower bound is 51 (2+ pages), never 50,000.
+        assert_eq!(lower_bound_total(0, 51), 51);
+        assert_eq!(lower_bound_total(100, 51), 151);
     }
 }

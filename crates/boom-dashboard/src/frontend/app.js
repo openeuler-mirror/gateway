@@ -10856,6 +10856,42 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
   // the table, or a hashchange re-entering admin-logs could race an in-flight
   // Apply.
   let logsLoadToken = 0;
+  let logsKeySuggestTimer = null;
+  let logsKeySuggestToken = 0;
+
+  function hideLogsKeySuggestions() {
+    const box = document.getElementById("logs-key-suggestions");
+    if (box) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+    }
+  }
+
+  async function fetchLogsKeySuggestions(term) {
+    const box = document.getElementById("logs-key-suggestions");
+    if (!box) return;
+    const myToken = ++logsKeySuggestToken;
+    try {
+      const data = await api(`/admin/keys?search=${encodeURIComponent(term)}&per_page=10`);
+      if (myToken !== logsKeySuggestToken) return;
+      const keys = (data && Array.isArray(data.keys)) ? data.keys : [];
+      if (keys.length === 0) {
+        hideLogsKeySuggestions();
+        return;
+      }
+      box.innerHTML = keys.map((k) => {
+        const label = k.key_alias || k.key_name || k.token_prefix || "";
+        const prefix = k.token_prefix || "";
+        return `<button type="button" class="logs-key-suggestion-item" data-token-hash="${esc(k.token_hash || "")}" data-label="${esc(label)}">` +
+          `<span class="logs-key-suggestion-alias">${esc(label)}</span>` +
+          `<span class="logs-key-suggestion-prefix">${esc(prefix)}</span>` +
+        `</button>`;
+      }).join("");
+      box.classList.remove("hidden");
+    } catch (_) {
+      if (myToken === logsKeySuggestToken) hideLogsKeySuggestions();
+    }
+  }
 
   function setupLogsFilters() {
     if (logsFiltersSetup) return;
@@ -10865,22 +10901,63 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
     // Event delegation on the static table — filter inputs are in <thead>.
     // Typing only updates state; the query fires on Apply / Enter, not on
     // every keystroke (each keystroke is a full server round-trip).
+    // For key_alias, typing also queries active keys as suggestions so selecting
+    // a specific key filters by indexed key_hash (fast, exact-key semantics)
+    // while plain Enter keeps strict historical log-row key_alias matching.
     table.addEventListener("input", (e) => {
       if (!e.target.classList.contains("col-filter")) return;
       const col = e.target.dataset.col;
       const val = e.target.value.trim();
+      if (col === "key_alias") {
+        delete logsFilters.key_hash;
+        if (e.target.classList) e.target.classList.remove("key-hash-pinned");
+        clearTimeout(logsKeySuggestTimer);
+        if (val.length >= 2) {
+          logsKeySuggestTimer = setTimeout(() => fetchLogsKeySuggestions(val), 250);
+        } else {
+          logsKeySuggestToken++;
+          hideLogsKeySuggestions();
+        }
+      }
       if (val) { logsFilters[col] = val; } else { delete logsFilters[col]; }
     });
     table.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        hideLogsKeySuggestions();
+        return;
+      }
       if (e.key === "Enter" && e.target.classList.contains("col-filter")) {
         e.preventDefault();
+        hideLogsKeySuggestions();
         logsPage = 1;
         loadLogs();
       }
     });
+    const sugBox = document.getElementById("logs-key-suggestions");
+    if (sugBox) {
+      sugBox.addEventListener("click", (e) => {
+        const item = e.target && e.target.closest
+          ? e.target.closest(".logs-key-suggestion-item")
+          : e.target;
+        if (!item || !item.dataset || !item.dataset.tokenHash) return;
+        const hash = item.dataset.tokenHash;
+        const label = item.dataset.label || "";
+        delete logsFilters.key_alias;
+        logsFilters.key_hash = hash;
+        const inp = document.getElementById("logs-filter-key-alias");
+        if (inp) {
+          inp.value = label;
+          if (inp.classList) inp.classList.add("key-hash-pinned");
+        }
+        hideLogsKeySuggestions();
+        logsPage = 1;
+        loadLogs();
+      });
+    }
     const applyBtn = document.getElementById("btn-apply-logs-filters");
     if (applyBtn) {
       applyBtn.addEventListener("click", () => {
+        hideLogsKeySuggestions();
         logsPage = 1;
         loadLogs();
       });
@@ -10907,8 +10984,14 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
         logsPage = 1;
         logsRange = "6h";
         if (rangeSelect) rangeSelect.value = logsRange;
+        clearTimeout(logsKeySuggestTimer);
+        logsKeySuggestToken++;
+        hideLogsKeySuggestions();
         // Clear all filter input values.
-        table.querySelectorAll(".col-filter").forEach((inp) => { inp.value = ""; });
+        table.querySelectorAll(".col-filter").forEach((inp) => {
+          inp.value = "";
+          if (inp.classList) inp.classList.remove("key-hash-pinned");
+        });
         loadLogs();
       });
     }

@@ -439,19 +439,21 @@ pub async fn get_user_logs(
     };
 
     // §3 SQL 所有权:boom_request_log 查询在 boom-audit。
-    let page = query.page.max(1);
-    let per_page = query.per_page.clamp(1, 1000);
-    let (rows, total) = match boom_audit::list_logs_for_key(db_pool, key_hash, page, per_page).await {
+    let page_result = match boom_audit::list_logs_for_key(db_pool, key_hash, query.page, query.per_page).await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("User get_user_logs query failed: {}", e);
             return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response();
         }
     };
-    let offset = (page - 1) * per_page;
-    let has_next = rows.len() > per_page as usize || total >= offset + per_page + 1;
+    let has_next = boom_audit::has_next(&page_result);
+    let page = page_result.page;
+    let per_page = page_result.per_page;
+    let total = page_result.total;
+    let total_capped = page_result.total_capped;
 
-    let logs: Vec<Value> = rows
+    let logs: Vec<Value> = page_result
+        .logs
         .into_iter()
         .take(per_page as usize)
         .map(|r| {
@@ -479,7 +481,7 @@ pub async fn get_user_logs(
         "per_page": per_page,
         "has_next": has_next,
         "total": total,
-        "total_capped": total >= boom_audit::LOGS_COUNT_CAP,
+        "total_capped": total_capped,
     }))
     .into_response()
 }

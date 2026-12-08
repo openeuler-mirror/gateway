@@ -3607,116 +3607,6 @@ pub struct ListLogsQuery {
 }
 
 const DEFAULT_LOGS_RANGE: &str = "6h";
-/// `key_alias` 反查 `boom_verification_token` 转 `key_hash` 下推的上限：
-/// 命中 1..=200 个 Key 时直接走已有索引 `idx_request_log_key_created(key_hash, created_at DESC)`，
-/// 超出上限说明关键字极宽泛，回退原 `ILIKE` 过滤即可在时间索引顶部快速命中一页。
-const MAX_KEY_ALIAS_PUSHDOWN: usize = 200;
-/// `model` 反查内存 `DeploymentStore`/`AliasStore` 转精确模型名下推的上限：
-/// 命中 1..=50 个模型时直接走已有索引 `idx_request_log_model_created(model, created_at DESC)`。
-const MAX_MODEL_PUSHDOWN: usize = 50;
-
-fn escape_like_value(v: &str) -> String {
-    v.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
-}
-
-/// 将用户输入的 `key_alias`（如工号后缀 `001657126`、中文姓名）先在极小的
-/// `boom_verification_token` 表反查为精确 `token`（即 `key_hash`）集合，
-/// 让大表 `boom_request_log` 直接复用已有复合索引 `idx_request_log_key_created`。
-async fn resolve_key_hashes_by_alias(pool: &sqlx::PgPool, raw: &str) -> Option<Vec<String>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let limit = (MAX_KEY_ALIAS_PUSHDOWN + 1) as i64;
-    let res: Result<Vec<String>, sqlx::Error> = if let Some(exact) = trimmed.strip_prefix('=') {
-        let exact = exact.trim();
-        if exact.is_empty() {
-            return None;
-        }
-        sqlx::query_scalar(
-            r#"SELECT token FROM "boom_verification_token"
-               WHERE key_alias = $1 OR key_name = $1
-               LIMIT $2"#,
-        )
-        .bind(exact)
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-    } else {
-        let inner = trimmed.trim_matches(|c| c == '*' || c == '%');
-        if inner.is_empty() {
-            return None;
-        }
-        let pat = format!("%{}%", escape_like_value(inner));
-        sqlx::query_scalar(
-            r#"SELECT token FROM "boom_verification_token"
-               WHERE key_alias ILIKE $1 OR key_name ILIKE $1
-               LIMIT $2"#,
-        )
-        .bind(pat)
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-    };
-
-    match res {
-        Ok(hashes) if !hashes.is_empty() && hashes.len() <= MAX_KEY_ALIAS_PUSHDOWN => Some(hashes),
-        Ok(_) => None,
-        Err(e) => {
-            tracing::debug!("key_alias -> key_hash pre-resolution failed (falling back): {}", e);
-            None
-        }
-    }
-}
-
-/// 从内存已知模型/别名列表中匹配精确 `model` 名称，用于复用
-/// `idx_request_log_model_created(model, created_at DESC)`，无需在日志表新增索引。
-/// 显式带 `*`/`%` 通配符或未命中在线模型（如已下线历史模型）时返回 `None`，回退 `ILIKE`。
-fn resolve_exact_models_from_candidates(candidates: &[String], raw: &str) -> Option<Vec<String>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('*')
-        || trimmed.ends_with('*')
-        || trimmed.starts_with('%')
-        || trimmed.ends_with('%')
-    {
-        return None;
-    }
-    let mut matched: Vec<String> = if let Some(exact) = trimmed.strip_prefix('=') {
-        let exact = exact.trim();
-        if exact.is_empty() {
-            return None;
-        }
-        candidates
-            .iter()
-            .filter(|m| m.as_str() == exact)
-            .cloned()
-            .collect()
-    } else {
-        let needle = trimmed.to_lowercase();
-        candidates
-            .iter()
-            .filter(|m| m.to_lowercase().contains(&needle))
-            .cloned()
-            .collect()
-    };
-    matched.sort();
-    matched.dedup();
-    if matched.is_empty() || matched.len() > MAX_MODEL_PUSHDOWN {
-        None
-    } else {
-        Some(matched)
-    }
-}
-
-fn resolve_exact_models(state: &DashboardState, raw: &str) -> Option<Vec<String>> {
-    let mut candidates = state.deployment_store.model_names();
-    for (alias, target) in state.alias_store.all_aliases() {
-        candidates.push(alias);
-        candidates.push(target);
-    }
-    resolve_exact_models_from_candidates(&candidates, raw)
-}
 
 /// Resolve the range param to a lower bound on created_at.
 /// Unknown values fall back to the 6h default.
@@ -3751,32 +3641,6 @@ pub async fn list_logs(
     let range = query.range.as_deref().unwrap_or(DEFAULT_LOGS_RANGE);
     let range_from = logs_range_from(range);
 
-    // 零新增索引优化：优先把高频模糊筛选反查为精确索引键，直接命中存量复合索引。
-    let (resolved_key_hashes, fallback_key_alias) =
-        if query.key_hash.is_none() {
-            if let Some(ref alias) = query.key_alias {
-                if let Some(hashes) = resolve_key_hashes_by_alias(db_pool, alias).await {
-                    (Some(hashes), None)
-                } else {
-                    (None, query.key_alias)
-                }
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, query.key_alias)
-        };
-
-    let (resolved_models, fallback_model) = if let Some(ref model_filter) = query.model {
-        if let Some(models) = resolve_exact_models(&state, model_filter) {
-            (Some(models), None)
-        } else {
-            (None, query.model)
-        }
-    } else {
-        (None, None)
-    };
-
     // §3 DDL/SQL 所有权:boom_request_log 的全部 SQL 在 boom-audit。
     // Dashboard 只做 HTTP 解析 + 响应组装。
     let audit_query = boom_audit::LogsQuery {
@@ -3784,12 +3648,10 @@ pub async fn list_logs(
         per_page: query.per_page,
         range_from,
         key_hash: query.key_hash,
-        key_hashes: resolved_key_hashes,
-        model: fallback_model,
-        models: resolved_models,
+        model: query.model,
         status: query.status,
         request_id: query.request_id,
-        key_alias: fallback_key_alias,
+        key_alias: query.key_alias,
         api_path: query.api_path,
         status_code: query.status_code,
         stream: query.stream,
@@ -8329,39 +8191,5 @@ mod tests {
         assert_near_secs("7d", 7 * 86_400);
         assert_near_secs("30d", 30 * 86_400);
         assert_near_secs("unknown", 6 * 3_600);
-    }
-
-    #[test]
-    fn resolve_exact_models_matches_substrings_and_falls_back_on_wildcards_or_misses() {
-        let candidates = vec![
-            "MAAS-DeepSeek-V4-0731-CD".to_string(),
-            "MAAS-DeepSeek-V4-0731-HZ".to_string(),
-            "Qwen3.6-35B-MLP".to_string(),
-            "MAAS-DeepSeek-V4-0731-CD".to_string(), // duplicate should be deduped
-        ];
-        assert_eq!(
-            super::resolve_exact_models_from_candidates(&candidates, "0731-cd"),
-            Some(vec!["MAAS-DeepSeek-V4-0731-CD".to_string()])
-        );
-        assert_eq!(
-            super::resolve_exact_models_from_candidates(&candidates, "deepseek"),
-            Some(vec![
-                "MAAS-DeepSeek-V4-0731-CD".to_string(),
-                "MAAS-DeepSeek-V4-0731-HZ".to_string(),
-            ])
-        );
-        assert_eq!(
-            super::resolve_exact_models_from_candidates(&candidates, "=Qwen3.6-35B-MLP"),
-            Some(vec!["Qwen3.6-35B-MLP".to_string()])
-        );
-        // Wildcard or retired model not in store -> None (fallback to DB ILIKE).
-        assert_eq!(
-            super::resolve_exact_models_from_candidates(&candidates, "*deepseek*"),
-            None
-        );
-        assert_eq!(
-            super::resolve_exact_models_from_candidates(&candidates, "retired-v2"),
-            None
-        );
     }
 }
