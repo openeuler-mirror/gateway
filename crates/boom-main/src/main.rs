@@ -343,7 +343,8 @@ fn build_router(state: AppState) -> Router {
         state.alerts.clone() as Arc<dyn boom_core::AlertApi>,
         state.daily_stats.clone(),
         Arc::new(config_view::ConfigView::new(state.clone())),
-    );
+    )
+    .with_logs_db_pool(state.logs_db_pool.clone());
     let dashboard_router = boom_dashboard::build_router(dashboard_state);
 
     let request_count = state.request_count.clone();
