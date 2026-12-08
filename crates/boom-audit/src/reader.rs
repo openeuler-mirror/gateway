@@ -3,12 +3,21 @@
 //! 不再手写他人表的 SQL。
 
 use sqlx::PgPool;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 /// 上限:有界精确计数的截断值。计数子查询取到该值即止(成本 O(cap)),
 /// 总数达到上限时返回 total_capped,UI 显示"1000+ pages"。
 pub const LOGS_COUNT_CAP: i64 = 50_000;
 
-#[derive(Debug, Clone)]
+/// 单次日志列表请求的总语句超时预算（主查询 + 可选计数查询共享）。
+const LOGS_TOTAL_BUDGET: Duration = Duration::from_secs(10);
+/// 计数查询单次最大允许耗时，避免在列表已拿到结果后被全窗计数拖慢。
+const LOGS_COUNT_MAX_TIMEOUT: Duration = Duration::from_secs(3);
+/// 剩余预算低于该阈值时直接跳过计数查询，降级返回下界总数。
+const LOGS_COUNT_MIN_REMAINING: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Default)]
 pub struct LogsQuery {
     pub page: i64,
     pub per_page: i64,
@@ -26,6 +35,9 @@ pub struct LogsQuery {
     pub policy: Option<String>,
     pub instance_id: Option<String>,
     pub client_ip: Option<String>,
+    /// 为 true 时跳过第二条 COUNT(*) 查询，仅依赖 per_page+1 探测 has_next
+    /// （适用于不展示总页数的表格，如 KVC DFX 调试页）。
+    pub skip_count: bool,
 }
 
 pub struct LogsPage {
@@ -85,234 +97,542 @@ fn escape_like(v: &str) -> String {
     v.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
 
-async fn begin_with_timeout(pool: &PgPool) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, sqlx::Error> {
+/// 标准 36 字符 UUID 形态判断（8-4-4-4-12 十六进制），避免引入额外 crate 依赖。
+fn is_uuid_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        let is_dash = matches!(i, 8 | 13 | 18 | 23);
+        if is_dash {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// 文本筛选的默认匹配策略。
+///
+/// 无论默认策略是什么，均支持用户输入显式覆盖：
+/// - `=value`：强制精确等值匹配（`=`）
+/// - `*value` / `value*` / `*value*` / `%value%`：强制子串模糊匹配（`ILIKE '%...%'`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextMatchDefault {
+    /// 满足精确形态时走 `=`，否则走区分大小写前缀 `LIKE 'val%'`（命中 text_pattern_ops 索引）。
+    ExactOrPrefix,
+    /// 默认走区分大小写前缀 `LIKE 'val%'`（命中 text_pattern_ops 索引）。
+    Prefix,
+    /// 默认走不区分大小写前缀 `lower(col) LIKE 'val%'`（命中 lower(col) text_pattern_ops 索引）。
+    LowerPrefix,
+    /// 以 `/` 开头时走前缀 `LIKE '/...%'`，否则走子串 `ILIKE '%...%'`。
+    PathPrefixOrContains,
+    /// 默认走不区分大小写子串 `ILIKE '%...%'`。
+    Contains,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedTextMatch {
+    Exact(String),
+    Prefix(String),
+    LowerPrefix(String),
+    Contains(String),
+}
+
+fn resolve_text_match(
+    raw: &str,
+    default_mode: TextMatchDefault,
+    is_exact_value: fn(&str) -> bool,
+) -> Option<ResolvedTextMatch> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = trimmed.strip_prefix('=') {
+        let exact = exact.trim();
+        if exact.is_empty() {
+            return None;
+        }
+        return Some(ResolvedTextMatch::Exact(exact.to_string()));
+    }
+    if trimmed.starts_with('*')
+        || trimmed.ends_with('*')
+        || trimmed.starts_with('%')
+        || trimmed.ends_with('%')
+    {
+        let inner = trimmed.trim_matches(|c| c == '*' || c == '%');
+        if inner.is_empty() {
+            return None;
+        }
+        return Some(ResolvedTextMatch::Contains(format!("%{}%", escape_like(inner))));
+    }
+    match default_mode {
+        TextMatchDefault::ExactOrPrefix => {
+            if is_exact_value(trimmed) {
+                Some(ResolvedTextMatch::Exact(trimmed.to_string()))
+            } else {
+                Some(ResolvedTextMatch::Prefix(format!("{}%", escape_like(trimmed))))
+            }
+        }
+        TextMatchDefault::Prefix => Some(ResolvedTextMatch::Prefix(format!(
+            "{}%",
+            escape_like(trimmed)
+        ))),
+        TextMatchDefault::LowerPrefix => Some(ResolvedTextMatch::LowerPrefix(format!(
+            "{}%",
+            escape_like(&trimmed.to_lowercase())
+        ))),
+        TextMatchDefault::PathPrefixOrContains => {
+            if trimmed.starts_with('/') {
+                Some(ResolvedTextMatch::Prefix(format!("{}%", escape_like(trimmed))))
+            } else {
+                Some(ResolvedTextMatch::Contains(format!("%{}%", escape_like(trimmed))))
+            }
+        }
+        TextMatchDefault::Contains => {
+            Some(ResolvedTextMatch::Contains(format!("%{}%", escape_like(trimmed))))
+        }
+    }
+}
+
+fn never_exact(_: &str) -> bool {
+    false
+}
+
+fn is_ip_addr(s: &str) -> bool {
+    s.parse::<IpAddr>().is_ok()
+}
+
+impl ResolvedTextMatch {
+    fn format_predicate(&self, col: &str, idx: u32) -> String {
+        match self {
+            Self::Exact(_) => format!("{col} = ${idx}"),
+            Self::Prefix(_) => format!("{col} LIKE ${idx}"),
+            Self::LowerPrefix(_) => format!("lower({col}) LIKE ${idx}"),
+            Self::Contains(_) => format!("{col} ILIKE ${idx}"),
+        }
+    }
+
+    fn into_value(self) -> String {
+        match self {
+            Self::Exact(v) | Self::Prefix(v) | Self::LowerPrefix(v) | Self::Contains(v) => v,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum FilterBind {
+    Timestamp(chrono::DateTime<chrono::Utc>),
+    Text(String),
+    SmallInt(i16),
+}
+
+/// 统一的日志查询 WHERE 计划，主查询与计数查询共用同一份子句与绑定参数，
+/// 避免参数下标漂移或重复拼接。
+#[derive(Debug, Clone)]
+struct LogsFilterPlan {
+    where_sql: String,
+    binds: Vec<FilterBind>,
+    next_param: u32,
+}
+
+fn push_text_clause(
+    clauses: &mut Vec<String>,
+    binds: &mut Vec<FilterBind>,
+    col: &str,
+    m: ResolvedTextMatch,
+) {
+    let idx = (binds.len() as u32) + 1;
+    let pred = m.format_predicate(col, idx);
+    binds.push(FilterBind::Text(m.into_value()));
+    clauses.push(pred);
+}
+
+impl LogsFilterPlan {
+    fn build(query: &LogsQuery) -> Self {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut binds: Vec<FilterBind> = Vec::new();
+
+        if let Some(from) = query.range_from {
+            binds.push(FilterBind::Timestamp(from));
+            let i = binds.len() as u32;
+            clauses.push(format!("rl.created_at >= ${i}"));
+        }
+        if let Some(ref v) = query.key_hash {
+            if !v.trim().is_empty() {
+                binds.push(FilterBind::Text(v.clone()));
+                let i = binds.len() as u32;
+                clauses.push(format!("rl.key_hash = ${i}"));
+            }
+        }
+        if let Some(ref v) = query.model {
+            if let Some(m) = resolve_text_match(v, TextMatchDefault::LowerPrefix, never_exact) {
+                push_text_clause(&mut clauses, &mut binds, "rl.model", m);
+            }
+        }
+        if query.status.as_deref() == Some("error") {
+            // 常量 200 写进 SQL 文本，确保优化器可证明命中部分索引
+            // idx_request_log_non200_created (WHERE status_code != 200)。
+            clauses.push("rl.status_code != 200".to_string());
+        }
+        if let Some(ref v) = query.request_id {
+            if let Some(m) = resolve_text_match(v, TextMatchDefault::ExactOrPrefix, is_uuid_str) {
+                push_text_clause(&mut clauses, &mut binds, "rl.request_id", m);
+            }
+        }
+        if let Some(ref v) = query.key_alias {
+            if let Some(m) = resolve_text_match(v, TextMatchDefault::Contains, never_exact) {
+                let idx = (binds.len() as u32) + 1;
+                let left = m.format_predicate("rl.key_alias", idx);
+                let right = m.format_predicate("rl.key_name", idx);
+                binds.push(FilterBind::Text(m.into_value()));
+                clauses.push(format!("({left} OR {right})"));
+            }
+        }
+        if let Some(ref v) = query.api_path {
+            if let Some(m) =
+                resolve_text_match(v, TextMatchDefault::PathPrefixOrContains, never_exact)
+            {
+                push_text_clause(&mut clauses, &mut binds, "rl.api_path", m);
+            }
+        }
+        if let Some(code) = query.status_code {
+            binds.push(FilterBind::SmallInt(code));
+            let i = binds.len() as u32;
+            if code != 200 {
+                // 显式带出 status_code != 200，帮助参数化查询命中非 200 部分索引。
+                clauses.push(format!("rl.status_code != 200 AND rl.status_code = ${i}"));
+            } else {
+                clauses.push(format!("rl.status_code = ${i}"));
+            }
+        }
+        if let Some(ref raw_stream) = query.stream {
+            let s = raw_stream.trim().to_lowercase();
+            if s == "yes" || s == "true" || s == "1" {
+                clauses.push("rl.is_stream = true".to_string());
+            } else if s == "no" || s == "false" || s == "0" {
+                clauses.push("rl.is_stream = false".to_string());
+            }
+        }
+        if let Some(ref v) = query.error {
+            if let Some(m) = resolve_text_match(v, TextMatchDefault::Contains, never_exact) {
+                // 显式带出 rl.error_type IS NOT NULL，使查询可命中仅占 ~1% 数据的部分索引
+                // idx_request_log_error_created，同时保留子串匹配能力。
+                let idx = (binds.len() as u32) + 1;
+                let pred = m.format_predicate("rl.error_type", idx);
+                binds.push(FilterBind::Text(m.into_value()));
+                clauses.push(format!("rl.error_type IS NOT NULL AND {pred}"));
+            }
+        }
+        if let Some(ref v) = query.team_alias {
+            if let Some(m) = resolve_text_match(v, TextMatchDefault::Contains, never_exact) {
+                // 先在小表 boom_team_table 过滤出 team_id 集合，避免大表无条件 LEFT JOIN；
+                // 无匹配团队时 PG 可直接短路返回空结果，且 COUNT(*) 彻底无需 JOIN。
+                let idx = (binds.len() as u32) + 1;
+                let pred = m.format_predicate("team_alias", idx);
+                binds.push(FilterBind::Text(m.into_value()));
+                clauses.push(format!(
+                    "rl.team_id IN (SELECT team_id FROM boom_team_table WHERE {pred})"
+                ));
+            }
+        }
+        if let Some(ref v) = query.policy {
+            if let Some(m) = resolve_text_match(v, TextMatchDefault::LowerPrefix, never_exact) {
+                push_text_clause(&mut clauses, &mut binds, "rl.schedule_policy", m);
+            }
+        }
+        if let Some(ref v) = query.instance_id {
+            if let Some(m) = resolve_text_match(v, TextMatchDefault::Prefix, never_exact) {
+                push_text_clause(&mut clauses, &mut binds, "rl.instance_id", m);
+            }
+        }
+        if let Some(ref v) = query.client_ip {
+            if let Some(m) = resolve_text_match(v, TextMatchDefault::ExactOrPrefix, is_ip_addr) {
+                push_text_clause(&mut clauses, &mut binds, "rl.client_ip", m);
+            }
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let next_param = (binds.len() as u32) + 1;
+
+        Self {
+            where_sql,
+            binds,
+            next_param,
+        }
+    }
+
+    fn build_list_sql(&self) -> String {
+        let limit_idx = self.next_param;
+        let offset_idx = self.next_param + 1;
+        let where_sql = &self.where_sql;
+        // 先在 boom_request_log 上完成筛选 + 排序 + LIMIT/OFFSET（最多取 per_page+1 行），
+        // 再对最终结果集回联 boom_team_table，避免大表扫描阶段带入额外 JOIN。
+        format!(
+            r#"SELECT rl.request_id, rl.key_hash, rl.key_name, rl.key_alias, rl.team_id,
+                      bt.team_alias,
+                      rl.model, rl.api_path,
+                      rl.is_stream, rl.status_code, rl.error_type, rl.error_message,
+                      rl.input_tokens, rl.output_tokens, rl.duration_ms, rl.ttft_ms, rl.created_at,
+                      rl.deployment_id, rl.client_ip, rl.cached_tokens,
+                      rl.schedule_policy, rl.kv_hit_blocks, rl.kv_input_blocks,
+                      rl.trie_blocks, rl.trie_max_blocks, rl.request_tokens,
+                      rl.queue_wait_ms, rl.instance_id, rl.user_tag1, rl.user_tag2, rl.user_tag3
+               FROM (
+                   SELECT rl.request_id, rl.key_hash, rl.key_name, rl.key_alias, rl.team_id,
+                          rl.model, rl.api_path,
+                          rl.is_stream, rl.status_code, rl.error_type, rl.error_message,
+                          rl.input_tokens, rl.output_tokens, rl.duration_ms, rl.ttft_ms, rl.created_at,
+                          rl.deployment_id, rl.client_ip, rl.cached_tokens,
+                          rl.schedule_policy, rl.kv_hit_blocks, rl.kv_input_blocks,
+                          rl.trie_blocks, rl.trie_max_blocks, rl.request_tokens,
+                          rl.queue_wait_ms, rl.instance_id, rl.user_tag1, rl.user_tag2, rl.user_tag3
+                   FROM boom_request_log rl
+                   {where_sql}
+                   ORDER BY rl.created_at DESC
+                   LIMIT ${limit_idx} OFFSET ${offset_idx}
+               ) rl
+               LEFT JOIN boom_team_table bt ON rl.team_id = bt.team_id
+               ORDER BY rl.created_at DESC"#,
+        )
+    }
+
+    fn build_count_sql(&self) -> String {
+        let limit_idx = self.next_param;
+        let where_sql = &self.where_sql;
+        // team_alias 已通过 IN (SELECT ...) 放进 where_sql，计数查询无需 LEFT JOIN。
+        format!(
+            r#"SELECT COUNT(*) FROM (
+                   SELECT 1 FROM boom_request_log rl
+                   {where_sql}
+                   LIMIT ${limit_idx}
+               ) t"#,
+        )
+    }
+}
+
+macro_rules! bind_filters {
+    ($q:expr, $binds:expr) => {{
+        let mut q = $q;
+        for b in $binds {
+            q = match b {
+                FilterBind::Timestamp(ts) => q.bind(*ts),
+                FilterBind::Text(s) => q.bind(s.as_str()),
+                FilterBind::SmallInt(v) => q.bind(*v),
+            };
+        }
+        q
+    }};
+}
+
+/// 当客户端中止 HTTP 请求（如前端 AbortController.abort()）导致 handler Future 被 drop 时，
+/// 尽力向 PostgreSQL 发送 `pg_cancel_backend(pid)` 中断正在执行的慢 SQL，避免后端继续占用 I/O 和连接。
+struct PgCancelGuard {
+    pool: PgPool,
+    pid: i32,
+    armed: bool,
+}
+
+impl PgCancelGuard {
+    fn new(pool: PgPool, pid: i32) -> Self {
+        Self {
+            pool,
+            pid,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PgCancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let pool = self.pool.clone();
+        let pid = self.pid;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    sqlx::query("SELECT pg_cancel_backend($1)")
+                        .bind(pid)
+                        .execute(&pool),
+                )
+                .await;
+            });
+        }
+    }
+}
+
+async fn begin_with_timeout(
+    pool: &PgPool,
+    timeout: Duration,
+) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, i32), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SET LOCAL statement_timeout = '10s'")
-        .execute(&mut *tx)
+    let timeout_ms = format!("{}ms", timeout.as_millis().max(1));
+    let (pid, _): (i32, Option<String>) =
+        sqlx::query_as("SELECT pg_backend_pid(), set_config('statement_timeout', $1, true)")
+            .bind(&timeout_ms)
+            .fetch_one(&mut *tx)
+            .await?;
+    Ok((tx, pid))
+}
+
+async fn set_local_statement_timeout(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    timeout: Duration,
+) -> Result<(), sqlx::Error> {
+    let timeout_ms = format!("{}ms", timeout.as_millis().max(1));
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(&timeout_ms)
+        .execute(&mut **tx)
         .await?;
-    Ok(tx)
+    Ok(())
+}
+
+fn is_statement_timeout(err: &sqlx::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("statement timeout") || msg.contains("canceling statement")
+}
+
+/// 能否直接由主查询行数推导精确 total，从而完全跳过第二条 COUNT(*) 查询。
+///
+/// - 当主查询（LIMIT per_page + 1）返回行数 `<= per_page` 时，说明已到达结果集末尾；
+/// - 只要不是“跳页越界返回空结果（offset > 0 && row_count == 0）”，精确总数就是 `offset + row_count`。
+fn exact_total_without_count(offset: i64, per_page: i64, row_count: usize) -> Option<i64> {
+    let row_count_i64 = row_count as i64;
+    if row_count_i64 <= per_page && (row_count_i64 > 0 || offset == 0) {
+        Some(offset + row_count_i64)
+    } else {
+        None
+    }
+}
+
+/// 跳过或计数超时降级时，基于已取到的行数返回安全的下界总数（配合 `total_capped = true`）。
+fn lower_bound_total(offset: i64, row_count: usize) -> i64 {
+    offset + row_count as i64
 }
 
 /// 日志查询(带列筛选 + 分页 + 有界计数)。
 ///
-/// 行为契约(与原 dashboard 实现逐字一致,迁移后语义不变):
-/// - 列筛选:ILIKE 子串(值经 escape_like),stream 是静态 WHERE
-/// - 取 per_page+1 探测 has_next;计数子查询截断在 LOGS_COUNT_CAP
-/// - 主/计数双查询跑在同一事务内,10s statement_timeout 防全表扫挂死
+/// 优化要点：
+/// - 高频列按精确/前缀生成可走索引的谓词，支持 `=` / `*` 显式覆盖
+/// - 主查询已无下一页或 `skip_count=true` 时跳过第二条 `COUNT(*)`
+/// - 主/计数查询共享 10s 总预算，计数查询上限 3s，超时则降级返回下界总数而非整请求失败
+/// - 客户端中止请求时通过 `PgCancelGuard` 异步发送 `pg_cancel_backend`
 pub async fn list_logs(pool: &PgPool, query: LogsQuery) -> Result<LogsPage, sqlx::Error> {
     let (page, per_page) = normalize_pagination(query.page, query.per_page);
     let offset = (page - 1) * per_page;
 
-    let mut where_clauses = Vec::new();
-    let mut param_idx = 1u32;
-    macro_rules! slot {
-        ($field:expr) => {
-            if $field.is_some() { let i = param_idx; param_idx += 1; Some(i) } else { None }
-        };
-    }
-    let range_param = if query.range_from.is_some() { let i = param_idx; param_idx += 1; Some(i) } else { None };
-    let key_hash_param   = slot!(query.key_hash);
-    let model_param      = slot!(query.model);
-    let status_param     = if query.status.as_deref() == Some("error") { let i = param_idx; param_idx += 1; Some(i) } else { None };
-    let request_id_param = slot!(query.request_id);
-    let key_alias_param  = slot!(query.key_alias);
-    let api_path_param   = slot!(query.api_path);
-    let status_code_param= slot!(query.status_code);
-    let error_param      = slot!(query.error);
-    let team_alias_param = slot!(query.team_alias);
-    let client_ip_param  = slot!(query.client_ip);
-    let policy_param     = slot!(query.policy);
-    let instance_param   = slot!(query.instance_id);
+    let plan = LogsFilterPlan::build(&query);
+    let list_sql = plan.build_list_sql();
+    let count_sql = plan.build_count_sql();
 
-    if let Some(i) = range_param {
-        where_clauses.push(format!("rl.created_at >= ${i}"));
-    }
-    if query.key_hash.is_some() {
-        where_clauses.push(format!("rl.key_hash = ${}", key_hash_param.unwrap()));
-    }
-    if query.model.is_some() {
-        where_clauses.push(format!("rl.model ILIKE ${}", model_param.unwrap()));
-    }
-    if query.status.as_deref() == Some("error") {
-        where_clauses.push(format!("rl.status_code != ${}", status_param.unwrap()));
-    }
-    if query.request_id.is_some() {
-        where_clauses.push(format!("rl.request_id ILIKE ${}", request_id_param.unwrap()));
-    }
-    if query.key_alias.is_some() {
-        where_clauses.push(format!("(rl.key_alias ILIKE ${0} OR rl.key_name ILIKE ${0})", key_alias_param.unwrap()));
-    }
-    if query.api_path.is_some() {
-        where_clauses.push(format!("rl.api_path ILIKE ${}", api_path_param.unwrap()));
-    }
-    if query.status_code.is_some() {
-        where_clauses.push(format!("rl.status_code = ${}", status_code_param.unwrap()));
-    }
-    if query.stream.is_some() {
-        let s = query.stream.as_deref().unwrap().to_lowercase();
-        if s == "yes" || s == "true" || s == "1" {
-            where_clauses.push("rl.is_stream = true".to_string());
-        } else if s == "no" || s == "false" || s == "0" {
-            where_clauses.push("rl.is_stream = false".to_string());
-        }
-    }
-    if query.error.is_some() {
-        where_clauses.push(format!("rl.error_type ILIKE ${}", error_param.unwrap()));
-    }
-    if query.team_alias.is_some() {
-        where_clauses.push(format!("bt.team_alias ILIKE ${}", team_alias_param.unwrap()));
-    }
-    if query.policy.is_some() {
-        where_clauses.push(format!("rl.schedule_policy ILIKE ${}", policy_param.unwrap()));
-    }
-    if query.instance_id.is_some() {
-        where_clauses.push(format!("rl.instance_id ILIKE ${}", instance_param.unwrap()));
-    }
-    if query.client_ip.is_some() {
-        where_clauses.push(format!("rl.client_ip ILIKE ${}", client_ip_param.unwrap()));
-    }
-    let where_sql = if where_clauses.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", where_clauses.join(" AND "))
-    };
-    let limit_idx = param_idx;
-    param_idx += 1;
-    let offset_idx = param_idx;
+    let started = Instant::now();
+    let (mut tx, pid) = begin_with_timeout(pool, LOGS_TOTAL_BUDGET).await?;
+    let mut cancel_guard = PgCancelGuard::new(pool.clone(), pid);
 
-    let sql = format!(
-        r#"SELECT rl.request_id, rl.key_hash, rl.key_name, rl.key_alias, rl.team_id,
-                  bt.team_alias,
-                  rl.model, rl.api_path,
-                  rl.is_stream, rl.status_code, rl.error_type, rl.error_message,
-                  rl.input_tokens, rl.output_tokens, rl.duration_ms, rl.ttft_ms, rl.created_at,
-                  rl.deployment_id, rl.client_ip, rl.cached_tokens,
-                  rl.schedule_policy, rl.kv_hit_blocks, rl.kv_input_blocks,
-                  rl.trie_blocks, rl.trie_max_blocks, rl.request_tokens,
-                  rl.queue_wait_ms, rl.instance_id, rl.user_tag1, rl.user_tag2, rl.user_tag3
-           FROM boom_request_log rl
-           LEFT JOIN boom_team_table bt ON rl.team_id = bt.team_id
-           {where_sql}
-           ORDER BY rl.created_at DESC
-           LIMIT ${limit_idx} OFFSET ${offset_idx}"#,
-    );
-    let mut q = sqlx::query_as::<_, LogRow>(&sql);
-
-    let model_pattern      = query.model.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let request_id_pattern = query.request_id.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let key_alias_pattern  = query.key_alias.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let api_path_pattern   = query.api_path.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let error_pattern      = query.error.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let team_alias_pattern = query.team_alias.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let client_ip_pattern  = query.client_ip.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let policy_pattern     = query.policy.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let instance_pattern   = query.instance_id.as_ref().map(|v| format!("%{}%", escape_like(v)));
-
-    if let Some(from) = query.range_from {
-        q = q.bind(from);
-    }
-    if let Some(ref v) = query.key_hash {
-        q = q.bind(v.clone());
-    }
-    if let Some(ref p) = model_pattern {
-        q = q.bind(p.clone());
-    }
-    if query.status.as_deref() == Some("error") {
-        q = q.bind(200i16);
-    }
-    if let Some(ref p) = request_id_pattern {
-        q = q.bind(p.clone());
-    }
-    if let Some(ref p) = key_alias_pattern {
-        q = q.bind(p.clone());
-    }
-    if let Some(ref p) = api_path_pattern {
-        q = q.bind(p.clone());
-    }
-    if let Some(v) = query.status_code {
-        q = q.bind(v);
-    }
-    if let Some(ref p) = error_pattern {
-        q = q.bind(p.clone());
-    }
-    if let Some(ref p) = team_alias_pattern {
-        q = q.bind(p.clone());
-    }
-    if let Some(ref p) = client_ip_pattern {
-        q = q.bind(p.clone());
-    }
-    if let Some(ref p) = policy_pattern {
-        q = q.bind(p.clone());
-    }
-    if let Some(ref p) = instance_pattern {
-        q = q.bind(p.clone());
-    }
-    q = q.bind(per_page + 1).bind(offset);
-
-    let count_sql = format!(
-        r#"SELECT COUNT(*) FROM (
-               SELECT 1 FROM boom_request_log rl
-               LEFT JOIN boom_team_table bt ON rl.team_id = bt.team_id
-               {where_sql}
-               LIMIT ${limit_idx}
-           ) t"#,
-    );
-    let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
-    if let Some(from) = query.range_from {
-        cq = cq.bind(from);
-    }
-    if let Some(ref v) = query.key_hash {
-        cq = cq.bind(v.clone());
-    }
-    if let Some(ref p) = model_pattern {
-        cq = cq.bind(p.clone());
-    }
-    if query.status.as_deref() == Some("error") {
-        cq = cq.bind(200i16);
-    }
-    if let Some(ref p) = request_id_pattern {
-        cq = cq.bind(p.clone());
-    }
-    if let Some(ref p) = key_alias_pattern {
-        cq = cq.bind(p.clone());
-    }
-    if let Some(ref p) = api_path_pattern {
-        cq = cq.bind(p.clone());
-    }
-    if let Some(v) = query.status_code {
-        cq = cq.bind(v);
-    }
-    if let Some(ref p) = error_pattern {
-        cq = cq.bind(p.clone());
-    }
-    if let Some(ref p) = team_alias_pattern {
-        cq = cq.bind(p.clone());
-    }
-    if let Some(ref p) = client_ip_pattern {
-        cq = cq.bind(p.clone());
-    }
-    if let Some(ref p) = policy_pattern {
-        cq = cq.bind(p.clone());
-    }
-    if let Some(ref p) = instance_pattern {
-        cq = cq.bind(p.clone());
-    }
-    cq = cq.bind(LOGS_COUNT_CAP);
-
-    let (rows, total): (Vec<LogRow>, i64) = match async {
-        let mut tx = begin_with_timeout(pool).await?;
-        let rows = q.fetch_all(&mut *tx).await?;
-        let total = cq.fetch_one(&mut *tx).await?;
-        tx.commit().await?;
-        Ok::<_, sqlx::Error>((rows, total))
-    }
-    .await
-    {
+    let q = bind_filters!(sqlx::query_as::<_, LogRow>(&list_sql), &plan.binds)
+        .bind(per_page + 1)
+        .bind(offset);
+    let rows = q.fetch_all(&mut *tx).await;
+    let rows = match rows {
         Ok(r) => r,
+        Err(e) => {
+            cancel_guard.disarm();
+            return Err(e);
+        }
+    };
+
+    // 1. 主查询已到末尾：直接得出精确总数，彻底省去第二条全窗 COUNT(*)。
+    if let Some(exact_total) = exact_total_without_count(offset, per_page, rows.len()) {
+        cancel_guard.disarm();
+        let _ = tx.commit().await;
+        return Ok(LogsPage {
+            logs: rows,
+            page,
+            per_page,
+            total: exact_total,
+            total_capped: false,
+        });
+    }
+
+    // 2. 调用方显式跳过计数（如仅需 has_next 的表格）。
+    if query.skip_count {
+        cancel_guard.disarm();
+        let _ = tx.commit().await;
+        let lb = lower_bound_total(offset, rows.len());
+        return Ok(LogsPage {
+            logs: rows,
+            page,
+            per_page,
+            total: lb,
+            total_capped: true,
+        });
+    }
+
+    // 3. 共享总超时预算：若剩余时间不足，降级返回下界总数，避免两条慢查询叠加至 20s。
+    let remaining = LOGS_TOTAL_BUDGET.saturating_sub(started.elapsed());
+    if remaining < LOGS_COUNT_MIN_REMAINING {
+        cancel_guard.disarm();
+        let _ = tx.commit().await;
+        let lb = lower_bound_total(offset, rows.len());
+        return Ok(LogsPage {
+            logs: rows,
+            page,
+            per_page,
+            total: lb,
+            total_capped: true,
+        });
+    }
+
+    let count_timeout = remaining.min(LOGS_COUNT_MAX_TIMEOUT);
+    if let Err(e) = set_local_statement_timeout(&mut tx, count_timeout).await {
+        cancel_guard.disarm();
+        return Err(e);
+    }
+
+    let cq = bind_filters!(sqlx::query_scalar::<_, i64>(&count_sql), &plan.binds)
+        .bind(LOGS_COUNT_CAP);
+    let count_res = cq.fetch_one(&mut *tx).await;
+    cancel_guard.disarm();
+
+    let (total, total_capped) = match count_res {
+        Ok(t) => {
+            tx.commit().await?;
+            (t, t >= LOGS_COUNT_CAP)
+        }
+        Err(e) if is_statement_timeout(&e) => {
+            // 主查询已成功拿到当前页数据，计数超时仅降级为下界总数并回滚事务。
+            tracing::debug!(
+                "boom_audit::list_logs count query timed out after {:?}; falling back to lower bound",
+                count_timeout
+            );
+            let _ = tx.rollback().await;
+            (lower_bound_total(offset, rows.len()), true)
+        }
         Err(e) => return Err(e),
     };
-    let total_capped = total >= LOGS_COUNT_CAP;
-    Ok(LogsPage { logs: rows, page, per_page, total, total_capped })
+
+    Ok(LogsPage {
+        logs: rows,
+        page,
+        per_page,
+        total,
+        total_capped,
+    })
 }
 
 /// has_next 判定:主查询取 per_page+1 探测;计数达到截断值时,
@@ -332,46 +652,233 @@ pub async fn list_logs_for_key(
 ) -> Result<(Vec<LogRow>, i64), sqlx::Error> {
     let (page, per_page) = normalize_pagination(page, per_page);
     let offset = (page - 1) * per_page;
-    let (rows, total): (Vec<LogRow>, i64) = match async {
-        let mut tx = begin_with_timeout(pool).await?;
-        let rows = sqlx::query_as(
-            r#"SELECT request_id, key_hash, key_name, model, api_path,
-                      is_stream, status_code, error_type, error_message,
-                      input_tokens, output_tokens, duration_ms, created_at,
-                      client_ip, cached_tokens, queue_wait_ms,
-                      NULL::text AS key_alias, NULL::text AS team_id,
-                      NULL::text AS team_alias, 0 AS ttft_ms,
-                      NULL::text AS deployment_id, NULL::text AS schedule_policy,
-                      NULL::bigint AS kv_hit_blocks, NULL::bigint AS kv_input_blocks,
-                      NULL::bigint AS trie_blocks, NULL::bigint AS trie_max_blocks,
-                      NULL::bigint AS request_tokens, NULL::text AS instance_id,
-                      NULL::text AS user_tag1, NULL::text AS user_tag2, NULL::text AS user_tag3
-               FROM boom_request_log
-               WHERE key_hash = $1
-               ORDER BY created_at DESC
-               LIMIT $2 OFFSET $3"#,
-        )
-        .bind(key_hash)
-        .bind(per_page + 1)
-        .bind(offset)
-        .fetch_all(&mut *tx)
-        .await?;
-        let total = sqlx::query_scalar(
-            r#"SELECT COUNT(*) FROM (
-                   SELECT 1 FROM boom_request_log WHERE key_hash = $1 LIMIT $2
-               ) t"#,
-        )
-        .bind(key_hash)
-        .bind(LOGS_COUNT_CAP)
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok::<_, sqlx::Error>((rows, total))
-    }
+    let started = Instant::now();
+    let (mut tx, pid) = begin_with_timeout(pool, LOGS_TOTAL_BUDGET).await?;
+    let mut cancel_guard = PgCancelGuard::new(pool.clone(), pid);
+
+    let rows: Vec<LogRow> = match sqlx::query_as(
+        r#"SELECT request_id, key_hash, key_name, model, api_path,
+                  is_stream, status_code, error_type, error_message,
+                  input_tokens, output_tokens, duration_ms, created_at,
+                  client_ip, cached_tokens, queue_wait_ms,
+                  NULL::text AS key_alias, NULL::text AS team_id,
+                  NULL::text AS team_alias, 0 AS ttft_ms,
+                  NULL::text AS deployment_id, NULL::text AS schedule_policy,
+                  NULL::bigint AS kv_hit_blocks, NULL::bigint AS kv_input_blocks,
+                  NULL::bigint AS trie_blocks, NULL::bigint AS trie_max_blocks,
+                  NULL::bigint AS request_tokens, NULL::text AS instance_id,
+                  NULL::text AS user_tag1, NULL::text AS user_tag2, NULL::text AS user_tag3
+           FROM boom_request_log
+           WHERE key_hash = $1
+           ORDER BY created_at DESC
+           LIMIT $2 OFFSET $3"#,
+    )
+    .bind(key_hash)
+    .bind(per_page + 1)
+    .bind(offset)
+    .fetch_all(&mut *tx)
     .await
     {
         Ok(r) => r,
+        Err(e) => {
+            cancel_guard.disarm();
+            return Err(e);
+        }
+    };
+
+    if let Some(exact_total) = exact_total_without_count(offset, per_page, rows.len()) {
+        cancel_guard.disarm();
+        let _ = tx.commit().await;
+        return Ok((rows, exact_total));
+    }
+
+    let remaining = LOGS_TOTAL_BUDGET.saturating_sub(started.elapsed());
+    if remaining < LOGS_COUNT_MIN_REMAINING {
+        cancel_guard.disarm();
+        let _ = tx.commit().await;
+        return Ok((rows, LOGS_COUNT_CAP));
+    }
+    let count_timeout = remaining.min(LOGS_COUNT_MAX_TIMEOUT);
+    if let Err(e) = set_local_statement_timeout(&mut tx, count_timeout).await {
+        cancel_guard.disarm();
+        return Err(e);
+    }
+
+    let count_res: Result<i64, sqlx::Error> = sqlx::query_scalar(
+        r#"SELECT COUNT(*) FROM (
+               SELECT 1 FROM boom_request_log WHERE key_hash = $1 LIMIT $2
+           ) t"#,
+    )
+    .bind(key_hash)
+    .bind(LOGS_COUNT_CAP)
+    .fetch_one(&mut *tx)
+    .await;
+    cancel_guard.disarm();
+
+    let total = match count_res {
+        Ok(t) => {
+            tx.commit().await?;
+            t
+        }
+        Err(e) if is_statement_timeout(&e) => {
+            let _ = tx.rollback().await;
+            LOGS_COUNT_CAP
+        }
         Err(e) => return Err(e),
     };
+
     Ok((rows, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_query() -> LogsQuery {
+        LogsQuery {
+            page: 1,
+            per_page: 50,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn uuid_and_ip_detection_drive_exact_vs_prefix_match() {
+        assert!(is_uuid_str("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!is_uuid_str("550e8400-e29b"));
+        assert!(!is_uuid_str("550e8400-e29b-41d4-a716-44665544000g"));
+        assert!(is_ip_addr("122.242.232.185"));
+        assert!(is_ip_addr("::1"));
+        assert!(!is_ip_addr("122.242.232."));
+    }
+
+    #[test]
+    fn request_id_and_client_ip_use_exact_or_prefix_index_predicates() {
+        let mut q = empty_query();
+        q.request_id = Some("550e8400-e29b-41d4-a716-446655440000".into());
+        q.client_ip = Some("122.242.232.185".into());
+        let plan = LogsFilterPlan::build(&q);
+        assert!(plan.where_sql.contains("rl.request_id = $1"));
+        assert!(plan.where_sql.contains("rl.client_ip = $2"));
+        assert_eq!(
+            plan.binds,
+            vec![
+                FilterBind::Text("550e8400-e29b-41d4-a716-446655440000".into()),
+                FilterBind::Text("122.242.232.185".into()),
+            ]
+        );
+
+        let mut prefix_q = empty_query();
+        prefix_q.request_id = Some("req_abc".into());
+        prefix_q.client_ip = Some("122.242.".into());
+        let plan = LogsFilterPlan::build(&prefix_q);
+        assert!(plan.where_sql.contains("rl.request_id LIKE $1"));
+        assert!(plan.where_sql.contains("rl.client_ip LIKE $2"));
+        assert_eq!(
+            plan.binds,
+            vec![
+                FilterBind::Text("req\\_abc%".into()),
+                FilterBind::Text("122.242.%".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn model_supports_prefix_default_plus_exact_and_wildcard_overrides() {
+        let mut q = empty_query();
+        q.model = Some("DeepSeek-V4".into());
+        let plan = LogsFilterPlan::build(&q);
+        assert!(plan.where_sql.contains("lower(rl.model) LIKE $1"));
+        assert_eq!(plan.binds, vec![FilterBind::Text("deepseek-v4%".into())]);
+
+        let mut exact_q = empty_query();
+        exact_q.model = Some("=DeepSeek-V4-Flash".into());
+        let plan = LogsFilterPlan::build(&exact_q);
+        assert!(plan.where_sql.contains("rl.model = $1"));
+        assert_eq!(
+            plan.binds,
+            vec![FilterBind::Text("DeepSeek-V4-Flash".into())]
+        );
+
+        let mut wild_q = empty_query();
+        wild_q.model = Some("*Flash*".into());
+        let plan = LogsFilterPlan::build(&wild_q);
+        assert!(plan.where_sql.contains("rl.model ILIKE $1"));
+        assert_eq!(plan.binds, vec![FilterBind::Text("%Flash%".into())]);
+    }
+
+    #[test]
+    fn error_and_non200_status_include_partial_index_guards() {
+        let mut q = empty_query();
+        q.status = Some("error".into());
+        q.status_code = Some(502);
+        q.error = Some("timeout".into());
+        let plan = LogsFilterPlan::build(&q);
+        assert!(plan.where_sql.contains("rl.status_code != 200"));
+        assert!(plan
+            .where_sql
+            .contains("rl.status_code != 200 AND rl.status_code = $1"));
+        assert!(plan
+            .where_sql
+            .contains("rl.error_type IS NOT NULL AND rl.error_type ILIKE $2"));
+        assert_eq!(
+            plan.binds,
+            vec![
+                FilterBind::SmallInt(502),
+                FilterBind::Text("%timeout%".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn count_sql_never_joins_team_table_and_team_alias_uses_subquery() {
+        let mut q = empty_query();
+        q.model = Some("Qwen".into());
+        let plan = LogsFilterPlan::build(&q);
+        let count_sql = plan.build_count_sql();
+        assert!(!count_sql.contains("boom_team_table"));
+
+        let mut team_q = empty_query();
+        team_q.team_alias = Some("platform".into());
+        let team_plan = LogsFilterPlan::build(&team_q);
+        assert!(team_plan
+            .where_sql
+            .contains("rl.team_id IN (SELECT team_id FROM boom_team_table WHERE team_alias ILIKE $1)"));
+        let team_count_sql = team_plan.build_count_sql();
+        assert!(!team_count_sql.contains("LEFT JOIN"));
+        let list_sql = team_plan.build_list_sql();
+        assert!(list_sql.contains("LIMIT $2 OFFSET $3"));
+        assert!(list_sql.contains("LEFT JOIN boom_team_table bt ON rl.team_id = bt.team_id"));
+    }
+
+    #[test]
+    fn api_path_uses_prefix_when_rooted_and_contains_otherwise() {
+        let mut rooted = empty_query();
+        rooted.api_path = Some("/v1/chat".into());
+        let plan = LogsFilterPlan::build(&rooted);
+        assert!(plan.where_sql.contains("rl.api_path LIKE $1"));
+        assert_eq!(plan.binds, vec![FilterBind::Text("/v1/chat%".into())]);
+
+        let mut partial = empty_query();
+        partial.api_path = Some("completions".into());
+        let plan = LogsFilterPlan::build(&partial);
+        assert!(plan.where_sql.contains("rl.api_path ILIKE $1"));
+        assert_eq!(plan.binds, vec![FilterBind::Text("%completions%".into())]);
+    }
+
+    #[test]
+    fn exact_total_without_count_skips_count_when_page_not_full() {
+        // Page 1, 0 rows -> exact total 0
+        assert_eq!(exact_total_without_count(0, 50, 0), Some(0));
+        // Page 1, 17 rows -> exact total 17
+        assert_eq!(exact_total_without_count(0, 50, 17), Some(17));
+        // Page 1, 50 rows (probe returned 50, no 51st row) -> exact total 50
+        assert_eq!(exact_total_without_count(0, 50, 50), Some(50));
+        // Page 1, 51 rows (has_next = true) -> need count
+        assert_eq!(exact_total_without_count(0, 50, 51), None);
+        // Page 3 (offset 100), 12 rows -> exact total 112
+        assert_eq!(exact_total_without_count(100, 50, 12), Some(112));
+        // Page 3 (offset 100), 0 rows (jumped past last page) -> don't guess 100
+        assert_eq!(exact_total_without_count(100, 50, 0), None);
+    }
 }

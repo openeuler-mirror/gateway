@@ -10842,10 +10842,10 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
   let logsPage = 1;
   let logsFilters = {};
   let logsFiltersSetup = false;
-  // Time window for the logs query: "3d" (default) / "7d" / "30d" / "all".
-  // Keeps the backend ILIKE filters bounded to an indexed created_at range
-  // instead of seq-scanning the whole log table.
-  let logsRange = "3d";
+  // Time window for the logs query: "1h" / "6h" (default) / "24h" / "3d" / "7d" / "30d" / "all".
+  // Keeps the backend filters bounded to an indexed created_at range
+  // instead of scanning the whole log table.
+  let logsRange = "6h";
   // AbortController for the in-flight logs request (Cancel button).
   let logsAbort = null;
   // Monotonic token used by loadLogs to drop stale responses. Each call
@@ -10905,7 +10905,7 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
       resetBtn.addEventListener("click", () => {
         logsFilters = {};
         logsPage = 1;
-        logsRange = "3d";
+        logsRange = "6h";
         if (rangeSelect) rangeSelect.value = logsRange;
         // Clear all filter input values.
         table.querySelectorAll(".col-filter").forEach((inp) => { inp.value = ""; });
@@ -11178,7 +11178,7 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
     var tbody = document.getElementById("kvc-dfx-tbody");
     if (!tbody) return;
     try {
-      var url = "/admin/logs?page=" + kvcPage + "&per_page=50";
+      var url = "/admin/logs?page=" + kvcPage + "&per_page=50&skip_count=true";
       for (var k in kvcFilters) {
         url += "&" + encodeURIComponent(k) + "=" + encodeURIComponent(kvcFilters[k]);
       }

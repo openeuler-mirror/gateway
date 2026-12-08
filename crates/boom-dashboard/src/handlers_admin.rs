@@ -3596,21 +3596,31 @@ pub struct ListLogsQuery {
     /// instance id, e.g. "127.0.0.1:8080"). ILIKE for prefix matching.
     pub instance_id: Option<String>,
     pub client_ip: Option<String>,
-    /// Time window: "3d" (default) / "7d" / "30d" / "all". Bounds the scan to
-    /// the created_at index range so the ILIKE filters only apply within the
-    /// window instead of seq-scanning the whole ever-growing log table.
+    /// Time window: "1h" / "6h" (default) / "24h" / "3d" / "7d" / "30d" / "all".
+    /// Bounds the scan to the created_at index range so filters only apply within
+    /// the window instead of scanning the whole ever-growing log table.
     pub range: Option<String>,
+    /// Skip the bounded `COUNT(*)` query and rely on `per_page + 1` probing for
+    /// `has_next` (used by tables that do not render total page counts).
+    #[serde(default)]
+    pub skip_count: bool,
 }
 
+const DEFAULT_LOGS_RANGE: &str = "6h";
+
 /// Resolve the range param to a lower bound on created_at.
-/// Unknown values fall back to the 3d default.
+/// Unknown values fall back to the 6h default.
 fn logs_range_from(range: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let now = chrono::Utc::now();
     match range {
         "all" => None,
+        "1h" => Some(now - chrono::Duration::hours(1)),
+        "6h" => Some(now - chrono::Duration::hours(6)),
+        "24h" => Some(now - chrono::Duration::hours(24)),
+        "3d" => Some(now - chrono::Duration::days(3)),
         "7d" => Some(now - chrono::Duration::days(7)),
         "30d" => Some(now - chrono::Duration::days(30)),
-        _ => Some(now - chrono::Duration::days(3)),
+        _ => Some(now - chrono::Duration::hours(6)),
     }
 }
 
@@ -3621,14 +3631,14 @@ pub async fn list_logs(
     Extension(state): Extension<std::sync::Arc<DashboardState>>,
     Query(query): Query<ListLogsQuery>,
 ) -> Response {
-    let db_pool = match &state.db_pool {
+    let db_pool = match state.logs_pool() {
         Some(pool) => pool,
         None => {
             return Json(json!({"error": "Database not available"})).into_response();
         }
     };
 
-    let range = query.range.as_deref().unwrap_or("3d");
+    let range = query.range.as_deref().unwrap_or(DEFAULT_LOGS_RANGE);
     let range_from = logs_range_from(range);
 
     // §3 DDL/SQL 所有权:boom_request_log 的全部 SQL 在 boom-audit。
@@ -3650,6 +3660,7 @@ pub async fn list_logs(
         policy: query.policy,
         instance_id: query.instance_id,
         client_ip: query.client_ip,
+        skip_count: query.skip_count,
     };
     let page_result = match boom_audit::list_logs(db_pool, audit_query).await {
         Ok(p) => p,
@@ -8158,5 +8169,27 @@ mod tests {
         let named: CreateKeyRequest =
             serde_json::from_str(r#"{"key_alias":"a","plan_name":"default"}"#).unwrap();
         assert_eq!(named.plan_name, Some(Some("default".to_string())));
+    }
+
+    #[test]
+    fn logs_range_from_supports_short_windows_and_defaults_to_6h() {
+        let now = chrono::Utc::now();
+        assert!(logs_range_from("all").is_none());
+
+        let assert_near_secs = |range: &str, expected_secs: i64| {
+            let from = logs_range_from(range).expect("bounded range must return Some");
+            let diff = (now - from).num_seconds();
+            assert!(
+                (diff - expected_secs).abs() <= 5,
+                "range={range}: expected ~{expected_secs}s ago, got {diff}s"
+            );
+        };
+        assert_near_secs("1h", 3_600);
+        assert_near_secs("6h", 6 * 3_600);
+        assert_near_secs("24h", 24 * 3_600);
+        assert_near_secs("3d", 3 * 86_400);
+        assert_near_secs("7d", 7 * 86_400);
+        assert_near_secs("30d", 30 * 86_400);
+        assert_near_secs("unknown", 6 * 3_600);
     }
 }

@@ -433,7 +433,7 @@ pub async fn get_user_logs(
     Query(query): Query<UserLogsQuery>,
 ) -> Response {
     let key_hash = &session.claims.key_hash;
-    let db_pool = match &state.db_pool {
+    let db_pool = match state.logs_pool() {
         Some(pool) => pool,
         None => return Json(json!({"error": "Database not available"})).into_response(),
     };
