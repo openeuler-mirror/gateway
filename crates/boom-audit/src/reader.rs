@@ -23,7 +23,13 @@ pub struct LogsQuery {
     pub per_page: i64,
     pub range_from: Option<chrono::DateTime<chrono::Utc>>,
     pub key_hash: Option<String>,
+    /// 由上层通过 `boom_verification_token` 反查得到的精确 key_hash 列表，
+    /// 存在时直接下推 `rl.key_hash = $N / ANY($N)` 命中已有复合索引 `idx_request_log_key_created`。
+    pub key_hashes: Option<Vec<String>>,
     pub model: Option<String>,
+    /// 由上层通过内存 `DeploymentStore`/`AliasStore` 反查得到的精确 model 列表，
+    /// 存在时直接下推 `rl.model = $N / ANY($N)` 命中已有复合索引 `idx_request_log_model_created`。
+    pub models: Option<Vec<String>>,
     pub status: Option<String>,
     pub request_id: Option<String>,
     pub key_alias: Option<String>,
@@ -125,10 +131,8 @@ fn is_uuid_str(s: &str) -> bool {
 enum TextMatchDefault {
     /// 满足精确形态时走 `=`，否则走区分大小写前缀 `LIKE 'val%'`（命中 text_pattern_ops 索引）。
     ExactOrPrefix,
-    /// 默认走区分大小写前缀 `LIKE 'val%'`（命中 text_pattern_ops 索引）。
+    /// 默认走区分大小写前缀 `LIKE 'val%'`。
     Prefix,
-    /// 默认走不区分大小写前缀 `lower(col) LIKE 'val%'`（命中 lower(col) text_pattern_ops 索引）。
-    LowerPrefix,
     /// 以 `/` 开头时走前缀 `LIKE '/...%'`，否则走子串 `ILIKE '%...%'`。
     PathPrefixOrContains,
     /// 默认走不区分大小写子串 `ILIKE '%...%'`。
@@ -139,7 +143,6 @@ enum TextMatchDefault {
 enum ResolvedTextMatch {
     Exact(String),
     Prefix(String),
-    LowerPrefix(String),
     Contains(String),
 }
 
@@ -182,10 +185,6 @@ fn resolve_text_match(
             "{}%",
             escape_like(trimmed)
         ))),
-        TextMatchDefault::LowerPrefix => Some(ResolvedTextMatch::LowerPrefix(format!(
-            "{}%",
-            escape_like(&trimmed.to_lowercase())
-        ))),
         TextMatchDefault::PathPrefixOrContains => {
             if trimmed.starts_with('/') {
                 Some(ResolvedTextMatch::Prefix(format!("{}%", escape_like(trimmed))))
@@ -212,14 +211,13 @@ impl ResolvedTextMatch {
         match self {
             Self::Exact(_) => format!("{col} = ${idx}"),
             Self::Prefix(_) => format!("{col} LIKE ${idx}"),
-            Self::LowerPrefix(_) => format!("lower({col}) LIKE ${idx}"),
             Self::Contains(_) => format!("{col} ILIKE ${idx}"),
         }
     }
 
     fn into_value(self) -> String {
         match self {
-            Self::Exact(v) | Self::Prefix(v) | Self::LowerPrefix(v) | Self::Contains(v) => v,
+            Self::Exact(v) | Self::Prefix(v) | Self::Contains(v) => v,
         }
     }
 }
@@ -228,6 +226,7 @@ impl ResolvedTextMatch {
 enum FilterBind {
     Timestamp(chrono::DateTime<chrono::Utc>),
     Text(String),
+    TextArray(Vec<String>),
     SmallInt(i16),
 }
 
@@ -269,8 +268,29 @@ impl LogsFilterPlan {
                 clauses.push(format!("rl.key_hash = ${i}"));
             }
         }
-        if let Some(ref v) = query.model {
-            if let Some(m) = resolve_text_match(v, TextMatchDefault::LowerPrefix, never_exact) {
+        if let Some(ref hashes) = query.key_hashes {
+            if hashes.len() == 1 {
+                binds.push(FilterBind::Text(hashes[0].clone()));
+                let i = binds.len() as u32;
+                clauses.push(format!("rl.key_hash = ${i}"));
+            } else if !hashes.is_empty() {
+                binds.push(FilterBind::TextArray(hashes.clone()));
+                let i = binds.len() as u32;
+                clauses.push(format!("rl.key_hash = ANY(${i})"));
+            }
+        }
+        if let Some(ref models) = query.models {
+            if models.len() == 1 {
+                binds.push(FilterBind::Text(models[0].clone()));
+                let i = binds.len() as u32;
+                clauses.push(format!("rl.model = ${i}"));
+            } else if !models.is_empty() {
+                binds.push(FilterBind::TextArray(models.clone()));
+                let i = binds.len() as u32;
+                clauses.push(format!("rl.model = ANY(${i})"));
+            }
+        } else if let Some(ref v) = query.model {
+            if let Some(m) = resolve_text_match(v, TextMatchDefault::Contains, never_exact) {
                 push_text_clause(&mut clauses, &mut binds, "rl.model", m);
             }
         }
@@ -341,7 +361,7 @@ impl LogsFilterPlan {
             }
         }
         if let Some(ref v) = query.policy {
-            if let Some(m) = resolve_text_match(v, TextMatchDefault::LowerPrefix, never_exact) {
+            if let Some(m) = resolve_text_match(v, TextMatchDefault::Contains, never_exact) {
                 push_text_clause(&mut clauses, &mut binds, "rl.schedule_policy", m);
             }
         }
@@ -426,6 +446,7 @@ macro_rules! bind_filters {
             q = match b {
                 FilterBind::Timestamp(ts) => q.bind(*ts),
                 FilterBind::Text(s) => q.bind(s.as_str()),
+                FilterBind::TextArray(arr) => q.bind(arr.as_slice()),
                 FilterBind::SmallInt(v) => q.bind(*v),
             };
         }
@@ -784,12 +805,43 @@ mod tests {
     }
 
     #[test]
-    fn model_supports_prefix_default_plus_exact_and_wildcard_overrides() {
+    fn key_hashes_and_models_pushdown_uses_equality_or_any_for_existing_indexes() {
+        let mut single = empty_query();
+        single.key_hashes = Some(vec!["hash-single".into()]);
+        single.models = Some(vec!["MAAS-DeepSeek-V4-0731-CD".into()]);
+        let plan = LogsFilterPlan::build(&single);
+        assert!(plan.where_sql.contains("rl.key_hash = $1"));
+        assert!(plan.where_sql.contains("rl.model = $2"));
+        assert_eq!(
+            plan.binds,
+            vec![
+                FilterBind::Text("hash-single".into()),
+                FilterBind::Text("MAAS-DeepSeek-V4-0731-CD".into()),
+            ]
+        );
+
+        let mut multi = empty_query();
+        multi.key_hashes = Some(vec!["h1".into(), "h2".into()]);
+        multi.models = Some(vec!["m1".into(), "m2".into()]);
+        let plan = LogsFilterPlan::build(&multi);
+        assert!(plan.where_sql.contains("rl.key_hash = ANY($1)"));
+        assert!(plan.where_sql.contains("rl.model = ANY($2)"));
+        assert_eq!(
+            plan.binds,
+            vec![
+                FilterBind::TextArray(vec!["h1".into(), "h2".into()]),
+                FilterBind::TextArray(vec!["m1".into(), "m2".into()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn model_fallback_supports_substring_default_and_exact_override() {
         let mut q = empty_query();
         q.model = Some("DeepSeek-V4".into());
         let plan = LogsFilterPlan::build(&q);
-        assert!(plan.where_sql.contains("lower(rl.model) LIKE $1"));
-        assert_eq!(plan.binds, vec![FilterBind::Text("deepseek-v4%".into())]);
+        assert!(plan.where_sql.contains("rl.model ILIKE $1"));
+        assert_eq!(plan.binds, vec![FilterBind::Text("%DeepSeek-V4%".into())]);
 
         let mut exact_q = empty_query();
         exact_q.model = Some("=DeepSeek-V4-Flash".into());

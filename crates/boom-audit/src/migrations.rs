@@ -124,49 +124,19 @@ pub async fn run_request_log_migration(conn: &mut sqlx::PgConnection) -> Result<
     Ok(())
 }
 
-/// 控制台日志查询与统计看板所需的高频索引（统一走 CONCURRENTLY + 暖重启探测）。
+/// 既有复合索引（仅保留存量索引，不向千万级大表追加新索引；统一走 CONCURRENTLY + 暖重启探测）。
 const REQUEST_LOG_INDEXES: &[(&str, &str)] = &[
-    // Per-key log pagination (user dashboard logs page):
-    // WHERE key_hash = $1 ORDER BY created_at DESC LIMIT/OFFSET.
+    // Per-key log pagination & key_alias -> key_hash pushdown:
+    // WHERE key_hash = $1 / ANY($1) ORDER BY created_at DESC LIMIT/OFFSET.
     (
         "idx_request_log_key_created",
         "ON boom_request_log(key_hash, created_at DESC)",
     ),
-    // Analytics model detail page & exact `=model` filter:
-    // WHERE model = $1 AND created_at >= $2 ORDER BY created_at DESC.
+    // Analytics model detail page & model -> exact model pushdown:
+    // WHERE model = $1 / ANY($1) AND created_at >= $2 ORDER BY created_at DESC.
     (
         "idx_request_log_model_created",
         "ON boom_request_log(model, created_at DESC)",
-    ),
-    // Exact or prefix lookup by request_id (UUID / req-*).
-    (
-        "idx_request_log_request_id",
-        "ON boom_request_log(request_id text_pattern_ops) WHERE request_id IS NOT NULL",
-    ),
-    // Exact or prefix lookup by client_ip ordered by newest first.
-    (
-        "idx_request_log_client_ip_created",
-        "ON boom_request_log(client_ip text_pattern_ops, created_at DESC) WHERE client_ip IS NOT NULL",
-    ),
-    // Partial index (~1% rows) for error_type filters without scanning 200 OK rows.
-    (
-        "idx_request_log_error_created",
-        "ON boom_request_log(created_at DESC) WHERE error_type IS NOT NULL",
-    ),
-    // Partial index (~1% rows) for status=error and non-200 status_code filters.
-    (
-        "idx_request_log_non200_created",
-        "ON boom_request_log(status_code, created_at DESC) WHERE status_code != 200",
-    ),
-    // Case-insensitive prefix lookup for model filter (lower(model) LIKE 'xxx%').
-    (
-        "idx_request_log_model_lower_created",
-        "ON boom_request_log(lower(model) text_pattern_ops, created_at DESC)",
-    ),
-    // Multi-instance log filter (instance_id LIKE 'xxx%' ORDER BY created_at DESC).
-    (
-        "idx_request_log_instance_created",
-        "ON boom_request_log(instance_id text_pattern_ops, created_at DESC) WHERE instance_id IS NOT NULL",
     ),
 ];
 
@@ -256,12 +226,9 @@ mod tests {
                 "index definition must target boom_request_log: {name} -> {def}"
             );
         }
-        assert!(names.contains("idx_request_log_request_id"));
-        assert!(names.contains("idx_request_log_client_ip_created"));
-        assert!(names.contains("idx_request_log_error_created"));
-        assert!(names.contains("idx_request_log_non200_created"));
-        assert!(names.contains("idx_request_log_model_lower_created"));
-        assert!(names.contains("idx_request_log_instance_created"));
+        assert_eq!(names.len(), 2, "must not add new indexes to boom_request_log");
+        assert!(names.contains("idx_request_log_key_created"));
+        assert!(names.contains("idx_request_log_model_created"));
     }
 }
 
