@@ -1,4 +1,4 @@
-use boom_db::{q, qa, DbConnection, DbError, DbPool, FromRow};
+use boom_db::{q, qa, DbError, DbPool, FromRow};
 use dashmap::DashMap;
 use dashmap::DashSet;
 use serde::Serialize;
@@ -117,8 +117,8 @@ impl AliasStore {
     /// Seed aliases from YAML into an EMPTY boom_model_alias table (DB
     /// first-boot import). Rows carry source='yaml' provenance. Runs on the
     /// transaction connection held by the caller (`seed_if_empty`).
-    pub async fn seed_rows_db(
-        conn: &mut DbConnection,
+    pub async fn seed_rows_db<E: boom_db::BiExec>(
+        mut conn: E,
         aliases: &[(String, String, bool)],
     ) -> Result<usize, DbError> {
         for (alias, target, is_hidden) in aliases {
@@ -129,7 +129,7 @@ impl AliasStore {
             .bind(alias)
             .bind(target)
             .bind(is_hidden)
-            .execute(&mut *conn)
+            .execute(&mut conn)
             .await?;
         }
 

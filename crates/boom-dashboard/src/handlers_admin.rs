@@ -944,8 +944,8 @@ struct KeyRow {
     tag: Option<String>,
     user_id: Option<String>,
     team_id: Option<String>,
-    /// litellm stores models as text[] in PostgreSQL.
-    models: Vec<String>,
+    /// litellm stores models as text[] in PostgreSQL (JSON in MySQL).
+    models: boom_db::StrVec,
     blocked: Option<bool>,
     rpm_limit: Option<i64>,
     tpm_limit: Option<i64>,
@@ -6335,7 +6335,7 @@ pub async fn quota_overview(
     };
 
     // 1. Teams metadata (now includes models array).
-    let team_rows: Vec<(String, Option<String>, Option<Vec<String>>)> =
+    let team_rows: Vec<(String, Option<String>, Option<boom_db::StrVec>)> =
         match qa("SELECT team_id, team_alias, models FROM boom_team_table")
             .fetch_all(db_pool)
             .await

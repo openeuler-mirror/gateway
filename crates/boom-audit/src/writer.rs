@@ -252,20 +252,18 @@ async fn flush_batch(
     }
 }
 
-/// Build and execute a multi-row INSERT via the driver's QueryBuilder
-/// (re-exported through boom_db).
+/// Build and execute a multi-row INSERT via `boom_db::BiQueryBuilder`.
 ///
 /// Uses `push_values` to construct `VALUES ($1,$2,...), ($31,...), ...` with
 /// 31 placeholders per row. At LOG_BATCH_SIZE=2000, this is 62000 placeholders
-/// — under PG's 65535 protocol limit.
+/// — under PG's 65535 protocol limit and MySQL's 65535 statement-placeholder
+/// cap (translated to positional `?`).
 async fn batch_insert(
     pool: &DbPool,
     batch: &[RequestLog],
     instance_id: &str,
 ) -> Result<u64, DbError> {
-    use boom_db::QueryBuilder;
-
-    let mut qb = QueryBuilder::new(
+    let mut qb = boom_db::BiQueryBuilder::new(
         "INSERT INTO boom_request_log \
          (request_id, key_hash, key_name, key_alias, team_id, model, model_name, api_path, \
           is_stream, status_code, error_type, error_message, \
@@ -274,7 +272,7 @@ async fn batch_insert(
           trie_blocks, trie_max_blocks, request_tokens, queue_wait_ms, \
           user_tag1, user_tag2, user_tag3, instance_id) ",
     );
-    qb.push_values(batch.iter(), |mut b, log| {
+    qb.push_values(batch.iter(), |b, log| {
         b.push_bind(log.request_id.clone())
             .push_bind(&log.key_hash)
             .push_bind(log.key_name.clone())

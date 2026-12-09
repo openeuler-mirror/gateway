@@ -70,7 +70,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
 
     if let Err(e) = q("SELECT pg_advisory_xact_lock($1)")
         .bind(SEED_ADVISORY_LOCK_KEY)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
     {
         tracing::warn!(
@@ -82,7 +82,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
     let marker: Option<serde_json::Value> =
         qs("SELECT value FROM boom_config_meta WHERE key = $1")
             .bind(SEED_MARKER_KEY)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut tx)
             .await
             .map_err(|e| anyhow::anyhow!("seed: read marker: {}", e))?;
     if marker.is_some() {
@@ -96,7 +96,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
 
     // ── Deployments ──
     let count: i64 = qs("SELECT COUNT(*) FROM boom_model_deployment")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count deployments: {}", e))?;
     if count == 0 {
@@ -109,7 +109,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
 
     // ── Aliases ──
     let count: i64 = qs("SELECT COUNT(*) FROM boom_model_alias")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count aliases: {}", e))?;
     if count == 0 {
@@ -136,7 +136,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
     // table, marker-gated. The YAML section comes from the export/write-back
     // (disaster-recovery artifact) or hand authoring.
     let count: i64 = qs("SELECT COUNT(*) FROM boom_model_rollback_target")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count rollback targets: {}", e))?;
     if count == 0 && !config.rollback_targets.is_empty() {
@@ -157,7 +157,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
 
     // ── Block rules ──
     let count: i64 = qs("SELECT COUNT(*) FROM boom_client_block_rule")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count block rules: {}", e))?;
     if count == 0 {
@@ -174,7 +174,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
 
     // ── Plans (+ default pointers) ──
     let count: i64 = qs("SELECT COUNT(*) FROM boom_rate_limit_plan")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count plans: {}", e))?;
     if count == 0 {
@@ -212,7 +212,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
 
     // ── Cost templates ──
     let count: i64 = qs("SELECT COUNT(*) FROM boom_cost_template")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count cost templates: {}", e))?;
     if count == 0 {
@@ -226,7 +226,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
     q("INSERT INTO boom_config_meta (key, value) VALUES ($1, $2)")
         .bind(SEED_MARKER_KEY)
         .bind(serde_json::json!({ "seeded_by": env!("CARGO_PKG_VERSION") }))
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: write marker: {}", e))?;
 

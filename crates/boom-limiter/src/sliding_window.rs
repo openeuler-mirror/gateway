@@ -1489,7 +1489,7 @@ impl SlidingWindowLimiter {
         .bind(seq)
         .bind(&wd_value)
         .bind(&cd_value)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
 
         // Read back global rows inside the same transaction — the bases then
@@ -1505,7 +1505,7 @@ impl SlidingWindowLimiter {
                          AND cache_key = ANY($1)"#,
                 )
                 .bind(&pull_window_keys)
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut tx)
                 .await?;
             }
             if !self.cumulative.is_empty() {
@@ -1519,7 +1519,7 @@ impl SlidingWindowLimiter {
                        WHERE cache_key = ANY($1)"#,
                 )
                 .bind(&keys)
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut tx)
                 .await?;
             }
         }

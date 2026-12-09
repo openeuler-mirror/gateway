@@ -8,7 +8,7 @@
 //! endpoints, so they are plain per-call queries with no cache.
 
 use chrono::{DateTime, Utc};
-use boom_db::{qa, qs, DbError, DbPool, FromRow};
+use boom_db::{qa, qs, DbError, DbPool, Dialect, FromRow};
 
 // ═══════════════════════════════════════════════════════════
 // Deployment 24h summary
@@ -123,7 +123,7 @@ pub async fn query_kvc_calibration(
     )
     .bind(from)
     .bind(to)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut tx)
     .await?;
 
     let agg = qa::<KvcCalibAgg>(
@@ -147,7 +147,7 @@ pub async fn query_kvc_calibration(
     )
     .bind(from)
     .bind(to)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut tx)
     .await?;
 
     let excluded = qs::<i64>(
@@ -159,7 +159,7 @@ pub async fn query_kvc_calibration(
     )
     .bind(from)
     .bind(to)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut tx)
     .await?;
 
     tx.commit().await?;
@@ -340,7 +340,11 @@ pub async fn query_anomaly_scan(
 
     // SQL 1: population IQR. percentile_cont ignores NULL inputs,
     // so the CASE-wrapped hit-rate ratio skips rows without input_tokens.
-    let center = qa::<CenterRow>(
+    // MySQL arm：无 percentile_cont 聚合——ROW_NUMBER 锚点线性插值变体
+    // （[`anomaly_center_sql_mysql`]）。
+    let center_sql: std::borrow::Cow<'_, str> = if pool.dialect() == Dialect::MySql {
+        anomaly_center_sql_mysql().into()
+    } else {
         r#"SELECT
              percentile_cont(0.25) WITHIN GROUP (ORDER BY duration_ms)::float8   AS duration_p25,
              percentile_cont(0.75) WITHIN GROUP (ORDER BY duration_ms)::float8   AS duration_p75,
@@ -362,12 +366,14 @@ pub async fn query_anomaly_scan(
              )::float8 AS hit_rate_p75,
              avg(CASE WHEN status_code != 200 THEN 1.0::float8 ELSE 0.0::float8 END)::float8 AS err_rate_avg
            FROM boom_request_log
-           WHERE created_at >= $1 AND created_at < $2"#,
-    )
-    .bind(from)
-    .bind(to)
-    .fetch_one(&mut *tx)
-    .await?;
+           WHERE created_at >= $1 AND created_at < $2"#
+            .into()
+    };
+    let center = qa::<CenterRow>(center_sql)
+        .bind(from)
+        .bind(to)
+        .fetch_one(&mut tx)
+        .await?;
 
     // SQL 2: per-group averages. `dim_col` is whitelisted via AnomalyDim.
     // HAVING COUNT(*) >= 10 filters out low-volume groups so a one-shot
@@ -393,10 +399,130 @@ pub async fn query_anomaly_scan(
     let groups = qa::<GroupRow>(&groups_sql)
         .bind(from)
         .bind(to)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut tx)
         .await?;
 
     tx.commit().await?;
 
     Ok((center, groups))
+}
+
+/// [`query_anomaly_scan`] SQL 1 的 MySQL 变体：`percentile_cont` 的
+/// ROW_NUMBER 锚点线性插值（与 PG 连续百分位同义）。
+///
+/// 每个 metric 一个 NULL 过滤 CTE（percentile_cont 忽略 NULL 输入，
+/// 各 metric 非空行数不同，无法共享行号）；k = q·(n−1)，
+/// v_lo = `MAX(rn−1 ≤ k)` 位值、v_hi = `MIN(rn−1 ≥ k)` 位值、
+/// frac = k−⌊k⌋，结果 = v_lo+(v_hi−v_lo)·frac——k 整数位退化为
+/// 单锚点。空集聚合为 NULL 与 PG 一致。`$1`/`$2` 在 6 个 CTE 中
+/// 重复引用，由翻译器按文本序摊平（绑定数与 PG arm 相同仍为 2）。
+fn anomaly_center_sql_mysql() -> String {
+    /// (CTE 别名, 值表达式, WHERE 过滤, 输出列前缀)
+    const METRICS: &[(&str, &str, &str, &str)] = &[
+        ("d", "duration_ms", "duration_ms IS NOT NULL", "duration"),
+        ("t", "ttft_ms", "ttft_ms IS NOT NULL", "ttft"),
+        ("w", "queue_wait_ms", "queue_wait_ms IS NOT NULL", "queue"),
+        ("i", "input_tokens", "input_tokens IS NOT NULL", "input"),
+        (
+            "h",
+            "cached_tokens / input_tokens",
+            "cached_tokens IS NOT NULL AND input_tokens > 0",
+            "hit_rate",
+        ),
+    ];
+
+    let anchor = |q: &str| -> String {
+        format!(
+            "MAX(CASE WHEN rn - 1 <= {q} * (n - 1) THEN val END) \
+             + (MIN(CASE WHEN rn - 1 >= {q} * (n - 1) THEN val END) \
+                - MAX(CASE WHEN rn - 1 <= {q} * (n - 1) THEN val END)) \
+             * ({q} * (MAX(n) - 1) - FLOOR({q} * (MAX(n) - 1)))",
+        )
+    };
+
+    let mut ctes = String::new();
+    let mut bodies: Vec<String> = Vec::new();
+    for (alias, val, filter, prefix) in METRICS {
+        ctes.push_str(&format!(
+            "{alias} AS (\
+               SELECT {val} AS val, \
+                      ROW_NUMBER() OVER (ORDER BY {val}) AS rn, \
+                      COUNT(*) OVER () AS n \
+               FROM boom_request_log \
+               WHERE created_at >= $1 AND created_at < $2 AND {filter}\
+             ), "
+        ));
+        bodies.push(format!(
+            "SELECT {} AS {prefix}_p25, {} AS {prefix}_p75 FROM {alias}",
+            anchor("0.25"),
+            anchor("0.75"),
+        ));
+    }
+
+    let [d, t, w, i, h] = bodies.try_into().expect("exactly 5 metric bodies");
+    format!(
+        "WITH {ctes} \
+         e AS (\
+           SELECT AVG(CASE WHEN status_code != 200 THEN 1.0 ELSE 0.0 END) AS err_rate_avg \
+           FROM boom_request_log \
+           WHERE created_at >= $1 AND created_at < $2\
+         ) \
+         SELECT pd.duration_p25, pd.duration_p75, pt.ttft_p25, pt.ttft_p75, \
+                pw.queue_p25, pw.queue_p75, pi.input_p25, pi.input_p75, \
+                ph.hit_rate_p25, ph.hit_rate_p75, e.err_rate_avg \
+         FROM ({d}) pd \
+         CROSS JOIN ({t}) pt \
+         CROSS JOIN ({w}) pw \
+         CROSS JOIN ({i}) pi \
+         CROSS JOIN ({h}) ph \
+         CROSS JOIN e",
+        ctes = ctes.trim_end_matches(", "),
+    )
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::anomaly_center_sql_mysql;
+
+    /// MySQL 变体结构黄金对：5 个 metric CTE + err CTE + 派生表交叉积，
+    /// $1/$2 重复引用 6 处（绑定数仍为 2），无 percentile_cont/:: PG 形状。
+    #[test]
+    fn anomaly_center_mysql_sql_shape() {
+        let sql = anomaly_center_sql_mysql();
+        assert!(sql.starts_with("WITH d AS ("));
+        for (alias, prefix) in [
+            ("d", "duration"),
+            ("t", "ttft"),
+            ("w", "queue"),
+            ("i", "input"),
+            ("h", "hit_rate"),
+        ] {
+            assert!(sql.contains(&format!("{alias} AS (")), "CTE {alias}");
+            assert!(
+                sql.contains(&format!("AS {prefix}_p25, ")),
+                "output {prefix}_p25"
+            );
+            assert!(sql.contains(&format!("AS {prefix}_p75 FROM")), "output {prefix}_p75");
+        }
+        assert!(sql.contains("e AS ("));
+        assert!(sql.contains("AS err_rate_avg"));
+        assert_eq!(
+            sql.matches("created_at >= $1 AND created_at < $2").count(),
+            6
+        );
+        assert_eq!(sql.matches("ROW_NUMBER() OVER (ORDER BY").count(), 5);
+        assert_eq!(sql.matches("FLOOR(0.25 * (MAX(n) - 1))").count(), 5);
+        // 线性插值锚点形状：v_lo 在锚点表达式里出现两次（本体 + hi−lo
+        // 差值项），p25/p75 各 5 → 0.75 的 v_lo 共 10 处、0.25 的 v_hi 5 处。
+        assert_eq!(sql.matches("MAX(CASE WHEN rn - 1 <= 0.75 * (n - 1)").count(), 10);
+        assert_eq!(sql.matches("MIN(CASE WHEN rn - 1 >= 0.25 * (n - 1)").count(), 5);
+        // 不允许残留 PG 专属语法
+        assert!(!sql.contains("percentile_cont"));
+        assert!(!sql.contains("::"));
+        assert!(!sql.contains("WITHIN GROUP"));
+        assert!(!sql.contains("RETURNING"));
+        // hit_rate 的 CASE 谓词折叠为 WHERE 过滤（NULL 忽略语义不变）
+        assert!(sql.contains("AND cached_tokens IS NOT NULL AND input_tokens > 0"));
+    }
 }

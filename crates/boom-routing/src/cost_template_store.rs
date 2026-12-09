@@ -6,7 +6,7 @@
 //! never through the YAML config, which is only the bootstrap seed.
 
 use boom_config::CostTemplate;
-use boom_db::{q, qa, DbConnection, DbError, DbPool, FromRow};
+use boom_db::{q, qa, DbError, DbPool, FromRow};
 use dashmap::DashMap;
 
 /// Guard-test anchors: the statements below must mention every column.
@@ -104,8 +104,8 @@ impl CostTemplateStore {
 
     /// Seed from YAML into an EMPTY table (DB first-boot import). Runs on the
     /// transaction connection held by the caller (`seed_if_empty`).
-    pub async fn seed_rows_db(
-        conn: &mut DbConnection,
+    pub async fn seed_rows_db<E: boom_db::BiExec>(
+        mut conn: E,
         templates: &[CostTemplate],
     ) -> Result<usize, DbError> {
         for t in templates {
@@ -114,7 +114,7 @@ impl CostTemplateStore {
                 .bind(t.input_cost_per_million_tokens)
                 .bind(t.cached_input_cost_per_million_tokens)
                 .bind(t.output_cost_per_million_tokens)
-                .execute(&mut *conn)
+                .execute(&mut conn)
                 .await?;
         }
         if !templates.is_empty() {

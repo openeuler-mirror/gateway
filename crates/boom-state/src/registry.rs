@@ -199,7 +199,7 @@ pub async fn register(pool: &DbPool, info: &InstanceInfo) -> Result<Registration
     ))
     .bind(&info.instance_id)
     .bind(INSTANCE_TTL_SECS as i64)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut tx)
     .await
     .map_err(RegisterError::Db)?;
 
@@ -214,7 +214,7 @@ pub async fn register(pool: &DbPool, info: &InstanceInfo) -> Result<Registration
         .bind(info.pid as i64)
         .bind(&info.version)
         .bind(&info.advertise_addr)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await;
 
         if let Err(e) = insert {
@@ -276,7 +276,7 @@ pub async fn register(pool: &DbPool, info: &InstanceInfo) -> Result<Registration
     .bind(info.pid as i64)
     .bind(&info.version)
     .bind(&info.advertise_addr)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(RegisterError::Db)?;
     tx.commit().await.map_err(RegisterError::Db)?;

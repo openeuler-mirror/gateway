@@ -1,23 +1,33 @@
 //! 连接池构建与会话守卫。
 //!
-//! 本进程打开的每个池都必须经过 [`pool_with_timeout_guards`]：
+//! 本进程打开的每个池都必须经过超时守卫：
 //! 只有 `acquire_timeout`（有界 checkout）而没有语句/锁超时守卫时，
 //! 一处 GaussDB 行锁等待或卡死的语句就会把调用方永远挂住——而
 //! AdminCommand 曾经是全命令通道，一条卡死就能冻结整个控制平面。
 //!
-//! 三层守卫：
+//! 三层守卫（PG）：
 //! - `statement_timeout`：连接建立后任何单条查询的时限，错误上抛而非挂死。
 //! - `lock_timeout`：把"无限等待别的事务的行锁"（多实例热点行：
 //!   `boom_router_policy`、`boom_config` KV）变成看板可展示的快速失败。
 //! - `idle_in_transaction_session_timeout`（仅主池）：释放进程内僵尸
 //!   事务持有的锁。
 //!
+//! MySql arm 的等价守卫（语义差异如实标注）：
+//! - `max_execution_time`：**仅 SELECT 生效**（MySQL 限制），写语句
+//!   无语句级时限；
+//! - `innodb_lock_wait_timeout`：行锁等待（默认 50s → 5s/迁移 10s）；
+//! - `time_zone = '+00:00'`：DATETIME 按 UTC 读写，对齐 PG
+//!   TIMESTAMPTZ 语义。
+//!
 //! 对不支持的参数宽容：GaussDB 兼容模式可能拒绝较新的 GUC，SET 失败
 //! 只告警一次（首连接），连接照常建立——与 seed advisory lock 相同的
 //! 降级姿态。没有守卫时该部署保持旧的"无界挂死"行为。
 
+use crate::dialect::{dialect_of_url, Dialect};
 use crate::facade::Db;
-use sqlx::PgPool;
+use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
+use sqlx::postgres::PgPool;
+use sqlx::postgres::PgPoolOptions;
 
 /// 双池 profile。
 ///
@@ -52,6 +62,14 @@ impl PoolProfile {
         }
     }
 
+    fn statement_timeout_ms(&self) -> u32 {
+        match self {
+            PoolProfile::Main => 15_000,
+            PoolProfile::Dashboard => 60_000,
+            PoolProfile::LogWriter => 10_000,
+        }
+    }
+
     fn idle_in_transaction_secs(&self) -> Option<u64> {
         match self {
             PoolProfile::Main => Some(60),
@@ -60,9 +78,33 @@ impl PoolProfile {
     }
 }
 
-/// 按给定 profile 建池并连接。统一超时守卫入口（见模块文档）。
-pub async fn connect_pool(url: &str, profile: PoolProfile) -> Result<PgPool, sqlx::Error> {
-    let opts = sqlx::postgres::PgPoolOptions::new()
+/// 主池（转发路径）。
+pub async fn connect_main_pool(url: &str) -> Result<Db, sqlx::Error> {
+    connect_profiled(url, PoolProfile::Main).await
+}
+
+/// 看板专用池（聚合查询）。
+pub async fn connect_dashboard_pool(url: &str) -> Result<Db, sqlx::Error> {
+    connect_profiled(url, PoolProfile::Dashboard).await
+}
+
+/// 审计日志批量写专用池。
+pub async fn connect_log_pool(url: &str) -> Result<Db, sqlx::Error> {
+    connect_profiled(url, PoolProfile::LogWriter).await
+}
+
+/// URL scheme 分派（bootstrap 方言的唯一判定点）。
+async fn connect_profiled(url: &str, profile: PoolProfile) -> Result<Db, sqlx::Error> {
+    match dialect_of_url(url) {
+        Ok(Dialect::Pg) => Ok(Db::Pg(connect_pg_pool(url, profile).await?)),
+        Ok(Dialect::MySql) => connect_mysql_pool(url, profile).await,
+        Err(msg) => Err(sqlx::Error::Configuration(msg.into())),
+    }
+}
+
+/// 按给定 profile 建 PG 池并连接。统一超时守卫入口（见模块文档）。
+pub async fn connect_pg_pool(url: &str, profile: PoolProfile) -> Result<PgPool, sqlx::Error> {
+    let opts = PgPoolOptions::new()
         .max_connections(profile.max_connections())
         .acquire_timeout(std::time::Duration::from_secs(10))
         .idle_timeout(std::time::Duration::from_secs(600))
@@ -77,28 +119,30 @@ pub async fn connect_pool(url: &str, profile: PoolProfile) -> Result<PgPool, sql
     .await
 }
 
-/// 主池（转发路径）。
-pub async fn connect_main_pool(url: &str) -> Result<Db, sqlx::Error> {
-    Ok(Db::Pg(connect_pool(url, PoolProfile::Main).await?))
+/// MySql 池：等价守卫集 + `stmt_timeout_ms` 随柄携带
+/// （`begin_with_timeout` 恢复语义用）。
+async fn connect_mysql_pool(url: &str, profile: PoolProfile) -> Result<Db, sqlx::Error> {
+    let stmt_timeout_ms = profile.statement_timeout_ms();
+    let opts = MySqlPoolOptions::new()
+        .max_connections(profile.max_connections())
+        .acquire_timeout(std::time::Duration::from_secs(10))
+        .idle_timeout(std::time::Duration::from_secs(600))
+        .max_lifetime(std::time::Duration::from_secs(1800));
+    let opts = mysql_pool_with_guards(opts, stmt_timeout_ms);
+    let pool: MySqlPool = opts.connect(url).await?;
+    Ok(Db::MySql {
+        pool,
+        stmt_timeout_ms,
+    })
 }
 
-/// 看板专用池（聚合查询）。
-pub async fn connect_dashboard_pool(url: &str) -> Result<Db, sqlx::Error> {
-    Ok(Db::Pg(connect_pool(url, PoolProfile::Dashboard).await?))
-}
-
-/// 审计日志批量写专用池。
-pub async fn connect_log_pool(url: &str) -> Result<Db, sqlx::Error> {
-    Ok(Db::Pg(connect_pool(url, PoolProfile::LogWriter).await?))
-}
-
-/// 给池构建器挂上 per-connection 超时守卫。
+/// 给 PG 池构建器挂上 per-connection 超时守卫。
 fn pool_with_timeout_guards(
-    opts: sqlx::postgres::PgPoolOptions,
+    opts: PgPoolOptions,
     statement_timeout: &str,
     lock_timeout: &str,
     idle_in_transaction_secs: Option<u64>,
-) -> sqlx::postgres::PgPoolOptions {
+) -> PgPoolOptions {
     let statement_timeout = statement_timeout.to_string();
     let lock_timeout = lock_timeout.to_string();
     opts.after_connect(move |conn, _meta| {
@@ -131,6 +175,38 @@ fn pool_with_timeout_guards(
                 {
                     warn_timeout_guard_rejected("idle_in_transaction_session_timeout", &v, &e);
                 }
+            }
+            Ok(())
+        })
+    })
+}
+
+/// 给 MySql 池构建器挂上 per-connection 会话守卫。
+fn mysql_pool_with_guards(opts: MySqlPoolOptions, stmt_timeout_ms: u32) -> MySqlPoolOptions {
+    let max_exec = format!("SET SESSION max_execution_time = {stmt_timeout_ms}");
+    opts.after_connect(move |conn, _meta| {
+        let max_exec = max_exec.clone();
+        Box::pin(async move {
+            // UTC 对齐（TIMESTAMPTZ 语义）：DATETIME 一律按 UTC 读写。
+            if let Err(e) = sqlx::query("SET time_zone = '+00:00'")
+                .execute(&mut *conn)
+                .await
+            {
+                warn_timeout_guard_rejected("time_zone", "+00:00", &e);
+            }
+            // 仅 SELECT 生效（MySQL 限制）：写语句无语句级时限。
+            if let Err(e) = sqlx::query(&max_exec).execute(&mut *conn).await {
+                warn_timeout_guard_rejected(
+                    "max_execution_time",
+                    &stmt_timeout_ms.to_string(),
+                    &e,
+                );
+            }
+            if let Err(e) = sqlx::query("SET SESSION innodb_lock_wait_timeout = 5")
+                .execute(&mut *conn)
+                .await
+            {
+                warn_timeout_guard_rejected("innodb_lock_wait_timeout", "5", &e);
             }
             Ok(())
         })

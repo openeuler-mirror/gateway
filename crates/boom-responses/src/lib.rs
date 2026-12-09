@@ -208,7 +208,7 @@ impl ResponseStore {
         .bind(&turn.status)
         .bind(&turn.response_json)
         .bind(turn.ttl_secs as i64)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
 
         for (seq, item) in items.iter().enumerate() {
@@ -219,7 +219,7 @@ impl ResponseStore {
             .bind(&turn.response_id)
             .bind(seq as i32)
             .bind(item)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
         }
         tx.commit().await?;

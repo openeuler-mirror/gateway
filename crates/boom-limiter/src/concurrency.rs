@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use boom_db::{q, qa, qs, DbConnection, DbError, FromRow};
+use boom_db::{q, qa, qs, DbError, FromRow};
 
 /// Convert Decimal USD → integer micros (1e-6 USD) for DB storage.
 /// Local copy to avoid a cross-crate dependency on boom-quota.
@@ -452,7 +452,7 @@ impl PlanStore {
                 r#"SELECT EXISTS(SELECT 1 FROM boom_rate_limit_plan WHERE name = $1)"#,
             )
             .bind(name)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut tx)
             .await?;
             if !exists {
                 tx.rollback().await?;
@@ -460,12 +460,12 @@ impl PlanStore {
             }
         }
         let clear = format!("UPDATE boom_rate_limit_plan SET {flag_col} = false WHERE {flag_col}");
-        q(clear.as_str()).execute(&mut *tx).await?;
+        q(clear.as_str()).execute(&mut tx).await?;
         if let Some(name) = name {
             let set = format!(
                 "UPDATE boom_rate_limit_plan SET {flag_col} = true, updated_at = NOW() WHERE name = $1"
             );
-            q(set.as_str()).bind(name).execute(&mut *tx).await?;
+            q(set.as_str()).bind(name).execute(&mut tx).await?;
         }
         tx.commit().await?;
 
@@ -894,8 +894,8 @@ impl PlanStore {
     /// columns. Runs on a transaction connection held by the caller
     /// (`seed_if_empty`) — the caller guarantees the table is empty and the
     /// seed is serialized by an advisory lock.
-    pub async fn seed_plans_db(
-        conn: &mut DbConnection,
+    pub async fn seed_plans_db<E: boom_db::BiExec>(
+        mut conn: E,
         plans: &[(String, &RateLimitPlan)],
         default_plan_name: Option<&str>,
         default_team_plan_name: Option<&str>,
@@ -937,7 +937,7 @@ impl PlanStore {
                 .bind(&schedule_json)
                 .bind(is_default)
                 .bind(is_default_team)
-                .execute(&mut *conn)
+                .execute(&mut conn)
                 .await?;
         }
 
@@ -952,20 +952,20 @@ impl PlanStore {
     /// affected by the set (0 = plan name not in DB — caller warns).
     /// Runs on the caller's transaction connection (`seed_if_empty`),
     /// before the seed marker lands (exactly-once).
-    pub async fn adopt_default_team_plan_db(
-        conn: &mut DbConnection,
+    pub async fn adopt_default_team_plan_db<E: boom_db::BiExec>(
+        mut conn: E,
         plan_name: &str,
     ) -> Result<u64, DbError> {
         q(
             "UPDATE boom_rate_limit_plan SET is_default_team = false WHERE is_default_team",
         )
-        .execute(&mut *conn)
+        .execute(&mut conn)
         .await?;
         let adopted = q(
             "UPDATE boom_rate_limit_plan SET is_default_team = true, updated_at = NOW() WHERE name = $1",
         )
         .bind(plan_name)
-        .execute(&mut *conn)
+        .execute(&mut conn)
         .await?;
         Ok(adopted.rows_affected())
     }

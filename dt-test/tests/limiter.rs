@@ -32,7 +32,7 @@ use boom_limiter::concurrency::GuardedStream;
 use boom_limiter::{
     assignment_alter_ddl, assignment_ddl, cumulative_ddl, decimal_to_micros, micros_to_decimal,
     plan_alter_ddl, plan_ddl, rate_limit_state_ddl, state_alter_ddl, team_assignment_ddl,
-    CumulativeKind, CumulativeSnapshot, PlanStore, PlanType, QuotaScope, RateLimitPlan,
+    Dialect, CumulativeKind, CumulativeSnapshot, PlanStore, PlanType, QuotaScope, RateLimitPlan,
     ScheduleSlot, SlidingWindowLimiter, WindowKind,
 };
 use futures::StreamExt;
@@ -669,12 +669,12 @@ async fn guarded_stream_releases_on_end() {
 /// DT-LM-18：8 个 DDL 函数返回预期表名 / 关键子句。
 #[test]
 fn migrations_ddl_contents() {
-    assert!(rate_limit_state_ddl().contains("boom_rate_limit_state"));
-    assert!(state_alter_ddl().contains("ADD COLUMN IF NOT EXISTS tokens"));
-    assert!(cumulative_ddl().contains("boom_rate_limit_cumulative"));
-    assert!(assignment_ddl().contains("boom_key_plan_assignment"));
-    assert!(assignment_alter_ddl().contains("DROP NOT NULL"));
-    assert!(team_assignment_ddl().contains("boom_team_plan_assignment"));
-    assert!(plan_ddl().contains("boom_rate_limit_plan"));
+    assert!(rate_limit_state_ddl(Dialect::Pg).contains("boom_rate_limit_state"));
+    assert!(state_alter_ddl(Dialect::Pg).contains("ADD COLUMN IF NOT EXISTS tokens"));
+    assert!(cumulative_ddl(Dialect::Pg).contains("boom_rate_limit_cumulative"));
+    assert!(assignment_ddl(Dialect::Pg).contains("boom_key_plan_assignment"));
+    assert!(assignment_alter_ddl(Dialect::Pg).contains("DROP NOT NULL"));
+    assert!(team_assignment_ddl(Dialect::Pg).contains("boom_team_plan_assignment"));
+    assert!(plan_ddl(Dialect::Pg).contains("boom_rate_limit_plan"));
     assert!(plan_alter_ddl().contains("RENAME COLUMN"));
 }

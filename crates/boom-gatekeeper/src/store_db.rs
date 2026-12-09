@@ -6,7 +6,7 @@
 //! read the switch, seeding the row from the YAML default when absent).
 
 use serde::{Deserialize, Serialize};
-use boom_db::{q, qa, qs, DbConnection, DbError, DbPool, FromRow};
+use boom_db::{q, qa, qs, DbError, DbPool, FromRow};
 
 use crate::BlockRuleStore;
 use boom_config::{BlockAction, BlockRule, MatchCondition};
@@ -92,8 +92,8 @@ impl BlockRuleStore {
     /// Seed rules from YAML into an EMPTY boom_client_block_rule table (DB
     /// first-boot import). Rows carry source='yaml' provenance. Runs on the
     /// transaction connection held by the caller (`seed_if_empty`).
-    pub async fn seed_rows_db(
-        conn: &mut DbConnection,
+    pub async fn seed_rows_db<E: boom_db::BiExec>(
+        mut conn: E,
         rules: &[BlockRule],
     ) -> Result<usize, DbError> {
         for rule in rules {
@@ -105,7 +105,7 @@ impl BlockRuleStore {
             .bind(rule.enabled)
             .bind(serde_json::to_value(&rule.conditions).unwrap_or(serde_json::Value::Array(vec![])))
             .bind(serde_json::to_value(&rule.action).unwrap_or(serde_json::Value::Null))
-            .execute(&mut *conn)
+            .execute(&mut conn)
             .await?;
         }
 

@@ -1,5 +1,5 @@
 use boom_core::provider::Provider;
-use boom_db::{q, qa, qs, DbConnection, DbError, DbPool, FromRow, Json};
+use boom_db::{q, qa, qs, DbError, DbPool, Dialect, FromRow, Json};
 use dashmap::DashMap;
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -287,19 +287,103 @@ pub const DEPLOYMENT_CORE_COLUMNS: &[&str] = &[
 /// Build an INSERT statement for `boom_model_deployment` from the canonical
 /// column list. `source_literal` is `'yaml'` or `'db'` — hardcoded into the
 /// VALUES as a literal so it can never be parameter-injected by accident.
-fn deployment_insert_sql(source_literal: &'static str) -> String {
+/// `RETURNING id` is PG-only（MySQL 走客户端生成 id + 显式插入，见
+/// [`insert_and_fetch_id`]——`LAST_INSERT_ID()` 只对 AUTO_INCREMENT 列
+/// 有效，`BINARY(16)` UUID 主键恒返 0）。
+fn deployment_insert_sql(source_literal: &'static str, dialect: Dialect) -> String {
     let cols = DEPLOYMENT_CORE_COLUMNS.join(", ");
-    let placeholders = (1..=DEPLOYMENT_CORE_COLUMNS.len())
-        .map(|i| format!("${}", i))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "INSERT INTO boom_model_deployment ({cols}, source) VALUES ({placeholders}, '{src}') RETURNING id",
-        cols = cols,
-        placeholders = placeholders,
-        src = source_literal,
-    )
+    match dialect {
+        Dialect::Pg => {
+            let placeholders = (1..=DEPLOYMENT_CORE_COLUMNS.len())
+                .map(|i| format!("${}", i))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "INSERT INTO boom_model_deployment ({cols}, source) \
+                 VALUES ({placeholders}, '{src}') RETURNING id",
+                cols = cols,
+                placeholders = placeholders,
+                src = source_literal,
+            )
+        }
+        // MySQL：id 列显式在最前（$1），业务列顺延 $2..$29。
+        Dialect::MySql => {
+            let placeholders = (2..=DEPLOYMENT_CORE_COLUMNS.len() + 1)
+                .map(|i| format!("${}", i))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "INSERT INTO boom_model_deployment (id, {cols}, source) \
+                 VALUES ($1, {placeholders}, '{src}')",
+                cols = cols,
+                placeholders = placeholders,
+                src = source_literal,
+            )
+        }
+    }
 }
+
+/// `update_db` 的 PG SQL：CTE 捕获语句快照的 pre-update model_name
+/// （RETURNING 只能看到新行像）。§9 强制函数：列覆盖测试直接断言本常量。
+const UPDATE_DB_SQL_PG: &str = r#"WITH old AS (
+                   SELECT model_name FROM boom_model_deployment WHERE id = $1
+               )
+               UPDATE boom_model_deployment
+               SET model_name = $2, litellm_model = $3,
+                   api_key = COALESCE($4, api_key),
+                   api_key_env = $5,
+                   api_base = COALESCE($6, api_base),
+                   api_version = COALESCE($7, api_version),
+                   aws_region_name = COALESCE($8, aws_region_name),
+                   aws_access_key_id = COALESCE($9, aws_access_key_id),
+                   aws_secret_access_key = COALESCE($10, aws_secret_access_key),
+                   rpm = $11, tpm = $12, timeout = $13, headers = $14,
+                   temperature = $15, max_tokens = $16, enabled = $17,
+                   auto_disabled = CASE WHEN $17 = true THEN false
+                                       WHEN enabled IS NOT FALSE AND $17 = false THEN false
+                                       ELSE auto_disabled END,
+                   deployment_id = COALESCE(NULLIF($18, ''), deployment_id),
+                   quota_count_ratio = $19,
+                   max_inflight_queue_len = $20, max_context_len = $21,
+                   client_type_header = $22,
+                   serve_not_match = $23,
+                   model_info = COALESCE($24, model_info),
+                   allowed_teams = $25,
+                   visibility = $26,
+                   max_context_tokens = $27,
+                   request_defaults = $28,
+                   updated_at = NOW()
+               WHERE id = $1
+               RETURNING (SELECT model_name FROM old) AS old_model_name"#;
+
+/// `update_db` 的 MySQL SQL：无 CTE+RETURNING——FOR UPDATE 锁行取旧名后
+/// 普通 UPDATE（同 SET 列表；列覆盖测试同样断言本常量）。
+const UPDATE_DB_SQL_MYSQL: &str = r#"UPDATE boom_model_deployment
+                   SET model_name = $2, litellm_model = $3,
+                   api_key = COALESCE($4, api_key),
+                   api_key_env = $5,
+                   api_base = COALESCE($6, api_base),
+                   api_version = COALESCE($7, api_version),
+                   aws_region_name = COALESCE($8, aws_region_name),
+                   aws_access_key_id = COALESCE($9, aws_access_key_id),
+                   aws_secret_access_key = COALESCE($10, aws_secret_access_key),
+                   rpm = $11, tpm = $12, timeout = $13, headers = $14,
+                   temperature = $15, max_tokens = $16, enabled = $17,
+                   auto_disabled = CASE WHEN $17 = true THEN false
+                                       WHEN enabled IS NOT FALSE AND $17 = false THEN false
+                                       ELSE auto_disabled END,
+                   deployment_id = COALESCE(NULLIF($18, ''), deployment_id),
+                   quota_count_ratio = $19,
+                   max_inflight_queue_len = $20, max_context_len = $21,
+                   client_type_header = $22,
+                   serve_not_match = $23,
+                   model_info = COALESCE($24, model_info),
+                   allowed_teams = $25,
+                   visibility = $26,
+                   max_context_tokens = $27,
+                   request_defaults = $28,
+                   updated_at = NOW()
+                   WHERE id = $1"#;
 
 /// Serialize a team ACL for the JSONB `allowed_teams` column.
 /// None is stored as SQL NULL; Some(list) as a JSON array.
@@ -512,8 +596,8 @@ impl DeploymentStore {
     /// Seed targets from YAML into an EMPTY boom_model_rollback_target
     /// (first boot). Runs on the seed transaction; the marker row makes the
     /// whole pass once-only.
-    pub async fn seed_rollback_targets_db(
-        conn: &mut DbConnection,
+    pub async fn seed_rollback_targets_db<E: boom_db::BiExec>(
+        mut conn: E,
         targets: &[(String, String)],
     ) -> Result<usize, DbError> {
         let mut n = 0;
@@ -527,7 +611,7 @@ impl DeploymentStore {
             .bind(model)
             .bind(target)
             .bind(i as i32)
-            .execute(&mut *conn)
+            .execute(&mut conn)
             .await?;
             let n_rows = if updated.rows_affected() > 0 {
                 updated.rows_affected() as usize
@@ -539,7 +623,7 @@ impl DeploymentStore {
                 .bind(model)
                 .bind(target)
                 .bind(i as i32)
-                .execute(&mut *conn)
+                .execute(&mut conn)
                 .await?;
                 res.rows_affected() as usize
             };
@@ -617,7 +701,7 @@ impl DeploymentStore {
             .map_err(|e| DbError::Configuration(Box::new(e)))?;
         q("DELETE FROM boom_model_rollback_target WHERE model_name = $1")
             .bind(model_name)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
         for (i, t) in targets.iter().enumerate() {
             // No ON CONFLICT (GaussDB, same as router_policy.rs): UPDATE
@@ -631,7 +715,7 @@ impl DeploymentStore {
             .bind(model_name)
             .bind(t)
             .bind(i as i32)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
             if updated.rows_affected() == 0 {
                 q(
@@ -641,7 +725,7 @@ impl DeploymentStore {
                 .bind(model_name)
                 .bind(t)
                 .bind(i as i32)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await?;
             }
         }
@@ -899,17 +983,24 @@ impl DeploymentStore {
     /// caller guarantees the table is empty and the seed is serialized by an
     /// advisory lock. deployment_id is auto-generated when missing, matching
     /// `create_db` (FlowController requires a non-empty id to register a slot).
-    pub async fn seed_rows_db(
-        conn: &mut DbConnection,
+    pub async fn seed_rows_db<E: boom_db::BiExec>(
+        mut conn: E,
         deployments: &[DeploymentInput],
     ) -> Result<usize, DbError> {
-        let insert_sql = deployment_insert_sql("yaml");
+        let dialect = conn.dialect();
+        let insert_sql = deployment_insert_sql("yaml", dialect);
         for d in deployments {
             let deployment_id: String = match &d.deployment_id {
                 Some(id) if !id.is_empty() => id.clone(),
                 _ => uuid::Uuid::new_v4().to_string(),
             };
-            q(insert_sql.as_str())
+            // MySql arm 的 INSERT 以 (id, …) 开头——$1 是行主键（客户端
+            // 生成 v4；BINARY(16) 非自增，LAST_INSERT_ID 不可用）。
+            let mut query = q(insert_sql.as_str());
+            if dialect == Dialect::MySql {
+                query = query.bind(uuid::Uuid::new_v4());
+            }
+            query
                 .bind(&d.model_name)
                 .bind(&d.litellm_model)
                 .bind(&d.api_key)
@@ -940,7 +1031,7 @@ impl DeploymentStore {
                 // 27" on every fresh-DB YAML boot (e2e-caught).
                 .bind(d.max_context_tokens)
                 .bind(&d.request_defaults)
-                .execute(&mut *conn)
+                .execute(&mut conn)
                 .await?;
         }
 
@@ -1070,48 +1161,7 @@ impl DeploymentStore {
         pool: &boom_db::DbPool,
         input: &DeploymentInput,
     ) -> Result<uuid::Uuid, DbError> {
-        let deployment_id: String = match &input.deployment_id {
-            Some(d) if !d.is_empty() => d.clone(),
-            _ => uuid::Uuid::new_v4().to_string(),
-        };
-        let (id,) = qa::<(uuid::Uuid,)>(deployment_insert_sql("db"))
-            .bind(&input.model_name)
-            .bind(&input.litellm_model)
-            .bind(&input.api_key)
-            .bind(input.api_key_env.unwrap_or(false))
-            .bind(&input.api_base)
-            .bind(&input.api_version)
-            .bind(&input.aws_region_name)
-            .bind(&input.aws_access_key_id)
-            .bind(&input.aws_secret_access_key)
-            .bind(input.rpm)
-            .bind(input.tpm)
-            .bind(input.timeout)
-            .bind(&input.headers)
-            .bind(input.temperature)
-            .bind(input.max_tokens)
-            .bind(input.enabled)
-            .bind(&deployment_id)
-            .bind(input.quota_count_ratio)
-            .bind(input.max_inflight_queue_len)
-            .bind(input.max_context_len)
-            .bind(input.client_type_header)
-            .bind(input.serve_not_match)
-            .bind(
-                input
-                    .model_info
-                    .as_ref()
-                    .unwrap_or(&serde_json::Value::Null),
-            )
-            .bind(allowed_teams_json(&input.allowed_teams))
-            .bind(visibility_str(input.visibility))
-            .bind(input.max_context_tokens)
-            .bind(&input.request_defaults)
-            .fetch_one(pool)
-            .await?;
-
-        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
-        Ok(id)
+        Self::insert_and_fetch_id(pool, input, "db").await
     }
 
     /// Insert a deployment row tagged source='yaml' — the explicit
@@ -1122,11 +1172,148 @@ impl DeploymentStore {
         pool: &boom_db::DbPool,
         input: &DeploymentInput,
     ) -> Result<uuid::Uuid, DbError> {
+        Self::insert_and_fetch_id(pool, input, "yaml").await
+    }
+
+    /// INSERT + 新行 ID 的方言双轨（两条 create 路径共用）：
+    /// - PG：`INSERT … RETURNING id`，单语句原子取回。
+    /// - MySQL：id 由客户端生成（v4，与 PG `gen_random_uuid()` 等熵）并
+    ///   显式插入 id 列——`LAST_INSERT_ID()` 只对 AUTO_INCREMENT 列有效，
+    ///   `BINARY(16)` 主键恒返 0，无法反查。
+    async fn insert_and_fetch_id(
+        pool: &boom_db::DbPool,
+        input: &DeploymentInput,
+        source: &'static str,
+    ) -> Result<uuid::Uuid, DbError> {
         let deployment_id: String = match &input.deployment_id {
             Some(d) if !d.is_empty() => d.clone(),
             _ => uuid::Uuid::new_v4().to_string(),
         };
-        let (id,) = qa::<(uuid::Uuid,)>(deployment_insert_sql("yaml"))
+        match pool.dialect() {
+            Dialect::Pg => {
+                let (id,) = qa::<(uuid::Uuid,)>(deployment_insert_sql(source, Dialect::Pg))
+                    .bind(&input.model_name)
+                    .bind(&input.litellm_model)
+                    .bind(&input.api_key)
+                    .bind(input.api_key_env.unwrap_or(false))
+                    .bind(&input.api_base)
+                    .bind(&input.api_version)
+                    .bind(&input.aws_region_name)
+                    .bind(&input.aws_access_key_id)
+                    .bind(&input.aws_secret_access_key)
+                    .bind(input.rpm)
+                    .bind(input.tpm)
+                    .bind(input.timeout)
+                    .bind(&input.headers)
+                    .bind(input.temperature)
+                    .bind(input.max_tokens)
+                    .bind(input.enabled)
+                    .bind(&deployment_id)
+                    .bind(input.quota_count_ratio)
+                    .bind(input.max_inflight_queue_len)
+                    .bind(input.max_context_len)
+                    .bind(input.client_type_header)
+                    .bind(input.serve_not_match)
+                    .bind(
+                        input
+                            .model_info
+                            .as_ref()
+                            .unwrap_or(&serde_json::Value::Null),
+                    )
+                    .bind(allowed_teams_json(&input.allowed_teams))
+                    .bind(visibility_str(input.visibility))
+                    .bind(input.max_context_tokens)
+                    .bind(&input.request_defaults)
+                    .fetch_one(pool)
+                    .await?;
+                Ok(id)
+            }
+            Dialect::MySql => {
+                let id = uuid::Uuid::new_v4();
+                let mut conn = pool.acquire().await?;
+                q(deployment_insert_sql(source, Dialect::MySql))
+                    .bind(id)
+                    .bind(&input.model_name)
+                    .bind(&input.litellm_model)
+                    .bind(&input.api_key)
+                    .bind(input.api_key_env.unwrap_or(false))
+                    .bind(&input.api_base)
+                    .bind(&input.api_version)
+                    .bind(&input.aws_region_name)
+                    .bind(&input.aws_access_key_id)
+                    .bind(&input.aws_secret_access_key)
+                    .bind(input.rpm)
+                    .bind(input.tpm)
+                    .bind(input.timeout)
+                    .bind(&input.headers)
+                    .bind(input.temperature)
+                    .bind(input.max_tokens)
+                    .bind(input.enabled)
+                    .bind(&deployment_id)
+                    .bind(input.quota_count_ratio)
+                    .bind(input.max_inflight_queue_len)
+                    .bind(input.max_context_len)
+                    .bind(input.client_type_header)
+                    .bind(input.serve_not_match)
+                    .bind(
+                        input
+                            .model_info
+                            .as_ref()
+                            .unwrap_or(&serde_json::Value::Null),
+                    )
+                    .bind(allowed_teams_json(&input.allowed_teams))
+                    .bind(visibility_str(input.visibility))
+                    .bind(input.max_context_tokens)
+                    .bind(&input.request_defaults)
+                    .execute(&mut conn)
+                    .await?;
+                Ok(id)
+            }
+        }
+    }
+
+    /// Read the current defaults and lock the deployment until the caller
+    /// writes its update, so an omitted field cannot overwrite a concurrent edit.
+    pub async fn request_defaults_for_update<E: boom_db::BiExec>(
+        mut conn: E,
+        id: uuid::Uuid,
+    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, DbError> {
+        let defaults = qs::<Json<serde_json::Map<String, serde_json::Value>>>(
+            "SELECT request_defaults FROM boom_model_deployment WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut conn)
+        .await?;
+        Ok(defaults.map(|defaults| defaults.0))
+    }
+
+    /// Update a deployment in DB by ID. Returns the row's previous
+    /// model_name (None = row not found) so callers can converge the old
+    /// model group in memory when the update renamed it — otherwise the old
+    /// key keeps stale providers and lingers in /v1/models until a full
+    /// reload.
+    pub async fn update_db<E: boom_db::BiExec>(
+        mut conn: E,
+        id: uuid::Uuid,
+        input: &DeploymentInput,
+    ) -> Result<Option<String>, DbError> {
+        if conn.dialect() == Dialect::MySql {
+            // MySQL 无 CTE+RETURNING 形状：先 FOR UPDATE 锁行取旧名再
+            // UPDATE（调用方传入事务连接，两步同事务原子——锁保持到
+            // commit；池直连时存在窗口，生产调用点全为事务）。
+            let old: Option<(Option<String>,)> =
+                qa::<(Option<String>,)>(
+                    "SELECT model_name FROM boom_model_deployment WHERE id = $1 FOR UPDATE",
+                )
+                .bind(id)
+                .fetch_optional(&mut conn)
+                .await?;
+            let old_model_name = match old {
+                Some(name) => name.0,
+                None => return Ok(None),
+            };
+            q(UPDATE_DB_SQL_MYSQL)
+            .bind(id)
             .bind(&input.model_name)
             .bind(&input.litellm_model)
             .bind(&input.api_key)
@@ -1143,7 +1330,7 @@ impl DeploymentStore {
             .bind(input.temperature)
             .bind(input.max_tokens)
             .bind(input.enabled)
-            .bind(&deployment_id)
+            .bind(&input.deployment_id)
             .bind(input.quota_count_ratio)
             .bind(input.max_inflight_queue_len)
             .bind(input.max_context_len)
@@ -1159,72 +1346,13 @@ impl DeploymentStore {
             .bind(visibility_str(input.visibility))
             .bind(input.max_context_tokens)
             .bind(&input.request_defaults)
-            .fetch_one(pool)
+            .execute(&mut conn)
             .await?;
-
-        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
-        Ok(id)
-    }
-
-    /// Read the current defaults and lock the deployment until the caller
-    /// writes its update, so an omitted field cannot overwrite a concurrent edit.
-    pub async fn request_defaults_for_update(
-        conn: &mut DbConnection,
-        id: uuid::Uuid,
-    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, DbError> {
-        let defaults = qs::<Json<serde_json::Map<String, serde_json::Value>>>(
-            "SELECT request_defaults FROM boom_model_deployment WHERE id = $1 FOR UPDATE",
-        )
-        .bind(id)
-        .fetch_optional(conn)
-        .await?;
-        Ok(defaults.map(|defaults| defaults.0))
-    }
-
-    /// Update a deployment in DB by ID. Returns the row's previous
-    /// model_name (None = row not found) so callers can converge the old
-    /// model group in memory when the update renamed it — otherwise the old
-    /// key keeps stale providers and lingers in /v1/models until a full
-    /// reload.
-    pub async fn update_db(
-        conn: &mut DbConnection,
-        id: uuid::Uuid,
-        input: &DeploymentInput,
-    ) -> Result<Option<String>, DbError> {
-        // The CTE captures the pre-update model_name from the statement's
-        // snapshot; RETURNING alone can only see the new row image.
-        let result = qa::<(Option<String>,)>(
-            r#"WITH old AS (
-                   SELECT model_name FROM boom_model_deployment WHERE id = $1
-               )
-               UPDATE boom_model_deployment
-               SET model_name = $2, litellm_model = $3,
-                   api_key = COALESCE($4, api_key),
-                   api_key_env = $5,
-                   api_base = COALESCE($6, api_base),
-                   api_version = COALESCE($7, api_version),
-                   aws_region_name = COALESCE($8, aws_region_name),
-                   aws_access_key_id = COALESCE($9, aws_access_key_id),
-                   aws_secret_access_key = COALESCE($10, aws_secret_access_key),
-                   rpm = $11, tpm = $12, timeout = $13, headers = $14,
-                   temperature = $15, max_tokens = $16, enabled = $17,
-                   auto_disabled = CASE WHEN $17 = true THEN false
-                                       WHEN enabled IS NOT FALSE AND $17 = false THEN false
-                                       ELSE auto_disabled END,
-                   deployment_id = COALESCE(NULLIF($18, ''), deployment_id),
-                   quota_count_ratio = $19,
-                   max_inflight_queue_len = $20, max_context_len = $21,
-                   client_type_header = $22,
-                   serve_not_match = $23,
-                   model_info = COALESCE($24, model_info),
-                   allowed_teams = $25,
-                   visibility = $26,
-                   max_context_tokens = $27,
-                   request_defaults = $28,
-                   updated_at = NOW()
-               WHERE id = $1
-               RETURNING (SELECT model_name FROM old) AS old_model_name"#,
-        )
+            return Ok(old_model_name);
+        }
+        // PG：CTE 捕获语句快照的 pre-update model_name；RETURNING 只能
+        // 看到新行像。
+        let result = qa::<(Option<String>,)>(UPDATE_DB_SQL_PG)
         .bind(id)
         .bind(&input.model_name)
         .bind(&input.litellm_model)
@@ -1258,7 +1386,7 @@ impl DeploymentStore {
         .bind(visibility_str(input.visibility))
         .bind(input.max_context_tokens)
         .bind(&input.request_defaults)
-        .fetch_optional(conn)
+        .fetch_optional(&mut conn)
         .await?;
         Ok(result.and_then(|(old_model_name,)| old_model_name))
     }
@@ -1299,15 +1427,38 @@ impl DeploymentStore {
         pool: &boom_db::DbPool,
         deployment_id: &str,
     ) -> Result<Option<String>, DbError> {
-        let row: Option<(String,)> = qa::<(String,)>(
-            r#"UPDATE boom_model_deployment
-               SET enabled = false, auto_disabled = true, updated_at = NOW()
-               WHERE deployment_id = $1 AND enabled IS NOT FALSE
-               RETURNING model_name"#,
-        )
-        .bind(deployment_id)
-        .fetch_optional(pool)
-        .await?;
+        let row: Option<(String,)> = if pool.dialect() == Dialect::MySql {
+            // MySQL 无 RETURNING：WHERE 保证 affected>0 ⇔ 本次翻转
+            // （false→true 恒变化），翻转后回读即本次禁用的行。
+            let res = q(
+                "UPDATE boom_model_deployment \
+                 SET enabled = false, auto_disabled = true, updated_at = NOW() \
+                 WHERE deployment_id = $1 AND enabled IS NOT FALSE",
+            )
+            .bind(deployment_id)
+            .execute(pool)
+            .await?;
+            if res.rows_affected() == 0 {
+                None
+            } else {
+                qa::<(String,)>(
+                    "SELECT model_name FROM boom_model_deployment WHERE deployment_id = $1",
+                )
+                .bind(deployment_id)
+                .fetch_optional(pool)
+                .await?
+            }
+        } else {
+            qa::<(String,)>(
+                r#"UPDATE boom_model_deployment
+                   SET enabled = false, auto_disabled = true, updated_at = NOW()
+                   WHERE deployment_id = $1 AND enabled IS NOT FALSE
+                   RETURNING model_name"#,
+            )
+            .bind(deployment_id)
+            .fetch_optional(pool)
+            .await?
+        };
 
         if row.is_none() {
             tracing::warn!(
@@ -1324,15 +1475,37 @@ impl DeploymentStore {
         pool: &boom_db::DbPool,
         deployment_id: &str,
     ) -> Result<Option<String>, DbError> {
-        let row: Option<(String,)> = qa::<(String,)>(
-            r#"UPDATE boom_model_deployment
-               SET enabled = true, auto_disabled = false, updated_at = NOW()
-               WHERE deployment_id = $1 AND auto_disabled = true
-               RETURNING model_name"#,
-        )
-        .bind(deployment_id)
-        .fetch_optional(pool)
-        .await?;
+        let row: Option<(String,)> = if pool.dialect() == Dialect::MySql {
+            // 同 auto_disable_db 的双轨形状。
+            let res = q(
+                "UPDATE boom_model_deployment \
+                 SET enabled = true, auto_disabled = false, updated_at = NOW() \
+                 WHERE deployment_id = $1 AND auto_disabled = true",
+            )
+            .bind(deployment_id)
+            .execute(pool)
+            .await?;
+            if res.rows_affected() == 0 {
+                None
+            } else {
+                qa::<(String,)>(
+                    "SELECT model_name FROM boom_model_deployment WHERE deployment_id = $1",
+                )
+                .bind(deployment_id)
+                .fetch_optional(pool)
+                .await?
+            }
+        } else {
+            qa::<(String,)>(
+                r#"UPDATE boom_model_deployment
+                   SET enabled = true, auto_disabled = false, updated_at = NOW()
+                   WHERE deployment_id = $1 AND auto_disabled = true
+                   RETURNING model_name"#,
+            )
+            .bind(deployment_id)
+            .fetch_optional(pool)
+            .await?
+        };
 
         if row.is_none() {
             tracing::warn!(
@@ -1354,18 +1527,42 @@ impl DeploymentStore {
         deployment_id: &str,
         enabled: bool,
     ) -> Result<Vec<String>, DbError> {
-        let rows: Vec<(String,)> = qa::<(String,)>(
-            r#"UPDATE boom_model_deployment
-               SET enabled = $2,
-                   auto_disabled = CASE WHEN $2 THEN false ELSE auto_disabled END,
-                   updated_at = NOW()
-               WHERE deployment_id = $1
-               RETURNING model_name"#,
-        )
-        .bind(deployment_id)
-        .bind(enabled)
-        .fetch_all(pool)
-        .await?;
+        let rows: Vec<(String,)> = if pool.dialect() == Dialect::MySql {
+            // PG RETURNING 对幂等更新（值已相同）仍返回行；MySQL
+            // changed-rows 不计——按目标态回读对齐 PG 语义。
+            q(
+                "UPDATE boom_model_deployment \
+                 SET enabled = $2, \
+                     auto_disabled = CASE WHEN $2 THEN false ELSE auto_disabled END, \
+                     updated_at = NOW() \
+                 WHERE deployment_id = $1",
+            )
+            .bind(deployment_id)
+            .bind(enabled)
+            .execute(pool)
+            .await?;
+            qa::<(String,)>(
+                "SELECT model_name FROM boom_model_deployment \
+                 WHERE deployment_id = $1 AND enabled = $2",
+            )
+            .bind(deployment_id)
+            .bind(enabled)
+            .fetch_all(pool)
+            .await?
+        } else {
+            qa::<(String,)>(
+                r#"UPDATE boom_model_deployment
+                   SET enabled = $2,
+                       auto_disabled = CASE WHEN $2 THEN false ELSE auto_disabled END,
+                       updated_at = NOW()
+                   WHERE deployment_id = $1
+                   RETURNING model_name"#,
+            )
+            .bind(deployment_id)
+            .bind(enabled)
+            .fetch_all(pool)
+            .await?
+        };
         boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
         Ok(rows.into_iter().map(|(name,)| name).collect())
     }
@@ -1402,54 +1599,48 @@ impl Default for DeploymentStore {
 mod tests {
     use super::*;
 
-    /// UPDATE statement must mention every column in `DEPLOYMENT_CORE_COLUMNS`.
-    /// This is the architectural forcing function — adding a column to the
-    /// const without updating the UPDATE SQL fails the build. See
+    /// UPDATE statements (both dialects) must mention every column in
+    /// `DEPLOYMENT_CORE_COLUMNS`. This is the architectural forcing function —
+    /// adding a column to the const without updating the UPDATE SQL fails the
+    /// build. The assertions run directly on the consts `update_db` executes,
+    /// so they cannot drift from the real statements. See
     /// CLAUDE.md §9 配置字段单一真相源.
     #[test]
     fn update_sql_mentions_all_core_columns() {
-        // Mirror of the UPDATE statement in `update_db`. Kept here (not scraped
-        // from the function body) so the test fails loudly if someone changes
-        // the SQL without updating the const-aware check.
-        let update_sql = r#"
-            UPDATE boom_model_deployment
-            SET model_name = $2, litellm_model = $3,
-                api_key = COALESCE($4, api_key),
-                api_key_env = $5,
-                api_base = COALESCE($6, api_base),
-                api_version = COALESCE($7, api_version),
-                aws_region_name = COALESCE($8, aws_region_name),
-                aws_access_key_id = COALESCE($9, aws_access_key_id),
-                aws_secret_access_key = COALESCE($10, aws_secret_access_key),
-                rpm = $11, tpm = $12, timeout = $13, headers = $14,
-                temperature = $15, max_tokens = $16, enabled = $17,
-                deployment_id = COALESCE(NULLIF($18, ''), deployment_id),
-                quota_count_ratio = $19,
-                max_inflight_queue_len = $20, max_context_len = $21,
-                client_type_header = $22,
-                serve_not_match = $23,
-                model_info = COALESCE($24, model_info),
-                allowed_teams = $25,
-                visibility = $26,
-                max_context_tokens = $27,
-                request_defaults = $28
-        "#;
-        for col in DEPLOYMENT_CORE_COLUMNS {
-            let needle = format!(" {} ", col);
+        for (dialect, update_sql) in [("pg", UPDATE_DB_SQL_PG), ("mysql", UPDATE_DB_SQL_MYSQL)] {
+            for col in DEPLOYMENT_CORE_COLUMNS {
+                let needle = format!(" {} ", col);
+                assert!(
+                    update_sql.contains(&needle)
+                        || update_sql.contains(&format!("{} =", col)),
+                    "column `{}` is in DEPLOYMENT_CORE_COLUMNS but missing from update_db \
+                     {dialect} SQL.\n\
+                     Add it to the UPDATE statement in `deployment_store.rs::update_db`.\n\
+                     See CLAUDE.md §9.",
+                    col,
+                );
+            }
+            // Empty-string deployment_id must keep the existing id — same guard
+            // as the insert paths' `!d.is_empty()` (FlowController keys on it).
             assert!(
-                update_sql.contains(&needle) || update_sql.contains(&format!("{} =", col)),
-                "column `{}` is in DEPLOYMENT_CORE_COLUMNS but missing from update_db SQL.\n\
-                 Add it to the UPDATE statement in `deployment_store.rs::update_db`.\n\
-                 See CLAUDE.md §9.",
-                col,
+                update_sql.contains("NULLIF($18, '')"),
+                "update_db {dialect} must treat empty deployment_id as 'keep existing'"
             );
         }
-        // Empty-string deployment_id must keep the existing id — same guard
-        // as the insert paths' `!d.is_empty()` (FlowController keys on it).
-        assert!(
-            update_sql.contains("NULLIF($18, '')"),
-            "update_db must treat empty deployment_id as 'keep existing'"
-        );
+        // 双轨 SET 列表必须逐字一致（只有 CTE/RETURNING/WHERE 尾部差异）。
+        let pg_set = UPDATE_DB_SQL_PG
+            .split("SET")
+            .nth(1)
+            .and_then(|s| s.split("WHERE id = $1\n               RETURNING").next())
+            .unwrap()
+            .trim_end();
+        let mysql_set = UPDATE_DB_SQL_MYSQL
+            .split("SET")
+            .nth(1)
+            .and_then(|s| s.split("WHERE id = $1").next())
+            .unwrap()
+            .trim_end();
+        assert_eq!(pg_set, mysql_set);
     }
 
     /// INSERT (both 'yaml' and 'db' variants) must mention every core column.
@@ -1458,7 +1649,7 @@ mod tests {
     #[test]
     fn insert_sql_mentions_all_core_columns() {
         for source in ["yaml", "db"] {
-            let sql = deployment_insert_sql(source);
+            let sql = deployment_insert_sql(source, Dialect::Pg);
             for col in DEPLOYMENT_CORE_COLUMNS {
                 // Match column-name boundaries (not substrings of other names).
                 let needle = format!(", {},", col);
@@ -1522,13 +1713,17 @@ mod tests {
             .unwrap_or_else(|| panic!("no executor call after `{}`", fname));
             let chain = &body[..end];
             let binds = chain.matches(".bind(").count();
+            // MySql arm 的 INSERT 以 (id, …) 开头：客户端生成的主键占
+            // 链首一个额外 bind（BINARY(16) 非自增、LAST_INSERT_ID 不可用）。
+            let has_mysql_id_bind = chain.contains("bind(uuid::Uuid::new_v4())");
+            let expected = DEPLOYMENT_CORE_COLUMNS.len() + usize::from(has_mysql_id_bind);
             assert_eq!(
                 binds,
-                DEPLOYMENT_CORE_COLUMNS.len(),
+                expected,
                 "`{}` binds {} value(s) but INSERT has {} column(s) — add the missing .bind() (CLAUDE.md §9)",
                 fname,
                 binds,
-                DEPLOYMENT_CORE_COLUMNS.len(),
+                expected,
             );
         }
     }

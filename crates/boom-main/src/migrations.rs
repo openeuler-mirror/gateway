@@ -22,7 +22,7 @@
 //! 可选 DDL（lock_timeout、GaussDB DISTRIBUTE BY）在序列内部已降级
 //! 为 warn。
 
-use boom_db::{q, DbError, DbPool};
+use boom_db::{q, DbError, DbPool, Dialect};
 
 /// Run all persistence-table migrations, in dependency order.
 ///
@@ -31,6 +31,7 @@ use boom_db::{q, DbError, DbPool};
 /// sessions can't cause indefinite hangs.
 pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
     let mut conn = boom_db::prepare_migration_conn(pool).await?;
+    let dialect = conn.dialect();
 
     // 0. Dialect/version consistency marker (boom-db mechanism table).
     // Multi-instance fail-fast: a mismatched row refuses to boot instead of
@@ -44,64 +45,20 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
 
     // 2. Model deployments + aliases (boom-routing).
     tracing::info!("Migration 2/7: deployment...");
-    boom_db::run_ddl(&mut conn, boom_routing::migrations::deployment_ddl()).await?;
+    boom_routing::migrations::ensure_deployment_table(&mut conn).await?;
     if boom_db::columns_missing(&mut conn, "boom_model_deployment", &["request_defaults"]).await {
         boom_db::run_ddl(
             &mut conn,
-            boom_routing::migrations::migration_add_request_defaults(),
+            boom_routing::migrations::migration_add_request_defaults(dialect),
         )
         .await?;
     }
-    // Add deployment_id column to existing tables (no-op if already present).
-    let _ = q(
-        r#"ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS deployment_id TEXT"#,
-    )
-    .execute(&mut *conn)
-    .await;
-    // Add quota_count_ratio column (no-op if already present).
-    let _ = q(
-        r#"ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS quota_count_ratio BIGINT DEFAULT 1"#,
-    )
-    .execute(&mut *conn)
-    .await;
-    // Add auto_disabled column (no-op if already present).
-    let _ = q(boom_routing::migrations::migration_add_auto_disabled())
-        .execute(&mut *conn)
-        .await;
-    // Add flow control columns (no-op if already present).
-    let _ = q(
-        r#"ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS max_inflight_queue_len INTEGER"#,
-    )
-    .execute(&mut *conn)
-    .await;
-    let _ = q(
-        r#"ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS max_context_len BIGINT"#,
-    )
-    .execute(&mut *conn)
-    .await;
-    // Add client_type_header column (no-op if already present).
-    let _ = q(
-        r#"ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS client_type_header BOOLEAN NOT NULL DEFAULT false"#,
-    )
-    .execute(&mut *conn)
-    .await;
-    // Add serve_not_match column (no-op if already present).
-    let _ = q(
-        r#"ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS serve_not_match BOOLEAN NOT NULL DEFAULT false"#,
-    )
-    .execute(&mut *conn)
-    .await;
-    // Add model_info column as JSONB for cost metadata (no-op if already present).
-    let _ = q(
-        r#"ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS model_info JSONB"#,
-    )
-    .execute(&mut *conn)
-    .await;
-    // Add allowed_teams column as JSONB team ACL (no-op if already present).
-    // NULL = public; JSONB array of team_ids = private; [] = locked.
-    let _ = q(boom_routing::migrations::migration_add_allowed_teams())
-        .execute(&mut *conn)
-        .await;
+    // Non-fatal column upgrades (deployment_id / quota_count_ratio / flow
+    // control / client_type_header / serve_not_match / model_info /
+    // auto_disabled / allowed_teams): per-statement error swallowing, no-op
+    // on warm DBs. Dialect dispatch + probe-first inside the provider
+    // (PG: IF NOT EXISTS per statement, MySql: columns_missing probe).
+    boom_routing::migrations::ensure_deployment_columns(&mut conn).await;
     // Add the unified visibility column (no legacy-row UPDATE — see the
     // migration fn doc for why a boot-time flip was removed).
     // MUST go through run_ddl (raw_sql simple-query protocol).
@@ -110,19 +67,11 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
     // left the column uncreated while every DeploymentRow SELECT referenced
     // it ("visibility" does not exist). Propagates with `?` — startup
     // should fail loudly when a hard-required column can't be added.
-    boom_db::run_ddl(
-        &mut conn,
-        boom_routing::migrations::migration_add_visibility(),
-    )
-    .await?;
+    boom_routing::migrations::ensure_visibility(&mut conn).await?;
     // Add max_context_tokens (rollback tiering capability, tokens). Same
     // run_ddl + `?` discipline as visibility: DeploymentRow SELECTs
     // reference the column, so a failed add must fail startup loudly.
-    boom_db::run_ddl(
-        &mut conn,
-        boom_routing::migrations::migration_add_max_context_tokens(),
-    )
-    .await?;
+    boom_routing::migrations::ensure_max_context_tokens(&mut conn).await?;
     // Intent-carrying drop of rollback_enabled (pool toggle removal):
     // clears declarations in pools that had rollback disabled, then drops
     // the column. No-op on fresh DBs.
@@ -131,7 +80,7 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
     // model_name structurally guarantees one target per model.
     boom_db::run_ddl(
         &mut conn,
-        boom_routing::migrations::migration_create_rollback_target(),
+        boom_routing::migrations::migration_create_rollback_target(dialect),
     )
     .await?;
     // Upgrade existing single-target table to multi-target (add priority,
@@ -147,7 +96,7 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
     // per row. Warn-and-continue: a failed backfill only degrades those rows
     // to host-derived kv identity, it must not block startup.
     match q(boom_routing::migrations::migration_backfill_deployment_id())
-        .execute(&mut *conn)
+        .execute(&mut conn)
         .await
     {
         Ok(res) => {
@@ -166,29 +115,44 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
     }
     tracing::info!("Migration 2/7: done");
     tracing::info!("Migration 3/7: alias...");
-    boom_db::run_ddl(&mut conn, boom_routing::migrations::alias_ddl()).await?;
+    boom_db::run_ddl(&mut conn, boom_routing::migrations::alias_ddl(dialect)).await?;
     tracing::info!("Migration 3/7: done");
 
     // 3. Rate limit state + assignments + plans (boom-limiter).
     tracing::info!("Migration 4/13: rate_limit_state...");
-    boom_db::run_ddl(&mut conn, boom_limiter::migrations::rate_limit_state_ddl()).await?;
+    boom_db::run_ddl(
+        &mut conn,
+        boom_limiter::migrations::rate_limit_state_ddl(dialect),
+    )
+    .await?;
     tracing::info!("Migration 4/13: done");
     tracing::info!("Migration 5/13: assignment...");
-    boom_db::run_ddl(&mut conn, boom_limiter::migrations::assignment_ddl()).await?;
+    boom_db::run_ddl(
+        &mut conn,
+        boom_limiter::migrations::assignment_ddl(dialect),
+    )
+    .await?;
     // Idempotent: relax plan_name to NULL so "explicit no-plan" is distinct
     // from "never configured". See assignment_alter_ddl doc. Probe-first: the
     // ALTER takes an AccessExclusiveLock even as a no-op, and other
     // instances reconcile this table on their 5s revision poll.
     if boom_db::column_not_nullable(&mut conn, "boom_key_plan_assignment", "plan_name").await {
-        boom_db::run_ddl(&mut conn, boom_limiter::migrations::assignment_alter_ddl()).await?;
+        boom_db::run_ddl(
+            &mut conn,
+            boom_limiter::migrations::assignment_alter_ddl(dialect),
+        )
+        .await?;
     }
     tracing::info!("Migration 5/13: done");
     tracing::info!("Migration 6/13: plan...");
-    boom_db::run_ddl(&mut conn, boom_limiter::migrations::plan_ddl()).await?;
-    boom_db::run_ddl(&mut conn, boom_limiter::migrations::plan_alter_ddl()).await?;
+    boom_limiter::migrations::ensure_plan(&mut conn).await?;
     tracing::info!("Migration 6/13: done");
     tracing::info!("Migration 6b/13: team_assignment...");
-    boom_db::run_ddl(&mut conn, boom_limiter::migrations::team_assignment_ddl()).await?;
+    boom_db::run_ddl(
+        &mut conn,
+        boom_limiter::migrations::team_assignment_ddl(dialect),
+    )
+    .await?;
     tracing::info!("Migration 6b/13: done");
     tracing::info!("Migration 6c/13: quota cumulative...");
     // Probe-first: every statement below is a no-op on a warm DB, but DDLs
@@ -200,7 +164,11 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
     // queue; DDLs run only when the shape check says they are actually
     // needed (fresh DB / upgrade / drift repair).
     if boom_db::table_missing(&mut conn, "boom_rate_limit_cumulative").await {
-        boom_db::run_ddl(&mut conn, boom_limiter::migrations::cumulative_ddl()).await?;
+        boom_db::run_ddl(
+            &mut conn,
+            boom_limiter::migrations::cumulative_ddl(dialect),
+        )
+        .await?;
     }
     // Add tokens + costs_micros columns to pre-refactor databases (fresh
     // tables from Migration 4's base DDL already include them).
@@ -211,16 +179,24 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
     )
     .await
     {
-        boom_db::run_ddl(&mut conn, boom_limiter::migrations::state_alter_ddl()).await?;
+        boom_db::run_ddl(
+            &mut conn,
+            boom_limiter::migrations::state_alter_ddl(dialect),
+        )
+        .await?;
     }
     // Widen the legacy cache_key PK to (cache_key, window_start) — required
     // by the multi-instance delta protocol (per-generation rows). Self-
-    // probing DO block (catalog read, no table lock when already composite);
+    // probing (catalog read, no table lock when already composite);
     // errors propagate.
-    boom_db::run_ddl(&mut conn, boom_limiter::migrations::state_pk_alter_ddl()).await?;
+    boom_limiter::migrations::ensure_state_pk(&mut conn).await?;
     // Delta-push watermark table (idempotent incremental sync).
     if boom_db::table_missing(&mut conn, "boom_quota_delta").await {
-        boom_db::run_ddl(&mut conn, boom_limiter::migrations::quota_delta_ddl()).await?;
+        boom_db::run_ddl(
+            &mut conn,
+            boom_limiter::migrations::quota_delta_ddl(dialect),
+        )
+        .await?;
     }
     // GaussDB distributed: mark as REPLICATION so the table is copied to
     // every datanode. Without this, single-table queries still get routed
@@ -241,7 +217,7 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
         ),
         boom_db::PgxcClass::NeedsDistribute | boom_db::PgxcClass::ProbeFailed => {
             match q("ALTER TABLE boom_rate_limit_cumulative DISTRIBUTE BY REPLICATION")
-                .execute(&mut *conn)
+                .execute(&mut conn)
                 .await
             {
                 Ok(_) => tracing::info!("Migration 6c: ALTER DISTRIBUTE BY REPLICATION ok"),
@@ -271,40 +247,44 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
 
     // 7. Client block rules (boom-gatekeeper).
     tracing::info!("Migration 10: client_block_rule...");
-    boom_db::run_ddl(&mut conn, boom_gatekeeper::migrations::block_rule_ddl()).await?;
+    boom_db::run_ddl(
+        &mut conn,
+        boom_gatekeeper::migrations::block_rule_ddl(dialect),
+    )
+    .await?;
     tracing::info!("Migration 10: done");
 
     // 8. Client blocklist global switch (boom-gatekeeper, single row).
     tracing::info!("Migration 11: client_blocklist_state...");
     boom_db::run_ddl(
         &mut conn,
-        boom_gatekeeper::migrations::blocklist_state_ddl(),
+        boom_gatekeeper::migrations::blocklist_state_ddl(dialect),
     )
     .await?;
     tracing::info!("Migration 11: done");
 
     // 10. Cost templates (boom-routing).
     tracing::info!("Migration 14: cost_template...");
-    boom_db::run_ddl(&mut conn, boom_routing::migrations::cost_template_ddl()).await?;
+    boom_db::run_ddl(&mut conn, boom_routing::migrations::cost_template_ddl(dialect)).await?;
     tracing::info!("Migration 14: done");
 
     // 11. User tag header config (boom-audit, single row).
     tracing::info!("Migration 15: user_tag_config...");
-    boom_db::run_ddl(&mut conn, boom_audit::migrations::user_tag_config_ddl()).await?;
+    boom_db::run_ddl(
+        &mut conn,
+        boom_audit::migrations::user_tag_config_ddl(dialect),
+    )
+    .await?;
     tracing::info!("Migration 15: done");
 
     // 12. Cluster scheduling policy group (boom-routing, single row).
     tracing::info!("Migration 16: router_policy...");
-    boom_db::run_ddl(&mut conn, boom_routing::migrations::router_policy_ddl()).await?;
+    boom_db::run_ddl(&mut conn, boom_routing::migrations::router_policy_ddl(dialect)).await?;
     tracing::info!("Migration 16: done");
 
     // 13. kvc_max_blocks column for pre-existing router_policy tables.
     tracing::info!("Migration 17: router_policy kvc_max_blocks...");
-    boom_db::run_ddl(
-        &mut conn,
-        boom_routing::migrations::router_policy_max_blocks_ddl(),
-    )
-    .await?;
+    boom_routing::migrations::ensure_router_policy_max_blocks(&mut conn).await?;
     tracing::info!("Migration 17: done");
 
     // Connection returns to pool on drop.
@@ -346,15 +326,23 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
 /// must not resurrect them from YAML.
 ///
 /// Idempotent — safe on every boot.
+///
+/// MySql arm：`key` 反引号（KEY 是保留字）；`JSONB` → `JSON`；
+/// `TIMESTAMPTZ` → `DATETIME(6)`（DML 侧 `key` 标识符由 boom-db 翻译器
+/// 统一反引号）。
 pub async fn ensure_config_meta_table(pool: &DbPool) -> Result<(), DbError> {
-    q(
-        r#"CREATE TABLE IF NOT EXISTS boom_config_meta (
+    let sql = match pool.dialect() {
+        Dialect::Pg => r#"CREATE TABLE IF NOT EXISTS boom_config_meta (
         key        TEXT PRIMARY KEY,
         value      JSONB NOT NULL,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )"#,
-    )
-    .execute(pool)
-    .await?;
+        Dialect::MySql => r#"CREATE TABLE IF NOT EXISTS boom_config_meta (
+        `key`      VARCHAR(255) PRIMARY KEY,
+        value      JSON NOT NULL,
+        updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+    )"#,
+    };
+    q(sql).execute(pool).await?;
     Ok(())
 }

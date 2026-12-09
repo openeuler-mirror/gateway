@@ -14,6 +14,7 @@ edition = "2021"
 [dependencies]
 # ── 被测对象：全部 lib crate（path 依赖 = 源码级覆盖） ──
 boom-core = { path = "../crates/boom-core" }
+boom-db = { path = "../crates/boom-db" }
 boom-config = { path = "../crates/boom-config" }
 boom-auth = { path = "../crates/boom-auth" }
 boom-provider = { path = "../crates/boom-provider" }

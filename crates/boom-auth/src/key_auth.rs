@@ -149,7 +149,7 @@ impl DbAuthenticator {
             user_id: token.user_id,
             team_id: token.team_id,
             team_alias: None, // resolved later in authenticate()
-            models: token.models,
+            models: token.models.into_vec(),
             team_models: vec![], // resolved later in authenticate()
             // Legacy rows may hold negative values from before write-time
             // validation existed; treat them as "no limit" instead of casting
@@ -215,7 +215,7 @@ impl DbAuthenticator {
         })?;
 
         Ok(match result {
-            Some(r) => (r.models, r.team_alias),
+            Some(r) => (r.models.into_vec(), r.team_alias),
             None => (vec![], None),
         })
     }

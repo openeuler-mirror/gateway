@@ -64,7 +64,9 @@ tower-http = { version = "0.6", features = ["cors", "trace"] }
 reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"], default-features = false }
 
 # database
-sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono", "json", "uuid", "tls-rustls"] }
+# mysql feature 常开（Stage 3）：门面 bind bound 是双后端，业务 crate 的
+# 类型兼容性由此在编译期暴露；PG arm 行为不受影响。
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "mysql", "chrono", "json", "uuid", "tls-rustls"] }
 
 # error handling
 thiserror = "2"

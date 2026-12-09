@@ -356,8 +356,8 @@ pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, DbEr
 
     let (rows, total): (Vec<LogRow>, i64) = match async {
         let mut tx = begin_with_timeout(pool).await?;
-        let rows = q.fetch_all(&mut *tx).await?;
-        let total = cq.fetch_one(&mut *tx).await?;
+        let rows = q.fetch_all(&mut tx).await?;
+        let total = cq.fetch_one(&mut tx).await?;
         tx.commit().await?;
         Ok::<_, DbError>((rows, total))
     }
@@ -415,7 +415,7 @@ pub async fn list_logs_for_key(
         .bind(key_hash)
         .bind(per_page + 1)
         .bind(offset)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut tx)
         .await?;
         let total = qs::<i64>(
             r#"SELECT COUNT(*) FROM (
@@ -424,7 +424,7 @@ pub async fn list_logs_for_key(
         )
         .bind(key_hash)
         .bind(LOGS_COUNT_CAP)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut tx)
         .await?;
         tx.commit().await?;
         Ok::<_, DbError>((rows, total))
