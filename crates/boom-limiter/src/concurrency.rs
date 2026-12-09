@@ -1071,8 +1071,19 @@ impl PlanStore {
             "Reconciled team→plan assignments from DB"
         );
 
-        // Rows may have vanished with their plan (delete_plan_db cascades).
-        self.cleanup_assignments();
+        // Deliberately NO trailing cleanup_assignments() here. The stale-diff
+        // above already removes rows that vanished from the DB (delete_plan_db
+        // cascades assignment rows AND bumps both categories, so the plan
+        // reconcile on peers removes the plan itself). A retain-pass against
+        // the CURRENT plans map would instead wipe freshly restored bindings
+        // whenever the assignment category dispatches before the plan
+        // category (HashMap iteration order in the revision watcher — first
+        // dispatch after boot on an empty PlanStore) or when a plan bump
+        // signal is lost: the plan arrives one reconcile later, and a binding
+        // removed here stays missing until the NEXT assignment bump, leaving
+        // the key unlimited (MI-018). A binding that names a plan not yet in
+        // the map is inert (resolve_plan → None → default plan) and self-
+        // heals the moment the plan reconcile lands.
         Ok(())
     }
 

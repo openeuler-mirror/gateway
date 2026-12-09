@@ -4,6 +4,7 @@ pub mod load_helpers;
 pub mod round_robin;
 pub mod shuffle;
 
+use boom_core::kv_event::PreparedPrefix;
 use boom_core::provider::Provider;
 use std::sync::Arc;
 use std::time::Instant;
@@ -53,7 +54,8 @@ pub trait SchedulePolicy: Send + Sync {
         input_chars: u64,
     ) -> Option<Arc<dyn Provider>>;
 
-    /// Select a provider using token IDs for KV-cache prefix-aware routing.
+    /// Select a provider using the request's pre-hashed prefix for
+    /// KV-cache prefix-aware routing.
     ///
     /// Returns a [`Selection`] whose `kv_hit_ratio` reflects how much of the
     /// request's prefix the KV index already covers — the gateway uses it to
@@ -67,10 +69,17 @@ pub trait SchedulePolicy: Send + Sync {
         candidates: &[Arc<dyn Provider>],
         key_hash: Option<&str>,
         input_chars: u64,
-        _prefix_bytes: &[u8],
+        _prepared: &PreparedPrefix,
     ) -> Option<Selection> {
         self.select(model, candidates, key_hash, input_chars)
-            .map(|provider| Selection { provider, kv_hit_ratio: 0.0, kv_hit_blocks: 0, kv_input_blocks: 0, kv_match_attempted: false, degraded: false })
+            .map(|provider| Selection {
+                provider,
+                kv_hit_ratio: 0.0,
+                kv_hit_blocks: 0,
+                kv_input_blocks: 0,
+                kv_match_attempted: false,
+                degraded: false,
+            })
     }
 
     /// Result callback: invoked after the provider call's outcome is known.

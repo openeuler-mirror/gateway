@@ -28,7 +28,7 @@ pub use attempt::{
     attempt_rollback_call, attempt_rollback_stream, RollbackCtx, RollbackHop, RollbackOutcome,
 };
 pub use decision::{
-    chain_capable, stage_candidates, stage2_gate, select_best, ErrorClass, ErrorDispatch,
+    chain_capable, select_best, stage2_gate, stage_candidates, ErrorClass, ErrorDispatch,
     FallbackStage, RollbackRoute, Stage2Gate,
 };
 pub use finalize::finalize_error;
@@ -39,12 +39,13 @@ pub use boom_core::context_error::RollbackStats;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
     use boom_core::error::GatewayError;
+    use boom_core::kv_event::PreparedPrefix;
     use boom_core::provider::Provider;
     use boom_core::types::{ChatCompletionRequest, ChatCompletionResponse, ChatStream};
     use boom_routing::Router;
     use std::sync::Arc;
-    use async_trait::async_trait;
 
     /// Identity-only provider with rollback surface fields.
     struct FakeProvider {
@@ -81,7 +82,10 @@ mod tests {
     }
 
     fn declared(dep: &'static str, ctx: u64) -> Arc<dyn Provider> {
-        Arc::new(FakeProvider { dep, max_ctx: Some(ctx) })
+        Arc::new(FakeProvider {
+            dep,
+            max_ctx: Some(ctx),
+        })
     }
 
     fn undeclared(dep: &'static str) -> Arc<dyn Provider> {
@@ -103,7 +107,10 @@ mod tests {
             ),
             None => r#"{"error":{"code":"InputTokenExceeded","message":"too long"}}"#.to_string(),
         };
-        GatewayError::UpstreamError { status: 400, message: msg }
+        GatewayError::UpstreamError {
+            status: 400,
+            message: msg,
+        }
     }
 
     fn router(model: &str, cands: Vec<Arc<dyn Provider>>) -> Arc<Router> {
@@ -131,7 +138,7 @@ mod tests {
             declared("d1m", 1_000_000),
         ];
         let r = router("m", cands.clone());
-        let picked = select_best(&r, "m", &cands, Some("k1"), 100, b"")
+        let picked = select_best(&r, "m", &cands, Some("k1"), 100, &PreparedPrefix::default())
             .expect("selection exists");
         assert_eq!(picked.deployment_id(), Some("d1m"));
     }
@@ -148,7 +155,8 @@ mod tests {
         let failed = cands[0].clone();
         let cands = stage_candidates(&cands, Some(&failed), ErrorClass::Availability);
         let r = router("m", cands.clone());
-        let picked = select_best(&r, "m", &cands, None, 0, b"").expect("selection exists");
+        let picked = select_best(&r, "m", &cands, None, 0, &PreparedPrefix::default())
+            .expect("selection exists");
         assert_eq!(picked.deployment_id(), Some("d1m"));
     }
 
@@ -157,7 +165,8 @@ mod tests {
         // All-undeclared pool: single bucket, the policy pipeline decides.
         let cands = vec![undeclared("u1"), undeclared("u2")];
         let r = router("m", cands.clone());
-        let picked = select_best(&r, "m", &cands, None, 0, b"").expect("selection exists");
+        let picked = select_best(&r, "m", &cands, None, 0, &PreparedPrefix::default())
+            .expect("selection exists");
         assert!(picked.deployment_id() == Some("u1") || picked.deployment_id() == Some("u2"));
     }
 
@@ -182,17 +191,29 @@ mod tests {
         assert_eq!(dispatch.class, ErrorClass::Context);
         assert_eq!(dispatch.requested_tokens, Some(250_000));
         let target_pool = vec![declared("t200", 200_000)];
-        assert!(matches!(stage2_gate(&dispatch, &target_pool), Stage2Gate::Skip { .. }));
+        assert!(matches!(
+            stage2_gate(&dispatch, &target_pool),
+            Stage2Gate::Skip { .. }
+        ));
 
         // requested unparsed → proceed (try once, conservative).
         let dispatch = ErrorDispatch::of(&ctx_error(None), &patterns());
-        assert!(matches!(stage2_gate(&dispatch, &target_pool), Stage2Gate::Proceed));
+        assert!(matches!(
+            stage2_gate(&dispatch, &target_pool),
+            Stage2Gate::Proceed
+        ));
 
         // Non-context error → never gated.
-        let e500 = GatewayError::UpstreamError { status: 500, message: "boom".into() };
+        let e500 = GatewayError::UpstreamError {
+            status: 500,
+            message: "boom".into(),
+        };
         let dispatch = ErrorDispatch::of(&e500, &patterns());
         assert_eq!(dispatch.class, ErrorClass::Availability);
-        assert!(matches!(stage2_gate(&dispatch, &target_pool), Stage2Gate::Proceed));
+        assert!(matches!(
+            stage2_gate(&dispatch, &target_pool),
+            Stage2Gate::Proceed
+        ));
     }
 
     // ── finalize: 400 passthrough on the FINAL error (design U10) ──
@@ -200,12 +221,21 @@ mod tests {
     #[test]
     fn finalize_converts_identified_context_error() {
         let e = ctx_error(Some(250_000));
-        assert_eq!(finalize_error(e, &patterns(), None, None, None, false).status_code(), 400);
+        assert_eq!(
+            finalize_error(e, &patterns(), None, None, None, false).status_code(),
+            400
+        );
     }
 
     #[test]
     fn finalize_passthrough_non_context() {
-        let e3 = GatewayError::UpstreamError { status: 400, message: "other".into() };
-        assert_eq!(finalize_error(e3, &patterns(), None, None, None, false).status_code(), 502);
+        let e3 = GatewayError::UpstreamError {
+            status: 400,
+            message: "other".into(),
+        };
+        assert_eq!(
+            finalize_error(e3, &patterns(), None, None, None, false).status_code(),
+            502
+        );
     }
 }

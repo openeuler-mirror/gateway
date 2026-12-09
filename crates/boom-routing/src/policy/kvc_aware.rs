@@ -1,13 +1,13 @@
-use boom_core::kv_event::KvIndexBackend;
+use boom_core::kv_event::{KvIndexBackend, PreparedPrefix};
 use boom_core::provider::{DeploymentQueueInfo, Provider};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::inflight::InFlightTracker;
-use crate::rebalance::RebalanceMoveTracker;
 use super::load_helpers::{deployment_load, should_rebalance};
 use super::{SchedulePolicy, Selection};
+use crate::inflight::InFlightTracker;
+use crate::rebalance::RebalanceMoveTracker;
 
 // ── Global scheduling counters (debug page) ───────────────────────────────
 
@@ -175,7 +175,7 @@ impl SchedulePolicy for KvcAwarePolicy {
         candidates: &[Arc<dyn Provider>],
         _key_hash: Option<&str>,
         _input_chars: u64,
-        prefix_bytes: &[u8],
+        prepared: &PreparedPrefix,
     ) -> Option<Selection> {
         if candidates.is_empty() {
             return None;
@@ -198,7 +198,7 @@ impl SchedulePolicy for KvcAwarePolicy {
         // lowest load. No key_affinity fallback: self-contained mode relies on
         // the trie being learned from prior requests; an empty prefix can't
         // learn or match, so load-balanced pick is the right call.
-        if prefix_bytes.is_empty() {
+        if prepared.is_empty() {
             if let Some(ref stats) = self.stats {
                 stats.record_lowest_load();
             }
@@ -208,8 +208,14 @@ impl SchedulePolicy for KvcAwarePolicy {
                 routed_worker = ?provider.as_ref().and_then(|p| p.kv_worker_id().map(|s| s.to_string())),
                 "KVC empty prefix, fallback to lowest_load"
             );
-            return provider
-                .map(|provider| Selection { provider, kv_hit_ratio: 0.0, kv_hit_blocks: 0, kv_input_blocks: 0, kv_match_attempted: false, degraded: true });
+            return provider.map(|provider| Selection {
+                provider,
+                kv_hit_ratio: 0.0,
+                kv_hit_blocks: 0,
+                kv_input_blocks: 0,
+                kv_match_attempted: false,
+                degraded: true,
+            });
         }
 
         // Collect worker IDs (derived from each deployment's api_base host)
@@ -223,9 +229,20 @@ impl SchedulePolicy for KvcAwarePolicy {
             if let Some(ref stats) = self.stats {
                 stats.record_lowest_load();
             }
-            tracing::debug!(model, "no kv_worker_id on candidates, fallback to lowest-load");
-            return select_lowest_load(&self.tracker, &self.queue_info, model, candidates)
-                .map(|provider| Selection { provider, kv_hit_ratio: 0.0, kv_hit_blocks: 0, kv_input_blocks: 0, kv_match_attempted: false, degraded: false });
+            tracing::debug!(
+                model,
+                "no kv_worker_id on candidates, fallback to lowest-load"
+            );
+            return select_lowest_load(&self.tracker, &self.queue_info, model, candidates).map(
+                |provider| Selection {
+                    provider,
+                    kv_hit_ratio: 0.0,
+                    kv_hit_blocks: 0,
+                    kv_input_blocks: 0,
+                    kv_match_attempted: false,
+                    degraded: false,
+                },
+            );
         }
 
         // Expand each candidate to its KV-sharing group (peers whose cache is
@@ -245,7 +262,11 @@ impl SchedulePolicy for KvcAwarePolicy {
         // Query KV index for prefix matches across the candidate workers AND
         // their shared-cache peers. Used only to read per-worker affinity
         // (hit_ratio / depth); scoring is done below on the unified axis.
-        let matches = self.kv_index.find_matches(model, prefix_bytes, &query_worker_ids);
+        // Prepared path: the orchestrator hashed this prefix once at route
+        // time — no re-hash here.
+        let matches = self
+            .kv_index
+            .find_matches_prepared(model, prepared, &query_worker_ids);
 
         // worker_id → best hit_ratio / matched depth reported for it (matched
         // workers only). Depth (matched block layers) is surfaced in the
@@ -257,11 +278,9 @@ impl SchedulePolicy for KvcAwarePolicy {
             depth_by_worker.insert(m.worker_id.as_str(), m.match_depth);
         }
         // Total prefix blocks in the request — constant across all workers
-        // (it's request_hashes.len() inside find_matches). Read directly from
-        // the index so it's accurate even when no worker matched (empty
-        // find_matches result). Stored raw so the DFX log can keep
-        // hit_blocks / input_blocks instead of just the ratio.
-        let request_total_blocks: u64 = self.kv_index.prefix_block_count(prefix_bytes);
+        // (it's the pre-hashed card's block count). Stored raw so the DFX log
+        // can keep hit_blocks / input_blocks instead of just the ratio.
+        let request_total_blocks: u64 = prepared.total_blocks();
 
         // Score EVERY candidate on the affinity axis. Unmatched candidates
         // get hit = 0 — all-cold requests tie at 0 and are spread by the
@@ -285,8 +304,8 @@ impl SchedulePolicy for KvcAwarePolicy {
                     let mut best_hit = hit_by_worker.get(w).copied().unwrap_or(0.0);
                     let mut best_depth = depth_by_worker.get(w).copied().unwrap_or(0);
                     for peer in self.query_workers_for(w) {
-                        best_hit = best_hit
-                            .max(hit_by_worker.get(peer.as_str()).copied().unwrap_or(0.0));
+                        best_hit =
+                            best_hit.max(hit_by_worker.get(peer.as_str()).copied().unwrap_or(0.0));
                         best_depth = best_depth
                             .max(depth_by_worker.get(peer.as_str()).copied().unwrap_or(0));
                     }
@@ -294,7 +313,13 @@ impl SchedulePolicy for KvcAwarePolicy {
                 })
                 .unwrap_or((0.0, 0));
             let load_pct = deployment_load(&self.tracker, &self.queue_info, model, cand.as_ref());
-            Scored { score: hit, provider: cand.clone(), hit, depth, load_pct }
+            Scored {
+                score: hit,
+                provider: cand.clone(),
+                hit,
+                depth,
+                load_pct,
+            }
         };
 
         let scored: Vec<Scored> = candidates.iter().map(score_cand).collect();
@@ -427,7 +452,7 @@ impl SchedulePolicy for KvcAwarePolicy {
                 trie_blocks,
                 trie_capacity,
                 trie_nodes,
-                request_bytes = prefix_bytes.len(),
+                request_bytes = prepared.total_bytes,
                 "KVC selected (affinity)"
             );
         } else {
@@ -444,7 +469,7 @@ impl SchedulePolicy for KvcAwarePolicy {
                 trie_blocks,
                 trie_capacity,
                 trie_nodes,
-                request_bytes = prefix_bytes.len(),
+                request_bytes = prepared.total_bytes,
                 "KVC selected (cold, round-robin)"
             );
         }
@@ -511,7 +536,8 @@ mod tests {
     }
 
     /// Canned KV index: worker → (hit_ratio, match_depth) regardless of the
-    /// queried prefix. Only `find_matches` carries signal for these tests.
+    /// queried prefix. Only `find_matches_prepared` carries signal for these
+    /// tests (the production query path).
     struct FakeIndex {
         hits: HashMap<String, (f64, u64)>,
     }
@@ -538,6 +564,30 @@ mod tests {
                 })
                 .collect()
         }
+        fn find_matches_prepared(
+            &self,
+            _model: &str,
+            prepared: &PreparedPrefix,
+            candidate_worker_ids: &[String],
+        ) -> Vec<KvMatchResult> {
+            // Mirror the real backend: an empty prefix never queries.
+            if prepared.is_empty() {
+                return Vec::new();
+            }
+            candidate_worker_ids
+                .iter()
+                .filter_map(|w| {
+                    self.hits.get(w).map(|(hr, d)| KvMatchResult {
+                        worker_id: w.clone(),
+                        match_depth: *d,
+                        total_blocks: prepared.total_blocks(),
+                        hit_ratio: *hr,
+                        load_score: 0.0,
+                        combined_score: *hr,
+                    })
+                })
+                .collect()
+        }
         fn remove_worker(&self, _worker_id: &str) {}
         fn block_count(&self) -> usize {
             0
@@ -547,15 +597,27 @@ mod tests {
         }
         fn debug_dump(
             &self,
-        ) -> Vec<(String, u64, Vec<String>, boom_core::kv_event::StorageTier, u64)> {
+        ) -> Vec<(
+            String,
+            u64,
+            Vec<String>,
+            boom_core::kv_event::StorageTier,
+            u64,
+        )> {
             Vec::new()
         }
     }
 
     fn two_candidates() -> Vec<Arc<dyn Provider>> {
         vec![
-            Arc::new(FakeProvider { dep: "d1", worker: "w1" }) as Arc<dyn Provider>,
-            Arc::new(FakeProvider { dep: "d2", worker: "w2" }) as Arc<dyn Provider>,
+            Arc::new(FakeProvider {
+                dep: "d1",
+                worker: "w1",
+            }) as Arc<dyn Provider>,
+            Arc::new(FakeProvider {
+                dep: "d2",
+                worker: "w2",
+            }) as Arc<dyn Provider>,
         ]
     }
 
@@ -575,41 +637,59 @@ mod tests {
         (policy, tracker, stats)
     }
 
-    const PREFIX: &[u8] = b"0123456789abcdef";
+    /// A non-empty prepared card (what the orchestrator hands the policy for
+    /// any request whose serialized prefix spans ≥1 block).
+    fn prefix() -> PreparedPrefix {
+        PreparedPrefix {
+            content_hashes: vec![11, 22, 33, 44],
+            chain_hashes: vec![11, 22, 33, 44],
+            total_bytes: 4 * 512,
+            block_size: 512,
+        }
+    }
 
     #[test]
     fn test_stats_affinity_pick() {
         let (policy, _tracker, stats) = make_policy(HashMap::from([("w1".into(), (0.5, 2))]), 100);
         let sel = policy
-            .select_with_context("m", &two_candidates(), None, 0, PREFIX)
+            .select_with_context("m", &two_candidates(), None, 0, &prefix())
             .expect("selection");
         assert_eq!(sel.kv_hit_ratio, 0.5);
         assert_eq!(sel.kv_hit_blocks, 2);
         let s = stats.snapshot();
-        assert_eq!((s.total, s.affinity, s.cold, s.lowest_load, s.rebalance), (1, 1, 0, 0, 0));
+        assert_eq!(
+            (s.total, s.affinity, s.cold, s.lowest_load, s.rebalance),
+            (1, 1, 0, 0, 0)
+        );
     }
 
     #[test]
     fn test_stats_cold_pick() {
         let (policy, _tracker, stats) = make_policy(HashMap::new(), 100);
         let sel = policy
-            .select_with_context("m", &two_candidates(), None, 0, PREFIX)
+            .select_with_context("m", &two_candidates(), None, 0, &prefix())
             .expect("selection");
         assert_eq!(sel.kv_hit_ratio, 0.0);
         assert!(sel.kv_match_attempted);
         let s = stats.snapshot();
-        assert_eq!((s.total, s.affinity, s.cold, s.lowest_load, s.rebalance), (1, 0, 1, 0, 0));
+        assert_eq!(
+            (s.total, s.affinity, s.cold, s.lowest_load, s.rebalance),
+            (1, 0, 1, 0, 0)
+        );
     }
 
     #[test]
     fn test_stats_empty_prefix_lowest_load() {
         let (policy, _tracker, stats) = make_policy(HashMap::new(), 100);
         let sel = policy
-            .select_with_context("m", &two_candidates(), None, 0, &[])
+            .select_with_context("m", &two_candidates(), None, 0, &PreparedPrefix::default())
             .expect("selection");
         assert!(sel.degraded);
         let s = stats.snapshot();
-        assert_eq!((s.total, s.affinity, s.cold, s.lowest_load, s.rebalance), (1, 0, 0, 1, 0));
+        assert_eq!(
+            (s.total, s.affinity, s.cold, s.lowest_load, s.rebalance),
+            (1, 0, 0, 1, 0)
+        );
     }
 
     #[test]
@@ -621,19 +701,25 @@ mod tests {
             .map(|_| InFlightGuard::new_for_deployment(tracker.clone(), "m", "d1", 0))
             .collect();
         let sel = policy
-            .select_with_context("m", &two_candidates(), None, 0, PREFIX)
+            .select_with_context("m", &two_candidates(), None, 0, &prefix())
             .expect("selection");
         assert_eq!(sel.provider.deployment_id(), Some("d2"));
         let s = stats.snapshot();
-        assert_eq!((s.total, s.affinity, s.cold, s.lowest_load, s.rebalance), (1, 0, 0, 0, 1));
+        assert_eq!(
+            (s.total, s.affinity, s.cold, s.lowest_load, s.rebalance),
+            (1, 0, 0, 0, 1)
+        );
     }
 
     #[test]
     fn test_stats_single_candidate_not_counted() {
         let (policy, _tracker, stats) = make_policy(HashMap::from([("w1".into(), (1.0, 4))]), 100);
-        let one = vec![Arc::new(FakeProvider { dep: "d1", worker: "w1" }) as Arc<dyn Provider>];
+        let one = vec![Arc::new(FakeProvider {
+            dep: "d1",
+            worker: "w1",
+        }) as Arc<dyn Provider>];
         let sel = policy
-            .select_with_context("m", &one, None, 0, PREFIX)
+            .select_with_context("m", &one, None, 0, &prefix())
             .expect("selection");
         assert!(!sel.kv_match_attempted);
         assert_eq!(stats.snapshot().total, 0, "no decision made — not counted");

@@ -63,6 +63,25 @@ impl HttpTestClient {
         outcome_from_response(resp).await
     }
 
+    /// 非流式 chat，消息内容完全由调用方给定。kvc 前缀亲和用例的动词：
+    /// 同一 content = 同一序列化前缀（≥1 个 512B 块才能进 trie）；
+    /// 不同 content = 不同前缀。hint 仅供日志区分，不进消息体。
+    pub async fn chat_with_content(
+        &self,
+        model: &str,
+        content: &str,
+        hint: &str,
+    ) -> anyhow::Result<ChatOutcome> {
+        let body = json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": content }],
+        });
+        let resp = self.auth().json(&body).send().await?;
+        let out = outcome_from_response(resp).await?;
+        println!("[chat] {hint} -> {}", out.status);
+        Ok(out)
+    }
+
     /// 流式 chat；usage 取自最后一个带 usage 的 SSE chunk
     pub async fn chat_stream(
         &self,
@@ -220,7 +239,11 @@ impl AdminClient {
 
     /// GET 一个 admin JSON 端点（路径以 /dashboard 开头）。
     pub async fn get_json(&self, path: &str) -> anyhow::Result<(u16, serde_json::Value)> {
-        let resp = self.client.get(format!("{}{}", self.base, path)).send().await?;
+        let resp = self
+            .client
+            .get(format!("{}{}", self.base, path))
+            .send()
+            .await?;
         let status = resp.status().as_u16();
         let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
         Ok((status, body))
@@ -278,7 +301,10 @@ impl AdminClient {
         status: u16,
         body: &str,
     ) -> anyhow::Result<()> {
-        let client = reqwest::Client::builder().no_proxy().build().expect("reqwest");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("reqwest");
         let resp = client
             .post(format!("{mock_base}/internal/fail"))
             .json(&serde_json::json!({
@@ -289,7 +315,11 @@ impl AdminClient {
             }))
             .send()
             .await?;
-        anyhow::ensure!(resp.status().as_u16() == 200, "inject_fail failed: {}", resp.status());
+        anyhow::ensure!(
+            resp.status().as_u16() == 200,
+            "inject_fail failed: {}",
+            resp.status()
+        );
         Ok(())
     }
 }
