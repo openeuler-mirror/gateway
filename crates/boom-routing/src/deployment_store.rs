@@ -1515,13 +1515,11 @@ impl DeploymentStore {
         }
         Ok(row.map(|(name,)| name))
     }
-    /// Debug-test knob: unconditionally set `enabled` by deployment_id
-    /// (operator semantics — enabling clears `auto_disabled`, disabling
-    /// preserves it, mirroring update_db's CASE). Unlike the auto_* health
-    /// events this is a config-style edit, so it bumps CATEGORY_ROUTING.
-    /// Compiled out of release builds together with its only caller.
+    /// Unconditionally set `enabled` by deployment_id (operator semantics
+    /// — enabling clears `auto_disabled`, disabling preserves it,
+    /// mirroring update_db's CASE). Unlike the auto_* health events this
+    /// is a config-style edit, so it bumps CATEGORY_ROUTING.
     /// Returns the model_name(s) of the updated rows (empty = not found).
-    #[cfg(debug_assertions)]
     pub async fn set_enabled_db(
         pool: &boom_db::DbPool,
         deployment_id: &str,

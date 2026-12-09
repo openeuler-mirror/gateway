@@ -313,9 +313,7 @@ fn build_router(state: AppState) -> Router {
             get(routes::internal_prompt_log_entry),
         );
 
-    // Debug-only test knob: master-key deployment enable/disable. Compiled
-    // out of release builds (route absent → 404).
-    #[cfg(debug_assertions)]
+    // Master-key deployment enable/disable knob (requires DB).
     let admin_routes = admin_routes.route(
         "/admin/deployments/{deployment_id}/enabled",
         put(routes::admin_set_deployment_enabled),

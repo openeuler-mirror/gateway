@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# 开启/关闭某个 deployment —— 走 debug 构建专用测试端点
-# PUT /admin/deployments/{deployment_id}/enabled（release 网关无此路由，返回 404）
+# 开启/关闭某个 deployment
+# PUT /admin/deployments/{deployment_id}/enabled（需 master_key + DB 模式）
 #
 # 用法：
 #   ./scripts/set_deployment_enabled.sh <master_key> <deployment_id> <0|1> [网关地址]
@@ -75,7 +75,7 @@ case "$HTTP_CODE" in
     exit 3
     ;;
   404)
-    echo "错误: 404 —— 网关是 release 构建（该端点仅 debug 构建存在），或 deployment_id/路径不对" >&2
+    echo "错误: 404 —— deployment_id 或路径不对" >&2
     exit 3
     ;;
   *)
