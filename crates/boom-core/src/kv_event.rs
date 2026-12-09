@@ -131,6 +131,56 @@ pub struct LoadState {
     pub running_requests: u64,
 }
 
+/// A request prefix, pre-hashed into per-block keys ONCE per request.
+///
+/// The request's serialized prefix bytes are only ever consumed to derive
+/// block hashes (find walks the trie on `content_hashes`; record inserts
+/// `(content, chain)` pairs) and two numbers (`total_bytes` for DFX,
+/// block count). Carrying the raw bytes through the whole request lifetime
+/// — routing → flow-control queue → upstream call → record — cost one full
+/// prompt copy per in-flight request plus a second copy and a second full
+/// hash pass at record time. `PreparedPrefix` replaces the byte payload:
+/// 16 bytes per 512-byte block (~3% of the payload), computed once in the
+/// kvc orchestrator, then shared (by reference) by the policy query and the
+/// rollback re-select, and finally moved (zero-copy) into the record task.
+///
+/// All walks that consume it are ITERATIVE (no recursion anywhere in the
+/// trie's insert/query/drop paths — see TokenPrefixIndex).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreparedPrefix {
+    /// Content hash per full block (xxhash3-64, position-blind — the trie
+    /// edge key). `find_matches_prepared` walks on these.
+    pub content_hashes: Vec<u64>,
+    /// Position-chained effective hash per block: eff(0) = content(0),
+    /// eff(i) = chain(eff(i-1), content(i)). The block_lookup / LRU key —
+    /// `record_prepared` inserts these as the eviction keys.
+    pub chain_hashes: Vec<u64>,
+    /// Total serialized prefix byte length. Non-zero with zero hashes means
+    /// "prefix shorter than one block" (find returns no match, record
+    /// no-ops — identical to the old byte-path behavior).
+    pub total_bytes: usize,
+    /// Block size the hashes were chunked with. Defensive only: all
+    /// production tries use the same `KV_BLOCK_SIZE` constant, so a
+    /// mismatch (possible only if the trie was rebuilt mid-request with a
+    /// different size — currently impossible) makes find return no match
+    /// and record skip, matching the old best-effort semantics.
+    pub block_size: usize,
+}
+
+impl PreparedPrefix {
+    /// Nothing to match or learn (kvc disabled / single candidate / empty
+    /// request). Equivalent of the old empty `prefix_bytes` slice.
+    pub fn is_empty(&self) -> bool {
+        self.total_bytes == 0
+    }
+
+    /// Number of full blocks in the prefix (= the old
+    /// `prefix_block_count`). DFX `kv_input_blocks`.
+    pub fn total_blocks(&self) -> u64 {
+        self.content_hashes.len() as u64
+    }
+}
+
 /// Backend interface for the KV-cache prefix index.
 ///
 /// Implemented by TokenPrefixIndex (in boom-kvindex) and consumed by KvcAwarePolicy
@@ -175,10 +225,44 @@ pub trait KvIndexBackend: Send + Sync {
     ) {
     }
 
+    /// Prepare a request prefix ONCE: chunk by this backend's block_size and
+    /// hash both key families. The returned [`PreparedPrefix`] replaces the
+    /// raw byte payload for the rest of the request lifetime (policy query,
+    /// rollback re-select, deferred record) — 16 bytes per block instead of
+    /// the full prompt. Default: an empty prepared (backends without a block
+    /// notion).
+    fn prepare_prefix(&self, _prefix_bytes: &[u8]) -> PreparedPrefix {
+        PreparedPrefix::default()
+    }
+
+    /// `find_matches` on a pre-hashed prefix (the hash pass runs once per
+    /// request in the orchestrator, not once per consumer). Semantically
+    /// identical to `find_matches(model, bytes, ids)` for the bytes the
+    /// prefix was prepared from. Default: no match.
+    fn find_matches_prepared(
+        &self,
+        _model: &str,
+        _prepared: &PreparedPrefix,
+        _candidate_worker_ids: &[String],
+    ) -> Vec<KvMatchResult> {
+        Vec::new()
+    }
+
+    /// `record_request_prefix` on a prepared prefix — takes the hash card by
+    /// reference (the caller MOVES the owned card in; no byte copy, no second
+    /// hash pass). Default no-op.
+    fn record_prepared(
+        &self,
+        _model: &str,
+        _worker_id: &str,
+        _prepared: &PreparedPrefix,
+        _storage_tier: StorageTier,
+    ) {
+    }
+
     /// Prune approximate-mode blocks older than `ttl` (TTL eviction, complements
     /// LRU). Default no-op.
-    fn prune_expired(&self, _ttl: std::time::Duration) {
-    }
+    fn prune_expired(&self, _ttl: std::time::Duration) {}
 
     /// Sweep stale empty nodes left behind by non-cascading eviction
     /// (nodes with no workers and no children). Throttled internally;

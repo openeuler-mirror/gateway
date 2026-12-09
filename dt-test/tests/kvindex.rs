@@ -7,7 +7,12 @@ use boom_kvindex::TokenPrefixIndex;
 
 const BLOCK: usize = 4;
 
-fn store_event(model: &str, worker: &str, parent_hash: Option<u64>, bytes: Vec<u8>) -> GatewayKvEvent {
+fn store_event(
+    model: &str,
+    worker: &str,
+    parent_hash: Option<u64>,
+    bytes: Vec<u8>,
+) -> GatewayKvEvent {
     GatewayKvEvent::Store {
         model: model.to_string(),
         worker_id: worker.to_string(),
@@ -57,7 +62,12 @@ fn chained_prefix_partial_match() {
     let idx = TokenPrefixIndex::new(BLOCK, 500_000);
     // 存 3 个链式块：b0(root) -> b1 -> b2
     idx.apply_event(&store_event("m", "w0", None, vec![1, 2, 3, 4]));
-    idx.apply_event(&store_event("m", "w0", Some(hash_of(&[1, 2, 3, 4])), vec![5, 6, 7, 8]));
+    idx.apply_event(&store_event(
+        "m",
+        "w0",
+        Some(hash_of(&[1, 2, 3, 4])),
+        vec![5, 6, 7, 8],
+    ));
     idx.apply_event(&store_event(
         "m",
         "w0",
@@ -417,10 +427,17 @@ fn record_and_find_edge_inputs() {
 fn record_path_lru_overflow_evicts_oldest() {
     let idx = TokenPrefixIndex::new(BLOCK, 2);
     // 4 块链，容量 2 → 记录过程中前两块被驱逐
-    idx.record_request_prefix("m", "w0", &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], StorageTier::Gpu);
+    idx.record_request_prefix(
+        "m",
+        "w0",
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        StorageTier::Gpu,
+    );
     assert_eq!(idx.block_count(), 2);
     // 命中只可能在后两块（前缀前两块已被驱逐 → 链在头部断开）
-    assert!(idx.find_matches("m", &[1, 2, 3, 4, 5, 6, 7, 8], &["w0".to_string()]).is_empty());
+    assert!(idx
+        .find_matches("m", &[1, 2, 3, 4, 5, 6, 7, 8], &["w0".to_string()])
+        .is_empty());
     idx.sweep_stale();
     // root + 未回收的链节点中，被驱逐块的后代若仍有 claim 则保留；
     // 这里后两块有 claim → 至少 root+2 存活
@@ -436,4 +453,97 @@ fn find_matches_skips_zero_depth_workers() {
     let matches = idx.find_matches("m", &[1, 2, 3, 4], &["w0".to_string(), "w1".to_string()]);
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0].worker_id, "w0");
+}
+
+// ═════════════════════════════════════════════════════════════════
+// PreparedPrefix（kvc 内存优化：前缀哈希卡片替代原始字节载荷）
+// ═════════════════════════════════════════════════════════════════
+
+use boom_core::kv_event::PreparedPrefix;
+
+/// DT-KV-P1：字节路径与 prepared 路径构建的 trie 完全等价（深度/命中率/
+/// 块数一致，且可互换查询）——请求流切换到 prepared 路径后亲和行为不变。
+#[test]
+fn prepared_record_equivalent_to_byte_record() {
+    let bytes: Vec<u8> = (0..5 * 512).map(|i| (i % 251) as u8).collect();
+
+    let idx_bytes = TokenPrefixIndex::new(512, 1000);
+    idx_bytes.record_request_prefix("m", "w0", &bytes, StorageTier::Gpu);
+
+    let idx_prep = TokenPrefixIndex::new(512, 1000);
+    let prepared = idx_prep.prepare_prefix(&bytes);
+    assert_eq!(prepared.total_bytes, bytes.len());
+    assert_eq!(prepared.total_blocks(), 5);
+    idx_prep.record_prepared("m", "w0", &prepared, StorageTier::Gpu);
+
+    let cands = vec!["w0".to_string()];
+    let m_bytes = idx_bytes.find_matches("m", &bytes, &cands);
+    let m_prep = idx_prep.find_matches_prepared("m", &prepared, &cands);
+    assert_eq!(m_bytes.len(), 1);
+    assert_eq!(m_prep.len(), 1);
+    assert_eq!(m_bytes[0].match_depth, m_prep[0].match_depth);
+    assert_eq!(m_bytes[0].hit_ratio, m_prep[0].hit_ratio);
+    // 字节查询打 prepared 建的 trie（反向互换）：两棵树等价。
+    let m_cross = idx_prep.find_matches("m", &bytes, &cands);
+    assert_eq!(m_cross[0].match_depth, m_bytes[0].match_depth);
+}
+
+/// DT-KV-P2：亚块前缀（<1 块）——卡片非空 total_bytes 但零哈希；查询无
+/// 命中、记录 no-op（与旧字节路径行为一致）。
+#[test]
+fn prepared_sub_block_prefix_is_inert() {
+    let idx = TokenPrefixIndex::new(512, 1000);
+    let prepared = idx.prepare_prefix(b"short");
+    assert_eq!(prepared.total_bytes, 5);
+    assert_eq!(prepared.total_blocks(), 0);
+    assert!(idx
+        .find_matches_prepared("m", &prepared, &["w0".to_string()])
+        .is_empty());
+    idx.record_prepared("m", "w0", &prepared, StorageTier::Gpu);
+    assert_eq!(idx.block_count(), 0);
+}
+
+/// DT-KV-P3：深链栈安全——300k 块链（等效 150MB 唯一内容 prompt）的
+/// record + 全深查询 + 整树 drop 全部在 1 MiB 栈线程内完成。任何递归
+/// 走树/递归 Drop（帧 ~100B+）会在 ~10k 深度溢出；迭代实现必须静默完成。
+/// 卡片本身 ~4.8MB——这正是 PreparedPrefix 的意义：无需落地 150MB 原文。
+#[test]
+fn deep_prepared_chain_no_stack_overflow_1mib() {
+    const DEPTH: usize = 300_000;
+    let h = std::thread::Builder::new()
+        .name("deep-chain-1mib".into())
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            // 线程持有唯一实例：trie 的 Drop 发生在本线程 1 MiB 栈上。
+            let idx = TokenPrefixIndex::new(512, DEPTH + 10);
+            let mut content_hashes = Vec::with_capacity(DEPTH);
+            let mut chain_hashes = Vec::with_capacity(DEPTH);
+            let mut parent_eff: Option<u64> = None;
+            for i in 0..DEPTH as u64 {
+                // 与 prepare_prefix 相同的两族哈希（唯一内容 + 链式 eff）
+                let content = twox_hash::xxhash3_64::Hasher::oneshot(&i.to_le_bytes());
+                let eff = match parent_eff {
+                    None => content,
+                    Some(p) => twox_hash::xxhash3_64::Hasher::oneshot(
+                        &[p.to_le_bytes(), content.to_le_bytes()].concat(),
+                    ),
+                };
+                content_hashes.push(content);
+                chain_hashes.push(eff);
+                parent_eff = Some(eff);
+            }
+            let prepared = PreparedPrefix {
+                content_hashes,
+                chain_hashes,
+                total_bytes: DEPTH * 512,
+                block_size: 512,
+            };
+            idx.record_prepared("m", "w0", &prepared, StorageTier::Gpu);
+            let m = idx.find_matches_prepared("m", &prepared, &["w0".to_string()]);
+            assert_eq!(m.len(), 1);
+            assert_eq!(m[0].match_depth, DEPTH as u64);
+            // idx（及 300k 深 trie）在作用域结束时于本 1 MiB 栈上 drop。
+        })
+        .expect("spawn deep-chain thread");
+    h.join().expect("deep-chain thread must not overflow/panic");
 }

@@ -10,6 +10,7 @@ use axum::Json;
 use boom_core::anthropic::{
     anthropic_request_to_openai, openai_response_to_anthropic, AnthropicStreamTranscoder,
 };
+use boom_core::kv_event::PreparedPrefix;
 use boom_core::provider::{ProviderBilling, ProviderCallContext, ProviderCost};
 use boom_core::responses::{
     normalize_input_items, openai_chat_to_responses_with_custom_tools,
@@ -1455,7 +1456,7 @@ async fn chat_completions_inner(
         trie_blocks,
         trie_max_blocks,
         request_bytes,
-        prefix_bytes,
+        prepared,
     ) = match kvc_route {
         Some(r) => (
             r.provider,
@@ -1467,7 +1468,7 @@ async fn chat_completions_inner(
             r.trie_blocks,
             r.trie_max_blocks,
             r.request_bytes,
-            r.prefix_bytes,
+            r.prepared,
         ),
         None => {
             // kvc disabled / no match — fallback to default routing
@@ -1477,7 +1478,7 @@ async fn chat_completions_inner(
                     &resolved_model,
                     Some(&identity.key_hash),
                     input_chars as u64,
-                    &[],
+                    &PreparedPrefix::default(),
                 )
                 .ok_or_else(|| {
                     let e = GatewayError::ModelNotFound(resolved_model.clone());
@@ -1502,7 +1503,7 @@ async fn chat_completions_inner(
             let im = state.router.resolve_model_name(&resolved_model);
             // Policy label via the shared helper (HEAD's c0db6e55 and the
             // upstream PR131 inline mapping are the same fix — keep the
-            // helper; kvc_aware normalizes to "kvc"). Empty prefix_bytes:
+            // helper; kvc_aware normalizes to "kvc"). Empty prepared card:
             // the kvc orchestrator fills it when it computes a prefix.
             (
                 selection.provider,
@@ -1514,7 +1515,7 @@ async fn chat_completions_inner(
                 None,
                 None,
                 None,
-                Vec::new(),
+                PreparedPrefix::default(),
             )
         }
     };
@@ -1682,7 +1683,7 @@ async fn chat_completions_inner(
         model: &resolved_model,
         key_hash: Some(&identity.key_hash),
         input_chars: input_chars as u64,
-        prefix_bytes: &prefix_bytes,
+        prepared: &prepared,
         candidates: candidates.as_deref().unwrap_or(&[]),
     };
     let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
@@ -1845,7 +1846,7 @@ async fn chat_completions_inner(
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            &prefix_bytes,
+            prepared,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
@@ -2110,7 +2111,7 @@ async fn chat_completions_inner(
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            &prefix_bytes,
+            prepared,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
@@ -4765,7 +4766,7 @@ pub async fn messages(
         trie_blocks,
         trie_max_blocks,
         request_bytes,
-        prefix_bytes,
+        prepared,
     ) = match kvc_route {
         Some(r) => (
             r.provider,
@@ -4777,7 +4778,7 @@ pub async fn messages(
             r.trie_blocks,
             r.trie_max_blocks,
             r.request_bytes,
-            r.prefix_bytes,
+            r.prepared,
         ),
         None => {
             // kvc disabled / no match — fallback to default routing
@@ -4787,7 +4788,7 @@ pub async fn messages(
                     &resolved_model,
                     Some(&identity.key_hash),
                     input_chars as u64,
-                    &[],
+                    &PreparedPrefix::default(),
                 )
                 .ok_or_else(|| {
                     let e = GatewayError::ModelNotFound(resolved_model.clone());
@@ -4812,7 +4813,7 @@ pub async fn messages(
             let im = state.router.resolve_model_name(&resolved_model);
             // Policy label via the shared helper (HEAD's c0db6e55 and the
             // upstream PR131 inline mapping are the same fix — keep the
-            // helper; kvc_aware normalizes to "kvc"). Empty prefix_bytes:
+            // helper; kvc_aware normalizes to "kvc"). Empty prepared card:
             // the kvc orchestrator fills it when it computes a prefix.
             (
                 selection.provider,
@@ -4824,7 +4825,7 @@ pub async fn messages(
                 None,
                 None,
                 None,
-                Vec::new(),
+                PreparedPrefix::default(),
             )
         }
     };
@@ -4971,7 +4972,7 @@ pub async fn messages(
         model: &resolved_model,
         key_hash: Some(&identity.key_hash),
         input_chars: input_chars as u64,
-        prefix_bytes: &prefix_bytes,
+        prepared: &prepared,
         candidates: candidates.as_deref().unwrap_or(&[]),
     };
     let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
@@ -5123,7 +5124,7 @@ pub async fn messages(
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            &prefix_bytes,
+            prepared,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
@@ -5362,7 +5363,7 @@ pub async fn messages(
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            &prefix_bytes,
+            prepared,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
@@ -6180,7 +6181,7 @@ pub async fn responses(
         trie_blocks,
         trie_max_blocks,
         request_bytes,
-        prefix_bytes,
+        prepared,
     ) = match kvc_route {
         Some(r) => (
             r.provider,
@@ -6192,7 +6193,7 @@ pub async fn responses(
             r.trie_blocks,
             r.trie_max_blocks,
             r.request_bytes,
-            r.prefix_bytes,
+            r.prepared,
         ),
         None => {
             let selection = state
@@ -6201,7 +6202,7 @@ pub async fn responses(
                     &resolved_model,
                     Some(&identity.key_hash),
                     input_chars as u64,
-                    &[],
+                    &PreparedPrefix::default(),
                 )
                 .ok_or_else(|| {
                     let e = GatewayError::ModelNotFound(resolved_model.clone());
@@ -6226,7 +6227,7 @@ pub async fn responses(
             let im = state.router.resolve_model_name(&resolved_model);
             // Policy label via the shared helper (HEAD's c0db6e55 and the
             // upstream PR131 inline mapping are the same fix — keep the
-            // helper; kvc_aware normalizes to "kvc"). Empty prefix_bytes:
+            // helper; kvc_aware normalizes to "kvc"). Empty prepared card:
             // the kvc orchestrator fills it when it computes a prefix.
             (
                 selection.provider,
@@ -6238,7 +6239,7 @@ pub async fn responses(
                 None,
                 None,
                 None,
-                Vec::new(),
+                PreparedPrefix::default(),
             )
         }
     };
@@ -6438,7 +6439,7 @@ pub async fn responses(
         model: &resolved_model,
         key_hash: Some(&identity.key_hash),
         input_chars: input_chars as u64,
-        prefix_bytes: &prefix_bytes,
+        prepared: &prepared,
         candidates: candidates.as_deref().unwrap_or(&[]),
     };
     let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
@@ -6591,7 +6592,7 @@ pub async fn responses(
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            &prefix_bytes,
+            prepared,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
@@ -6844,7 +6845,7 @@ pub async fn responses(
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            &prefix_bytes,
+            prepared,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(

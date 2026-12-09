@@ -10,6 +10,7 @@
 use async_trait::async_trait;
 use boom_core::context_error::RollbackStats;
 use boom_core::error::GatewayError;
+use boom_core::kv_event::PreparedPrefix;
 use boom_core::provider::Provider;
 use boom_core::types::{ChatCompletionRequest, ChatCompletionResponse, ChatStream};
 use boom_flowcontrol::FlowController;
@@ -199,7 +200,7 @@ async fn run_chain(
         model,
         key_hash: Some("k1"),
         input_chars: 100,
-        prefix_bytes: b"",
+        prepared: &PreparedPrefix::default(),
         candidates: &pool,
     };
     let failed_id = failed.deployment_id().unwrap().to_string();
@@ -765,7 +766,7 @@ async fn cancelled_mid_retry_closes_invariant3() {
         model: "m",
         key_hash: None,
         input_chars: 10,
-        prefix_bytes: b"",
+        prepared: &PreparedPrefix::default(),
         candidates: &[failed.clone(), hang.clone()],
     };
     let req: ChatCompletionRequest =

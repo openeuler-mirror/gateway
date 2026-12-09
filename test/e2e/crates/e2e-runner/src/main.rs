@@ -60,16 +60,17 @@ fn gateway_bin() -> PathBuf {
 }
 
 fn mock_bin() -> PathBuf {
-    repo_root()
-        .join("test/mock-backend/target/debug/mock-backend")
+    repo_root().join("test/mock-backend/target/debug/mock-backend")
 }
 
 fn build_gateway() -> anyhow::Result<()> {
     let manifest = repo_root().join("Cargo.toml");
     let st = std::process::Command::new("cargo")
         .arg("build")
-        .arg("--manifest-path").arg(&manifest)
-        .arg("--bin").arg("boom-gateway")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .arg("--bin")
+        .arg("boom-gateway")
         .status()?;
     if !st.success() {
         anyhow::bail!("cargo build boom-gateway 失败");
@@ -84,7 +85,8 @@ fn build_mock() -> anyhow::Result<()> {
     }
     let st = std::process::Command::new("cargo")
         .arg("build")
-        .arg("--manifest-path").arg(&manifest)
+        .arg("--manifest-path")
+        .arg(&manifest)
         .status()?;
     if !st.success() {
         anyhow::bail!("cargo build mock-backend 失败");
@@ -152,10 +154,8 @@ fn scan_ledger(cases_dir: &Path) -> anyhow::Result<Vec<CaseMeta>> {
             } else if p.extension().map(|x| x == "md").unwrap_or(false) {
                 let text = std::fs::read_to_string(&p)?;
                 if let Some(fm) = frontmatter(&text) {
-                    if let (Some(id), Some(status)) = (
-                        yaml_str(&fm, "id"),
-                        yaml_str(&fm, "status"),
-                    ) {
+                    if let (Some(id), Some(status)) = (yaml_str(&fm, "id"), yaml_str(&fm, "status"))
+                    {
                         out.push(CaseMeta {
                             id,
                             status,
@@ -303,6 +303,7 @@ async fn run(cmd: RunArgs) -> anyhow::Result<()> {
         EnvGroup::GFresh,
         EnvGroup::GFault,
         EnvGroup::GRollback,
+        EnvGroup::GKvc,
     ] {
         for shared in [false, true] {
             let group_cases: Vec<&&CaseEntry> = selected
@@ -312,55 +313,58 @@ async fn run(cmd: RunArgs) -> anyhow::Result<()> {
             if group_cases.is_empty() {
                 continue;
             }
-            println!("== 起环境（{group:?} shared={shared}，{} 用例）==", group_cases.len());
-            let env = start_group_env(group, shared).await?;
-        for entry in group_cases {
-            println!("[..] {}", entry.id);
-            let t0 = Instant::now();
-            let res = (entry.run)(&env).await;
-            let secs = t0.elapsed().as_secs_f64();
-            let outcome = match res {
-                Ok(ev) => CaseOutcome {
-                    id: entry.id.to_string(),
-                    title: entry.title.to_string(),
-                    severity: entry.severity.to_string(),
-                    group,
-                    status: "PASS",
-                    secs,
-                    evidence: ev,
-                    error: None,
-                },
-                Err(e) => CaseOutcome {
-                    id: entry.id.to_string(),
-                    title: entry.title.to_string(),
-                    severity: entry.severity.to_string(),
-                    group,
-                    status: "FAIL",
-                    secs,
-                    evidence: Vec::new(),
-                    error: Some(format!("{e:#}")),
-                },
-            };
-            println!("    => {} ({:.1}s)", outcome.status, outcome.secs);
-            if let Some(err) = &outcome.error {
-                for line in err.split('\n') {
-                    println!("    | {line}");
-                }
-            }
-            outcomes.push(outcome);
-        }
-        if cmd.keep_env {
             println!(
-                "--keep-env：环境保留（取证后 clean 回收）\n  DSN: {}\n  日志: {}\n  配置: {}",
-                env.dsn,
-                env.root.join("logs").display(),
-                env.root.join("configs").display()
+                "== 起环境（{group:?} shared={shared}，{} 用例）==",
+                group_cases.len()
             );
-            // drop 会杀子进程（kill_on_drop）+ 停 PG（PostgresInstance::Drop）——现场必须泄漏
-            std::mem::forget(env);
-        } else {
-            env.teardown().await;
-        }
+            let env = start_group_env(group, shared).await?;
+            for entry in group_cases {
+                println!("[..] {}", entry.id);
+                let t0 = Instant::now();
+                let res = (entry.run)(&env).await;
+                let secs = t0.elapsed().as_secs_f64();
+                let outcome = match res {
+                    Ok(ev) => CaseOutcome {
+                        id: entry.id.to_string(),
+                        title: entry.title.to_string(),
+                        severity: entry.severity.to_string(),
+                        group,
+                        status: "PASS",
+                        secs,
+                        evidence: ev,
+                        error: None,
+                    },
+                    Err(e) => CaseOutcome {
+                        id: entry.id.to_string(),
+                        title: entry.title.to_string(),
+                        severity: entry.severity.to_string(),
+                        group,
+                        status: "FAIL",
+                        secs,
+                        evidence: Vec::new(),
+                        error: Some(format!("{e:#}")),
+                    },
+                };
+                println!("    => {} ({:.1}s)", outcome.status, outcome.secs);
+                if let Some(err) = &outcome.error {
+                    for line in err.split('\n') {
+                        println!("    | {line}");
+                    }
+                }
+                outcomes.push(outcome);
+            }
+            if cmd.keep_env {
+                println!(
+                    "--keep-env：环境保留（取证后 clean 回收）\n  DSN: {}\n  日志: {}\n  配置: {}",
+                    env.dsn,
+                    env.root.join("logs").display(),
+                    env.root.join("configs").display()
+                );
+                // drop 会杀子进程（kill_on_drop）+ 停 PG（PostgresInstance::Drop）——现场必须泄漏
+                std::mem::forget(env);
+            } else {
+                env.teardown().await;
+            }
         }
     }
 
@@ -385,14 +389,20 @@ async fn start_group_env(
         master_key: "sk-e2e-master".to_string(),
         model_name: "e2e-model".to_string(),
         instances: match group {
-            // 回退链是单实例行为（不测多实例广播），一个网关足够。
-            EnvGroup::GRollback => vec![e2e_envs::InstanceSpec {
+            // 回退链/kvc 亲和都是单实例行为（不测多实例广播），一个网关足够。
+            EnvGroup::GRollback | EnvGroup::GKvc => vec![e2e_envs::InstanceSpec {
                 name: "gw-a",
                 instance_id: "gw-a",
             }],
             _ => vec![
-                e2e_envs::InstanceSpec { name: "gw-a", instance_id: "gw-a" },
-                e2e_envs::InstanceSpec { name: "gw-b", instance_id: "gw-b" },
+                e2e_envs::InstanceSpec {
+                    name: "gw-a",
+                    instance_id: "gw-a",
+                },
+                e2e_envs::InstanceSpec {
+                    name: "gw-b",
+                    instance_id: "gw-b",
+                },
             ],
         },
         decision_base_shared,
@@ -408,6 +418,23 @@ async fn start_group_env(
         // 注入按 x-e2e-instance 区分"实例"）+ 回退目标 seed
         // （rollback-design.md §3.2 的 YAML 节；{mock_url} 由 render 期替换）。
         model_list_yaml: match group {
+            EnvGroup::GKvc => Some(
+                r#"- model_name: kvc-model
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: a
+- model_name: kvc-model
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: b"#
+                    .to_string(),
+            ),
             EnvGroup::GRollback => Some(
                 r#"- model_name: rb-model
   litellm_params:
@@ -480,12 +507,17 @@ async fn start_group_env(
     api_key: sk-e2e-mock
     headers:
       x-e2e-instance: h"#
-                .to_string(),
+                    .to_string(),
             ),
             _ => None,
         },
         rollback_targets_yaml: match group {
             EnvGroup::GRollback => Some("rb-a: rb-b\nrb-multi:\n  - rb-t1\n  - rb-t2".to_string()),
+            _ => None,
+        },
+        // G-kvc：kvc_aware 策略（空库首启 seed 进 boom_router_policy 单行表）。
+        schedule_policy: match group {
+            EnvGroup::GKvc => Some("kvc_aware".to_string()),
             _ => None,
         },
     };
@@ -504,9 +536,14 @@ fn write_report(_cmd: &RunArgs, outcomes: &[CaseOutcome]) -> anyhow::Result<()> 
 
     let mut md = String::new();
     md.push_str("# E2E 多实例运行报告\n\n");
-    md.push_str(&format!("- 时间戳: {now}\n- 用例数: {}\n\n", outcomes.len()));
+    md.push_str(&format!(
+        "- 时间戳: {now}\n- 用例数: {}\n\n",
+        outcomes.len()
+    ));
 
-    md.push_str("## 结果\n\n| ID | 标题 | 级别 | 状态 | 时长 | 环境 |\n|---|---|---|---|---|---|\n");
+    md.push_str(
+        "## 结果\n\n| ID | 标题 | 级别 | 状态 | 时长 | 环境 |\n|---|---|---|---|---|---|\n",
+    );
     for o in outcomes {
         md.push_str(&format!(
             "| {} | {} | {} | {} | {:.1}s | {:?} |\n",
@@ -541,11 +578,17 @@ fn clean() -> anyhow::Result<()> {
     // 1. 杀命令行含 runs/ 路径的残留进程（网关/mock 均以该路径作为参数启动）
     let runs = root.join("runs");
     let mut killed = 0;
-    if let Ok(out) = std::process::Command::new("ps").arg("-eo").arg("pid=,command=").output() {
+    if let Ok(out) = std::process::Command::new("ps")
+        .arg("-eo")
+        .arg("pid=,command=")
+        .output()
+    {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
             let line = line.trim_start();
-            let Some((pid, cmdline)) = line.split_once(' ') else { continue };
+            let Some((pid, cmdline)) = line.split_once(' ') else {
+                continue;
+            };
             let cmdline = cmdline.trim();
             if cmdline.contains(runs.to_str().unwrap_or("\u{0}nope")) {
                 let pid: i32 = pid.trim().parse().unwrap_or(0);
@@ -565,8 +608,13 @@ fn clean() -> anyhow::Result<()> {
             if pg_data.exists() {
                 if let Ok(dir) = e2e_envs::postgres::find_pg_bin_dir() {
                     let _ = std::process::Command::new(dir.join("pg_ctl"))
-                        .arg("stop").arg("-D").arg(&pg_data)
-                        .arg("-m").arg("immediate").arg("-t").arg("3")
+                        .arg("stop")
+                        .arg("-D")
+                        .arg(&pg_data)
+                        .arg("-m")
+                        .arg("immediate")
+                        .arg("-t")
+                        .arg("3")
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .status();
@@ -584,7 +632,9 @@ fn report(run_id: String) -> anyhow::Result<()> {
     let text = if path.exists() {
         std::fs::read_to_string(&path)?
     } else {
-        let p2 = e2e_root().join("reports").join(format!("report-{run_id}.md"));
+        let p2 = e2e_root()
+            .join("reports")
+            .join(format!("report-{run_id}.md"));
         std::fs::read_to_string(&p2)?
     };
     println!("{text}");
@@ -599,8 +649,17 @@ async fn main() -> anyhow::Result<()> {
         Cmd::BindCheck => bind_check(),
         Cmd::Clean => clean(),
         Cmd::Report { run_id } => report(run_id),
-        Cmd::Run { suite, case, keep_env } => {
-            run(RunArgs { suite, case, keep_env }).await
+        Cmd::Run {
+            suite,
+            case,
+            keep_env,
+        } => {
+            run(RunArgs {
+                suite,
+                case,
+                keep_env,
+            })
+            .await
         }
     }
 }

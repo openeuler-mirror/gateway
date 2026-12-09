@@ -20,19 +20,17 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use boom_core::kv_event::PreparedPrefix;
 use boom_core::kv_event::{GatewayKvEvent, KvIndexBackend, StorageTier};
 use boom_core::provider::{DeploymentQueueInfo, Provider};
 use boom_core::types::{ChatCompletionRequest, ChatCompletionResponse, ChatStream};
 use boom_core::GatewayError;
 use boom_kvindex::TokenPrefixIndex;
+use boom_routing::deployment_store::{parse_allowed_teams, visibility_from_db};
 use boom_routing::{
-    AliasStore, DeploymentStore, InFlightGuard, InFlightTracker, KeyAffinityPolicy,
-    KvcAwarePolicy, ModelCostRate, RequestRateTracker, RebalanceCounter,
-    RebalanceMoveTracker, Router, RoundRobinPolicy, SchedulePolicy,
-    ShufflePolicy, VisibilityState,
-};
-use boom_routing::deployment_store::{
-    parse_allowed_teams, visibility_from_db,
+    AliasStore, DeploymentStore, InFlightGuard, InFlightTracker, KeyAffinityPolicy, KvcAwarePolicy,
+    ModelCostRate, RebalanceCounter, RebalanceMoveTracker, RequestRateTracker, RoundRobinPolicy,
+    Router, SchedulePolicy, ShufflePolicy, VisibilityState,
 };
 use rust_decimal::Decimal;
 
@@ -67,15 +65,27 @@ impl MockProvider {
 }
 
 impl Provider for MockProvider {
-    fn name(&self) -> &str { &self.name }
-    fn models(&self) -> &[String] { &self.models }
-    fn deployment_id(&self) -> Option<&str> { self.deployment_id.as_deref() }
-    fn kv_worker_id(&self) -> Option<&str> { self.kv_worker_id.as_deref() }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn models(&self) -> &[String] {
+        &self.models
+    }
+    fn deployment_id(&self) -> Option<&str> {
+        self.deployment_id.as_deref()
+    }
+    fn kv_worker_id(&self) -> Option<&str> {
+        self.kv_worker_id.as_deref()
+    }
 
     fn chat<'life0, 'life1, 'async_trait>(
         &'life0 self,
         _request: &'life1 ChatCompletionRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<ChatCompletionResponse, GatewayError>> + Send + 'async_trait>>
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<ChatCompletionResponse, GatewayError>> + Send + 'async_trait,
+        >,
+    >
     where
         Self: 'async_trait,
         'life0: 'async_trait,
@@ -108,17 +118,34 @@ struct MockQueueInfo {
     loads: std::sync::Mutex<std::collections::HashMap<String, (u64, u32)>>,
 }
 impl MockQueueInfo {
-    fn new() -> Self { Self { loads: std::sync::Mutex::new(std::collections::HashMap::new()) } }
+    fn new() -> Self {
+        Self {
+            loads: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
     fn set(&self, dep_id: &str, load: u64, cap: u32) {
-        self.loads.lock().unwrap().insert(dep_id.to_string(), (load, cap));
+        self.loads
+            .lock()
+            .unwrap()
+            .insert(dep_id.to_string(), (load, cap));
     }
 }
 impl DeploymentQueueInfo for MockQueueInfo {
     fn total_load(&self, deployment_id: &str) -> u64 {
-        self.loads.lock().unwrap().get(deployment_id).map(|(l, _)| *l).unwrap_or(0)
+        self.loads
+            .lock()
+            .unwrap()
+            .get(deployment_id)
+            .map(|(l, _)| *l)
+            .unwrap_or(0)
     }
     fn max_capacity(&self, deployment_id: &str) -> u32 {
-        self.loads.lock().unwrap().get(deployment_id).map(|(_, c)| *c).unwrap_or(0)
+        self.loads
+            .lock()
+            .unwrap()
+            .get(deployment_id)
+            .map(|(_, c)| *c)
+            .unwrap_or(0)
     }
 }
 
@@ -126,7 +153,12 @@ impl DeploymentQueueInfo for MockQueueInfo {
 
 const BLOCK: usize = 4;
 
-fn store_event(model: &str, worker: &str, parent_hash: Option<u64>, bytes: Vec<u8>) -> GatewayKvEvent {
+fn store_event(
+    model: &str,
+    worker: &str,
+    parent_hash: Option<u64>,
+    bytes: Vec<u8>,
+) -> GatewayKvEvent {
     GatewayKvEvent::Store {
         model: model.to_string(),
         worker_id: worker.to_string(),
@@ -291,7 +323,10 @@ fn store_find_and_remove_by_deployment_id() {
     s.set_deployments("m2".into(), vec![p("a", "d2")]); // d2 同时在两组
     assert_eq!(s.find_model_by_deployment_id("d1").as_deref(), Some("m1"));
     // d2 在两组都出现，find 返回首个
-    assert!(matches!(s.find_model_by_deployment_id("d2").as_deref(), Some("m1") | Some("m2")));
+    assert!(matches!(
+        s.find_model_by_deployment_id("d2").as_deref(),
+        Some("m1") | Some("m2")
+    ));
     assert!(s.find_model_by_deployment_id("ghost").is_none());
 
     s.remove_deployment_by_deployment_id("d2");
@@ -309,9 +344,17 @@ fn store_select_round_robin() {
     let r0 = s.select("single").unwrap();
     assert_eq!(r0.deployment_id(), Some("d1"));
 
-    s.set_deployments("multi".into(), vec![p("a", "d1"), p("a", "d2"), p("a", "d3")]);
+    s.set_deployments(
+        "multi".into(),
+        vec![p("a", "d1"), p("a", "d2"), p("a", "d3")],
+    );
     // 轮询：连续 select 应依次走 d1,d2,d3,d1...
-    let ids: Vec<String> = (0..4).filter_map(|_| s.select("multi").and_then(|x| x.deployment_id().map(|s| s.to_string()))).collect();
+    let ids: Vec<String> = (0..4)
+        .filter_map(|_| {
+            s.select("multi")
+                .and_then(|x| x.deployment_id().map(|s| s.to_string()))
+        })
+        .collect();
     assert_eq!(ids, vec!["d1", "d2", "d3", "d1"]);
 }
 
@@ -384,7 +427,10 @@ fn store_team_can_access() {
     assert!(s.team_can_access("pub", None));
     assert!(s.team_can_access("pub", Some("any")));
 
-    s.set_visibility("priv", VisibilityState::Private(vec!["t1".into(), "t2".into()]));
+    s.set_visibility(
+        "priv",
+        VisibilityState::Private(vec!["t1".into(), "t2".into()]),
+    );
     assert!(!s.team_can_access("priv", None)); // 无 team → 拒
     assert!(s.team_can_access("priv", Some("t1")));
     assert!(!s.team_can_access("priv", Some("t3")));
@@ -427,7 +473,10 @@ fn store_clear_all() {
     assert_eq!(s.visibility("m"), VisibilityState::Normal);
     // 清空后重新 set 同名 RR 计数器从 0 开始
     s.set_deployments("m".into(), vec![p("a", "d1"), p("a", "d2")]);
-    let first = s.select("m").and_then(|x| x.deployment_id().map(|s| s.to_string())).unwrap();
+    let first = s
+        .select("m")
+        .and_then(|x| x.deployment_id().map(|s| s.to_string()))
+        .unwrap();
     assert_eq!(first, "d1");
 }
 
@@ -481,18 +530,36 @@ fn cost_rate_is_zero() {
 /// DT-RT-26：visibility_from_db 各组合（normal/public/private+ACL/private 无 ACL=全锁/垃圾值兜底 normal）。
 #[test]
 fn visibility_from_db_combinations() {
-    assert_eq!(visibility_from_db(&Some("normal".into()), &None), VisibilityState::Normal);
-    assert_eq!(visibility_from_db(&Some("public".into()), &None), VisibilityState::Public);
     assert_eq!(
-        visibility_from_db(&Some("private".into()), &Some(serde_json::json!(["t1", "t2"]))),
+        visibility_from_db(&Some("normal".into()), &None),
+        VisibilityState::Normal
+    );
+    assert_eq!(
+        visibility_from_db(&Some("public".into()), &None),
+        VisibilityState::Public
+    );
+    assert_eq!(
+        visibility_from_db(
+            &Some("private".into()),
+            &Some(serde_json::json!(["t1", "t2"]))
+        ),
         VisibilityState::Private(vec!["t1".into(), "t2".into()])
     );
     // private 无 ACL → 全锁（空列表）
-    assert_eq!(visibility_from_db(&Some("private".into()), &None), VisibilityState::Private(vec![]));
+    assert_eq!(
+        visibility_from_db(&Some("private".into()), &None),
+        VisibilityState::Private(vec![])
+    );
     // normal 上有残留 ACL → 不重新私有化
-    assert_eq!(visibility_from_db(&Some("normal".into()), &Some(serde_json::json!(["t1"]))), VisibilityState::Normal);
+    assert_eq!(
+        visibility_from_db(&Some("normal".into()), &Some(serde_json::json!(["t1"]))),
+        VisibilityState::Normal
+    );
     // 垃圾 visibility 值 → 兜底 normal
-    assert_eq!(visibility_from_db(&Some("garbage".into()), &None), VisibilityState::Normal);
+    assert_eq!(
+        visibility_from_db(&Some("garbage".into()), &None),
+        VisibilityState::Normal
+    );
     assert_eq!(visibility_from_db(&None, &None), VisibilityState::Normal);
 }
 
@@ -505,10 +572,19 @@ fn parse_allowed_teams_forms() {
         parse_allowed_teams(&Some(serde_json::json!(["a", "b"]))),
         Some(vec!["a".into(), "b".into()])
     );
-    assert_eq!(parse_allowed_teams(&Some(serde_json::json!([]))), Some(vec![]));
+    assert_eq!(
+        parse_allowed_teams(&Some(serde_json::json!([]))),
+        Some(vec![])
+    );
     // 非数组垃圾 → Some(空) = 私有但全锁
-    assert_eq!(parse_allowed_teams(&Some(serde_json::json!("oops"))), Some(vec![]));
-    assert_eq!(parse_allowed_teams(&Some(serde_json::json!(42))), Some(vec![]));
+    assert_eq!(
+        parse_allowed_teams(&Some(serde_json::json!("oops"))),
+        Some(vec![])
+    );
+    assert_eq!(
+        parse_allowed_teams(&Some(serde_json::json!(42))),
+        Some(vec![])
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════
@@ -697,12 +773,17 @@ fn round_robin_policy() {
     let single = vec![p("a", "d1")];
     assert!(pol.select("m", &single, None, 0).is_some());
     let cands = vec![p("a", "d1"), p("a", "d2"), p("a", "d3")];
-    let ids: Vec<String> = (0..4).filter_map(|_| {
-        pol.select("m", &cands, None, 0).and_then(|x| x.deployment_id().map(|s| s.to_string()))
-    }).collect();
+    let ids: Vec<String> = (0..4)
+        .filter_map(|_| {
+            pol.select("m", &cands, None, 0)
+                .and_then(|x| x.deployment_id().map(|s| s.to_string()))
+        })
+        .collect();
     assert_eq!(ids, vec!["d1", "d2", "d3", "d1"]);
     // select_with_context 默认委托 select，kv_hit_ratio=0
-    let sel = pol.select_with_context("m", &cands, None, 0, &[1, 2]).unwrap();
+    let sel = pol
+        .select_with_context("m", &cands, None, 0, &PreparedPrefix::default())
+        .unwrap();
     assert_eq!(sel.kv_hit_ratio, 0.0);
     assert!(!sel.kv_match_attempted);
 }
@@ -740,7 +821,12 @@ fn key_affinity_empty_and_single() {
     assert_eq!(pol.name(), "key_affinity");
     assert!(pol.select("m", &[], None, 0).is_none());
     let single = vec![p("a", "d1")];
-    assert_eq!(pol.select("m", &single, Some("k1"), 0).unwrap().deployment_id(), Some("d1"));
+    assert_eq!(
+        pol.select("m", &single, Some("k1"), 0)
+            .unwrap()
+            .deployment_id(),
+        Some("d1")
+    );
 }
 
 /// DT-RT-51：无 key_hash → 回退 lowest-load（首候选，所有 load 相同时）。
@@ -784,7 +870,13 @@ fn key_affinity_warmup_below_threshold() {
 fn key_affinity_rebalance_migrates() {
     let tracker = Arc::new(InFlightTracker::new());
     let move_t = Arc::new(RebalanceMoveTracker::new());
-    let mut pol = KeyAffinityPolicy::new(tracker.clone(), 0, 10, Some(move_t.clone()), std::time::Duration::ZERO);
+    let mut pol = KeyAffinityPolicy::new(
+        tracker.clone(),
+        0,
+        10,
+        Some(move_t.clone()),
+        std::time::Duration::ZERO,
+    );
     let qi = Arc::new(MockQueueInfo::new());
     pol.set_queue_info(qi.clone());
     let cands = vec![p("a", "d1"), p("a", "d2")];
@@ -798,8 +890,12 @@ fn key_affinity_rebalance_migrates() {
     assert_eq!(r.deployment_id(), Some("d2"));
     // move_tracker 应记录 d1→d2
     let moves = move_t.snapshot();
-    assert!(moves.iter().any(|m| m.deployment_id == "d1" && m.out_count > 0));
-    assert!(moves.iter().any(|m| m.deployment_id == "d2" && m.in_count > 0));
+    assert!(moves
+        .iter()
+        .any(|m| m.deployment_id == "d1" && m.out_count > 0));
+    assert!(moves
+        .iter()
+        .any(|m| m.deployment_id == "d2" && m.in_count > 0));
 }
 
 // ═════════════════════════════════════════════════════════════════
@@ -810,12 +906,13 @@ fn key_affinity_rebalance_migrates() {
 #[test]
 fn kvc_aware_empty_and_single() {
     let idx = fresh_index();
+    let pp = idx.prepare_prefix(&[1, 2]);
     let tracker = Arc::new(InFlightTracker::new());
     let pol = KvcAwarePolicy::new(idx, tracker, None, None);
     assert_eq!(pol.name(), "kvc_aware");
-    assert!(pol.select_with_context("m", &[], None, 0, &[1, 2]).is_none());
+    assert!(pol.select_with_context("m", &[], None, 0, &pp).is_none());
     let single = vec![p("a", "d1")];
-    let sel = pol.select_with_context("m", &single, None, 0, &[1, 2]).unwrap();
+    let sel = pol.select_with_context("m", &single, None, 0, &pp).unwrap();
     assert!(!sel.kv_match_attempted);
     assert_eq!(sel.kv_hit_ratio, 0.0);
 }
@@ -827,7 +924,9 @@ fn kvc_aware_empty_prefix_degraded() {
     let tracker = Arc::new(InFlightTracker::new());
     let pol = KvcAwarePolicy::new(idx, tracker, None, None);
     let cands = vec![p("a", "d1"), p("a", "d2")];
-    let sel = pol.select_with_context("m", &cands, None, 0, &[]).unwrap();
+    let sel = pol
+        .select_with_context("m", &cands, None, 0, &PreparedPrefix::default())
+        .unwrap();
     assert!(sel.degraded);
     assert!(!sel.kv_match_attempted);
 }
@@ -836,10 +935,11 @@ fn kvc_aware_empty_prefix_degraded() {
 #[test]
 fn kvc_aware_no_kv_worker_id_falls_back() {
     let idx = fresh_index();
+    let pp = idx.prepare_prefix(&[1, 2, 3, 4]);
     let tracker = Arc::new(InFlightTracker::new());
     let pol = KvcAwarePolicy::new(idx, tracker, None, None);
     let cands = vec![p_no_kv("a", "d1"), p_no_kv("a", "d2")];
-    let sel = pol.select_with_context("m", &cands, None, 0, &[1, 2, 3, 4]).unwrap();
+    let sel = pol.select_with_context("m", &cands, None, 0, &pp).unwrap();
     assert!(!sel.kv_match_attempted);
     assert!(!sel.degraded);
     assert_eq!(sel.kv_hit_ratio, 0.0);
@@ -849,16 +949,18 @@ fn kvc_aware_no_kv_worker_id_falls_back() {
 #[test]
 fn kvc_aware_cold_round_robin() {
     let idx = fresh_index();
+    let pp = idx.prepare_prefix(&[1, 2, 3, 4]);
     let tracker = Arc::new(InFlightTracker::new());
     let pol = KvcAwarePolicy::new(idx, tracker, None, None);
     let cands = vec![p("a", "d1"), p("a", "d2")];
     // trie 为空 → 全 0 分 → round-robin 在 d1/d2 间轮换
-    let s1 = pol.select_with_context("m", &cands, None, 0, &[1, 2, 3, 4]).unwrap();
-    let s2 = pol.select_with_context("m", &cands, None, 0, &[1, 2, 3, 4]).unwrap();
+    let s1 = pol.select_with_context("m", &cands, None, 0, &pp).unwrap();
+    let s2 = pol.select_with_context("m", &cands, None, 0, &pp).unwrap();
     assert!(s1.kv_match_attempted);
     assert_eq!(s1.kv_hit_ratio, 0.0);
     assert_ne!(
-        s1.provider.deployment_id(), s2.provider.deployment_id(),
+        s1.provider.deployment_id(),
+        s2.provider.deployment_id(),
         "cold round-robin should alternate"
     );
 }
@@ -869,10 +971,11 @@ fn kvc_aware_affinity_hit() {
     let idx = fresh_index();
     // 在 d1 的 trie 下记录前缀 [1,2,3,4]
     idx.apply_event(&store_event("m", "d1", None, vec![1, 2, 3, 4]));
+    let pp = idx.prepare_prefix(&[1, 2, 3, 4]);
     let tracker = Arc::new(InFlightTracker::new());
     let pol = KvcAwarePolicy::new(idx, tracker, None, None);
     let cands = vec![p("a", "d1"), p("a", "d2")];
-    let sel = pol.select_with_context("m", &cands, None, 0, &[1, 2, 3, 4]).unwrap();
+    let sel = pol.select_with_context("m", &cands, None, 0, &pp).unwrap();
     assert!(sel.kv_match_attempted);
     assert!(sel.kv_hit_ratio > 0.0);
     assert_eq!(sel.provider.deployment_id(), Some("d1"));
@@ -884,6 +987,7 @@ fn kvc_aware_affinity_hit() {
 fn kvc_aware_rebalance_when_winner_overloaded() {
     let idx = fresh_index();
     idx.apply_event(&store_event("m", "d1", None, vec![1, 2, 3, 4])); // d1 有命中
+    let pp = idx.prepare_prefix(&[1, 2, 3, 4]);
     let tracker = Arc::new(InFlightTracker::new());
     let move_t = Arc::new(RebalanceMoveTracker::new());
     let mut pol = KvcAwarePolicy::new(idx, tracker, Some(move_t.clone()), None);
@@ -894,9 +998,12 @@ fn kvc_aware_rebalance_when_winner_overloaded() {
     pol.set_queue_info(qi);
     let cands = vec![p("a", "d1"), p("a", "d2")];
     // d1 命中（winner）但 load=80% >> d2 load=0% + 10 → 迁移到 d2
-    let sel = pol.select_with_context("m", &cands, None, 0, &[1, 2, 3, 4]).unwrap();
+    let sel = pol.select_with_context("m", &cands, None, 0, &pp).unwrap();
     assert_eq!(sel.provider.deployment_id(), Some("d2"));
-    assert!(move_t.snapshot().iter().any(|m| m.deployment_id == "d1" && m.out_count > 0));
+    assert!(move_t
+        .snapshot()
+        .iter()
+        .any(|m| m.deployment_id == "d1" && m.out_count > 0));
 }
 
 // ═════════════════════════════════════════════════════════════════
@@ -907,9 +1014,9 @@ fn kvc_aware_rebalance_when_winner_overloaded() {
 #[test]
 fn load_helpers_should_rebalance() {
     use boom_routing::load_helpers::should_rebalance;
-    assert!(should_rebalance(80, 10, 50));   // 80 > 10+50
-    assert!(!should_rebalance(50, 10, 50));  // 50 == 60? no, 50 > 60 false
-    assert!(!should_rebalance(10, 10, 50));  // 10 > 60 false
+    assert!(should_rebalance(80, 10, 50)); // 80 > 10+50
+    assert!(!should_rebalance(50, 10, 50)); // 50 == 60? no, 50 > 60 false
+    assert!(!should_rebalance(10, 10, 50)); // 10 > 60 false
     assert!(should_rebalance(100, 0, 99));
 }
 
@@ -922,10 +1029,34 @@ fn load_helpers_deployment_load() {
     // 无 deployment_id 的 provider → 0
     struct NoId;
     impl Provider for NoId {
-        fn name(&self) -> &str { "n" }
-        fn models(&self) -> &[String] { &[] }
-        fn chat<'l, 'r, 'a>(&'l self, _r: &'r ChatCompletionRequest) -> Pin<Box<dyn Future<Output = Result<ChatCompletionResponse, GatewayError>> + Send + 'a>> where Self: 'a, 'l: 'a, 'r: 'a { Box::pin(async { Err(GatewayError::ConfigError("x".into())) }) }
-        fn chat_stream<'l, 'r, 'a>(&'l self, _r: &'r ChatCompletionRequest) -> Pin<Box<dyn Future<Output = Result<ChatStream, GatewayError>> + Send + 'a>> where Self: 'a, 'l: 'a, 'r: 'a { Box::pin(async { Err(GatewayError::ConfigError("x".into())) }) }
+        fn name(&self) -> &str {
+            "n"
+        }
+        fn models(&self) -> &[String] {
+            &[]
+        }
+        fn chat<'l, 'r, 'a>(
+            &'l self,
+            _r: &'r ChatCompletionRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ChatCompletionResponse, GatewayError>> + Send + 'a>>
+        where
+            Self: 'a,
+            'l: 'a,
+            'r: 'a,
+        {
+            Box::pin(async { Err(GatewayError::ConfigError("x".into())) })
+        }
+        fn chat_stream<'l, 'r, 'a>(
+            &'l self,
+            _r: &'r ChatCompletionRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ChatStream, GatewayError>> + Send + 'a>>
+        where
+            Self: 'a,
+            'l: 'a,
+            'r: 'a,
+        {
+            Box::pin(async { Err(GatewayError::ConfigError("x".into())) })
+        }
     }
     assert_eq!(deployment_load(&tracker, &qi, "m", &NoId), 0);
     // 有 deployment_id 但无 inflight → 0
@@ -1013,8 +1144,12 @@ fn router_select_with_candidates() {
     let store = Arc::new(DeploymentStore::new());
     let r = router_with(store, Arc::new(AliasStore::new()));
     let cands = vec![p("a", "d1"), p("a", "d2")];
-    assert!(r.select_with_candidates("m", &[], None, 0, &[]).is_none());
-    let sel = r.select_with_candidates("m", &cands, None, 0, &[]).unwrap();
+    assert!(r
+        .select_with_candidates("m", &[], None, 0, &PreparedPrefix::default())
+        .is_none());
+    let sel = r
+        .select_with_candidates("m", &cands, None, 0, &PreparedPrefix::default())
+        .unwrap();
     // RoundRobinPolicy select_with_context 默认 kv_hit_ratio=0
     assert_eq!(sel.kv_hit_ratio, 0.0);
 }
@@ -1025,9 +1160,13 @@ fn router_select_provider_with_prefix() {
     let store = Arc::new(DeploymentStore::new());
     store.set_deployments("m".into(), vec![p("a", "d1"), p("a", "d2")]);
     let r = router_with(store, Arc::new(AliasStore::new()));
-    let sel = r.select_provider_with_prefix("m", None, 0, &[1, 2]).unwrap();
+    let sel = r
+        .select_provider_with_prefix("m", None, 0, &PreparedPrefix::default())
+        .unwrap();
     assert_eq!(sel.kv_hit_ratio, 0.0); // RR policy 无 KV 上下文
-    assert!(r.select_provider_with_prefix("ghost", None, 0, &[1, 2]).is_none());
+    assert!(r
+        .select_provider_with_prefix("ghost", None, 0, &PreparedPrefix::default())
+        .is_none());
 }
 
 /// DT-RT-69：is_model_configured / is_public_model / is_private_model / team_can_access 透传 store。
@@ -1081,8 +1220,8 @@ fn router_policy_name_and_swap() {
 /// DT-RT-73：deployment_ddl 含关键列；migration_add_* 各加对应列；alias_ddl 含表名。
 #[test]
 fn migrations_ddl_content() {
-    use boom_routing::migrations::*;
     use boom_db::Dialect;
+    use boom_routing::migrations::*;
     let ddl = deployment_ddl(Dialect::Pg);
     assert!(ddl.contains("boom_model_deployment"));
     assert!(ddl.contains("model_name"));

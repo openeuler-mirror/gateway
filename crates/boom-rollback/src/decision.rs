@@ -4,6 +4,7 @@
 //! exit is a named reason the stats can count.
 
 use boom_core::error::GatewayError;
+use boom_core::kv_event::PreparedPrefix;
 use boom_core::provider::Provider;
 use boom_routing::Router;
 use std::sync::Arc;
@@ -76,7 +77,7 @@ pub struct RollbackRoute<'a> {
     pub model: &'a str,
     pub key_hash: Option<&'a str>,
     pub input_chars: u64,
-    pub prefix_bytes: &'a [u8],
+    pub prepared: &'a PreparedPrefix,
     /// Full online candidate pool for the model (the same list the first
     /// select used) — the stage1 candidate source.
     pub candidates: &'a [Arc<dyn Provider>],
@@ -125,7 +126,7 @@ pub fn select_best(
     candidates: &[Arc<dyn Provider>],
     key_hash: Option<&str>,
     input_chars: u64,
-    prefix_bytes: &[u8],
+    prepared: &PreparedPrefix,
 ) -> Option<Arc<dyn Provider>> {
     if candidates.is_empty() {
         return None;
@@ -148,7 +149,7 @@ pub fn select_best(
             continue;
         }
         if let Some(sel) =
-            router.select_with_candidates(model, &bucket, key_hash, input_chars, prefix_bytes)
+            router.select_with_candidates(model, &bucket, key_hash, input_chars, prepared)
         {
             return Some(sel.provider);
         }
@@ -164,7 +165,7 @@ pub fn select_best(
         return None;
     }
     router
-        .select_with_candidates(model, &undeclared, key_hash, input_chars, prefix_bytes)
+        .select_with_candidates(model, &undeclared, key_hash, input_chars, prepared)
         .map(|sel| sel.provider)
 }
 
