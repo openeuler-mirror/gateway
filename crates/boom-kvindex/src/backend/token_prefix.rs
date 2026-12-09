@@ -1,4 +1,4 @@
-use boom_core::kv_event::{GatewayKvEvent, KvMatchResult, StorageTier};
+use boom_core::kv_event::{GatewayKvEvent, KvMatchResult, PreparedPrefix, StorageTier};
 use dashmap::DashMap;
 use lru::LruCache;
 use parking_lot::{Mutex, RwLock};
@@ -374,67 +374,25 @@ impl KvIndexBackend for TokenPrefixIndex {
                 hash_block_bytes(&prefix_bytes[i * self.block_size..(i + 1) * self.block_size])
             })
             .collect();
+        self.walk_matches(model, &request_hashes, candidate_worker_ids)
+    }
 
-        let candidate_set: HashSet<String> = candidate_worker_ids.iter().cloned().collect();
-
-        let root = match self.tries.get(model) {
-            Some(r) => r.clone(),
-            None => return Vec::new(),
-        };
-
-        let mut current = root;
-        let mut matched_workers = candidate_set.clone();
-        let mut worker_depth: HashMap<String, u64> = HashMap::new();
-
-        for (depth, &hash_key) in request_hashes.iter().enumerate() {
-            // Hand-over-hand read: lock current → clone child Arc → release
-            let next = {
-                let guard = current.read();
-                guard.children.get(&hash_key).cloned()
-            };
-            let Some(child) = next else { break };
-
-            let mut still_matched = HashSet::new();
-            {
-                let child_guard = child.read();
-                for w in child_guard.workers.keys() {
-                    if matched_workers.contains(w) {
-                        still_matched.insert(w.clone());
-                        worker_depth.insert(w.clone(), (depth + 1) as u64);
-                    }
-                }
-            }
-            if still_matched.is_empty() {
-                break;
-            }
-            matched_workers = still_matched;
-            current = child;
+    fn find_matches_prepared(
+        &self,
+        model: &str,
+        prepared: &PreparedPrefix,
+        candidate_worker_ids: &[String],
+    ) -> Vec<KvMatchResult> {
+        if candidate_worker_ids.is_empty() || prepared.is_empty() {
+            return Vec::new();
         }
-
-        let total_blocks = request_hashes.len() as f64;
-        let mut results: Vec<KvMatchResult> = Vec::new();
-        for (wid, depth) in &worker_depth {
-            if *depth == 0 {
-                continue;
-            }
-            let hit_ratio = *depth as f64 / total_blocks;
-            results.push(KvMatchResult {
-                worker_id: wid.clone(),
-                match_depth: *depth,
-                total_blocks: total_blocks as u64,
-                hit_ratio,
-                load_score: 0.0,
-                // Pure affinity signal: the policy scores on hit_ratio alone
-                // (load balancing is handled outside the index).
-                combined_score: hit_ratio,
-            });
+        // Defensive: hashes chunked with a different block size would walk a
+        // different key sequence — report no match rather than a spurious
+        // one. Unreachable in production (single KV_BLOCK_SIZE constant).
+        if prepared.block_size != self.block_size {
+            return Vec::new();
         }
-        results.sort_by(|a, b| {
-            b.combined_score
-                .partial_cmp(&a.combined_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        results
+        self.walk_matches(model, &prepared.content_hashes, candidate_worker_ids)
     }
 
     /// Remove a worker's claims by walking its block_lookup entries — no trie
@@ -512,22 +470,29 @@ impl KvIndexBackend for TokenPrefixIndex {
         prefix_bytes: &[u8],
         storage_tier: StorageTier,
     ) {
-        if self.block_size == 0 || prefix_bytes.is_empty() {
-            return;
+        let prepared = self.prepare_prefix(prefix_bytes);
+        self.record_prepared(model, worker_id, &prepared, storage_tier);
+    }
+
+    /// Chunk + double-hash a prefix ONCE (see PreparedPrefix). The raw bytes
+    /// are dropped by the caller right after this — only the 16B/block hash
+    /// card travels on. Iterative: one flat loop over full blocks.
+    fn prepare_prefix(&self, prefix_bytes: &[u8]) -> PreparedPrefix {
+        if self.block_size == 0 {
+            return PreparedPrefix {
+                total_bytes: prefix_bytes.len(),
+                ..PreparedPrefix::default()
+            };
         }
         let n_full = prefix_bytes.len() / self.block_size;
-        let mut prepared: Vec<(u64, u64, StorageTier)> = Vec::with_capacity(n_full);
-        // Track the chain-scoped effective hash: eff(0) = content_hash(0),
+        let mut content_hashes = Vec::with_capacity(n_full);
+        let mut chain_hashes = Vec::with_capacity(n_full);
+        // Chain-scoped effective hash: eff(0) = content_hash(0),
         // eff(i) = chain_block_hash(eff(i-1), content_hash(i)). Identical
         // content at different positions gets different lookup keys, so
         // block_lookup stays 1:1 with trie nodes and eviction (TTL/LRU) is
         // exact. The trie edge key stays the CONTENT hash (position-blind,
         // shapes the tree); the lookup/LRU key is the position-scoped eff.
-        //
-        // Prepared tuples go straight into apply_prepared — no BatchBlock
-        // staging, no per-block byte copy, and no second hash pass (the
-        // event path re-hashes block_bytes because ZMQ events carry raw
-        // bytes; the record path already has both hashes).
         let mut parent_eff: Option<u64> = None;
         for i in 0..n_full {
             let chunk = &prefix_bytes[i * self.block_size..(i + 1) * self.block_size];
@@ -536,10 +501,44 @@ impl KvIndexBackend for TokenPrefixIndex {
                 None => content,
                 Some(p) => chain_block_hash(p, content),
             };
-            prepared.push((content, eff, storage_tier));
+            content_hashes.push(content);
+            chain_hashes.push(eff);
             parent_eff = Some(eff);
         }
-        self.apply_prepared(model, worker_id, prepared);
+        PreparedPrefix {
+            content_hashes,
+            chain_hashes,
+            total_bytes: prefix_bytes.len(),
+            block_size: self.block_size,
+        }
+    }
+
+    /// Record from a prepared hash card — no byte copy, no second hash pass
+    /// (the orchestrator hashed once at route time; this just zips the two
+    /// key families into apply_prepared's tuple shape).
+    fn record_prepared(
+        &self,
+        model: &str,
+        worker_id: &str,
+        prepared: &PreparedPrefix,
+        storage_tier: StorageTier,
+    ) {
+        if self.block_size == 0 || prepared.is_empty() {
+            return;
+        }
+        // Defensive: a card chunked with a different block size would insert
+        // a different key sequence — skip (best-effort record semantics).
+        // Unreachable in production (single KV_BLOCK_SIZE constant).
+        if prepared.block_size != self.block_size {
+            return;
+        }
+        let tuples: Vec<(u64, u64, StorageTier)> = prepared
+            .content_hashes
+            .iter()
+            .zip(&prepared.chain_hashes)
+            .map(|(&content, &chain)| (content, chain, storage_tier))
+            .collect();
+        self.apply_prepared(model, worker_id, tuples);
     }
 
     fn prune_expired(&self, ttl: std::time::Duration) {
@@ -753,6 +752,78 @@ impl KvIndexBackend for TokenPrefixIndex {
 // ── apply_store_batch (private, hand-over-hand write) ─────────────────────
 
 impl TokenPrefixIndex {
+    /// Shared iterative walk core for both find entry points (byte-hashed
+    /// and pre-prepared). Hand-over-hand per-node read locks; the loop is
+    /// FLAT — work per call is bounded by the request's block count, and no
+    /// path here recurses.
+    fn walk_matches(
+        &self,
+        model: &str,
+        request_hashes: &[u64],
+        candidate_worker_ids: &[String],
+    ) -> Vec<KvMatchResult> {
+        let candidate_set: HashSet<String> = candidate_worker_ids.iter().cloned().collect();
+
+        let root = match self.tries.get(model) {
+            Some(r) => r.clone(),
+            None => return Vec::new(),
+        };
+
+        let mut current = root;
+        let mut matched_workers = candidate_set.clone();
+        let mut worker_depth: HashMap<String, u64> = HashMap::new();
+
+        for (depth, &hash_key) in request_hashes.iter().enumerate() {
+            // Hand-over-hand read: lock current → clone child Arc → release
+            let next = {
+                let guard = current.read();
+                guard.children.get(&hash_key).cloned()
+            };
+            let Some(child) = next else { break };
+
+            let mut still_matched = HashSet::new();
+            {
+                let child_guard = child.read();
+                for w in child_guard.workers.keys() {
+                    if matched_workers.contains(w) {
+                        still_matched.insert(w.clone());
+                        worker_depth.insert(w.clone(), (depth + 1) as u64);
+                    }
+                }
+            }
+            if still_matched.is_empty() {
+                break;
+            }
+            matched_workers = still_matched;
+            current = child;
+        }
+
+        let total_blocks = request_hashes.len() as f64;
+        let mut results: Vec<KvMatchResult> = Vec::new();
+        for (wid, depth) in &worker_depth {
+            if *depth == 0 {
+                continue;
+            }
+            let hit_ratio = *depth as f64 / total_blocks;
+            results.push(KvMatchResult {
+                worker_id: wid.clone(),
+                match_depth: *depth,
+                total_blocks: total_blocks as u64,
+                hit_ratio,
+                load_score: 0.0,
+                // Pure affinity signal: the policy scores on hit_ratio alone
+                // (load balancing is handled outside the index).
+                combined_score: hit_ratio,
+            });
+        }
+        results.sort_by(|a, b| {
+            b.combined_score
+                .partial_cmp(&a.combined_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        results
+    }
+
     fn apply_store_batch(
         &self,
         model: &str,
@@ -1538,5 +1609,125 @@ mod tests {
         // Gate consumed and no further evictions → back to O(1) skip.
         idx.sweep_stale();
         assert_eq!(idx.sweep_attempts.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+mod prepared_tests {
+    use super::*;
+
+    /// Equivalence: byte-path record == prepare + record_prepared. The two
+    /// entry points must build byte-identical tries (same edge keys, same
+    /// lookup keys, same depths) — the request flow switches to the prepared
+    /// path, so any divergence here would change routing affinity.
+    #[test]
+    fn prepared_record_matches_byte_record() {
+        let block_size = 512;
+        let bytes: Vec<u8> = (0..5 * block_size).map(|i| (i % 251) as u8).collect();
+
+        let idx_bytes = TokenPrefixIndex::new(block_size, 1000);
+        idx_bytes.record_request_prefix("m", "w0", &bytes, StorageTier::Gpu);
+
+        let idx_prep = TokenPrefixIndex::new(block_size, 1000);
+        let prepared = idx_prep.prepare_prefix(&bytes);
+        assert_eq!(prepared.total_bytes, bytes.len());
+        assert_eq!(prepared.total_blocks(), 5);
+        assert_eq!(prepared.block_size, block_size);
+        idx_prep.record_prepared("m", "w0", &prepared, StorageTier::Gpu);
+
+        let cands = vec!["w0".to_string()];
+        let m_bytes = idx_bytes.find_matches("m", &bytes, &cands);
+        let m_prep = idx_prep.find_matches_prepared("m", &prepared, &cands);
+        assert_eq!(m_bytes.len(), 1);
+        assert_eq!(m_prep.len(), 1);
+        assert_eq!(m_bytes[0].match_depth, m_prep[0].match_depth);
+        assert_eq!(m_bytes[0].hit_ratio, m_prep[0].hit_ratio);
+        assert_eq!(idx_bytes.block_count(), idx_prep.block_count());
+        // Byte-path query on the prepared-built trie (and vice versa): the
+        // tries are interchangeable.
+        let m_cross = idx_prep.find_matches("m", &bytes, &cands);
+        assert_eq!(m_cross[0].match_depth, m_bytes[0].match_depth);
+    }
+
+    /// Sub-block prefix: non-empty total_bytes, zero hashes — same behavior
+    /// as the old byte path (no match, no record).
+    #[test]
+    fn prepared_sub_block_prefix_is_inert() {
+        let idx = TokenPrefixIndex::new(512, 1000);
+        let prepared = idx.prepare_prefix(b"short");
+        assert_eq!(prepared.total_bytes, 5);
+        assert!(prepared.total_blocks() == 0);
+        let m = idx.find_matches_prepared("m", &prepared, &["w0".to_string()]);
+        assert!(m.is_empty());
+        idx.record_prepared("m", "w0", &prepared, StorageTier::Gpu);
+        assert_eq!(idx.block_count(), 0);
+    }
+
+    /// Block-size mismatch guard: a card chunked with a foreign size must
+    /// not query or insert (defensive branch — unreachable in production).
+    #[test]
+    fn prepared_block_size_mismatch_is_inert() {
+        let idx = TokenPrefixIndex::new(512, 1000);
+        let foreign = PreparedPrefix {
+            content_hashes: vec![1, 2, 3],
+            chain_hashes: vec![1, 2, 3],
+            total_bytes: 3 * 256,
+            block_size: 256,
+        };
+        assert!(idx
+            .find_matches_prepared("m", &foreign, &["w0".to_string()])
+            .is_empty());
+        idx.record_prepared("m", "w0", &foreign, StorageTier::Gpu);
+        assert_eq!(idx.block_count(), 0);
+    }
+
+    /// Deep-chain stack safety: 300k-block chain (300k × 512B = 150MB of
+    /// prompt bytes — materialized here as ~4.8MB of hash card ONLY, which
+    /// is exactly the point of PreparedPrefix). Record, query, and DROP all
+    /// run inside a thread with a 1 MiB stack holding the SOLE Arc — any
+    /// recursive walk/drop (frame ≈ 100B+) would overflow around depth ~10k;
+    /// the iterative implementations must complete silently.
+    #[test]
+    fn deep_prepared_chain_no_stack_overflow() {
+        const DEPTH: usize = 300_000;
+        // The thread owns the ONLY Arc: the trie's Drop runs at thread end,
+        // on the 1 MiB stack — that's the assertion.
+        let h = std::thread::Builder::new()
+            .name("deep-chain-1mib".into())
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let idx = TokenPrefixIndex::new(512, DEPTH + 10);
+                // Synthesize the chain without any raw bytes: unique content
+                // per block, chained eff keys — identical shape to what
+                // prepare_prefix would emit for 150MB of unique content.
+                let mut content_hashes = Vec::with_capacity(DEPTH);
+                let mut chain_hashes = Vec::with_capacity(DEPTH);
+                let mut parent_eff: Option<u64> = None;
+                for i in 0..DEPTH as u64 {
+                    let content = hash_block_bytes(&i.to_le_bytes());
+                    let eff = match parent_eff {
+                        None => content,
+                        Some(p) => chain_block_hash(p, content),
+                    };
+                    content_hashes.push(content);
+                    chain_hashes.push(eff);
+                    parent_eff = Some(eff);
+                }
+                let prepared = PreparedPrefix {
+                    content_hashes,
+                    chain_hashes,
+                    total_bytes: DEPTH * 512,
+                    block_size: 512,
+                };
+                idx.record_prepared("m", "w0", &prepared, StorageTier::Gpu);
+                // Full-depth query on the same thread/stack.
+                let m = idx.find_matches_prepared("m", &prepared, &["w0".to_string()]);
+                assert_eq!(m.len(), 1);
+                assert_eq!(m[0].match_depth, DEPTH as u64);
+                // idx (and its 300k-deep trie) drops HERE, at scope end, on
+                // the 1 MiB stack.
+            })
+            .expect("spawn deep-chain thread");
+        h.join().expect("deep-chain thread must not overflow/panic");
     }
 }

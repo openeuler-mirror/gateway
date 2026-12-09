@@ -21,7 +21,7 @@
 
 use arc_swap::ArcSwap;
 use boom_config::Config;
-use boom_core::kv_event::{KvIndexBackend, StorageTier};
+use boom_core::kv_event::{KvIndexBackend, PreparedPrefix, StorageTier};
 use boom_core::provider::Provider;
 use boom_core::types::ChatCompletionRequest;
 use boom_routing::Router;
@@ -41,13 +41,16 @@ pub struct RouteResult {
     pub trie_blocks: Option<i64>,
     pub trie_max_blocks: Option<i64>,
     pub request_bytes: Option<i64>,
-    /// Serialized request prefix (tools + messages). Non-empty only when the
+    /// The request prefix, pre-hashed ONCE into per-block keys (16B per
+    /// 512B block — the raw serialized prefix is dropped inside `route()`
+    /// and never travels with the request). Non-empty only when the
     /// orchestrator computed it (kvc_aware + multi-candidate). The handler
-    /// passes it to [`KvcOrchestrator::record_success`] AFTER the provider
+    /// MOVES it into [`KvcOrchestrator::record_success`] AFTER the provider
     /// accepts the request — recording is deferred to the Ok path so failed
-    /// prefixes never learn (tie trap, design doc §7). Empty = nothing to
+    /// prefixes never learn (tie trap, design doc §7), and moving (not
+    /// borrowing) means the record task pays zero copy. Empty = nothing to
     /// record (kvc disabled / single candidate — matches the old skip).
-    pub prefix_bytes: Vec<u8>,
+    pub prepared: PreparedPrefix,
 }
 
 /// Orchestrates all kvc-aware logic: prefix serialization → trie query → select
@@ -88,9 +91,14 @@ impl KvcOrchestrator {
     }
 
     /// Serialize the request's prefix-relevant content (messages + tools) to a
-    /// deterministic byte buffer. `serde_json::to_string` is deterministic for a
-    /// given value (struct field order), so record and query — both derived
-    /// from the same request — produce identical bytes.
+    /// deterministic byte buffer. `serde_json` writes the same compact
+    /// field-order form as `to_string` (it IS the same Serializer), so record
+    /// and query — both derived from the same request — produce identical
+    /// bytes. Writing straight into the destination Vec (`to_writer`) avoids
+    /// the old String→Vec double copy (a full transient prompt duplicate).
+    /// A failed write truncates back to the section start — for already-
+    /// deserialized request types serialization cannot fail, but the byte
+    /// path's skip-on-error semantics are preserved exactly.
     ///
     /// Claude Code's dynamic attribution block (`x-anthropic-billing-header`)
     /// is stripped by `strip_claude_code_attribution` BEFORE conversion to
@@ -110,13 +118,15 @@ impl KvcOrchestrator {
         // prefix ordering is at least consistent with vLLM's prompt layout.
         if let Some(tools) = &req.tools {
             if !tools.is_empty() {
-                if let Ok(s) = serde_json::to_string(tools) {
-                    bytes.extend_from_slice(s.as_bytes());
+                let start = bytes.len();
+                if serde_json::to_writer(&mut bytes, tools).is_err() {
+                    bytes.truncate(start);
                 }
             }
         }
-        if let Ok(s) = serde_json::to_string(&req.messages) {
-            bytes.extend_from_slice(s.as_bytes());
+        let start = bytes.len();
+        if serde_json::to_writer(&mut bytes, &req.messages).is_err() {
+            bytes.truncate(start);
         }
         bytes
     }
@@ -155,22 +165,27 @@ impl KvcOrchestrator {
         let kv_index = (**kv_guard).as_ref()?.clone();
         drop(kv_guard);
 
-        // ── Step 2: serialize the request prefix to bytes (always — even on a
-        // cold trie, so we can record and learn from this very request). ──
+        // ── Step 2: serialize the request prefix to bytes and hash it into
+        // block keys ONCE (always — even on a cold trie, so we can record
+        // and learn from this very request). The raw byte buffer is a local:
+        // it is dropped when `route()` returns — only the 16B/block hash
+        // card travels on, shared by reference with the policy query and the
+        // rollback re-select, and moved (zero-copy) into the record task. ──
         let prefix_bytes = Self::compute_prefix_bytes(req);
         let request_bytes = if prefix_bytes.is_empty() {
             None
         } else {
             Some(prefix_bytes.len() as i64)
         };
+        let prepared = kv_index.prepare_prefix(&prefix_bytes);
 
-        // ── Step 3: select provider (queries the trie with prefix_bytes). ──
+        // ── Step 3: select provider (queries the trie on the hash card). ──
         let selection = self.router.select_with_candidates(
             resolved_model,
             candidates,
             Some(key_hash),
             input_chars,
-            &prefix_bytes,
+            &prepared,
         )?;
         let provider = selection.provider;
         let deployment_id = provider.deployment_id().map(|s| s.to_string());
@@ -198,7 +213,7 @@ impl KvcOrchestrator {
             trie_blocks,
             trie_max_blocks: Some(trie_max_blocks),
             request_bytes,
-            prefix_bytes,
+            prepared,
         })
     }
 
@@ -209,24 +224,27 @@ impl KvcOrchestrator {
     /// tries both sides then tie at hit_ratio 1.0 and round-robin keeps
     /// re-hitting the rejecting worker (tie trap, design doc §7).
     ///
-    /// Best-effort and off the request path (semaphore-bounded
-    /// spawn_blocking — the trie walk is synchronous CPU). No-op when
-    /// `prefix_bytes` is empty (kvc disabled / single candidate) or the
-    /// provider has no kv_worker_id.
-    pub fn record_success(&self, model: &str, worker_id: Option<&str>, prefix_bytes: &[u8]) {
+    /// Takes the prepared hash card BY VALUE: the handler moves it in on
+    /// its last use, so the record task pays zero copy (the old path
+    /// re-copied the full prefix bytes here — unconditionally, even when
+    /// the semaphore was full and the record was dropped). Best-effort and
+    /// off the request path (semaphore-bounded spawn_blocking — the trie
+    /// walk is synchronous CPU). No-op when the card is empty (kvc
+    /// disabled / single candidate) or the provider has no kv_worker_id.
+    pub fn record_success(&self, model: &str, worker_id: Option<&str>, prepared: PreparedPrefix) {
         // Flat guard: nothing to learn, or nowhere to attribute it.
-        let (Some(worker_id), false) = (worker_id, prefix_bytes.is_empty()) else {
+        let (Some(worker_id), false) = (worker_id, prepared.is_empty()) else {
             return;
         };
-        let kv_index = self.kv_index.clone();
-        let model = model.to_string();
-        let worker_id = worker_id.to_string();
-        let prefix_bytes = prefix_bytes.to_vec();
-        // try_acquire: if too many record tasks are in flight, drop this
-        // one (best-effort — a missed record just means one extra cold
-        // request later, not a correctness issue).
+        // try_acquire FIRST: if too many record tasks are in flight, drop
+        // this one (best-effort — a missed record just means one extra cold
+        // request later, not a correctness issue) without paying any move
+        // or clone beyond the card itself.
         if let Ok(permit) = self.record_semaphore.clone().try_acquire_owned() {
-            // spawn_blocking, NOT tokio::spawn: record_request_prefix is
+            let kv_index = self.kv_index.clone();
+            let model = model.to_string();
+            let worker_id = worker_id.to_string();
+            // spawn_blocking, NOT tokio::spawn: the trie insert is
             // synchronous CPU work. On an async worker it occupies a
             // runtime thread without ever yielding, and enough concurrent
             // records starve the reactor (observed as DB-pool timeouts and
@@ -234,7 +252,7 @@ impl KvcOrchestrator {
             // async workers free; the semaphore still bounds total tasks.
             tokio::task::spawn_blocking(move || {
                 let _permit = permit; // held until record completes
-                Self::record_prefix_now(&kv_index, &model, &worker_id, &prefix_bytes);
+                Self::record_prefix_now(&kv_index, &model, &worker_id, &prepared);
             });
         }
     }
@@ -245,7 +263,7 @@ impl KvcOrchestrator {
         kv_index: &Arc<ArcSwap<Option<Arc<dyn KvIndexBackend>>>>,
         model: &str,
         worker_id: &str,
-        prefix_bytes: &[u8],
+        prepared: &PreparedPrefix,
     ) {
         let g = kv_index.load();
         let idx = match (**g).as_ref() {
@@ -253,7 +271,7 @@ impl KvcOrchestrator {
             None => return,
         };
         drop(g);
-        idx.record_request_prefix(model, worker_id, prefix_bytes, StorageTier::Gpu);
+        idx.record_prepared(model, worker_id, prepared, StorageTier::Gpu);
     }
 }
 
@@ -266,7 +284,7 @@ mod tests {
     /// Shared record sink — the test keeps a clone, the fake index pushes
     /// into it. No downcast needed (KvIndexBackend has no as_any).
     #[derive(Clone, Default)]
-    struct RecordSink(std::sync::Arc<Mutex<Vec<(String, String, Vec<u8>)>>>);
+    struct RecordSink(std::sync::Arc<Mutex<Vec<(String, String, PreparedPrefix)>>>);
 
     struct RecordingIndex {
         sink: RecordSink,
@@ -312,21 +330,31 @@ mod tests {
         }
         fn record_request_prefix(
             &self,
+            _model: &str,
+            _worker_id: &str,
+            _prefix_bytes: &[u8],
+            _storage_tier: StorageTier,
+        ) {
+            // Byte path unused by the orchestrator (it records via
+            // record_prepared); kept as the trait's default entry point.
+        }
+        fn record_prepared(
+            &self,
             model: &str,
             worker_id: &str,
-            prefix_bytes: &[u8],
+            prepared: &PreparedPrefix,
             _storage_tier: StorageTier,
         ) {
             // Mirrors the real trie's guard (token_prefix.rs): empty prefix
             // records nothing. Combined with record_success's own let-else
             // guard, empty prefixes never learn on any path.
-            if prefix_bytes.is_empty() {
+            if prepared.is_empty() {
                 return;
             }
             self.sink.0.lock().unwrap().push((
                 model.to_string(),
                 worker_id.to_string(),
-                prefix_bytes.to_vec(),
+                prepared.clone(),
             ));
         }
     }
@@ -337,14 +365,25 @@ mod tests {
         )))
     }
 
+    /// Non-empty hash card fixture (2 blocks, 1024B prefix).
+    fn card_2blocks() -> PreparedPrefix {
+        PreparedPrefix {
+            content_hashes: vec![101, 202],
+            chain_hashes: vec![101, 999],
+            total_bytes: 1024,
+            block_size: 512,
+        }
+    }
+
     #[test]
     fn record_prefix_now_records_model_worker_prefix() {
         let sink = RecordSink::default();
         let handle = handle_with(&sink);
-        KvcOrchestrator::record_prefix_now(&handle, "m", "w1", b"abcdef");
+        let card = card_2blocks();
+        KvcOrchestrator::record_prefix_now(&handle, "m", "w1", &card);
         assert_eq!(
             sink.0.lock().unwrap().clone(),
-            vec![("m".to_string(), "w1".to_string(), b"abcdef".to_vec())]
+            vec![("m".to_string(), "w1".to_string(), card)]
         );
     }
 
@@ -353,14 +392,14 @@ mod tests {
         // Empty trie slot (kvc not initialized): must not panic, no record.
         let handle: Arc<ArcSwap<Option<Arc<dyn KvIndexBackend>>>> =
             Arc::new(ArcSwap::from_pointee(None));
-        KvcOrchestrator::record_prefix_now(&handle, "m", "w1", b"abcdef");
+        KvcOrchestrator::record_prefix_now(&handle, "m", "w1", &card_2blocks());
     }
 
     #[test]
     fn record_prefix_now_noop_on_empty_prefix() {
         let sink = RecordSink::default();
         let handle = handle_with(&sink);
-        KvcOrchestrator::record_prefix_now(&handle, "m", "w1", b"");
+        KvcOrchestrator::record_prefix_now(&handle, "m", "w1", &PreparedPrefix::default());
         assert!(
             sink.0.lock().unwrap().is_empty(),
             "empty prefix must not record"
@@ -509,7 +548,14 @@ mod tests {
         let (orch, handle, router) = closed_loop_rig();
         let req = req_with_marker("alpha");
         let r1 = route_once(&orch, &router, &req).await;
-        assert!(!r1.prefix_bytes.is_empty(), "prefix must be computed");
+        assert!(!r1.prepared.is_empty(), "prefix must be computed");
+        // The card counts FULL blocks only (len / 512, tail dropped) — the
+        // same contract as prepare_prefix / record_request_prefix.
+        assert_eq!(
+            r1.prepared.total_blocks(),
+            (r1.prepared.total_bytes / 512) as u64,
+            "hash card block count must equal the serialized length's full blocks"
+        );
         let r2 = route_once(&orch, &router, &req).await;
         assert_eq!(r2.kv_hit_blocks, Some(0), "second route must stay cold");
         let blocks = (**handle.load())
@@ -530,8 +576,8 @@ mod tests {
         let req = req_with_marker("alpha");
 
         let r1 = route_once(&orch, &router, &req).await;
-        // 模拟 handler 的 Ok 分支（routes.rs 六处接线的等价调用）：
-        orch.record_success("m", r1.provider.kv_worker_id(), &r1.prefix_bytes);
+        // 模拟 handler 的 Ok 分支（routes.rs 六处接线的等价调用——按值移动卡片）：
+        orch.record_success("m", r1.provider.kv_worker_id(), r1.prepared);
         assert!(
             wait_for_blocks(&handle, 1).await,
             "record_success must land in the trie"

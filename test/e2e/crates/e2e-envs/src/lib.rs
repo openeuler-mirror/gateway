@@ -44,6 +44,11 @@ pub struct EnvParams {
     pub model_list_yaml: Option<String>,
     /// 回退链用例的 rollback_targets 节（seed 源）。
     pub rollback_targets_yaml: Option<String>,
+    /// router_settings.schedule_policy（空库首启 seed 进 boom_router_policy；
+    /// G-kvc 传 kvc_aware）。
+    pub schedule_policy: Option<String>,
+    /// 压测台架：rate_limit 兜底关闭（见 config.rs）。
+    pub rate_limit_disabled: bool,
 }
 
 pub struct GatewayHandle {
@@ -159,6 +164,8 @@ pub async fn start_env(root: &std::path::Path, params: &EnvParams) -> anyhow::Re
                 quota_sync_interval_secs: QUOTA_SYNC_INTERVAL_SECS,
                 model_list_yaml: params.model_list_yaml.clone(),
                 rollback_targets_yaml: params.rollback_targets_yaml.clone(),
+                schedule_policy: params.schedule_policy.clone(),
+                rate_limit_disabled: params.rate_limit_disabled,
             },
         )?;
         let log = run_root.join("logs").join(format!("{}.log", inst.name));
@@ -230,7 +237,7 @@ pub async fn start_env(root: &std::path::Path, params: &EnvParams) -> anyhow::Re
     })
 }
 
-async fn probe_health(base_url: &str, instance_id: &str, name: &str) -> anyhow::Result<()> {
+pub async fn probe_health(base_url: &str, instance_id: &str, name: &str) -> anyhow::Result<()> {
     let client = health_client();
     // 慢容器 boot 可放宽探活窗口；默认 60s
     let timeout = std::time::Duration::from_secs(

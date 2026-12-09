@@ -17,6 +17,12 @@ pub struct RenderConfig {
     pub model_list_yaml: Option<String>,
     /// 回退链用例：rollback_targets 节（模型 → 跨模型回退目标，seed 源）。
     pub rollback_targets_yaml: Option<String>,
+    /// 调度策略（router_settings.schedule_policy 的 seed 值；空库首启 seed
+    /// 进 boom_router_policy）。kvc 用例组传 kvc_aware；缺省 round_robin。
+    pub schedule_policy: Option<String>,
+    /// 压测台架：渲染 `rate_limit.enabled=false`（关兜底限流，否则默认
+    /// 60rpm 会拦掉压测流量——回退链压测备忘录的坑）。
+    pub rate_limit_disabled: bool,
 }
 
 pub fn render(cfg: &RenderConfig) -> String {
@@ -32,7 +38,7 @@ general_settings:
   database_url: "{dsn}"
 
 router_settings:
-  schedule_policy: round_robin
+  schedule_policy: {policy}
 
 quota_sync:
   interval_secs: {interval}
@@ -43,6 +49,7 @@ quota_sync:
         master_key = cfg.master_key,
         dsn = cfg.dsn,
         interval = cfg.quota_sync_interval_secs,
+        policy = cfg.schedule_policy.as_deref().unwrap_or("round_robin"),
     );
 
     // model_list：覆盖形态（回退链）优先；否则默认单模型。
@@ -61,13 +68,24 @@ quota_sync:
         Some(t) => format!("\nrollback_targets:\n{}", indent_yaml(t)),
         None => String::new(),
     };
-    format!("{head}{model_list}{targets}")
+    let rate_limit_off = if cfg.rate_limit_disabled {
+        "\nrate_limit:\n  enabled: false\n".to_string()
+    } else {
+        String::new()
+    };
+    format!("{head}{model_list}{targets}{rate_limit_off}")
 }
 
 /// 把覆盖 YAML 文本整体缩进两格（嵌入 model_list:/rollback_targets: 节下）。
 fn indent_yaml(s: &str) -> String {
     s.lines()
-        .map(|l| if l.trim().is_empty() { String::new() } else { format!("  {l}") })
+        .map(|l| {
+            if l.trim().is_empty() {
+                String::new()
+            } else {
+                format!("  {l}")
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n")
         + "\n"

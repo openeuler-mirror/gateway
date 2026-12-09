@@ -566,15 +566,25 @@ fn response_finish_reason_mapping() {
     assert!(openai_response_to_anthropic(&r).stop_reason.is_none());
 }
 
-/// DT-ANT-29：usage 字段透传到 AnthropicUsage。
+/// DT-ANT-29：usage 换算遵循 !158 折算语义——内部 `Usage.prompt_tokens` 是
+/// OpenAI 式全量（uncached+cache_read+cache_creation），Anthropic 线上
+/// `input_tokens` 只含未缓存前缀，换算时把缓存份额减回去；三个字段之和
+/// 守恒（Claude Code 等客户端对三字段求和计上下文，不得重复计数）。
 #[test]
 fn response_usage_passthrough() {
     let r = resp_with(MessageContent::Text("x".into()), None, None, Some("stop"));
     let a = openai_response_to_anthropic(&r);
-    assert_eq!(a.usage.input_tokens, 10);
+    assert_eq!(a.usage.input_tokens, 0, "10 - 7(cache_read) - 3(cache_creation)");
     assert_eq!(a.usage.output_tokens, 5);
     assert_eq!(a.usage.cache_creation_input_tokens, Some(3));
     assert_eq!(a.usage.cache_read_input_tokens, Some(7));
+    // 守恒：折算后三字段之和 == 内部全量 prompt_tokens
+    assert_eq!(
+        a.usage.input_tokens as u64
+            + a.usage.cache_read_input_tokens.unwrap_or(0) as u64
+            + a.usage.cache_creation_input_tokens.unwrap_or(0) as u64,
+        10
+    );
 }
 
 /// DT-ANT-30：生成的 message id 以 msg_ 前缀。

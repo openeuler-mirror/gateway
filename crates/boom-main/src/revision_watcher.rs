@@ -231,6 +231,17 @@ fn build_instance_telemetry(
     }
 }
 
+/// Dispatch priority: lower rank dispatches first. Only intra-dependent
+/// pairs need a defined order (plan → assignment: bindings reference plan
+/// rows); everything else is alphabetical for determinism.
+fn category_dispatch_rank(category: &str) -> u8 {
+    match category {
+        boom_state::CATEGORY_PLAN => 0,
+        boom_state::CATEGORY_ASSIGNMENT => 1,
+        _ => 2,
+    }
+}
+
 /// Poll the revision counters and reconcile changed categories. The
 /// baseline snapshot is taken AFTER startup seed/reconcile finished (this
 /// task spawns later), so boot-time bumps do not trigger redundant work.
@@ -293,7 +304,18 @@ pub fn spawn_revision_watcher(state: AppState, mut shutdown: Receiver<()>) {
             // of any lost signal (failed bump, failed dispatch, a deleted
             // revision row) to one full-reconcile interval.
             let full = polls.is_multiple_of(boom_state::FULL_RECONCILE_EVERY_POLLS);
-            for (category, rev) in &current {
+            // Fixed dispatch order — plan BEFORE assignment. HashMap iteration
+            // is seed-random: when both categories change in the same poll and
+            // assignment goes first, restore_assignments lands bindings whose
+            // plan isn't in the (possibly still empty) PlanStore. The trailing
+            // retain-pass is gone (see reconcile_assignments_from_db), so
+            // order alone no longer breaks convergence — but plan-first keeps
+            // the common first-dispatch case live immediately (no one-poll
+            // window of default-plan fallback) and makes the dispatch
+            // deterministic for debugging.
+            let mut ordered: Vec<(&String, &i64)> = current.iter().collect();
+            ordered.sort_by_key(|(cat, _)| category_dispatch_rank(cat));
+            for (category, rev) in ordered {
                 let changed = last.get(category) != Some(rev);
                 let force = full && category != boom_state::CATEGORY_AUTH;
                 if !changed && !force {

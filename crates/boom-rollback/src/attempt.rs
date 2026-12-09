@@ -307,7 +307,7 @@ where
             &s1_cands,
             route.key_hash,
             route.input_chars,
-            route.prefix_bytes,
+            route.prepared,
         );
         if picked.is_none() {
             // Non-empty candidates always yield a selection in practice;
@@ -508,7 +508,7 @@ where
         &s2_cands,
         route.key_hash,
         route.input_chars,
-        route.prefix_bytes,
+        route.prepared,
     ) else {
         ctx.stats
             .record_s2_no_target(route.model, Some(first_error), from_id);

@@ -1,4 +1,5 @@
 use arc_swap::ArcSwap;
+use boom_core::kv_event::PreparedPrefix;
 use boom_core::provider::Provider;
 use std::sync::Arc;
 
@@ -104,17 +105,24 @@ impl Router {
     }
 
     /// KV-cache aware routing: resolves candidates then delegates to
-    /// `select_with_context()` with token IDs. Returns a [`Selection`] whose
-    /// `kv_hit_ratio` lets the gateway choose full vs incremental reporting.
+    /// `select_with_context()` with the request's pre-hashed prefix. Returns
+    /// a [`Selection`] whose `kv_hit_ratio` lets the gateway choose full vs
+    /// incremental reporting.
     pub fn select_provider_with_prefix(
         &self,
         model: &str,
         key_hash: Option<&str>,
         input_chars: u64,
-        prefix_bytes: &[u8],
+        prepared: &PreparedPrefix,
     ) -> Option<Selection> {
         let candidates = self.resolve_candidates(model)?;
-        self.policy.load().inner.select_with_context(model, &candidates, key_hash, input_chars, prefix_bytes)
+        self.policy.load().inner.select_with_context(
+            model,
+            &candidates,
+            key_hash,
+            input_chars,
+            prepared,
+        )
     }
 
     /// Public access to candidate providers for a model.
@@ -129,15 +137,18 @@ impl Router {
         candidates: &[Arc<dyn Provider>],
         key_hash: Option<&str>,
         input_chars: u64,
-        prefix_bytes: &[u8],
+        prepared: &PreparedPrefix,
     ) -> Option<Selection> {
         if candidates.is_empty() {
             return None;
         }
-        self.policy
-            .load()
-            .inner
-            .select_with_context(model, candidates, key_hash, input_chars, prefix_bytes)
+        self.policy.load().inner.select_with_context(
+            model,
+            candidates,
+            key_hash,
+            input_chars,
+            prepared,
+        )
     }
 
     /// Resolve model name to a list of candidate providers.

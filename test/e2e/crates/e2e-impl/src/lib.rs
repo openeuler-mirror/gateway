@@ -2,6 +2,7 @@
 //! 红线：新用例先入台账（cases/），再在此登记；ID 与台账一一对应（bind-check 校验）。
 
 pub mod broadcast;
+pub mod kvc;
 pub mod metering;
 pub mod rollback;
 
@@ -15,6 +16,8 @@ pub enum EnvGroup {
     GFault,
     /// 通用回退链（rollback-design.md）：单实例 + 多模型池 + 目标 seed。
     GRollback,
+    /// kvc_aware 前缀亲和（kvc.rs）：单实例 + 单模型双部署 + kvc_aware 策略。
+    GKvc,
 }
 
 /// 用例函数：输入就绪环境，输出证据行；Err = 失败（带 divergence）
@@ -38,5 +41,6 @@ pub fn all_cases() -> Vec<&'static CaseEntry> {
     all.extend(metering::ALL);
     all.extend(broadcast::ALL);
     all.extend(rollback::ALL);
+    all.extend(kvc::ALL);
     all
 }

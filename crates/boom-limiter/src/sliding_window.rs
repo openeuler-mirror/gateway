@@ -1044,6 +1044,27 @@ impl SlidingWindowLimiter {
             .insert(cache_key, CumulativeEntry { value: 0, g: value });
     }
 
+    /// Shared-mode pull hydration for ONE cumulative row — the atomic
+    /// replacement for the get_mut-miss→`restore_cumulative` pair.
+    ///
+    /// The old two-step released the shard lock between the lookup and the
+    /// insert. A request thread landing in that gap (`add_cumulative`:
+    /// `entry().or_default()` + `value += delta`) had its freshly created
+    /// `{delta, 0}` entry OVERWRITTEN by `{0, g}` — the unpushed local delta
+    /// vanished (and its dirty-mark retired with a zero payload on the next
+    /// cycle), permanently undercounting that key's usage and over-admitting
+    /// multi-instance quota. `DashMap::entry` holds the shard lock across
+    /// find-or-insert, so both interleavings are correct:
+    /// request-first → `and_modify` refreshes only `g`, delta survives and
+    /// pushes next cycle; pull-first → request adds its delta on top of the
+    /// hydrated base.
+    fn hydrate_or_refresh_cumulative(&self, cache_key: &str, g: i64) {
+        self.cumulative
+            .entry(cache_key.to_string())
+            .and_modify(|e| e.g = g)
+            .or_insert_with(|| CumulativeEntry { value: 0, g });
+    }
+
     /// Remove all expired window entries. Returns count removed.
     pub fn cleanup_expired(&self) -> usize {
         let now = now_epoch_secs();
@@ -1390,13 +1411,18 @@ impl SlidingWindowLimiter {
         if win_deltas.is_empty()
             && cum_deltas.is_empty()
             && snapshot_writes.is_empty()
-            && (!pull || (pull_window_keys.is_empty() && self.cumulative.is_empty()))
+            && !pull
         {
-            // Nothing to push this cycle. Retire the batch anyway: every key
-            // in it carried no payload (zero-valued or entry gone), so
-            // leaving it dirty would only accumulate idle keys. Cumulative
-            // keys count as pull work in shared mode — an idle instance
-            // (windows all expired/cleaned) still refreshes its bases.
+            // Nothing to push and nothing to pull (non-shared bases are
+            // purely local). Retire the batch anyway: every key in it carried
+            // no payload (zero-valued or entry gone), so leaving it dirty
+            // would only accumulate idle keys.
+            //
+            // Shared mode NEVER takes this exit: the cumulative refresh below
+            // is pull work even on a fully idle instance — a row created by a
+            // peer after this instance's boot must still hydrate the decision
+            // base, or the first request for that key judges quota from a 0
+            // base (MI-019 first-touch blind spot).
             let pushed: HashMap<String, i64> = snapshot_writes.iter().cloned().collect();
             self.confirm_pushed_dirty(&dirty_cum, &pushed);
             return Ok(stats);
@@ -1508,20 +1534,20 @@ impl SlidingWindowLimiter {
                 .fetch_all(&mut tx)
                 .await?;
             }
-            if !self.cumulative.is_empty() {
-                // Refresh every cumulative key we track locally, not just
-                // this cycle's dirty set: a key can be pushed only by peers
-                // (we took it over from them, or traffic is lopsided), and
-                // a stale base silently undercounts budget/total limits.
-                let keys: Vec<String> = self.cumulative.iter().map(|e| e.key().clone()).collect();
-                pulled_cum = qa::<(String, i64)>(
-                    r#"SELECT cache_key, value FROM boom_rate_limit_cumulative
-                       WHERE cache_key = ANY($1)"#,
-                )
-                .bind(&keys)
-                .fetch_all(&mut tx)
-                .await?;
-            }
+            // Full-table cumulative refresh in shared mode — NOT just
+            // locally-tracked keys. A row created by a peer after this
+            // instance's boot restore (a key we have never served) must
+            // still hydrate the decision base, or the first request for
+            // that key would judge quota from a 0 base while the global
+            // total is already over the limit (MI-019 first-touch blind
+            // spot). Scale note: boot restore reads the whole table and
+            // a long-lived instance's local key set converges to the
+            // same size — this is that same read, kept fresh.
+            pulled_cum = qa::<(String, i64)>(
+                r#"SELECT cache_key, value FROM boom_rate_limit_cumulative"#,
+            )
+            .fetch_all(&mut tx)
+            .await?;
         }
 
         tx.commit().await?;
@@ -1552,9 +1578,11 @@ impl SlidingWindowLimiter {
             }
         }
         for (k, v) in &pulled_cum {
-            if let Some(mut e) = self.cumulative.get_mut(k.as_str()) {
-                e.value_mut().g = *v;
-            }
+            // Hydrate first-sight keys (MI-019: a peer-created row must seed
+            // this instance's decision base) AND refresh known ones — one
+            // atomic entry() per key, preserving any concurrently-created
+            // local unpushed delta (see the method's race doc).
+            self.hydrate_or_refresh_cumulative(k, *v);
         }
         stats.pulled_windows = pulled_win.len();
         stats.pulled_cumulative = pulled_cum.len();
@@ -1983,6 +2011,54 @@ impl SlidingWindowLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── Pull hydration (MI-019 fix + review #204 race) ──
+
+    #[test]
+    fn hydrate_first_sight_seeds_boot_restore_shape() {
+        // Missing key → {value: 0, g: row} — same shape boot restore builds.
+        let limiter = SlidingWindowLimiter::new();
+        limiter.hydrate_or_refresh_cumulative("kc:first-sight", 42);
+        let e = limiter.cumulative.get("kc:first-sight").unwrap();
+        assert_eq!((e.value, e.g), (0, 42));
+    }
+
+    #[test]
+    fn hydrate_existing_refreshes_base_only() {
+        // Known key → only the global base moves; local slots untouched.
+        let limiter = SlidingWindowLimiter::new();
+        limiter
+            .cumulative
+            .insert("kc:k".into(), CumulativeEntry { value: 7, g: 3 });
+        limiter.hydrate_or_refresh_cumulative("kc:k", 100);
+        let e = limiter.cumulative.get("kc:k").unwrap();
+        assert_eq!((e.value, e.g), (7, 100), "unpushed delta must survive");
+    }
+
+    #[test]
+    fn hydrate_after_concurrent_add_preserves_delta() {
+        // The race the entry-atomicity closes: a request thread created
+        // {delta, 0} (add_cumulative's entry().or_default() + +=) BEFORE
+        // the pull's insert landed. The old get_mut-miss→insert pair
+        // overwrote this to {0, g} — delta lost forever (quota undercount,
+        // multi-instance over-admission). entry() makes refresh see the
+        // concurrent entry and only set g.
+        let limiter = SlidingWindowLimiter::new();
+        let key = "kc:race".to_string();
+        {
+            // exactly what add_cumulative does on first sight
+            let mut entry = limiter.cumulative.entry(key.clone()).or_default();
+            entry.value_mut().value += 9;
+        }
+        // pull hydration arrives while that delta is still unpushed
+        limiter.hydrate_or_refresh_cumulative(&key, 500);
+        let e = limiter.cumulative.get(&key).unwrap();
+        assert_eq!(
+            (e.value, e.g),
+            (9, 500),
+            "concurrent unpushed delta must survive hydration"
+        );
+    }
 
     // ── Three-dimension window tests ──
 
