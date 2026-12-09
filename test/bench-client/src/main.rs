@@ -74,6 +74,13 @@ struct Args {
     /// Request timeout (seconds).
     #[arg(long, default_value_t = 120)]
     request_timeout_secs: u64,
+
+    /// Generate ONE prompt (prompt_max bytes) at startup and reuse it for
+    /// every request — kvc 前缀亲和内存对比用：所有请求共享同一前缀，
+    /// trie 收敛到单链，排除随机前缀带来的 trie/LRU/TTL-timer 双侧同量
+    /// 爬坡噪声，让 kvc 前缀内存策略成为唯一变量。
+    #[arg(long, default_value_t = false)]
+    shared_prefix: bool,
 }
 
 // ── Shared state ────────────────────────────────────────────────────────
@@ -84,6 +91,8 @@ struct Shared {
     key_counts: Arc<Vec<AtomicU64>>,
     pool_bytes: Vec<u8>,
     args: Args,
+    /// shared_prefix 模式下的固定 prompt（空 = 每请求随机）。
+    fixed_prompt: Option<String>,
 }
 
 enum Outcome {
@@ -150,6 +159,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
 
     let pool_bytes = generate_pool();
+    let fixed_prompt = if args.shared_prefix {
+        // 长度取 prompt_max（shared 模式下 min==max 的约定；若给了区间则
+        // 用 max，并打 warn 提醒区间无意义）。
+        if args.prompt_min != args.prompt_max {
+            eprintln!("[warn] --shared-prefix 模式下 prompt 区间无意义，统一用 prompt_max={}", args.prompt_max);
+        }
+        Some(random_string(&pool_bytes, args.prompt_max))
+    } else {
+        None
+    };
 
     let key_counts = Arc::new(
         args.keys
@@ -162,6 +181,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         keys: args.keys.clone(),
         key_counts: key_counts.clone(),
         pool_bytes,
+        fixed_prompt,
         args: args.clone(),
     });
 
@@ -342,12 +362,17 @@ async fn send_one(shared: &Shared) -> Outcome {
     let key_index = rand::thread_rng().gen_range(0..shared.keys.len());
     let key = &shared.keys[key_index];
     shared.key_counts[key_index].fetch_add(1, Ordering::Relaxed);
-    let prompt_len = if shared.args.prompt_min == shared.args.prompt_max {
-        shared.args.prompt_min
-    } else {
-        rand::thread_rng().gen_range(shared.args.prompt_min..=shared.args.prompt_max)
+    let prompt: String = match &shared.fixed_prompt {
+        Some(fixed) => fixed.clone(),
+        None => {
+            let prompt_len = if shared.args.prompt_min == shared.args.prompt_max {
+                shared.args.prompt_min
+            } else {
+                rand::thread_rng().gen_range(shared.args.prompt_min..=shared.args.prompt_max)
+            };
+            random_string(&shared.pool_bytes, prompt_len)
+        }
     };
-    let prompt = random_string(&shared.pool_bytes, prompt_len);
 
     let (path, body) = build_request(&shared.args, &prompt);
     let body_bytes = body.len() as u64;

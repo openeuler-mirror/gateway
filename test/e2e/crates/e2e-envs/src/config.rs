@@ -20,6 +20,9 @@ pub struct RenderConfig {
     /// 调度策略（router_settings.schedule_policy 的 seed 值；空库首启 seed
     /// 进 boom_router_policy）。kvc 用例组传 kvc_aware；缺省 round_robin。
     pub schedule_policy: Option<String>,
+    /// 压测台架：渲染 `rate_limit.enabled=false`（关兜底限流，否则默认
+    /// 60rpm 会拦掉压测流量——回退链压测备忘录的坑）。
+    pub rate_limit_disabled: bool,
 }
 
 pub fn render(cfg: &RenderConfig) -> String {
@@ -65,7 +68,12 @@ quota_sync:
         Some(t) => format!("\nrollback_targets:\n{}", indent_yaml(t)),
         None => String::new(),
     };
-    format!("{head}{model_list}{targets}")
+    let rate_limit_off = if cfg.rate_limit_disabled {
+        "\nrate_limit:\n  enabled: false\n".to_string()
+    } else {
+        String::new()
+    };
+    format!("{head}{model_list}{targets}{rate_limit_off}")
 }
 
 /// 把覆盖 YAML 文本整体缩进两格（嵌入 model_list:/rollback_targets: 节下）。
