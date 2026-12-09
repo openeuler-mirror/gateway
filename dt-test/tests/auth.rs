@@ -79,7 +79,10 @@ fn hash_token_is_sha256_of_whole_raw_key() {
 async fn master_key_authenticates_with_full_access() {
     let auth = DbAuthenticator::new(None, Some("sk-master-123".to_string()));
 
-    let id = auth.authenticate("sk-master-123").await.expect("master key accepted");
+    let id = auth
+        .authenticate("sk-master-123")
+        .await
+        .expect("master key accepted");
     assert_eq!(id.key_hash, "master");
     assert_eq!(id.key_name.as_deref(), Some("master"));
     assert_eq!(id.key_alias.as_deref(), Some("master"));
@@ -90,10 +93,15 @@ async fn master_key_authenticates_with_full_access() {
     assert_eq!(id.spend, 0.0);
 
     // 同长错误键（常量时间比较逐字节路径）
-    let err = auth.authenticate("sk-master-124").await.err().expect("wrong key");
-    assert!(matches!(err, boom_core::GatewayError::AuthError(ref m) if m.contains("Invalid API key")));
+    let err = auth
+        .authenticate("sk-master-124")
+        .await
+        .expect_err("wrong key");
+    assert!(
+        matches!(err, boom_core::GatewayError::AuthError(ref m) if m.contains("Invalid API key"))
+    );
     // 异长错误键（长度不等短路）
-    let err = auth.authenticate("short").await.err().expect("wrong length");
+    let err = auth.authenticate("short").await.expect_err("wrong length");
     assert!(matches!(err, boom_core::GatewayError::AuthError(_)));
 }
 
@@ -101,9 +109,17 @@ async fn master_key_authenticates_with_full_access() {
 #[tokio::test]
 async fn no_master_no_db_rejects_everything() {
     let auth = DbAuthenticator::new(None, None);
-    let err = auth.authenticate("sk-master-123").await.err().expect("rejected");
-    assert!(matches!(err, boom_core::GatewayError::AuthError(ref m) if m.contains("Invalid API key")));
-    let err = auth.authenticate("sk-anything-else").await.err().expect("rejected too");
+    let err = auth
+        .authenticate("sk-master-123")
+        .await
+        .expect_err("rejected");
+    assert!(
+        matches!(err, boom_core::GatewayError::AuthError(ref m) if m.contains("Invalid API key"))
+    );
+    let err = auth
+        .authenticate("sk-anything-else")
+        .await
+        .expect_err("rejected too");
     assert!(matches!(err, boom_core::GatewayError::AuthError(_)));
 }
 
@@ -119,7 +135,9 @@ async fn check_model_access_matrix() {
 
     let id = identity(vec!["gpt-4"]);
     assert!(auth.check_model_access(&id, "gpt-4").is_ok());
-    let err = auth.check_model_access(&id, "claude-3").err().expect("denied");
+    let err = auth
+        .check_model_access(&id, "claude-3")
+        .expect_err("denied");
     assert!(matches!(err, boom_core::GatewayError::ModelNotAllowed(ref m) if m == "claude-3"));
 
     let open = identity(vec![]);
@@ -134,7 +152,10 @@ async fn check_model_access_matrix() {
 #[tokio::test]
 async fn lookup_key_aliases_without_db_returns_empty() {
     let auth = DbAuthenticator::new(None, None);
-    assert!(auth.lookup_key_aliases(&["hash-1", "hash-2"]).await.is_empty());
+    assert!(auth
+        .lookup_key_aliases(&["hash-1", "hash-2"])
+        .await
+        .is_empty());
     assert!(auth.lookup_key_aliases(&[]).await.is_empty());
 }
 

@@ -155,24 +155,26 @@ pub fn hash_key(key: &str) -> String {
 ///
 /// ```ignore
 /// #[no_mangle]
-/// pub extern "C" fn pre_auth(
+/// pub unsafe extern "C" fn pre_auth(
 ///     req: *const u8, req_len: u32,
 ///     out: *mut u8, out_cap: u32, out_len: *mut u32,
 /// ) -> i32 {
-///     boom_hooks_sdk::pre_auth_entry(req, req_len, out, out_cap, out_len, |req| {
-///         // user logic here
-///         Ok(boom_hooks_sdk::PreAuthResponse {
-///             action: boom_hooks_sdk::PreAuthAction::Continue,
-///             headers: std::collections::HashMap::new(),
+///     unsafe {
+///         boom_hooks_sdk::pre_auth_entry(req, req_len, out, out_cap, out_len, |req| {
+///             // user logic here
+///             Ok(boom_hooks_sdk::PreAuthResponse {
+///                 action: boom_hooks_sdk::PreAuthAction::Continue,
+///                 headers: std::collections::HashMap::new(),
+///             })
 ///         })
-///     })
+///     }
 /// }
 /// ```
 ///
 /// # Safety
 /// Pointers must be valid for their stated lengths. The gateway is the only
 /// intended caller and constructs them from Rust slices.
-pub fn pre_auth_entry<F>(
+pub unsafe fn pre_auth_entry<F>(
     req_ptr: *const u8,
     req_len: u32,
     out_ptr: *mut u8,
@@ -185,9 +187,7 @@ where
 {
     let result = std::panic::catch_unwind(|| {
         // Safety: caller (gateway) passes a valid slice.
-        let req_bytes = unsafe {
-            std::slice::from_raw_parts(req_ptr, req_len as usize)
-        };
+        let req_bytes = unsafe { std::slice::from_raw_parts(req_ptr, req_len as usize) };
         let req: PreAuthRequest = match serde_json::from_slice(req_bytes) {
             Ok(r) => r,
             Err(e) => return Err(HookError::internal(format!("deserialize req: {e}"))),
@@ -249,7 +249,11 @@ where
 /// Pass the raw config bytes (or None) to a closure. Returns 0 on success,
 /// 3 on any error or panic. Plugins use this so they don't have to write
 /// the catch_unwind boilerplate themselves.
-pub fn hook_init_entry<F>(config_ptr: *const u8, config_len: u32, handler: F) -> i32
+///
+/// # Safety
+/// `config_ptr` must be valid for `config_len` bytes when non-null. The
+/// gateway is the only intended caller and constructs it from a Rust slice.
+pub unsafe fn hook_init_entry<F>(config_ptr: *const u8, config_len: u32, handler: F) -> i32
 where
     F: Fn(Option<&str>) -> Result<(), HookError> + std::panic::RefUnwindSafe,
 {
@@ -258,9 +262,7 @@ where
             None
         } else {
             // Safety: caller (gateway) passes valid slice.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(config_ptr, config_len as usize)
-            };
+            let bytes = unsafe { std::slice::from_raw_parts(config_ptr, config_len as usize) };
             Some(std::str::from_utf8(bytes).unwrap_or(""))
         };
         handler(config)
@@ -285,14 +287,17 @@ mod tests {
         let req_bytes = serde_json::to_vec(&req).unwrap();
         let mut buf = vec![0u8; RESPONSE_BUF_SIZE_FOR_TESTS];
         let mut out_len: u32 = 0;
-        let rc = pre_auth_entry(
-            req_bytes.as_ptr(),
-            req_bytes.len() as u32,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            &mut out_len,
-            handler,
-        );
+        // Safety: pointers derive from the local buffers above.
+        let rc = unsafe {
+            pre_auth_entry(
+                req_bytes.as_ptr(),
+                req_bytes.len() as u32,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut out_len,
+                handler,
+            )
+        };
         buf.truncate(out_len as usize);
         (rc, buf)
     }
@@ -521,9 +526,7 @@ mod tests {
             headers: HashMap::new(),
             model_name: None,
         };
-        let (rc, body) = run_pre_auth(req, |_| {
-            Err(HookError::Reject("missing ucid".into()))
-        });
+        let (rc, body) = run_pre_auth(req, |_| Err(HookError::Reject("missing ucid".into())));
         assert_eq!(rc, return_codes::BUSINESS);
         let resp: PreAuthResponse = serde_json::from_slice(&body).unwrap();
         match resp.action {
@@ -539,9 +542,7 @@ mod tests {
             headers: HashMap::new(),
             model_name: None,
         };
-        let (rc, _body) = run_pre_auth(req, |_| {
-            Err(HookError::Internal("db down".into()))
-        });
+        let (rc, _body) = run_pre_auth(req, |_| Err(HookError::Internal("db down".into())));
         assert_eq!(rc, return_codes::INTERNAL);
     }
 
@@ -562,53 +563,66 @@ mod tests {
         let bad_bytes = b"not json at all";
         let mut buf = vec![0u8; 64 * 1024];
         let mut out_len: u32 = 0;
-        let rc = pre_auth_entry(
-            bad_bytes.as_ptr(),
-            bad_bytes.len() as u32,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            &mut out_len,
-            |_| Ok(PreAuthResponse {
-                action: PreAuthAction::Continue,
-                headers: HashMap::new(),
-            }),
-        );
+        // Safety: pointers derive from the local buffers above.
+        let rc = unsafe {
+            pre_auth_entry(
+                bad_bytes.as_ptr(),
+                bad_bytes.len() as u32,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut out_len,
+                |_| {
+                    Ok(PreAuthResponse {
+                        action: PreAuthAction::Continue,
+                        headers: HashMap::new(),
+                    })
+                },
+            )
+        };
         assert_eq!(rc, return_codes::INTERNAL);
     }
 
     #[test]
     fn hook_init_entry_passes_config_through() {
         let cfg = b"{\"prefix\":\"sk-customer-\"}";
-        let rc = hook_init_entry(cfg.as_ptr(), cfg.len() as u32, |config| {
-            assert_eq!(config, Some("{\"prefix\":\"sk-customer-\"}"));
-            Ok(())
-        });
+        // Safety: cfg pointer derives from the local byte slice.
+        let rc = unsafe {
+            hook_init_entry(cfg.as_ptr(), cfg.len() as u32, |config| {
+                assert_eq!(config, Some("{\"prefix\":\"sk-customer-\"}"));
+                Ok(())
+            })
+        };
         assert_eq!(rc, return_codes::OK);
     }
 
     #[test]
     fn hook_init_entry_null_config_passes_none() {
-        let rc = hook_init_entry(std::ptr::null(), 0, |config| {
-            assert!(config.is_none());
-            Ok(())
-        });
+        let rc = unsafe {
+            hook_init_entry(std::ptr::null(), 0, |config| {
+                assert!(config.is_none());
+                Ok(())
+            })
+        };
         assert_eq!(rc, return_codes::OK);
     }
 
     #[test]
     fn hook_init_entry_error_returns_internal() {
         let cfg = b"cfg";
-        let rc = hook_init_entry(cfg.as_ptr(), cfg.len() as u32, |_| {
-            Err(HookError::Internal("init failed".into()))
-        });
+        // Safety: cfg pointer derives from the local byte slice.
+        let rc = unsafe {
+            hook_init_entry(cfg.as_ptr(), cfg.len() as u32, |_| {
+                Err(HookError::Internal("init failed".into()))
+            })
+        };
         assert_eq!(rc, return_codes::INTERNAL);
     }
 
     #[test]
     fn hook_init_entry_panicking_returns_internal() {
         let cfg = b"cfg";
-        let rc = hook_init_entry(cfg.as_ptr(), cfg.len() as u32, |_| panic!("boom"));
+        // Safety: cfg pointer derives from the local byte slice.
+        let rc = unsafe { hook_init_entry(cfg.as_ptr(), cfg.len() as u32, |_| panic!("boom")) };
         assert_eq!(rc, return_codes::INTERNAL);
     }
 }
-

@@ -1082,19 +1082,20 @@ fn router_policy_name_and_swap() {
 #[test]
 fn migrations_ddl_content() {
     use boom_routing::migrations::*;
-    let ddl = deployment_ddl();
+    use boom_db::Dialect;
+    let ddl = deployment_ddl(Dialect::Pg);
     assert!(ddl.contains("boom_model_deployment"));
     assert!(ddl.contains("model_name"));
     assert!(ddl.contains("litellm_model"));
     assert!(ddl.contains("deployment_id"));
 
-    let ad = migration_add_auto_disabled();
+    let ad = migration_add_auto_disabled(Dialect::Pg);
     assert!(ad.contains("auto_disabled"));
 
-    let at = migration_add_allowed_teams();
+    let at = migration_add_allowed_teams(Dialect::Pg);
     assert!(at.contains("allowed_teams"));
 
-    let av = migration_add_visibility();
+    let av = migration_add_visibility(Dialect::Pg);
     assert!(av.contains("visibility"));
     assert!(av.contains("DEFAULT 'normal'"));
     // 有意无回填 UPDATE：旧回填永不命中且会每次重启静默重新私有化（见 migrations.rs 注释）
@@ -1106,7 +1107,7 @@ fn migrations_ddl_content() {
     assert!(bf.contains("gen_random_uuid"));
     assert!(bf.contains("IS NULL"));
 
-    let al = alias_ddl();
+    let al = alias_ddl(Dialect::Pg);
     assert!(al.contains("boom_model_alias"));
     assert!(al.contains("alias_name"));
     assert!(al.contains("target_model"));

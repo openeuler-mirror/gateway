@@ -22,7 +22,7 @@
 //! - `cached_tokens` / `input_tokens` — provider-side prompt cache.
 
 use serde::Serialize;
-use sqlx::{FromRow, PgPool};
+use boom_db::{qa, DbError, DbPool, FromRow};
 
 use crate::daily_stats::StatsRange;
 
@@ -143,11 +143,11 @@ pub struct ScheduleSnapshot {
 /// All queries share `WHERE created_at >= $1`.
 pub async fn query_schedule(
     range: StatsRange,
-    pool: &PgPool,
-) -> Result<ScheduleSnapshot, sqlx::Error> {
+    pool: &DbPool,
+) -> Result<ScheduleSnapshot, DbError> {
     let (since, bucket, total_slots) = range.window();
 
-    let policy_rows = sqlx::query_as::<_, PolicyBucketRow>(
+    let policy_rows = qa::<PolicyBucketRow>(
         r#"SELECT (FLOOR(EXTRACT(EPOCH FROM created_at) / $2) * $2)::BIGINT AS slot_epoch,
                   COALESCE(schedule_policy, 'unknown') AS policy,
                   COUNT(*)::BIGINT AS requests,
@@ -162,7 +162,7 @@ pub async fn query_schedule(
     .fetch_all(pool)
     .await?;
 
-    let ratio_rows = sqlx::query_as::<_, RatioRow>(
+    let ratio_rows = qa::<RatioRow>(
         r#"SELECT (FLOOR(EXTRACT(EPOCH FROM created_at) / $2) * $2)::BIGINT AS slot_epoch,
                   COALESCE(SUM(kv_hit_blocks), 0)::BIGINT AS sum_kv_hit,
                   COALESCE(SUM(kv_input_blocks), 0)::BIGINT AS sum_kv_input,
@@ -180,7 +180,7 @@ pub async fn query_schedule(
     .fetch_all(pool)
     .await?;
 
-    let agg_rows = sqlx::query_as::<_, PolicyAggRow>(
+    let agg_rows = qa::<PolicyAggRow>(
         r#"SELECT COALESCE(schedule_policy, 'unknown') AS policy,
                   COUNT(*)::BIGINT AS requests,
                   COUNT(CASE WHEN status_code >= 400 THEN 1 END)::BIGINT AS errors,

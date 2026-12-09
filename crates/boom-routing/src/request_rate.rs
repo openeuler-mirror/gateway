@@ -23,6 +23,12 @@ pub struct RequestRateTracker {
     counters: DashMap<String, TrackedDeployment>,
 }
 
+impl Default for RequestRateTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RequestRateTracker {
     pub fn new() -> Self {
         let counters = DashMap::new();

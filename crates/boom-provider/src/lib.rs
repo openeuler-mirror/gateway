@@ -126,8 +126,18 @@ pub fn create_provider(
     client_type_header: bool,
     max_context_tokens: Option<u64>,
 ) -> Result<Arc<dyn Provider>, GatewayError> {
-    create_provider_with_request_defaults(model, api_key, api_base, timeout, extra,
-        custom_headers, deployment_id, client_type_header, max_context_tokens, &serde_json::Map::new())
+    create_provider_with_request_defaults(
+        model,
+        api_key,
+        api_base,
+        timeout,
+        extra,
+        custom_headers,
+        deployment_id,
+        client_type_header,
+        max_context_tokens,
+        &serde_json::Map::new(),
+    )
 }
 
 /// Build a deployment with defaults applied only to OpenAI-compatible bodies.
@@ -143,8 +153,8 @@ pub fn create_provider_with_request_defaults(
     max_context_tokens: Option<u64>,
     request_defaults: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Arc<dyn Provider>, GatewayError> {
-    let (provider_type, actual_model) =
-        boom_core::provider::resolve_model_provider(model).unwrap_or_else(|| {
+    let (provider_type, actual_model) = boom_core::provider::resolve_model_provider(model)
+        .unwrap_or_else(|| {
             tracing::warn!(
                 "Cannot auto-detect provider for '{}', defaulting to openai",
                 model
@@ -304,9 +314,7 @@ pub fn create_provider_with_request_defaults(
 ///   (None,    `http://example.internal:8000/v1`) → `None` (no id → not a participant)
 ///   (`dep-1`, None)                      → `None` (gate: no api_base)
 pub fn kv_worker_id_for(deployment_id: Option<&str>, api_base: Option<&str>) -> Option<String> {
-    if api_base.map(str::trim).filter(|s| !s.is_empty()).is_none() {
-        return None;
-    }
+    api_base.map(str::trim).filter(|s| !s.is_empty())?;
     deployment_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -422,7 +430,6 @@ mod tests {
         );
     }
 }
-
 
 #[cfg(test)]
 mod provider_type_tests {

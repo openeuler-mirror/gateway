@@ -27,10 +27,7 @@ pub fn spawn_alert_reconciler(state: AppState, shutdown: tokio::sync::broadcast:
     tokio::spawn(run_alert_reconciler(state, shutdown));
 }
 
-async fn run_alert_reconciler(
-    state: AppState,
-    mut shutdown: tokio::sync::broadcast::Receiver<()>,
-) {
+async fn run_alert_reconciler(state: AppState, mut shutdown: tokio::sync::broadcast::Receiver<()>) {
     loop {
         tokio::select! {
             _ = tokio::time::sleep(RECONCILE_INTERVAL) => {}
@@ -105,20 +102,19 @@ async fn reconcile_otlp(state: &AppState) {
         None => {
             state.alerts.clear_alert(OTEL_ALERT_KEY);
         }
-        Some(snapshot) => {
-            if snapshot.status.eq_ignore_ascii_case("offline") {
-                state.alerts.raise_alert(
-                    AlertKind::OtelExporterOffline,
-                    OTEL_ALERT_KEY,
-                    snapshot.endpoint.clone(),
-                    format!(
-                        "OTLP traces exporter at '{}' is offline (consecutive probe failures: {}, traces dropped total: {})",
-                        snapshot.endpoint, snapshot.consecutive_probe_failures, snapshot.dropped_count
-                    ),
-                );
-            } else {
-                state.alerts.clear_alert(OTEL_ALERT_KEY);
-            }
+        Some(snapshot) if snapshot.status.eq_ignore_ascii_case("offline") => {
+            state.alerts.raise_alert(
+                AlertKind::OtelExporterOffline,
+                OTEL_ALERT_KEY,
+                snapshot.endpoint.clone(),
+                format!(
+                    "OTLP traces exporter at '{}' is offline (consecutive probe failures: {}, traces dropped total: {})",
+                    snapshot.endpoint, snapshot.consecutive_probe_failures, snapshot.dropped_count
+                ),
+            );
+        }
+        Some(_) => {
+            state.alerts.clear_alert(OTEL_ALERT_KEY);
         }
     }
 }

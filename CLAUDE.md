@@ -39,6 +39,7 @@ Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
 
 ```
 boom-core ← boom-auth, boom-provider, boom-config, boom-limiter, boom-audit, boom-trace
+boom-db ← boom-auth, boom-limiter, boom-audit, boom-routing, boom-state, boom-stressmon, boom-gatekeeper, boom-responses, boom-dashboard, boom-main（DB 对接层）
 boom-state ← boom-gatekeeper, boom-dashboard, boom-limiter, boom-routing, boom-audit, boom-main（第二机制叶子）
 boom-otlp ← boom-promptlog, boom-trace, boom-main（第三机制叶子）
 boom-routing → boom-core, boom-config, boom-ctxaware, boom-flowcontrol
@@ -46,6 +47,7 @@ boom-main → 依赖所有 boom-* 模块（组装层）
 boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依赖 boom-provider, boom-config）
 ```
 
+- **boom-db 是 DB 对接层**（只依赖 sqlx/tokio/tracing，不依赖任何 boom-* crate）：连接池构建（main/dashboard/log 三档 profile + 会话级超时守卫）、事务原语（begin_with_timeout）、DDL 执行原语（raw_sql 多语句、probe-first 幂等探测、lock_timeout 会话）、`boom_db_meta` 方言/版本标记、`gaussdb_upsert!` 宏。业务 crate 通过 `boom_db::DbPool` 引用池句柄（`Db` enum 的别名——PG/MySql 双 arm，bootstrap 期由 database_url 的 URL scheme 决定、不热切），不再直写 `sqlx::PgPool`；表 SQL/DDL 字符串所有权仍归各业务 crate（§3）。**方言层已落地在本 crate**（Phase 2）：业务代码只写 PG 形状 SQL 经 q()/qs() 门面——PG arm 字节直通，MySql arm 由翻译器转换（`$N` → `?` 文本序重排、`::` cast 收敛、ANY 列表摊平、ILIKE/EXTRACT/INTERVAL 等价改写、裸 `key` 保留字反引号化、未知 PG 语法 fail-fast 硬错误）+ DDL 双轨（各 crate migrations 按 `Dialect` 出两份串；MySQL 侧 TIMESTAMPTZ→DATETIME(6)、JSONB→JSON、TEXT[]→JSON、UUID→BINARY(16)、TEXT PK→VARCHAR(255)，`IF NOT EXISTS` 缺口由探针先行补齐）。Oracle 兼容另行 PoC。
 - **boom-core 是唯一的业务/机制叶子之外的存在**——所有功能模块只依赖 boom-core，不互相依赖。
 - **boom-state 是第二机制叶子**（只依赖 boom-core）：跨实例机制原语——实例心跳注册表 + 配置 revision 广播。机制 only、无业务语义；功能 crate 可依赖它收发信号，业务反应归各模块（见 §12）。
 - **boom-otlp 是第三机制叶子**（只依赖 boom-core）：OTLP/HTTP 共享传输——reqwest 客户端 + 重试（3 次指数退避驱动 Offline）+ Online/Offline 状态机 + 配置热更（ArcSwap，无客户端重建）+ 统一 Resource（service.instance.id）+ ping。两渠道各持一个 transport（状态机独立老化）；**丢数据语义归调用方**——traces 渠道失败 requeue、logs 渠道从段存储重读，transport 本身不缓存。信号语义（Span/LogRecord 转换、攒批、游标）归各信号 crate。
@@ -58,6 +60,7 @@ boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依
 | Crate | 职责 | 禁止 |
 |-------|------|------|
 | boom-core | 定义核心 trait（Provider, Authenticator, RateLimiter）和公共类型 | 不包含具体实现 |
+| boom-db | DB 对接层：连接池 profile、事务/DDL 执行原语、`boom_db_meta` 方言标记、gaussdb_upsert 宏 | 不拥有业务表 SQL/DDL（归各业务 crate）；不依赖任何 boom-* crate |
 | boom-auth | 密钥认证（SHA-256 + DB 查询 + 主密钥） | 不做路由、不做速率限制 |
 | boom-config | YAML 配置解析、环境变量展开 | 不持有运行时状态 |
 | boom-provider | 构建 Provider 实例（OpenAI/Anthropic/Bedrock 等） | 不做密钥校验、不做计费 |
@@ -85,7 +88,8 @@ boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依
 - boom-stressmon: `boom_stress_sample`（每实例 10s 峰值点 × 24h；主键 instance_id+ts_secs 墙钟对齐，写入 gaussdb_upsert 幂等）
 - boom-dashboard: `boom_config`
 - boom-main: `boom_config_meta`（seed 幂等标记 — 唯一例外：表本身属于启动编排层，由 from_config/reload 的 seed_if_empty 读写）
-- boom-auth: 读取 `LiteLLM_VerificationToken`, `LiteLLM_TeamTable`（litellm 兼容，只读）
+- boom-auth: 读取 `LiteLLM_VerificationToken`, `LiteLLM_TeamTable`（litellm 兼容，只读）；`boom_verification_token` 的 DDL 挂靠在 dashboard（auth 只读、dashboard 是唯一写方且架构禁止 dashboard 依赖 auth）
+- boom-db: `boom_db_meta`（方言/schema 版本一致性标记，多实例 fail-fast）——机制表 + 执行原语；**不拥有任何业务表**，业务表 DDL 字符串归各业务 crate，编排顺序归 boom-main migrations.rs
 
 需要跨模块写表时，通过 AdminCommand channel 或公共 API 间接操作。
 
@@ -94,7 +98,7 @@ boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依
 ```
 AppState (Clone, 整个生命周期存活)
   ├─ inner: Arc<ArcSwap<AppStateInner>>  — 热替换（config + auth + health）
-  ├─ db_pool: Option<PgPool>             — 跨 reload 存活
+  ├─ db_pool: Option<DbPool>             — 跨 reload 存活（boom_db::DbPool）
   ├─ deployment_store                    — 跨 reload 存活（DashMap）
   ├─ alias_store                         — 跨 reload 存活（DashMap）
   ├─ plan_store                          — 跨 reload 存活（DashMap）
@@ -130,7 +134,7 @@ Dashboard 需要执行写操作（创建模型、修改配置等）时：
 
 | 域 | 权威源 | 生效方式 | 多实例语义 | 例子 |
 |----|--------|----------|------------|------|
-| **私域配置**（实例级） | 本地 YAML | reload / 重启 | **永不广播**——各实例可异构（server ip/port、线程数、路径本就该不同） | server、master_key/database_url、router_settings 非全局字段（flow_control_queue_timeout_secs、rollback patterns）、prompt_log（存储旋钮：dir/segment/otlp——retention 除外；fsync/zstd/背压预算/扫描间隔/OTLP 回灌窗口 1h 为内置常量非配置）、trace（OTLP endpoint/采样）、hooks、deployment_health_check、quota_sync.interval_secs |
+| **私域配置**（实例级） | 本地 YAML | reload / 重启 | **永不广播**——各实例可异构（server ip/port、线程数、路径本就该不同） | server、master_key/database_url（**URL scheme 即方言选择**：`postgres://` 或缺省 = PG 模式；`mysql://` / `mariadb://` = MySQL 模式——bootstrap 期决定不热切，`boom_db_meta.dialect` 跨方言 fail-fast，其余 scheme 拒绝启动）、router_settings 非全局字段（flow_control_queue_timeout_secs、rollback patterns）、prompt_log（存储旋钮：dir/segment/otlp——retention 除外；fsync/zstd/背压预算/扫描间隔/OTLP 回灌窗口 1h 为内置常量非配置）、trace（OTLP endpoint/采样）、hooks、deployment_health_check、quota_sync.interval_secs |
 | **全局配置**（集群级） | 共享 DB | 写 DB + bump category → 全实例 ≤5s 增量对账 | **必须广播**（§12；广播集 == DB 权威集） | model/alias/cost、plan/assignment、key/team、blocklist、user_tag headers、decision base、trace metrics 开关、rate_limit 兜底（CATEGORY_PLAN，boom_config KV）、调度策略组（CATEGORY_ROUTER_POLICY，boom_router_policy 单行：schedule_policy / key_affinity_* / rebalance_threshold / kvc router_ttl_secs / kvc max_blocks）、行为开关三元组（CATEGORY_ROUTER_BEHAVIOR，boom_config KV `router_behavior`：enable_priority_header / strip_claude_code_attribution / forward_client_headers）、prompt_log retention 老化策略（CATEGORY_PROMPTLOG，boom_config KV `prompt_log_retention`：enabled / max_age_days / max_total_gb / disk_pct_watermark；enabled 默认 false=零老化，勾选才按策略删除；各实例按共享策略老化各自本地段目录，端点 `PUT /admin/prompt-log/retention`） |
 | **运行时覆写**（单实例临时） | 进程内存 | 即时 | 不持久、不广播，重启回归权威源值 | Logs 页 Prompt Log / Debug 快捷开关（覆写 YAML-home 字段的内存值；持久修改走 Config 页 section editor） |
 
@@ -232,6 +236,7 @@ CRUD handler（model/alias/plan/quota/blocklist/cost template 等）的写路径
 ```
 crates/                 — 全部 workspace 成员 crate
   boom-core/            — 核心 trait 和公共类型
+  boom-db/              — DB 对接层（连接池/事务/DDL 原语/方言标记，MySQL/Oracle 兼容层落位处）
   boom-state/           — 跨实例机制原语（心跳注册表 + revision 广播，第二机制叶子）
   boom-auth/            — 密钥认证（litellm 兼容）
   boom-config/          — YAML 配置解析

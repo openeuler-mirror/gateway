@@ -21,8 +21,8 @@
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::ConnectInfo;
-use axum::response::Response;
 use axum::extract::State;
+use axum::response::Response;
 use boom_core::GatewayError;
 use futures::{FutureExt, SinkExt, StreamExt, TryStreamExt};
 use std::collections::{HashMap, VecDeque};
@@ -122,16 +122,28 @@ pub async fn responses_ws(
         PreAuthOutcome::Reject(reason) => {
             let e = GatewayError::AuthError(reason);
             log_auth_error(
-                &state, &raw_key, "/v1/responses", start, &e,
-                Some(uuid::Uuid::new_v4().to_string()), client_ip, user_tags,
+                &state,
+                &raw_key,
+                "/v1/responses",
+                start,
+                &e,
+                Some(uuid::Uuid::new_v4().to_string()),
+                client_ip,
+                user_tags,
             );
             return handshake_reject(401);
         }
         PreAuthOutcome::Deny => {
             let e = GatewayError::InternalError("pre_auth hook failure (deny mode)".into());
             log_auth_error(
-                &state, &raw_key, "/v1/responses", start, &e,
-                Some(uuid::Uuid::new_v4().to_string()), client_ip, user_tags,
+                &state,
+                &raw_key,
+                "/v1/responses",
+                start,
+                &e,
+                Some(uuid::Uuid::new_v4().to_string()),
+                client_ip,
+                user_tags,
             );
             return handshake_reject(500);
         }
@@ -141,8 +153,14 @@ pub async fn responses_ws(
         Err(e) => {
             tracing::warn!(error = %e, "websocket handshake auth failed");
             log_auth_error(
-                &state, &effective_key, "/v1/responses", start, &e,
-                Some(uuid::Uuid::new_v4().to_string()), client_ip, user_tags,
+                &state,
+                &effective_key,
+                "/v1/responses",
+                start,
+                &e,
+                Some(uuid::Uuid::new_v4().to_string()),
+                client_ip,
+                user_tags,
             );
             return handshake_reject(e.status_code());
         }
@@ -150,17 +168,18 @@ pub async fn responses_ws(
     drop(inner);
 
     // Per-key concurrent connection cap (per instance).
-    let conn_guard = match WsConnectionGuard::acquire(&identity.key_hash, ws_cfg.max_connections_per_key) {
-        Some(g) => g,
-        None => {
-            tracing::info!(
-                key_alias = identity.key_alias.as_deref().unwrap_or("-"),
-                limit = ws_cfg.max_connections_per_key,
-                "websocket handshake rejected: per-key connection limit"
-            );
-            return handshake_reject(429);
-        }
-    };
+    let conn_guard =
+        match WsConnectionGuard::acquire(&identity.key_hash, ws_cfg.max_connections_per_key) {
+            Some(g) => g,
+            None => {
+                tracing::info!(
+                    key_alias = identity.key_alias.as_deref().unwrap_or("-"),
+                    limit = ws_cfg.max_connections_per_key,
+                    "websocket handshake rejected: per-key connection limit"
+                );
+                return handshake_reject(429);
+            }
+        };
 
     ws.on_upgrade(move |socket| {
         Box::pin(session_loop(
@@ -202,7 +221,9 @@ impl WsConnectionGuard {
         }
         *entry += 1;
         drop(entry);
-        Some(Self { key_hash: key_hash.to_string() })
+        Some(Self {
+            key_hash: key_hash.to_string(),
+        })
     }
 }
 
@@ -224,8 +245,8 @@ fn handshake_reject(status: u16) -> Response {
     // runs; this branch only covers pre-upgrade failures, rendered as a
     // plain status response.
     use axum::response::IntoResponse;
-    let code = axum::http::StatusCode::from_u16(status)
-        .unwrap_or(axum::http::StatusCode::FORBIDDEN);
+    let code =
+        axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::FORBIDDEN);
     (code, "websocket handshake rejected").into_response()
 }
 
@@ -247,7 +268,10 @@ impl WsOutboundEvent {
     ) -> Result<Self, String> {
         if let Some(obj) = value.as_object_mut() {
             if let Some(id) = stream_id {
-                obj.insert("stream_id".to_string(), serde_json::Value::String(id.to_string()));
+                obj.insert(
+                    "stream_id".to_string(),
+                    serde_json::Value::String(id.to_string()),
+                );
             }
         }
         let text = serde_json::to_string(&value).map_err(|e| e.to_string())?;
@@ -258,14 +282,22 @@ impl WsOutboundEvent {
     }
 }
 
-fn error_frame(status: u16, code: &str, message: String, stream_id: Option<&str>) -> WsOutboundEvent {
+fn error_frame(
+    status: u16,
+    code: &str,
+    message: String,
+    stream_id: Option<&str>,
+) -> WsOutboundEvent {
     let mut v = serde_json::json!({
         "type": "error",
         "status": status,
         "error": { "message": message, "type": "invalid_request_error", "code": code },
     });
     if let (Some(obj), Some(id)) = (v.as_object_mut(), stream_id) {
-        obj.insert("stream_id".to_string(), serde_json::Value::String(id.to_string()));
+        obj.insert(
+            "stream_id".to_string(),
+            serde_json::Value::String(id.to_string()),
+        );
     }
     // Error frames are small by construction; a serialization failure here
     // is impossible in practice — fall back to a minimal frame.
@@ -324,8 +356,16 @@ async fn complete_without_inference(
     // (force_persist OR store != false). The WS branch used to check only
     // the pool, diverging from HTTP when the flag is toggled off or
     // force_persist is on.
-    let store_cfg = state.inner.load().config.general_settings.responses_store.clone().unwrap_or_default();
-    let store_ok = state.response_store.is_enabled() && store_cfg.enabled
+    let store_cfg = state
+        .inner
+        .load()
+        .config
+        .general_settings
+        .responses_store
+        .clone()
+        .unwrap_or_default();
+    let store_ok = state.response_store.is_enabled()
+        && store_cfg.enabled
         && (store_cfg.force_persist || inner.store != Some(false));
     if store_ok {
         let history: Vec<serde_json::Value> = match &inner.previous_response_id {
@@ -358,9 +398,12 @@ async fn complete_without_inference(
     }
     for seq in [0u64, 1] {
         let ev = shell(if seq == 0 { "in_progress" } else { "completed" }, seq);
-        let _ = tx.send(WsOutboundEvent::build(ev, sid, max_event_bytes).unwrap_or_else(|e| {
-            error_frame(500, "server_error", e, sid)
-        })).await;
+        let _ = tx
+            .send(
+                WsOutboundEvent::build(ev, sid, max_event_bytes)
+                    .unwrap_or_else(|e| error_frame(500, "server_error", e, sid)),
+            )
+            .await;
     }
 }
 
@@ -438,10 +481,7 @@ impl Multiplexer {
     fn complete(&mut self, lane: &Option<String>, input_bytes: usize) -> Option<WorkItem> {
         self.bytes_used = self.bytes_used.saturating_sub(input_bytes);
         self.inflight -= 1;
-        let next = self
-            .lanes
-            .get_mut(lane)
-            .and_then(|q| q.pop_front());
+        let next = self.lanes.get_mut(lane).and_then(|q| q.pop_front());
         match next {
             Some(item) => {
                 self.queued -= 1;
@@ -529,7 +569,7 @@ async fn session_loop(
                 let ok = tokio::time::timeout(
                     send_timeout,
                     sink.send(Message::Text(frame.0.into())),
-                ).await.map_or(false, |r| r.is_ok());
+                ).await.is_ok_and(|r| r.is_ok());
                 if !ok {
                     tracing::warn!("websocket send stalled; dropping connection");
                     break;
@@ -576,7 +616,9 @@ async fn session_loop(
     );
 }
 
-enum Flow { Continue }
+enum Flow {
+    Continue,
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_client_text(
@@ -611,17 +653,28 @@ async fn handle_client_text(
             return Flow::Continue;
         }
     };
-    let stream_id: Option<String> = value.get("stream_id").and_then(|v| v.as_str()).map(str::to_string);
+    let stream_id: Option<String> = value
+        .get("stream_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     if let Some(id) = &stream_id {
         if id.chars().count() > MAX_STREAM_ID_CHARS {
-            let _ = tx.try_send(error_frame(400, "invalid_request_error",
-                format!("stream_id must be at most {MAX_STREAM_ID_CHARS} characters"), Some(id)));
+            let _ = tx.try_send(error_frame(
+                400,
+                "invalid_request_error",
+                format!("stream_id must be at most {MAX_STREAM_ID_CHARS} characters"),
+                Some(id),
+            ));
             return Flow::Continue;
         }
     }
     if value.get("type").and_then(|v| v.as_str()) != Some("response.create") {
-        let _ = tx.try_send(error_frame(400, "invalid_request_error",
-            "websocket message type must be response.create".into(), stream_id.as_deref()));
+        let _ = tx.try_send(error_frame(
+            400,
+            "invalid_request_error",
+            "websocket message type must be response.create".into(),
+            stream_id.as_deref(),
+        ));
         return Flow::Continue;
     }
 
@@ -634,7 +687,12 @@ async fn handle_client_text(
     let mut request: boom_core::responses::ResponsesRequest = match serde_json::from_value(value) {
         Ok(r) => r,
         Err(e) => {
-            let _ = tx.try_send(error_frame(400, "invalid_request_error", e.to_string(), stream_id.as_deref()));
+            let _ = tx.try_send(error_frame(
+                400,
+                "invalid_request_error",
+                e.to_string(),
+                stream_id.as_deref(),
+            ));
             return Flow::Continue;
         }
     };
@@ -644,13 +702,21 @@ async fn handle_client_text(
 
     let input_bytes = text.len();
     if !mux.lane_available(&stream_id) {
-        let _ = tx.try_send(error_frame(429, "rate_limit_exceeded",
-            format!("too many concurrent streams (max {})", mux.max_lanes), stream_id.as_deref()));
+        let _ = tx.try_send(error_frame(
+            429,
+            "rate_limit_exceeded",
+            format!("too many concurrent streams (max {})", mux.max_lanes),
+            stream_id.as_deref(),
+        ));
         return Flow::Continue;
     }
     if !mux.has_capacity(input_bytes) {
-        let _ = tx.try_send(error_frame(429, "rate_limit_exceeded",
-            "too many outstanding websocket response.create requests".into(), stream_id.as_deref()));
+        let _ = tx.try_send(error_frame(
+            429,
+            "rate_limit_exceeded",
+            "too many outstanding websocket response.create requests".into(),
+            stream_id.as_deref(),
+        ));
         return Flow::Continue;
     }
 
@@ -661,8 +727,12 @@ async fn handle_client_text(
     // generate:false). A rejected frame never occupies a lane slot or
     // byte budget.
     if let Err(e) = routes::responses_rate_preflight(state, identity, &request.model).await {
-        let _ = tx.try_send(error_frame(e.status_code(), "rate_limit_exceeded",
-            e.to_string(), stream_id.as_deref()));
+        let _ = tx.try_send(error_frame(
+            e.status_code(),
+            "rate_limit_exceeded",
+            e.to_string(),
+            stream_id.as_deref(),
+        ));
         return Flow::Continue;
     }
 
@@ -673,18 +743,52 @@ async fn handle_client_text(
         // plus up to max_history_items writes — an unbounded spawn is an
         // unbounded write amplifier, and lane FIFO also serializes same-
         // stream_id stores against generating creates on the chain.
-        let item = WorkItem { request: WsCreate { inner: request, stream_id }, input_bytes, generate: false };
+        let item = WorkItem {
+            request: WsCreate {
+                inner: request,
+                stream_id,
+            },
+            input_bytes,
+            generate: false,
+        };
         let ready = mux.admit(item);
         if let Some(ready) = ready {
-            spawn_runner_inner(runners, state.clone(), tx.clone(), headers.clone(), remote_addr, raw_key.to_string(), ready, served.clone(), ws_cfg);
+            spawn_runner_inner(
+                runners,
+                state.clone(),
+                tx.clone(),
+                headers.clone(),
+                remote_addr,
+                raw_key.to_string(),
+                ready,
+                served.clone(),
+                ws_cfg,
+            );
         }
         return Flow::Continue;
     }
 
-    let item = WorkItem { request: WsCreate { inner: request, stream_id }, input_bytes, generate: true };
+    let item = WorkItem {
+        request: WsCreate {
+            inner: request,
+            stream_id,
+        },
+        input_bytes,
+        generate: true,
+    };
     let ready = mux.admit(item);
     if let Some(ready) = ready {
-        spawn_runner_inner(runners, state.clone(), tx.clone(), headers.clone(), remote_addr, raw_key.to_string(), ready, served.clone(), ws_cfg);
+        spawn_runner_inner(
+            runners,
+            state.clone(),
+            tx.clone(),
+            headers.clone(),
+            remote_addr,
+            raw_key.to_string(),
+            ready,
+            served.clone(),
+            ws_cfg,
+        );
     }
     Flow::Continue
 }
@@ -697,7 +801,9 @@ fn value_generate(text: &str) -> Option<bool> {
     struct Probe {
         generate: Option<bool>,
     }
-    serde_json::from_str::<Probe>(text).ok().and_then(|p| p.generate)
+    serde_json::from_str::<Probe>(text)
+        .ok()
+        .and_then(|p| p.generate)
 }
 
 /// A lane runner executes its item, then keeps draining the lane's backlog
@@ -720,14 +826,19 @@ fn spawn_runner_inner(
     let stream_id = item.request.stream_id.clone();
     let input_bytes = item.input_bytes;
     let ws_cfg = ws_cfg.clone();
-    runners.spawn(guard_runner(tx.clone(), stream_id, input_bytes, async move {
-        served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if item.generate {
-            execute_create(&state, &tx, headers, remote_addr, raw_key, item, &ws_cfg).await
-        } else {
-            store_only_runner(&state, &tx, headers, raw_key, item, &ws_cfg).await
-        }
-    }));
+    runners.spawn(guard_runner(
+        tx.clone(),
+        stream_id,
+        input_bytes,
+        async move {
+            served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if item.generate {
+                execute_create(&state, &tx, headers, remote_addr, raw_key, item, &ws_cfg).await
+            } else {
+                store_only_runner(&state, &tx, headers, raw_key, item, &ws_cfg).await
+            }
+        },
+    ));
 }
 
 /// Per-frame authentication — the WS transport bypasses the RequiredAuth
@@ -757,34 +868,59 @@ async fn frame_auth(
     let effective_key = match hook_result.outcome {
         PreAuthOutcome::NoHook | PreAuthOutcome::Continue => raw_key.to_string(),
         PreAuthOutcome::Replace(new_key) => new_key,
-        PreAuthOutcome::ReplaceModel { new_key, new_model: m } => {
+        PreAuthOutcome::ReplaceModel {
+            new_key,
+            new_model: m,
+        } => {
             new_model = Some(m);
             new_key
         }
         PreAuthOutcome::Reject(reason) => {
             let e = GatewayError::AuthError(reason);
             log_auth_error(
-                state, raw_key, "/v1/responses", start, &e,
-                Some(uuid::Uuid::new_v4().to_string()), client_ip, user_tags,
+                state,
+                raw_key,
+                "/v1/responses",
+                start,
+                &e,
+                Some(uuid::Uuid::new_v4().to_string()),
+                client_ip,
+                user_tags,
             );
             return Err(e);
         }
         PreAuthOutcome::Deny => {
             let e = GatewayError::InternalError("pre_auth hook failure (deny mode)".into());
             log_auth_error(
-                state, raw_key, "/v1/responses", start, &e,
-                Some(uuid::Uuid::new_v4().to_string()), client_ip, user_tags,
+                state,
+                raw_key,
+                "/v1/responses",
+                start,
+                &e,
+                Some(uuid::Uuid::new_v4().to_string()),
+                client_ip,
+                user_tags,
             );
             return Err(e);
         }
     };
-    let identity = inner.auth.authenticate(&effective_key).await.inspect_err(|e| {
-        tracing::info!(error = %e, "websocket frame auth recheck failed");
-        log_auth_error(
-            state, &effective_key, "/v1/responses", start, e,
-            Some(uuid::Uuid::new_v4().to_string()), client_ip, user_tags,
-        );
-    })?;
+    let identity = inner
+        .auth
+        .authenticate(&effective_key)
+        .await
+        .inspect_err(|e| {
+            tracing::info!(error = %e, "websocket frame auth recheck failed");
+            log_auth_error(
+                state,
+                &effective_key,
+                "/v1/responses",
+                start,
+                e,
+                Some(uuid::Uuid::new_v4().to_string()),
+                client_ip,
+                user_tags,
+            );
+        })?;
     drop(inner);
     Ok((identity, new_model, headers))
 }
@@ -805,15 +941,21 @@ async fn store_only_runner(
     let stream_id = item.request.stream_id.clone();
     let input_bytes = item.input_bytes;
     let model = item.request.inner.model.clone();
-    let (identity, new_model, _headers) = match frame_auth(state, &headers, &raw_key, Some(&model)).await {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = tx
-                .send(error_frame(e.status_code(), "invalid_token", e.to_string(), stream_id.as_deref()))
-                .await;
-            return Some((stream_id, input_bytes));
-        }
-    };
+    let (identity, new_model, _headers) =
+        match frame_auth(state, &headers, &raw_key, Some(&model)).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tx
+                    .send(error_frame(
+                        e.status_code(),
+                        "invalid_token",
+                        e.to_string(),
+                        stream_id.as_deref(),
+                    ))
+                    .await;
+                return Some((stream_id, input_bytes));
+            }
+        };
     let mut create = item.request;
     if let Some(m) = new_model {
         create.inner.model = m;
@@ -823,7 +965,12 @@ async fn store_only_runner(
     // lane releases normally, same window the HTTP path has.
     if let Err(e) = routes::responses_charge_local(state, &identity, &create.inner.model).await {
         let _ = tx
-            .send(error_frame(e.status_code(), "rate_limit_exceeded", e.to_string(), stream_id.as_deref()))
+            .send(error_frame(
+                e.status_code(),
+                "rate_limit_exceeded",
+                e.to_string(),
+                stream_id.as_deref(),
+            ))
             .await;
         return Some((stream_id, input_bytes));
     }
@@ -852,8 +999,12 @@ async fn guard_runner(
                 "ws lane runner panicked; lane released with error frame"
             );
             let _ = tx
-                .send(error_frame(500, "internal_error",
-                    "websocket request handler panicked".into(), stream_id.as_deref()))
+                .send(error_frame(
+                    500,
+                    "internal_error",
+                    "websocket request handler panicked".into(),
+                    stream_id.as_deref(),
+                ))
                 .await;
             Some((stream_id, input_bytes))
         }
@@ -884,15 +1035,21 @@ async fn execute_create(
     // handler via RequiredAuth::set_new_model, exactly like the HTTP
     // extractor.
     let model = item.request.inner.model.clone();
-    let (identity, new_model, headers) = match frame_auth(state, &headers, &raw_key, Some(&model)).await {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = tx
-                .send(error_frame(e.status_code(), "invalid_token", e.to_string(), stream_id.as_deref()))
-                .await;
-            return Some((stream_id, input_bytes));
-        }
-    };
+    let (identity, new_model, headers) =
+        match frame_auth(state, &headers, &raw_key, Some(&model)).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tx
+                    .send(error_frame(
+                        e.status_code(),
+                        "invalid_token",
+                        e.to_string(),
+                        stream_id.as_deref(),
+                    ))
+                    .await;
+                return Some((stream_id, input_bytes));
+            }
+        };
     let mut auth = RequiredAuth::from_identity(identity);
     auth.set_new_model(new_model);
 
@@ -906,11 +1063,26 @@ async fn execute_create(
     .await;
 
     match result {
-        Ok(response) => relay_sse_body(response, tx.clone(), stream_id.as_deref(), ws_cfg.max_stream_event_bytes).await,
+        Ok(response) => {
+            relay_sse_body(
+                response,
+                tx.clone(),
+                stream_id.as_deref(),
+                ws_cfg.max_stream_event_bytes,
+            )
+            .await
+        }
         Err(e) => {
             let status = e.0.status_code();
             let message = e.0.to_string();
-            let _ = tx.send(error_frame(status, "upstream_error", message, stream_id.as_deref())).await;
+            let _ = tx
+                .send(error_frame(
+                    status,
+                    "upstream_error",
+                    message,
+                    stream_id.as_deref(),
+                ))
+                .await;
         }
     }
     Some((stream_id, input_bytes))
@@ -937,8 +1109,12 @@ async fn relay_sse_body(
             Ok(None) => break,
             Err(e) => {
                 let _ = tx
-                    .send(error_frame(502, "upstream_stream_error",
-                        format!("SSE body stream failed: {e}"), stream_id))
+                    .send(error_frame(
+                        502,
+                        "upstream_stream_error",
+                        format!("SSE body stream failed: {e}"),
+                        stream_id,
+                    ))
                     .await;
                 return;
             }
@@ -995,14 +1171,13 @@ mod ws_transport_tests {
         let request: boom_core::responses::ResponsesRequest =
             serde_json::from_str(r#"{"model":"m","input":"hi"}"#).expect("parse request");
         WorkItem {
-            request: WsCreate { inner: request, stream_id: lane.map(str::to_string) },
+            request: WsCreate {
+                inner: request,
+                stream_id: lane.map(str::to_string),
+            },
             input_bytes: bytes,
             generate,
         }
-    }
-
-    fn lane(item: &WorkItem) -> Option<String> {
-        item.request.stream_id.clone()
     }
 
     // ── Multiplexer: same-lane FIFO ──
@@ -1014,7 +1189,10 @@ mod ws_transport_tests {
         let second = work_item(Some("a"), 10, true);
 
         let ready = mux.admit(first);
-        assert!(ready.is_some(), "first create on an idle lane starts immediately");
+        assert!(
+            ready.is_some(),
+            "first create on an idle lane starts immediately"
+        );
         assert_eq!(mux.inflight, 1);
 
         let ready = mux.admit(second);
@@ -1030,7 +1208,10 @@ mod ws_transport_tests {
         // Completing the last one retires the lane.
         let next = mux.complete(&Some("a".to_string()), 10);
         assert!(next.is_none());
-        assert!(!mux.lanes.contains_key(&Some("a".to_string())), "lane removed");
+        assert!(
+            !mux.lanes.contains_key(&Some("a".to_string())),
+            "lane removed"
+        );
     }
 
     #[test]
@@ -1040,7 +1221,10 @@ mod ws_transport_tests {
         assert!(mux.has_capacity(100));
         assert!(mux.admit(item).is_some());
         assert_eq!(mux.bytes_used, 100);
-        assert!(!mux.has_capacity(test_cfg().max_outstanding_bytes), "budget exhausted");
+        assert!(
+            !mux.has_capacity(test_cfg().max_outstanding_bytes),
+            "budget exhausted"
+        );
         mux.complete(&Some("a".to_string()), 100);
         assert_eq!(mux.bytes_used, 0, "budget released on completion");
         assert!(mux.has_capacity(100));
@@ -1048,23 +1232,38 @@ mod ws_transport_tests {
 
     #[test]
     fn lane_cap_rejects_new_lanes_until_one_completes() {
-        let cfg = ResponsesWsSettings { max_session_lanes: 2, ..test_cfg() };
+        let cfg = ResponsesWsSettings {
+            max_session_lanes: 2,
+            ..test_cfg()
+        };
         let mut mux = Multiplexer::new(&cfg);
         assert!(mux.admit(work_item(Some("a"), 1, true)).is_some());
         assert!(mux.admit(work_item(Some("b"), 1, true)).is_some());
-        assert!(!mux.lane_available(&Some("c".to_string())), "lane cap reached");
+        assert!(
+            !mux.lane_available(&Some("c".to_string())),
+            "lane cap reached"
+        );
         // Existing lane still accepted (queued on it).
         assert!(mux.lane_available(&Some("a".to_string())));
         mux.complete(&Some("a".to_string()), 1);
-        assert!(mux.lane_available(&Some("c".to_string())), "freed lane slot reused");
+        assert!(
+            mux.lane_available(&Some("c".to_string())),
+            "freed lane slot reused"
+        );
     }
 
     #[test]
     fn outstanding_request_cap_counts_inflight_and_queued() {
-        let cfg = ResponsesWsSettings { max_outstanding_requests: 2, ..test_cfg() };
+        let cfg = ResponsesWsSettings {
+            max_outstanding_requests: 2,
+            ..test_cfg()
+        };
         let mut mux = Multiplexer::new(&cfg);
         assert!(mux.admit(work_item(Some("a"), 1, true)).is_some());
-        assert!(mux.admit(work_item(Some("a"), 1, true)).is_none(), "queues behind");
+        assert!(
+            mux.admit(work_item(Some("a"), 1, true)).is_none(),
+            "queues behind"
+        );
         assert!(!mux.has_capacity(1), "inflight + queued hit the cap");
         mux.complete(&Some("a".to_string()), 1); // pops the queued one
         assert!(mux.has_capacity(1));
@@ -1085,17 +1284,31 @@ mod ws_transport_tests {
 
     #[test]
     fn value_generate_reads_transport_member_from_raw_text() {
-        assert_eq!(value_generate(r#"{"type":"response.create","generate":false}"#), Some(false));
-        assert_eq!(value_generate(r#"{"type":"response.create","generate":true}"#), Some(true));
+        assert_eq!(
+            value_generate(r#"{"type":"response.create","generate":false}"#),
+            Some(false)
+        );
+        assert_eq!(
+            value_generate(r#"{"type":"response.create","generate":true}"#),
+            Some(true)
+        );
         assert_eq!(value_generate(r#"{"type":"response.create"}"#), None);
         // Wrong type is not a generate:false — the frame proceeds as a
         // normal create rather than crashing the probe.
-        assert_eq!(value_generate(r#"{"type":"response.create","generate":"no"}"#), None);
+        assert_eq!(
+            value_generate(r#"{"type":"response.create","generate":"no"}"#),
+            None
+        );
     }
 
     #[test]
     fn error_frame_carries_status_code_and_stream_id() {
-        let frame = error_frame(429, "rate_limit_exceeded", "slow down".into(), Some("lane-1"));
+        let frame = error_frame(
+            429,
+            "rate_limit_exceeded",
+            "slow down".into(),
+            Some("lane-1"),
+        );
         let v: serde_json::Value = serde_json::from_str(&frame.0).unwrap();
         assert_eq!(v["type"], "error");
         assert_eq!(v["status"], 429);
@@ -1168,7 +1381,10 @@ mod ws_transport_tests {
         assert!(WsConnectionGuard::acquire(&key, 2).is_none());
         drop(guard2);
         drop(guard3);
-        assert!(!connection_registry().contains_key(&key), "registry cleans up at zero");
+        assert!(
+            !connection_registry().contains_key(&key),
+            "registry cleans up at zero"
+        );
     }
 
     // ── relay_sse_body: byte-accurate re-framing ──
@@ -1181,7 +1397,9 @@ mod ws_transport_tests {
             .unwrap()
     }
 
-    async fn drain_frames(rx: &mut tokio::sync::mpsc::Receiver<WsOutboundEvent>) -> Vec<serde_json::Value> {
+    async fn drain_frames(
+        rx: &mut tokio::sync::mpsc::Receiver<WsOutboundEvent>,
+    ) -> Vec<serde_json::Value> {
         let mut out = Vec::new();
         while let Ok(frame) = rx.try_recv() {
             out.push(serde_json::from_str(&frame.0).expect("frame is valid JSON"));
@@ -1200,7 +1418,9 @@ mod ws_transport_tests {
         let (head, tail) = bytes.split_at(cut);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<WsOutboundEvent>(8);
         let response = sse_response(vec![
-            Ok(Bytes::from_static(b"data: {\"type\":\"response.created\"}\n\n")),
+            Ok(Bytes::from_static(
+                b"data: {\"type\":\"response.created\"}\n\n",
+            )),
             Ok(Bytes::copy_from_slice(head)),
             Ok(Bytes::copy_from_slice(tail)),
             Ok(Bytes::from_static(b"\n\n")),
@@ -1221,13 +1441,21 @@ mod ws_transport_tests {
     async fn sse_midstream_body_error_emits_error_frame() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<WsOutboundEvent>(8);
         let response = sse_response(vec![
-            Ok(Bytes::from_static(b"data: {\"type\":\"response.created\"}\n\n")),
-            Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "upstream cut")),
+            Ok(Bytes::from_static(
+                b"data: {\"type\":\"response.created\"}\n\n",
+            )),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "upstream cut",
+            )),
         ]);
         relay_sse_body(response, tx, Some("lane-2"), 512 * 1024).await;
         let frames = drain_frames(&mut rx).await;
         assert_eq!(frames.len(), 2);
-        assert_eq!(frames[1]["type"], "error", "mid-stream failure is terminal and visible");
+        assert_eq!(
+            frames[1]["type"], "error",
+            "mid-stream failure is terminal and visible"
+        );
         assert_eq!(frames[1]["status"], 502);
         assert_eq!(frames[1]["stream_id"], "lane-2");
     }
@@ -1240,7 +1468,11 @@ mod ws_transport_tests {
         ))]);
         relay_sse_body(response, tx, None, 512 * 1024).await;
         let frames = drain_frames(&mut rx).await;
-        assert_eq!(frames.len(), 1, "chat-completions [DONE] never reaches WS clients");
+        assert_eq!(
+            frames.len(),
+            1,
+            "chat-completions [DONE] never reaches WS clients"
+        );
         assert_eq!(frames[0]["type"], "response.completed");
     }
 
@@ -1248,9 +1480,9 @@ mod ws_transport_tests {
     async fn sse_event_over_session_cap_becomes_error_frame() {
         let big_delta = "x".repeat(600);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<WsOutboundEvent>(8);
-        let response = sse_response(vec![Ok(Bytes::from(
-            format!("data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{big_delta}\"}}\n\n"),
-        ))]);
+        let response = sse_response(vec![Ok(Bytes::from(format!(
+            "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{big_delta}\"}}\n\n"
+        )))]);
         // Cap smaller than the event: rejected at build, surfaced as error.
         relay_sse_body(response, tx, Some("lane-3"), 128).await;
         let frames = drain_frames(&mut rx).await;

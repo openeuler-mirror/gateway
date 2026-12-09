@@ -22,6 +22,7 @@ members = [
     "crates/boom-gatekeeper",
     "crates/boom-state",
     "crates/boom-otlp",
+    "crates/boom-db",
     "crates/example-hooks",
     "crates/boom-responses",
     "dt-test",
@@ -44,6 +45,7 @@ csv = "1"
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 futures = "0.3"
+futures-core = "0.3"
 
 # allocator (boom-main binary): jemalloc for dirty-page decay — freed memory
 # is returned to the OS instead of fragmenting inside glibc arenas.
@@ -62,7 +64,9 @@ tower-http = { version = "0.6", features = ["cors", "trace"] }
 reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"], default-features = false }
 
 # database
-sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono", "json", "uuid", "tls-rustls"] }
+# mysql feature 常开（Stage 3）：门面 bind bound 是双后端，业务 crate 的
+# 类型兼容性由此在编译期暴露；PG arm 行为不受影响。
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "mysql", "chrono", "json", "uuid", "tls-rustls"] }
 
 # error handling
 thiserror = "2"
@@ -130,3 +134,11 @@ fs2 = "0.4"
 # metrics degrade to global-queue-only depth). Tell check-cfg this
 # condition is legit so Rust 1.80+ doesn't warn "unexpected cfg".
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
+
+[workspace.lints.clippy]
+# 设计形态类 lint 全仓豁免：参数数量/类型形状是既有接口的既成事实
+# （SQL 写路径、遥遥领先的 handler 签名），整改收益低、面大易碎。
+too_many_arguments = "allow"
+type_complexity = "allow"
+result_large_err = "allow"
+large_enum_variant = "allow"

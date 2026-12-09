@@ -2,7 +2,6 @@ pub mod alert;
 pub mod anthropic;
 pub mod context_error;
 pub mod config_view;
-pub mod db_util;
 pub mod debug_store;
 pub mod error;
 pub mod instance_telemetry;
@@ -25,7 +24,7 @@ pub use key_format::is_valid_prefix;
 pub use kv_event::KvIndexBackend;
 pub use instance_telemetry::{InstanceTelemetry, InflightStat, RateSeries, RateTelemetry};
 pub use otlp_config::OtlpConfig;
-pub use types::is_hard_blocked_header;
+pub use types::{is_hard_blocked_header, UserTags};
 pub use provider::{Authenticator, DeploymentQueueInfo, KeyAliasLookup, Provider};
 pub use stressmon::{StressHistorySample, StressmonApi, StressmonSample, StressmonSnapshot};
 pub use trace::{

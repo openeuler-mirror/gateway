@@ -267,11 +267,17 @@ pub trait Provider: Send + Sync + 'static {
     /// chain's only body-level cost is the stage2 model rewrite, paid on
     /// the error path only). Providers must not mutate the request; all
     /// wire-shape transformations happen at serialization time.
-    async fn chat(&self, request: &ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError>;
+    async fn chat(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, GatewayError>;
 
     /// Streaming chat completion. Returns an SSE byte stream from the upstream provider,
     /// already transformed into OpenAI-compatible chunks.
-    async fn chat_stream(&self, request: &ChatCompletionRequest) -> Result<ChatStream, GatewayError>;
+    async fn chat_stream(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<ChatStream, GatewayError>;
 
     /// Context-aware entry point used by the gateway route. Ordinary providers
     /// use the direct implementation; virtual providers can override it to
@@ -356,12 +362,12 @@ pub trait Provider: Send + Sync + 'static {
     }
 }
 
-/// Rate limiter trait was removed during the limiter normalization refactor
-/// (boom-quota deletion). The three-phase contract (peek_only → commit_counts
-/// → settle_usage) lives directly on `boom_limiter::SlidingWindowLimiter` —
-/// it cannot be expressed as a single `check_and_record` method because the
-/// caller must drive commit/settle at distinct moments (post-accept and
-/// post-stream-done).
+// Rate limiter trait was removed during the limiter normalization refactor
+// (boom-quota deletion). The three-phase contract (peek_only → commit_counts
+// → settle_usage) lives directly on `boom_limiter::SlidingWindowLimiter` —
+// it cannot be expressed as a single `check_and_record` method because the
+// caller must drive commit/settle at distinct moments (post-accept and
+// post-stream-done).
 
 /// Narrow trait for looking up key aliases by token hashes.
 /// Separated from Authenticator so that consumers (e.g. Dashboard) don't
@@ -482,13 +488,19 @@ mod raw_capture_tests {
     fn frames_route_to_current_attempt() {
         let cap = RawCaptureChannel::default();
         cap.record_request_body("openai", "req-a");
-        cap.push_response_frame("err-body-a".into());   // attempt 1 fails
+        cap.push_response_frame("err-body-a".into()); // attempt 1 fails
         cap.record_request_body("openai", "req-b");
         cap.push_response_frame("data: {\"a\":1}".into());
         let attempts = cap.snapshot_attempts();
         assert_eq!(attempts[0].response_frames, vec!["err-body-a".to_string()]);
-        assert_eq!(attempts[1].response_frames, vec!["data: {\"a\":1}".to_string()]);
-        assert_eq!(cap.take_response_body().as_deref(), Some("err-body-a\n\ndata: {\"a\":1}"));
+        assert_eq!(
+            attempts[1].response_frames,
+            vec!["data: {\"a\":1}".to_string()]
+        );
+        assert_eq!(
+            cap.take_response_body().as_deref(),
+            Some("err-body-a\n\ndata: {\"a\":1}")
+        );
     }
 
     #[test]
@@ -500,7 +512,6 @@ mod raw_capture_tests {
     }
 }
 
-
 #[cfg(test)]
 mod provider_type_tests {
     use super::*;
@@ -509,11 +520,17 @@ mod provider_type_tests {
 
     #[async_trait]
     impl Provider for FakeProvider {
-        async fn chat(&self, _request: &ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
+        async fn chat(
+            &self,
+            _request: &ChatCompletionRequest,
+        ) -> Result<ChatCompletionResponse, GatewayError> {
             unimplemented!()
         }
 
-        async fn chat_stream(&self, _request: &ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
+        async fn chat_stream(
+            &self,
+            _request: &ChatCompletionRequest,
+        ) -> Result<ChatStream, GatewayError> {
             unimplemented!()
         }
 

@@ -1,6 +1,6 @@
 use crate::hooks::PreAuthOutcome;
 use crate::request_log::log_auth_error;
-use crate::routes::{GatewayErrorReply, extract_client_ip, extract_user_tags};
+use crate::routes::{extract_client_ip, extract_user_tags, GatewayErrorReply};
 use crate::state::AppState;
 use axum::body::Bytes;
 use axum::extract::{FromRequest, FromRequestParts, Request};
@@ -75,7 +75,10 @@ impl RequiredAuth {
     /// transport, which authenticates once at the upgrade handshake and
     /// reuses the identity for every frame's request.
     pub fn from_identity(identity: AuthIdentity) -> Self {
-        Self { identity, new_model: None }
+        Self {
+            identity,
+            new_model: None,
+        }
     }
 
     /// Surface a per-frame `ReplaceModel` outcome to the handler. The WS
@@ -136,14 +139,11 @@ impl FromRequestParts<AppState> for RequiredAuth {
         // doesn't get a model to look at. The downstream CachedJson<T>
         // will surface the real parse error if the body is genuinely
         // broken.
-        let model_opt = parts
-            .extensions
-            .get::<CachedBodyBytes>()
-            .and_then(|cb| {
-                serde_json::from_slice::<ModelProbe>(&cb.0)
-                    .ok()
-                    .and_then(|p| p.model)
-            });
+        let model_opt = parts.extensions.get::<CachedBodyBytes>().and_then(|cb| {
+            serde_json::from_slice::<ModelProbe>(&cb.0)
+                .ok()
+                .and_then(|p| p.model)
+        });
 
         // — pre_auth hook (optional) —
         // NoHook / Continue → use raw_key. Replace → swap key. ReplaceModel
@@ -191,8 +191,7 @@ impl FromRequestParts<AppState> for RequiredAuth {
                 return Err(GatewayErrorReply(err, false));
             }
             PreAuthOutcome::Deny => {
-                let err =
-                    GatewayError::InternalError("pre_auth hook failure (deny mode)".into());
+                let err = GatewayError::InternalError("pre_auth hook failure (deny mode)".into());
                 log_auth_error(
                     state,
                     &raw_key,
@@ -435,9 +434,11 @@ where
         // touching extensions so a non-JSON request fails the same way
         // regardless of caching.
         if !json_content_type(req.headers()) {
-            return Err(axum::extract::rejection::JsonRejection::MissingJsonContentType(
-                axum::extract::rejection::MissingJsonContentType::default(),
-            ));
+            return Err(
+                axum::extract::rejection::JsonRejection::MissingJsonContentType(
+                    axum::extract::rejection::MissingJsonContentType::default(),
+                ),
+            );
         }
 
         // Fast path: middleware parked the body for us.
@@ -555,7 +556,10 @@ mod tests {
     #[test]
     fn apply_hook_headers_skips_control_chars_in_value() {
         let mut headers = axum::http::HeaderMap::new();
-        apply_hook_headers(&mut headers, &hook_headers(&[("X-User-Tag", "bad\u{0000}value")]));
+        apply_hook_headers(
+            &mut headers,
+            &hook_headers(&[("X-User-Tag", "bad\u{0000}value")]),
+        );
         assert!(headers.is_empty());
     }
 
@@ -565,9 +569,11 @@ mod tests {
         // consistent with extract_user_tags's from_utf8_lossy decode.
         let mut headers = axum::http::HeaderMap::new();
         apply_hook_headers(&mut headers, &hook_headers(&[("X-User-Tag", "张三")]));
-        assert_eq!(headers.get("x-user-tag").unwrap().as_bytes(), "张三".as_bytes());
+        assert_eq!(
+            headers.get("x-user-tag").unwrap().as_bytes(),
+            "张三".as_bytes()
+        );
     }
-
 
     fn extract_from_header(name: &str, value: &str) -> Option<String> {
         let request = Request::builder()
@@ -623,7 +629,7 @@ mod tests {
 /// RCA).
 #[cfg(test)]
 mod body_limit_tests {
-    use super::{CachedJson, MAX_REQUEST_BODY_BYTES, RequiredAuth, buffer_request_body};
+    use super::{buffer_request_body, CachedJson, RequiredAuth, MAX_REQUEST_BODY_BYTES};
     use crate::state::AppState;
     use axum::body::{Body, Bytes};
     use axum::http::{Request, StatusCode};
@@ -644,9 +650,9 @@ mod body_limit_tests {
             .route(
                 "/v1/chat/completions",
                 post(
-                    |_auth: RequiredAuth,
-                     CachedJson(_body): CachedJson<serde_json::Value>|
-                     async { "handler-reached" },
+                    |_auth: RequiredAuth, CachedJson(_body): CachedJson<serde_json::Value>| async {
+                        "handler-reached"
+                    },
                 ),
             )
             .with_state(state.clone())
@@ -768,10 +774,7 @@ mod body_limit_tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         let text = body_text(res).await;
-        assert!(
-            text.contains("Failed to read request body"),
-            "got: {text}"
-        );
+        assert!(text.contains("Failed to read request body"), "got: {text}");
         assert!(
             !text.contains("EOF while parsing"),
             "must not fabricate a JSON parse error: {text}"

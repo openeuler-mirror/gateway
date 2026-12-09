@@ -45,3 +45,5 @@ tokio = { workspace = true }
 [[bin]]
 name = "boom-pl"
 path = "src/bin/boom_pl.rs"
+[lints]
+workspace = true

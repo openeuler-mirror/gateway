@@ -17,8 +17,8 @@
 //! live inner config) — a second copy here would be a drift risk, not a
 //! convenience.
 
+use boom_db::{q, qa, DbError, DbPool};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 
 /// The DB-authoritative scheduling policy group. Field names mirror the
 /// YAML `router_settings` counterparts (`kvc_router_ttl_secs` /
@@ -135,15 +135,12 @@ impl RouterPolicy {
 /// group on first contact (fresh DB). After that the row is authoritative —
 /// the YAML values are seed-only. No `ON CONFLICT` (GaussDB): a lost insert
 /// race with a concurrently-booting instance is resolved by re-reading the
-/// winner's row, same tolerance as `boom_core::gaussdb_upsert!`.
+/// winner's row, same tolerance as `boom_db::gaussdb_upsert!`.
 ///
 /// A row whose `kvc_max_blocks` is NULL predates the column (one-time
 /// migration window): backfill it from the seed's value so the operator's
 /// pre-migration setting survives instead of being reset to the default.
-pub async fn read_or_seed(
-    pool: &PgPool,
-    seed: &RouterPolicy,
-) -> Result<RouterPolicy, sqlx::Error> {
+pub async fn read_or_seed(pool: &DbPool, seed: &RouterPolicy) -> Result<RouterPolicy, DbError> {
     if let Some((row, max_blocks_raw)) = read_row_with_raw_max_blocks(pool).await? {
         return match max_blocks_raw {
             Some(v) if v > 0 => Ok(row),
@@ -194,37 +191,30 @@ pub async fn read_or_seed(
                     ..row
                 }
             })
-            .ok_or_else(|| {
-                sqlx::Error::RowNotFound
-            }),
+            .ok_or_else(|| DbError::RowNotFound),
     }
 }
 
-async fn backfill_max_blocks_db(
-    pool: &PgPool,
-    kvc_max_blocks: usize,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        r#"UPDATE boom_router_policy SET kvc_max_blocks = $1 WHERE id = 1"#,
-    )
-    .bind(kvc_max_blocks as i64)
-    .execute(pool)
-    .await?;
+async fn backfill_max_blocks_db(pool: &DbPool, kvc_max_blocks: usize) -> Result<(), DbError> {
+    q(r#"UPDATE boom_router_policy SET kvc_max_blocks = $1 WHERE id = 1"#)
+        .bind(kvc_max_blocks as i64)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
 /// Validate + persist + broadcast. The bump lives here (store write-method
 /// pattern, CLAUDE.md §12): callers cannot forget it. Memory application
 /// (policy/trie rebuild) is the caller's job — it needs boom-main state.
-pub async fn write_policy_db(pool: &PgPool, policy: &RouterPolicy) -> Result<(), String> {
+pub async fn write_policy_db(pool: &DbPool, policy: &RouterPolicy) -> Result<(), String> {
     policy
         .validate()
         .map_err(|e| format!("invalid router policy: {e}"))?;
     let upsert = async {
-        boom_core::gaussdb_upsert!(
+        boom_db::gaussdb_upsert!(
             pool,
             || {
-                sqlx::query(
+                q(
                     r#"UPDATE boom_router_policy
                        SET schedule_policy = $1,
                            key_affinity_context_threshold = $2,
@@ -243,7 +233,7 @@ pub async fn write_policy_db(pool: &PgPool, policy: &RouterPolicy) -> Result<(),
                 .bind(policy.kvc_max_blocks as i64)
             },
             || {
-                sqlx::query(
+                q(
                     r#"INSERT INTO boom_router_policy
                        (id, schedule_policy, key_affinity_context_threshold,
                         key_affinity_ttl_secs, rebalance_threshold, kvc_router_ttl_secs,
@@ -258,14 +248,13 @@ pub async fn write_policy_db(pool: &PgPool, policy: &RouterPolicy) -> Result<(),
                 .bind(policy.kvc_max_blocks as i64)
             }
         )?;
-        boom_state::revision::bump_best_effort(
-            pool,
-            boom_state::revision::CATEGORY_ROUTER_POLICY,
-        )
-        .await;
-        Ok::<(), sqlx::Error>(())
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTER_POLICY)
+            .await;
+        Ok::<(), DbError>(())
     };
-    upsert.await.map_err(|e| format!("write boom_router_policy: {e}"))
+    upsert
+        .await
+        .map_err(|e| format!("write boom_router_policy: {e}"))
 }
 
 /// Read the row plus the raw (possibly NULL/dirty) `kvc_max_blocks` column,
@@ -273,9 +262,9 @@ pub async fn write_policy_db(pool: &PgPool, policy: &RouterPolicy) -> Result<(),
 /// The returned `RouterPolicy` carries the sanitized max_blocks (default on
 /// NULL/dirty); the raw value is authoritative for the backfill decision.
 async fn read_row_with_raw_max_blocks(
-    pool: &PgPool,
-) -> Result<Option<(RouterPolicy, Option<i64>)>, sqlx::Error> {
-    let row = sqlx::query_as::<_, (String, i64, Option<i64>, i16, f64, Option<i64>)>(
+    pool: &DbPool,
+) -> Result<Option<(RouterPolicy, Option<i64>)>, DbError> {
+    let row = qa::<(String, i64, Option<i64>, i16, f64, Option<i64>)>(
         r#"SELECT schedule_policy, key_affinity_context_threshold,
                   key_affinity_ttl_secs, rebalance_threshold, kvc_router_ttl_secs,
                   kvc_max_blocks
@@ -308,8 +297,8 @@ async fn read_row_with_raw_max_blocks(
     ))
 }
 
-async fn insert_row(pool: &PgPool, policy: &RouterPolicy) -> Result<(), sqlx::Error> {
-    sqlx::query(
+async fn insert_row(pool: &DbPool, policy: &RouterPolicy) -> Result<(), DbError> {
+    q(
         r#"INSERT INTO boom_router_policy
            (id, schedule_policy, key_affinity_context_threshold,
             key_affinity_ttl_secs, rebalance_threshold, kvc_router_ttl_secs,
@@ -391,15 +380,19 @@ mod tests {
 
     #[test]
     fn from_settings_then_apply_to_round_trips() {
-        let mut rs = boom_config::RouterSettings::default();
-        rs.schedule_policy = "kvc_aware".into();
-        rs.key_affinity_context_threshold = 1200;
-        rs.key_affinity_ttl_secs = Some(3600);
-        rs.rebalance_threshold = 35;
-        rs.kvc_aware.router_ttl_secs = 600.0;
-        rs.kvc_aware.max_blocks = 123_456;
-        // Unrelated fields must survive the overlay untouched.
-        rs.flow_control_queue_timeout_secs = Some(900);
+        let rs = boom_config::RouterSettings {
+            schedule_policy: "kvc_aware".into(),
+            key_affinity_context_threshold: 1200,
+            key_affinity_ttl_secs: Some(3600),
+            rebalance_threshold: 35,
+            kvc_aware: boom_config::KvcAwareSettings {
+                router_ttl_secs: 600.0,
+                max_blocks: 123_456,
+            },
+            // Unrelated fields must survive the overlay untouched.
+            flow_control_queue_timeout_secs: Some(900),
+            ..Default::default()
+        };
 
         let p = RouterPolicy::from_settings(&rs);
         let mut out = boom_config::RouterSettings::default();

@@ -8,7 +8,7 @@ use boom_routing::{AliasStore, CostTemplateStore, DeploymentStore, InFlightTrack
 use boom_ctxaware::AgentStatsTracker;
 use dashmap::DashMap;
 use serde_json::Value;
-use sqlx::PgPool;
+use boom_db::DbPool;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
@@ -198,11 +198,11 @@ pub type AdminTx = mpsc::Sender<AdminCommand>;
 pub struct DashboardState {
     /// Dashboard-only DB pool (max=4), isolated from the forwarding path's
     /// pool (max=30). Heavy stats aggregations cannot starve request forwarding.
-    pub db_pool: Option<PgPool>,
+    pub db_pool: Option<DbPool>,
     /// Dedicated DB pool for interactive request-log queries (`GET /admin/logs`
     /// and `/user/logs`), isolated from slow 60s analytics aggregations on
     /// `db_pool`. Falls back to `db_pool` when unset (e.g. unit tests).
-    pub logs_db_pool: Option<PgPool>,
+    pub logs_db_pool: Option<DbPool>,
     pub plan_store: Arc<PlanStore>,
     pub limiter: Arc<SlidingWindowLimiter>,
     /// Deployment store for model reads.
@@ -293,7 +293,7 @@ pub struct DashboardState {
 
 impl DashboardState {
     pub fn new(
-        db_pool: Option<PgPool>,
+        db_pool: Option<DbPool>,
         plan_store: Arc<PlanStore>,
         limiter: Arc<SlidingWindowLimiter>,
         deployment_store: Arc<DeploymentStore>,
@@ -367,14 +367,14 @@ impl DashboardState {
 
     /// Attach a dedicated DB pool for interactive log queries, isolating them
     /// from slow analytics aggregations on `db_pool`.
-    pub fn with_logs_db_pool(mut self, pool: Option<PgPool>) -> Self {
+    pub fn with_logs_db_pool(mut self, pool: Option<DbPool>) -> Self {
         self.logs_db_pool = pool;
         self
     }
 
     /// Pool used by request-log listing endpoints: prefers the dedicated
     /// `logs_db_pool` and falls back to `db_pool` when absent.
-    pub fn logs_pool(&self) -> Option<&PgPool> {
+    pub fn logs_pool(&self) -> Option<&DbPool> {
         self.logs_db_pool.as_ref().or(self.db_pool.as_ref())
     }
 }

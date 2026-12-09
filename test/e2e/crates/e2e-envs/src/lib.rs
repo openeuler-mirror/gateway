@@ -95,16 +95,16 @@ impl TestEnv {
     }
 
     /// teardown：杀网关/mock（进程组）、pg_ctl stop immediate。目录保留供取证，clean 命令统一删。
-    pub fn teardown(mut self) {
+    pub async fn teardown(mut self) {
         for gw in &mut self.gateways {
             let _ = gw.child.kill9();
         }
         let _ = self.mock.child.kill9();
         self.pg.stop_immediate();
         for gw in &mut self.gateways {
-            let _ = gw.child.try_wait();
+            let _ = gw.child.try_wait().await;
         }
-        let _ = self.mock.child.try_wait();
+        let _ = self.mock.child.try_wait().await;
     }
 }
 
@@ -246,7 +246,6 @@ async fn probe_health(base_url: &str, instance_id: &str, name: &str) -> anyhow::
         let client = client.clone();
         let instance_id = instance_id.to_string();
         let name = name.to_string();
-        let t0 = t0;
         Box::pin(async move {
             let t = t0.elapsed().as_secs_f64();
             match client.get(&url).send().await {

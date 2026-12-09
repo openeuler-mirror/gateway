@@ -10,7 +10,7 @@
 //! GaussDB constraints: CASE-based conditional aggregation only.
 
 use serde::Serialize;
-use sqlx::{FromRow, PgPool};
+use boom_db::{qa, DbError, DbPool, FromRow};
 
 use crate::daily_stats::StatsRange;
 
@@ -136,11 +136,11 @@ pub struct ModelDetailSnapshot {
 pub async fn query_model_detail(
     model: &str,
     range: StatsRange,
-    pool: &PgPool,
-) -> Result<ModelDetailSnapshot, sqlx::Error> {
+    pool: &DbPool,
+) -> Result<ModelDetailSnapshot, DbError> {
     let (since, bucket, total_slots) = range.window();
 
-    let kpi = sqlx::query_as::<_, KpiRow>(
+    let kpi = qa::<KpiRow>(
         // CASE-based conditional aggregation: the aggregate FILTER clause
         // needs PG 9.4+ and GaussDB (PG 9.2-based) rejects it.
         r#"SELECT COUNT(*)::BIGINT AS requests,
@@ -162,7 +162,7 @@ pub async fn query_model_detail(
     .fetch_one(pool)
     .await?;
 
-    let series_rows = sqlx::query_as::<_, SeriesRow>(
+    let series_rows = qa::<SeriesRow>(
         r#"SELECT (FLOOR(EXTRACT(EPOCH FROM created_at) / $3) * $3)::BIGINT AS slot_epoch,
                   COUNT(*)::BIGINT AS requests,
                   COUNT(CASE WHEN status_code >= 400 THEN 1 END)::BIGINT AS errors,
@@ -184,7 +184,7 @@ pub async fn query_model_detail(
     .fetch_all(pool)
     .await?;
 
-    let hist_rows = sqlx::query_as::<_, HistRow>(
+    let hist_rows = qa::<HistRow>(
         r#"SELECT CASE WHEN duration_ms < 100 THEN 0
                       WHEN duration_ms < 300 THEN 1
                       WHEN duration_ms < 1000 THEN 2
@@ -202,7 +202,7 @@ pub async fn query_model_detail(
     .fetch_all(pool)
     .await?;
 
-    let deployment_rows = sqlx::query_as::<_, DeploymentRow>(
+    let deployment_rows = qa::<DeploymentRow>(
         r#"SELECT COALESCE(deployment_id, '') AS deployment_id,
                   COALESCE(model_name, '') AS model_name,
                   COUNT(*)::BIGINT AS requests,

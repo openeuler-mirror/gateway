@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 boom-core = { path = "../boom-core" }
+boom-db = { path = "../boom-db" }
 boom-config = { path = "../boom-config" }
 boom-ctxaware = { path = "../boom-ctxaware" }
 boom-flowcontrol = { path = "../boom-flowcontrol" }
@@ -13,6 +14,7 @@ arc-swap = { workspace = true }
 async-trait = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
+# FromRow derive 生成代码引用 ::sqlx 绝对路径——仅链接用途，源码零 sqlx 引用
 sqlx = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -26,3 +28,5 @@ reqwest = { workspace = true }
 [dev-dependencies]
 serde_yaml = { workspace = true }
 mockito = "1"
+[lints]
+workspace = true

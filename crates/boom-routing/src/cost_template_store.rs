@@ -6,8 +6,8 @@
 //! never through the YAML config, which is only the bootstrap seed.
 
 use boom_config::CostTemplate;
+use boom_db::{q, qa, DbError, DbPool, FromRow};
 use dashmap::DashMap;
-use sqlx::PgPool;
 
 /// Guard-test anchors: the statements below must mention every column.
 pub const COST_TEMPLATE_UPSERT_SQL: &str = r#"
@@ -33,7 +33,7 @@ pub const COST_TEMPLATE_SELECT_SQL: &str = r#"
 "#;
 
 /// Row from boom_cost_template.
-#[derive(Debug, sqlx::FromRow, serde::Serialize)]
+#[derive(Debug, FromRow, serde::Serialize)]
 pub struct CostTemplateRow {
     pub name: String,
     pub input_cost_per_million_tokens: Option<f64>,
@@ -83,17 +83,17 @@ impl CostTemplateStore {
     }
 
     pub fn list(&self) -> Vec<CostTemplate> {
-        let mut out: Vec<CostTemplate> = self
-            .templates
-            .iter()
-            .map(|r| r.value().clone())
-            .collect();
+        let mut out: Vec<CostTemplate> = self.templates.iter().map(|r| r.value().clone()).collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
 
     pub fn len(&self) -> usize {
         self.templates.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.templates.is_empty()
     }
 
     pub fn clear(&self) {
@@ -104,45 +104,52 @@ impl CostTemplateStore {
 
     /// Seed from YAML into an EMPTY table (DB first-boot import). Runs on the
     /// transaction connection held by the caller (`seed_if_empty`).
-    pub async fn seed_rows_db(
-        conn: &mut sqlx::PgConnection,
+    pub async fn seed_rows_db<E: boom_db::BiExec>(
+        mut conn: E,
         templates: &[CostTemplate],
-    ) -> Result<usize, sqlx::Error> {
+    ) -> Result<usize, DbError> {
         for t in templates {
-            sqlx::query(COST_TEMPLATE_INSERT_SQL)
+            q(COST_TEMPLATE_INSERT_SQL)
                 .bind(&t.name)
                 .bind(t.input_cost_per_million_tokens)
                 .bind(t.cached_input_cost_per_million_tokens)
                 .bind(t.output_cost_per_million_tokens)
-                .execute(&mut *conn)
+                .execute(&mut conn)
                 .await?;
         }
         if !templates.is_empty() {
-            tracing::info!("Seeded {} cost template(s) from YAML into DB", templates.len());
+            tracing::info!(
+                "Seeded {} cost template(s) from YAML into DB",
+                templates.len()
+            );
         }
         Ok(templates.len())
     }
 
     /// Load all rows (reconcile source of truth).
-    pub async fn list_all_db(pool: &PgPool) -> Result<Vec<CostTemplateRow>, sqlx::Error> {
-        sqlx::query_as::<_, CostTemplateRow>(COST_TEMPLATE_SELECT_SQL)
+    pub async fn list_all_db(pool: &DbPool) -> Result<Vec<CostTemplateRow>, DbError> {
+        qa::<CostTemplateRow>(COST_TEMPLATE_SELECT_SQL)
             .fetch_all(pool)
             .await
     }
 
     /// Upsert in DB and memory.
-    pub async fn upsert_db(&self, pool: &PgPool, template: &CostTemplate) -> Result<(), sqlx::Error> {
-        boom_core::gaussdb_upsert!(
+    pub async fn upsert_db(
+        &self,
+        pool: &DbPool,
+        template: &CostTemplate,
+    ) -> Result<(), DbError> {
+        boom_db::gaussdb_upsert!(
             pool,
             || {
-                sqlx::query(COST_TEMPLATE_UPSERT_SQL)
+                q(COST_TEMPLATE_UPSERT_SQL)
                     .bind(&template.name)
                     .bind(template.input_cost_per_million_tokens)
                     .bind(template.cached_input_cost_per_million_tokens)
                     .bind(template.output_cost_per_million_tokens)
             },
             || {
-                sqlx::query(COST_TEMPLATE_INSERT_SQL)
+                q(COST_TEMPLATE_INSERT_SQL)
                     .bind(&template.name)
                     .bind(template.input_cost_per_million_tokens)
                     .bind(template.cached_input_cost_per_million_tokens)
@@ -150,14 +157,13 @@ impl CostTemplateStore {
             }
         )?;
         self.upsert(template.clone());
-        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING)
-            .await;
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
         Ok(())
     }
 
     /// Delete from DB and memory. Returns true if it existed.
-    pub async fn delete_db(&self, pool: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query("DELETE FROM boom_cost_template WHERE name = $1")
+    pub async fn delete_db(&self, pool: &DbPool, name: &str) -> Result<bool, DbError> {
+        let result = q("DELETE FROM boom_cost_template WHERE name = $1")
             .bind(name)
             .execute(pool)
             .await?;

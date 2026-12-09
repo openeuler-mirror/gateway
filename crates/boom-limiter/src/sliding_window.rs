@@ -17,6 +17,7 @@
 //!   (usage-rate semantics, called after upstream returns real usage).
 
 use boom_core::types::{LimitDimension, RateLimitDecision, RateLimitKey, WindowLimit};
+use boom_db::{q, qa, DbError};
 use dashmap::DashMap;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -333,7 +334,7 @@ impl SlidingWindowLimiter {
     /// down > 2h) restarting from 0 is safe: the pruned namespace cannot
     /// collide, and boot-time mirror restoration comes from the counter
     /// rows, not from the watermark.
-    pub async fn hydrate_push_seq(&self, pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    pub async fn hydrate_push_seq(&self, pool: &boom_db::DbPool) -> Result<(), DbError> {
         let instance_id = match self.instance_id.read() {
             Ok(guard) => guard.clone(),
             Err(_) => None,
@@ -342,12 +343,13 @@ impl SlidingWindowLimiter {
             return Ok(()); // No identity assigned — pushes are disabled anyway.
         };
         let (max_seq,): (Option<i64>,) =
-            sqlx::query_as(r#"SELECT MAX(seq) FROM boom_quota_delta WHERE instance_id = $1"#)
+            qa::<(Option<i64>,)>(r#"SELECT MAX(seq) FROM boom_quota_delta WHERE instance_id = $1"#)
                 .bind(&instance_id)
                 .fetch_one(pool)
                 .await?;
         let next = max_seq.map_or(0, |m| m.saturating_add(1));
-        self.push_seq.store(next, std::sync::atomic::Ordering::Relaxed);
+        self.push_seq
+            .store(next, std::sync::atomic::Ordering::Relaxed);
         tracing::debug!(instance_id, next_seq = next, "push sequence hydrated");
         Ok(())
     }
@@ -500,7 +502,11 @@ impl SlidingWindowLimiter {
                     .get(&k)
                     .map(|c| {
                         let elapsed = now.saturating_sub(c.window_start);
-                        if elapsed >= c.window_secs { 0 } else { c.eff_counts() }
+                        if elapsed >= c.window_secs {
+                            0
+                        } else {
+                            c.eff_counts()
+                        }
                     })
                     .unwrap_or(0);
                 limit.saturating_sub(cur).saturating_sub(weight)
@@ -767,10 +773,7 @@ impl SlidingWindowLimiter {
         }
         let key = cumulative_cache_key(scope, kind);
         {
-            let mut entry = self
-                .cumulative
-                .entry(key.clone())
-                .or_insert_with(CumulativeEntry::default);
+            let mut entry = self.cumulative.entry(key.clone()).or_default();
             entry.value_mut().value += delta as i64;
         }
         self.mark_dirty_cumulative(&key);
@@ -782,10 +785,7 @@ impl SlidingWindowLimiter {
     fn overwrite_cumulative(&self, scope: &QuotaScope, kind: CumulativeKind, value: u64) {
         let key = cumulative_cache_key(scope, kind);
         {
-            let mut entry = self
-                .cumulative
-                .entry(key.clone())
-                .or_insert_with(CumulativeEntry::default);
+            let mut entry = self.cumulative.entry(key.clone()).or_default();
             let e = entry.value_mut();
             e.g = value as i64;
             e.value = 0;
@@ -800,8 +800,10 @@ impl SlidingWindowLimiter {
     pub fn reset_cumulative_local(&self, scope: &QuotaScope) -> CumulativeSnapshot {
         // Budget-period anchors are derived state; clearing them makes the
         // next request start a fresh period alongside the zeroed totals.
-        self.budget_periods
-            .remove(&cumulative_cache_key(scope, CumulativeKind::BudgetPeriodStart));
+        self.budget_periods.remove(&cumulative_cache_key(
+            scope,
+            CumulativeKind::BudgetPeriodStart,
+        ));
         self.reset_one_local(scope, CumulativeKind::BudgetPeriodStart);
         self.reset_one_local(scope, CumulativeKind::BudgetPeriodBaseCost);
         CumulativeSnapshot {
@@ -1038,13 +1040,8 @@ impl SlidingWindowLimiter {
 
     /// Restore a cumulative counter's global base from DB (boot path).
     pub fn restore_cumulative(&self, cache_key: String, value: i64) {
-        self.cumulative.insert(
-            cache_key,
-            CumulativeEntry {
-                value: 0,
-                g: value,
-            },
-        );
+        self.cumulative
+            .insert(cache_key, CumulativeEntry { value: 0, g: value });
     }
 
     /// Remove all expired window entries. Returns count removed.
@@ -1078,11 +1075,17 @@ impl SlidingWindowLimiter {
     }
 
     fn snapshot_dirty_cumulative(&self) -> HashSet<String> {
-        self.dirty_cumulative.read().expect("dirty lock poisoned").clone()
+        self.dirty_cumulative
+            .read()
+            .expect("dirty lock poisoned")
+            .clone()
     }
 
     fn snapshot_dirty_snapshots(&self) -> HashSet<String> {
-        self.dirty_snapshots.read().expect("dirty lock poisoned").clone()
+        self.dirty_snapshots
+            .read()
+            .expect("dirty lock poisoned")
+            .clone()
     }
 
     /// Retire dirty keys whose push resolved — committed, or provably
@@ -1100,20 +1103,14 @@ impl SlidingWindowLimiter {
             .expect("dirty lock poisoned")
             .retain(|k| {
                 !cumulative.contains(k)
-                    || self
-                        .cumulative
-                        .get(k)
-                        .map_or(false, |e| e.value().value != 0)
+                    || self.cumulative.get(k).is_some_and(|e| e.value().value != 0)
             });
         self.dirty_snapshots
             .write()
             .expect("dirty lock poisoned")
             .retain(|k| match snapshot_pushed.get(k) {
                 None => self.cumulative.get(k).is_some(),
-                Some(v) => self
-                    .cumulative
-                    .get(k)
-                    .map_or(false, |e| e.value().g != *v),
+                Some(v) => self.cumulative.get(k).is_some_and(|e| e.value().g != *v),
             });
     }
 }
@@ -1168,12 +1165,12 @@ pub struct SyncStats {
 
 impl SlidingWindowLimiter {
     /// Restore active window counters + cumulative counters from DB.
-    pub async fn restore_counters_from_db(&self, pool: &sqlx::PgPool) {
+    pub async fn restore_counters_from_db(&self, pool: &boom_db::DbPool) {
         // Windows: load non-expired rows from boom_rate_limit_state.
         // The tokens/costs_micros columns are new — old rows have them as NULL
         // (defaults to 0), which is correct: pre-migration counters were
         // counts-only and lived entirely in this same table.
-        match sqlx::query_as::<_, (String, i64, Option<i64>, Option<i64>, i64, i64)>(
+        match qa::<(String, i64, Option<i64>, Option<i64>, i64, i64)>(
             r#"SELECT cache_key, count, tokens, costs_micros, window_start, window_secs
                FROM boom_rate_limit_state
                WHERE window_start + window_secs > EXTRACT(EPOCH FROM NOW())::BIGINT"#,
@@ -1201,7 +1198,7 @@ impl SlidingWindowLimiter {
         }
 
         // Cumulative: load all (never expires).
-        match sqlx::query_as::<_, (String, i64)>(
+        match qa::<(String, i64)>(
             r#"SELECT cache_key, value FROM boom_rate_limit_cumulative"#,
         )
         .fetch_all(pool)
@@ -1242,7 +1239,7 @@ impl SlidingWindowLimiter {
     ///
     /// Single-instance deployments run the exact same path: the deltas land
     /// on rows nobody else touches and pulls read back our own writes.
-    pub async fn sync_delta_cycle(&self, pool: &sqlx::PgPool) -> Result<SyncStats, sqlx::Error> {
+    pub async fn sync_delta_cycle(&self, pool: &boom_db::DbPool) -> Result<SyncStats, DbError> {
         let mut stats = SyncStats::default();
 
         // 0a. Purge fully-expired window rows — unbounded-growth guard. The
@@ -1255,7 +1252,7 @@ impl SlidingWindowLimiter {
         // and silently evaporate every peer's contribution to the shared
         // decision base. 20 minutes covers the max sync interval (600s)
         // three times over — expired rows linger briefly, then go.
-        match sqlx::query(
+        match q(
             r#"DELETE FROM boom_rate_limit_state
                WHERE window_start + window_secs <= EXTRACT(EPOCH FROM NOW())::BIGINT
                  AND updated_at < NOW() - INTERVAL '20 minutes'"#,
@@ -1266,7 +1263,10 @@ impl SlidingWindowLimiter {
             Ok(res) => {
                 let n = res.rows_affected();
                 if n > 0 {
-                    tracing::info!(purged = n, "Removed expired rows from boom_rate_limit_state");
+                    tracing::info!(
+                        purged = n,
+                        "Removed expired rows from boom_rate_limit_state"
+                    );
                 }
             }
             Err(e) => {
@@ -1278,7 +1278,7 @@ impl SlidingWindowLimiter {
         }
 
         // 0b. Prune watermark rows — any retry horizon is far shorter than 2h.
-        match sqlx::query(
+        match q(
             r#"DELETE FROM boom_quota_delta WHERE applied_at < NOW() - INTERVAL '2 hours'"#,
         )
         .execute(pool)
@@ -1313,7 +1313,7 @@ impl SlidingWindowLimiter {
         // 1. Recovery: watermark present ⇒ the previous cycle's ambiguous
         // attempt committed. Re-apply only its mirror effects.
         let committed: Option<(serde_json::Value, serde_json::Value)> =
-            sqlx::query_as::<_, (serde_json::Value, serde_json::Value)>(
+            qa::<(serde_json::Value, serde_json::Value)>(
                 r#"SELECT window_deltas, cumulative_deltas FROM boom_quota_delta
                    WHERE instance_id = $1 AND seq = $2"#,
             )
@@ -1332,7 +1332,8 @@ impl SlidingWindowLimiter {
             );
             self.apply_push_mirrors(&wd, &cd);
             seq += 1;
-            self.push_seq.store(seq, std::sync::atomic::Ordering::Relaxed);
+            self.push_seq
+                .store(seq, std::sync::atomic::Ordering::Relaxed);
             stats.recovered_from_watermark = true;
         }
 
@@ -1409,9 +1410,9 @@ impl SlidingWindowLimiter {
             // concurrent first-push race (unique violation on INSERT) from
             // aborting the whole batch — with delta semantics (value =
             // value + δ) both orders land correctly.
-            boom_core::gaussdb_upsert_tx!(
+            boom_db::gaussdb_upsert_tx!(
                 tx,
-                || sqlx::query(
+                || q(
                     r#"UPDATE boom_rate_limit_state
                        SET count = count + $3,
                            tokens = COALESCE(tokens, 0) + $4,
@@ -1424,7 +1425,8 @@ impl SlidingWindowLimiter {
                 .bind(d.c)
                 .bind(d.t)
                 .bind(d.m),
-                || sqlx::query(
+                || {
+                    q(
                     r#"INSERT INTO boom_rate_limit_state
                        (cache_key, count, tokens, costs_micros, window_start, window_secs, updated_at)
                        VALUES ($1, $2, $3, $4, $5, $6, NOW())"#,
@@ -1435,20 +1437,21 @@ impl SlidingWindowLimiter {
                 .bind(d.m)
                 .bind(d.ws)
                 .bind(d.w)
+                }
             )?;
         }
 
         for d in &cum_deltas {
-            boom_core::gaussdb_upsert_tx!(
+            boom_db::gaussdb_upsert_tx!(
                 tx,
-                || sqlx::query(
+                || q(
                     r#"UPDATE boom_rate_limit_cumulative
                        SET value = value + $2, updated_at = NOW()
                        WHERE cache_key = $1"#,
                 )
                 .bind(&d.k)
                 .bind(d.v),
-                || sqlx::query(
+                || q(
                     r#"INSERT INTO boom_rate_limit_cumulative (cache_key, value, updated_at)
                        VALUES ($1, $2, NOW())"#,
                 )
@@ -1458,16 +1461,16 @@ impl SlidingWindowLimiter {
         }
 
         for (k, v) in &snapshot_writes {
-            boom_core::gaussdb_upsert_tx!(
+            boom_db::gaussdb_upsert_tx!(
                 tx,
-                || sqlx::query(
+                || q(
                     r#"UPDATE boom_rate_limit_cumulative
                        SET value = $2, updated_at = NOW()
                        WHERE cache_key = $1"#,
                 )
                 .bind(k)
                 .bind(*v),
-                || sqlx::query(
+                || q(
                     r#"INSERT INTO boom_rate_limit_cumulative (cache_key, value, updated_at)
                        VALUES ($1, $2, NOW())"#,
                 )
@@ -1478,7 +1481,7 @@ impl SlidingWindowLimiter {
 
         let wd_value = serde_json::to_value(&win_deltas).unwrap_or(serde_json::json!([]));
         let cd_value = serde_json::to_value(&cum_deltas).unwrap_or(serde_json::json!([]));
-        sqlx::query(
+        q(
             r#"INSERT INTO boom_quota_delta (instance_id, seq, window_deltas, cumulative_deltas)
                VALUES ($1, $2, $3, $4)"#,
         )
@@ -1486,7 +1489,7 @@ impl SlidingWindowLimiter {
         .bind(seq)
         .bind(&wd_value)
         .bind(&cd_value)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
 
         // Read back global rows inside the same transaction — the bases then
@@ -1495,14 +1498,14 @@ impl SlidingWindowLimiter {
         let mut pulled_cum: Vec<(String, i64)> = Vec::new();
         if pull {
             if !pull_window_keys.is_empty() {
-                pulled_win = sqlx::query_as::<_, (String, i64, Option<i64>, Option<i64>, i64)>(
+                pulled_win = qa::<(String, i64, Option<i64>, Option<i64>, i64)>(
                     r#"SELECT cache_key, count, tokens, costs_micros, window_start
                        FROM boom_rate_limit_state
                        WHERE window_start + window_secs > EXTRACT(EPOCH FROM NOW())::BIGINT
                          AND cache_key = ANY($1)"#,
                 )
                 .bind(&pull_window_keys)
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut tx)
                 .await?;
             }
             if !self.cumulative.is_empty() {
@@ -1510,14 +1513,13 @@ impl SlidingWindowLimiter {
                 // this cycle's dirty set: a key can be pushed only by peers
                 // (we took it over from them, or traffic is lopsided), and
                 // a stale base silently undercounts budget/total limits.
-                let keys: Vec<String> =
-                    self.cumulative.iter().map(|e| e.key().clone()).collect();
-                pulled_cum = sqlx::query_as::<_, (String, i64)>(
+                let keys: Vec<String> = self.cumulative.iter().map(|e| e.key().clone()).collect();
+                pulled_cum = qa::<(String, i64)>(
                     r#"SELECT cache_key, value FROM boom_rate_limit_cumulative
                        WHERE cache_key = ANY($1)"#,
                 )
                 .bind(&keys)
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut tx)
                 .await?;
             }
         }
@@ -1645,9 +1647,9 @@ impl CumulativeDb {
 
 /// One key's cumulative display dims from `boom_rate_limit_cumulative`.
 pub async fn peek_cumulative_db(
-    pool: &sqlx::PgPool,
+    pool: &boom_db::DbPool,
     key_hash: &str,
-) -> Result<CumulativeSnapshot, sqlx::Error> {
+) -> Result<CumulativeSnapshot, DbError> {
     let scope = QuotaScope::Key {
         key_hash: key_hash.to_string(),
     };
@@ -1660,9 +1662,9 @@ pub async fn peek_cumulative_db(
 /// table scans). Returns an entry for every requested scope, defaulting
 /// when no rows exist.
 pub async fn peek_cumulative_batch_db(
-    pool: &sqlx::PgPool,
+    pool: &boom_db::DbPool,
     scopes: &[QuotaScope],
-) -> Result<HashMap<QuotaScope, CumulativeDb>, sqlx::Error> {
+) -> Result<HashMap<QuotaScope, CumulativeDb>, DbError> {
     let mut key_lookup: HashMap<String, (QuotaScope, CumulativeKind)> = HashMap::new();
     let mut keys: Vec<String> = Vec::with_capacity(scopes.len() * CUMULATIVE_KINDS.len());
     for scope in scopes {
@@ -1679,7 +1681,7 @@ pub async fn peek_cumulative_batch_db(
     if keys.is_empty() {
         return Ok(out);
     }
-    let rows: Vec<(String, i64)> = sqlx::query_as(
+    let rows = qa::<(String, i64)>(
         "SELECT cache_key, value FROM boom_rate_limit_cumulative WHERE cache_key = ANY($1)",
     )
     .bind(&keys)
@@ -1713,11 +1715,11 @@ pub async fn peek_cumulative_batch_db(
 /// `__plan__` namespace — the same scope the in-memory
 /// `get_usage_for_key` / `peek_key_windows` reads serve.
 pub async fn peek_key_windows_db(
-    pool: &sqlx::PgPool,
+    pool: &boom_db::DbPool,
     key_hash: &str,
-) -> Result<Vec<WindowUsage>, sqlx::Error> {
+) -> Result<Vec<WindowUsage>, DbError> {
     let now = now_epoch_secs();
-    let rows: Vec<(String, i64, Option<i64>, Option<i64>, i64, i64)> = sqlx::query_as(
+    let rows = qa::<(String, i64, Option<i64>, Option<i64>, i64, i64)>(
         r#"SELECT cache_key, count, tokens, costs_micros, window_start, window_secs
            FROM boom_rate_limit_state
            WHERE cache_key LIKE $1
@@ -1729,14 +1731,16 @@ pub async fn peek_key_windows_db(
 
     Ok(rows
         .into_iter()
-        .map(|(cache_key, counts, tokens, costs_micros, window_start, window_secs)| WindowUsage {
-            cache_key,
-            counts: counts.max(0) as u64,
-            tokens: tokens.unwrap_or(0).max(0) as u64,
-            costs_micros: costs_micros.unwrap_or(0).max(0) as u64,
-            window_secs: window_secs.max(0) as u64,
-            elapsed_secs: now.saturating_sub(window_start.max(0) as u64),
-        })
+        .map(
+            |(cache_key, counts, tokens, costs_micros, window_start, window_secs)| WindowUsage {
+                cache_key,
+                counts: counts.max(0) as u64,
+                tokens: tokens.unwrap_or(0).max(0) as u64,
+                costs_micros: costs_micros.unwrap_or(0).max(0) as u64,
+                window_secs: window_secs.max(0) as u64,
+                elapsed_secs: now.saturating_sub(window_start.max(0) as u64),
+            },
+        )
         .collect())
 }
 
@@ -1746,9 +1750,9 @@ pub async fn peek_key_windows_db(
 /// to their owning key hash (extracted from the cache_key; hashes are hex,
 /// so `:__plan__:` cannot occur inside one).
 pub async fn peek_plan_windows_db(
-    pool: &sqlx::PgPool,
+    pool: &boom_db::DbPool,
     key_hashes: &[String],
-) -> Result<HashMap<String, Vec<WindowUsage>>, sqlx::Error> {
+) -> Result<HashMap<String, Vec<WindowUsage>>, DbError> {
     if key_hashes.is_empty() {
         return Ok(HashMap::new());
     }
@@ -1757,7 +1761,7 @@ pub async fn peek_plan_windows_db(
         .iter()
         .map(|h| format!("{}:__plan__:%", h))
         .collect();
-    let rows: Vec<(String, i64, Option<i64>, Option<i64>, i64, i64)> = sqlx::query_as(
+    let rows = qa::<(String, i64, Option<i64>, Option<i64>, i64, i64)>(
         r#"SELECT cache_key, count, tokens, costs_micros, window_start, window_secs
            FROM boom_rate_limit_state
            WHERE cache_key LIKE ANY($1)
@@ -1789,14 +1793,30 @@ pub async fn peek_plan_windows_db(
 // Reset operations (DB-backed, cascade-aware)
 // ═══════════════════════════════════════════════════════════
 
+/// Delete all limiter rows whose cache_key falls under `prefix` (the helper
+/// appends the `:%` pattern tail). `table` is a fixed constant of this file,
+/// not user input.
+async fn delete_prefix_rows(
+    pool: &boom_db::DbPool,
+    table: &str,
+    prefix: &str,
+) -> Result<(), DbError> {
+    let sql = format!(r#"DELETE FROM {table} WHERE cache_key LIKE $1"#);
+    q(sql.as_str())
+        .bind(format!("{}:%", prefix))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 impl SlidingWindowLimiter {
     /// Clear all cumulative + window entries for a key (memory + DB).
     /// Returns pre-reset cumulative snapshot.
     pub async fn clear_key_all(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         key_hash: &str,
-    ) -> Result<CumulativeSnapshot, sqlx::Error> {
+    ) -> Result<CumulativeSnapshot, DbError> {
         let key_scope = QuotaScope::Key {
             key_hash: key_hash.to_string(),
         };
@@ -1804,16 +1824,11 @@ impl SlidingWindowLimiter {
         self.clear_for_key(key_hash);
 
         // DB cleanup — cumulative
-        sqlx::query(r#"DELETE FROM boom_rate_limit_cumulative WHERE cache_key LIKE $1"#)
-            .bind(format!("kc:{}:%", key_hash))
-            .execute(pool)
+        delete_prefix_rows(pool, "boom_rate_limit_cumulative", &format!("kc:{}", key_hash))
             .await?;
 
         // DB cleanup — windows
-        sqlx::query(r#"DELETE FROM boom_rate_limit_state WHERE cache_key LIKE $1"#)
-            .bind(format!("{}:%", key_hash))
-            .execute(pool)
-            .await?;
+        delete_prefix_rows(pool, "boom_rate_limit_state", key_hash).await?;
 
         Ok(prev)
     }
@@ -1821,24 +1836,19 @@ impl SlidingWindowLimiter {
     /// Reset a team's cumulative + windows to zero, cascading to all member keys.
     pub async fn reset_team_all(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         team_id: &str,
         member_keys: &[String],
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), DbError> {
         let team_scope = QuotaScope::Team {
             team_id: team_id.to_string(),
         };
         let team_kh = format!("__team__{}", team_id);
 
         // DB: delete team cumulative + team windows.
-        sqlx::query(r#"DELETE FROM boom_rate_limit_cumulative WHERE cache_key LIKE $1"#)
-            .bind(format!("tc:{}:%", team_id))
-            .execute(pool)
+        delete_prefix_rows(pool, "boom_rate_limit_cumulative", &format!("tc:{}", team_id))
             .await?;
-        sqlx::query(r#"DELETE FROM boom_rate_limit_state WHERE cache_key LIKE $1"#)
-            .bind(format!("{}:%", team_kh))
-            .execute(pool)
-            .await?;
+        delete_prefix_rows(pool, "boom_rate_limit_state", &team_kh).await?;
 
         // Memory: clear team entries.
         self.reset_cumulative_local(&team_scope);
@@ -1857,17 +1867,15 @@ impl SlidingWindowLimiter {
     /// values from the team rollup so team = Σ members stays consistent.
     pub async fn clear_key_cumulative_db(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         key_hash: &str,
         team_id: Option<&str>,
-    ) -> Result<CumulativeSnapshot, sqlx::Error> {
+    ) -> Result<CumulativeSnapshot, DbError> {
         let key_scope = QuotaScope::Key {
             key_hash: key_hash.to_string(),
         };
         let prev = self.reset_cumulative_local(&key_scope);
-        sqlx::query(r#"DELETE FROM boom_rate_limit_cumulative WHERE cache_key LIKE $1"#)
-            .bind(format!("kc:{}:%", key_hash))
-            .execute(pool)
+        delete_prefix_rows(pool, "boom_rate_limit_cumulative", &format!("kc:{}", key_hash))
             .await?;
 
         if let Some(tid) = team_id {
@@ -1911,14 +1919,11 @@ impl SlidingWindowLimiter {
     /// Clear ONLY a key's windows (memory + DB), cumulative untouched.
     pub async fn clear_key_windows_db(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         key_hash: &str,
-    ) -> Result<usize, sqlx::Error> {
+    ) -> Result<usize, DbError> {
         let removed = self.clear_for_key(key_hash);
-        sqlx::query(r#"DELETE FROM boom_rate_limit_state WHERE cache_key LIKE $1"#)
-            .bind(format!("{}:%", key_hash))
-            .execute(pool)
-            .await?;
+        delete_prefix_rows(pool, "boom_rate_limit_state", key_hash).await?;
         Ok(removed)
     }
 
@@ -1926,13 +1931,11 @@ impl SlidingWindowLimiter {
     /// windows untouched.
     pub async fn clear_team_cumulative_db(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         team_id: &str,
         member_keys: &[String],
-    ) -> Result<TeamRecomputeResult, sqlx::Error> {
-        sqlx::query(r#"DELETE FROM boom_rate_limit_cumulative WHERE cache_key LIKE $1"#)
-            .bind(format!("tc:{}:%", team_id))
-            .execute(pool)
+    ) -> Result<TeamRecomputeResult, DbError> {
+        delete_prefix_rows(pool, "boom_rate_limit_cumulative", &format!("tc:{}", team_id))
             .await?;
         let team_scope = QuotaScope::Team {
             team_id: team_id.to_string(),
@@ -1949,15 +1952,12 @@ impl SlidingWindowLimiter {
     /// cumulative untouched.
     pub async fn clear_team_windows_db(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         team_id: &str,
         member_keys: &[String],
-    ) -> Result<usize, sqlx::Error> {
+    ) -> Result<usize, DbError> {
         let team_kh = format!("__team__{}", team_id);
-        sqlx::query(r#"DELETE FROM boom_rate_limit_state WHERE cache_key LIKE $1"#)
-            .bind(format!("{}:%", team_kh))
-            .execute(pool)
-            .await?;
+        delete_prefix_rows(pool, "boom_rate_limit_state", &team_kh).await?;
         let mut removed = self.clear_for_key(&team_kh);
 
         for kh in member_keys {
@@ -1973,10 +1973,7 @@ impl SlidingWindowLimiter {
         }
         let key = cumulative_cache_key(scope, kind);
         {
-            let mut entry = self
-                .cumulative
-                .entry(key.clone())
-                .or_insert_with(CumulativeEntry::default);
+            let mut entry = self.cumulative.entry(key.clone()).or_default();
             entry.value_mut().value += delta;
         }
         self.mark_dirty_cumulative(&key);
@@ -2063,10 +2060,7 @@ mod tests {
         };
 
         // Settle $50 → 50_000_000 micros.
-        limiter.settle_usage(
-            &key, &scope, &windows, 0, 0,
-            50_000_000, 0, 0,
-        );
+        limiter.settle_usage(&key, &scope, &windows, 0, 0, 50_000_000, 0, 0);
 
         // Peek: costs dim current=50_000_000, limit_micros=50_000_000 → reject.
         let d = limiter.peek_only(&key, &windows, 1).await;
@@ -2097,26 +2091,21 @@ mod tests {
         assert!(d1.allowed);
         limiter.commit_counts(&key, &windows, 1);
         // Settle 50K tokens + $30.
-        limiter.settle_usage(
-            &key, &scope, &windows,
-            30_000, 20_000,
-            30_000_000, 0, 0,
-        );
+        limiter.settle_usage(&key, &scope, &windows, 30_000, 20_000, 30_000_000, 0, 0);
 
         // Second request: counts=2/10 ok, tokens=50K/100K ok, costs=$30/$50 ok.
         let d2 = limiter.peek_only(&key, &windows, 1).await;
         assert!(d2.allowed);
         limiter.commit_counts(&key, &windows, 1);
         // Settle another 60K tokens (now 110K > 100K).
-        limiter.settle_usage(
-            &key, &scope, &windows,
-            60_000, 0,
-            0, 0, 0,
-        );
+        limiter.settle_usage(&key, &scope, &windows, 60_000, 0, 0, 0, 0);
 
         // Third request: tokens dim current=110K >= 100K → reject.
         let d3 = limiter.peek_only(&key, &windows, 1).await;
-        assert!(!d3.allowed, "tokens dim must reject on independent overflow");
+        assert!(
+            !d3.allowed,
+            "tokens dim must reject on independent overflow"
+        );
     }
 
     #[tokio::test]
@@ -2211,7 +2200,10 @@ mod tests {
         let now = 10_000;
 
         // First check anchors the period.
-        assert_eq!(limiter.peek_budget_period_cost_micros_at(&scope, 3_600, now), 0);
+        assert_eq!(
+            limiter.peek_budget_period_cost_micros_at(&scope, 3_600, now),
+            0
+        );
 
         limiter.add_cumulative(&scope, CumulativeKind::TotalCost, 5_000);
         assert_eq!(
@@ -2246,7 +2238,10 @@ mod tests {
         let now = 20_000;
 
         limiter.add_cumulative(&scope, CumulativeKind::TotalCost, 5_000);
-        assert_eq!(limiter.peek_budget_period_cost_micros_at(&scope, 3_600, now), 0);
+        assert_eq!(
+            limiter.peek_budget_period_cost_micros_at(&scope, 3_600, now),
+            0
+        );
         limiter.add_cumulative(&scope, CumulativeKind::TotalCost, 2_000);
         assert_eq!(
             limiter.peek_budget_period_cost_micros_at(&scope, 3_600, now + 1),
@@ -2286,8 +2281,14 @@ mod tests {
 
         let win_key = "commit_counts_only:gpt-4:60";
         let counter = limiter.windows.get(win_key).unwrap();
-        assert_eq!(counter.counts, 2, "counts dim should be 2 after two commits");
-        assert_eq!(counter.tokens, 0, "tokens dim should be 0 (commit_counts doesn't touch it)");
+        assert_eq!(
+            counter.counts, 2,
+            "counts dim should be 2 after two commits"
+        );
+        assert_eq!(
+            counter.tokens, 0,
+            "tokens dim should be 0 (commit_counts doesn't touch it)"
+        );
         assert_eq!(counter.costs_micros, 0);
     }
 
@@ -2308,11 +2309,7 @@ mod tests {
             key_hash: "settle_test".to_string(),
         };
 
-        limiter.settle_usage(
-            &key, &scope, &windows,
-            100, 50,
-            1_500_000, 0, 500_000,
-        );
+        limiter.settle_usage(&key, &scope, &windows, 100, 50, 1_500_000, 0, 500_000);
 
         // Window counter: tokens = 150, costs_micros = 2_000_000.
         let win_key = "settle_test:gpt-4:60";
@@ -2322,11 +2319,26 @@ mod tests {
         assert_eq!(counter.counts, 0, "settle_usage doesn't touch counts dim");
 
         // Cumulative counters.
-        assert_eq!(limiter.peek_cumulative(&scope, CumulativeKind::TotalInputTokens), 100);
-        assert_eq!(limiter.peek_cumulative(&scope, CumulativeKind::TotalOutputTokens), 50);
-        assert_eq!(limiter.peek_cumulative(&scope, CumulativeKind::TotalCost), 2_000_000);
-        assert_eq!(limiter.peek_cumulative(&scope, CumulativeKind::TotalRegularInputCost), 1_500_000);
-        assert_eq!(limiter.peek_cumulative(&scope, CumulativeKind::TotalOutputCost), 500_000);
+        assert_eq!(
+            limiter.peek_cumulative(&scope, CumulativeKind::TotalInputTokens),
+            100
+        );
+        assert_eq!(
+            limiter.peek_cumulative(&scope, CumulativeKind::TotalOutputTokens),
+            50
+        );
+        assert_eq!(
+            limiter.peek_cumulative(&scope, CumulativeKind::TotalCost),
+            2_000_000
+        );
+        assert_eq!(
+            limiter.peek_cumulative(&scope, CumulativeKind::TotalRegularInputCost),
+            1_500_000
+        );
+        assert_eq!(
+            limiter.peek_cumulative(&scope, CumulativeKind::TotalOutputCost),
+            500_000
+        );
     }
 
     #[tokio::test]
@@ -2346,7 +2358,9 @@ mod tests {
         let d = limiter.peek_only(&key, &windows, 1).await;
         assert!(d.allowed);
         assert!(
-            limiter.get_usage(&SlidingWindowLimiter::cache_key(&key, 60)).is_none(),
+            limiter
+                .get_usage(&SlidingWindowLimiter::cache_key(&key, 60))
+                .is_none(),
             "peek_only must not create any counter"
         );
     }
@@ -2544,7 +2558,10 @@ mod tests {
         assert_eq!(snap.total_cost_micros, 1_000_000);
 
         // After reset, peek returns 0.
-        assert_eq!(limiter.peek_cumulative(&scope, CumulativeKind::TotalInputTokens), 0);
+        assert_eq!(
+            limiter.peek_cumulative(&scope, CumulativeKind::TotalInputTokens),
+            0
+        );
     }
 
     // ── Delta protocol invariants (pure in-memory parts) ──
@@ -2637,7 +2654,10 @@ mod tests {
         // Push mirrors for a delta larger than the current unpushed slot
         // (admin team-adjust subtracted in between): the slot goes negative
         // and the NEXT push sends a negative delta, converging back.
-        let batch = vec![CumulativeDeltaJson { k: ck.clone(), v: 2_000 }];
+        let batch = vec![CumulativeDeltaJson {
+            k: ck.clone(),
+            v: 2_000,
+        }];
         limiter.apply_push_mirrors(&[], &batch);
         let e = limiter.cumulative.get(&ck).unwrap();
         assert_eq!(e.g, 7_000);
@@ -2686,7 +2706,14 @@ mod tests {
             costs: None,
             window_secs: 3600,
         }];
-        limiter.restore_counter("shared_view:gpt-4:3600".to_string(), 8, 0, 0, now_epoch_secs(), 3600);
+        limiter.restore_counter(
+            "shared_view:gpt-4:3600".to_string(),
+            8,
+            0,
+            0,
+            now_epoch_secs(),
+            3600,
+        );
 
         assert!(limiter.peek_only(&key, &windows, 1).await.allowed);
         limiter.commit_counts(&key, &windows, 1);

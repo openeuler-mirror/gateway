@@ -5,9 +5,11 @@ edition.workspace = true
 
 [dependencies]
 boom-core = { path = "../boom-core" }
+boom-db = { path = "../boom-db" }
 tokio = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 chrono = { workspace = true }
 async-trait = { workspace = true }
-sqlx = { workspace = true }
+[lints]
+workspace = true

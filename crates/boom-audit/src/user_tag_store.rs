@@ -9,7 +9,7 @@
 
 use std::sync::RwLock;
 
-use sqlx::PgPool;
+use boom_db::{q, qs, DbError, DbPool};
 
 /// Parse a JSONB `headers` value (array of strings). Returns `None` on
 /// malformed data — callers treat that as "use the empty list" rather than
@@ -49,18 +49,17 @@ impl UserTagStore {
     /// No `ON CONFLICT` (GaussDB/openGauss don't support it): the insert race
     /// with a concurrently-booting instance is handled by re-reading the row
     /// when the insert loses — same tolerance philosophy as
-    /// `boom_core::gaussdb_upsert!`.
+    /// `boom_db::gaussdb_upsert!`.
     pub async fn adopt_headers_db(
         &self,
-        pool: &PgPool,
+        pool: &DbPool,
         yaml_default: Option<Vec<String>>,
-    ) -> Result<Vec<String>, sqlx::Error> {
-        let current: Option<serde_json::Value> =
-            sqlx::query_scalar::<_, serde_json::Value>(
-                "SELECT headers FROM boom_user_tag_config WHERE id = 1",
-            )
-            .fetch_optional(pool)
-            .await?;
+    ) -> Result<Vec<String>, DbError> {
+        let current: Option<serde_json::Value> = qs::<serde_json::Value>(
+            "SELECT headers FROM boom_user_tag_config WHERE id = 1",
+        )
+        .fetch_optional(pool)
+        .await?;
 
         let headers = match current {
             Some(v) => match headers_from_json(v) {
@@ -76,7 +75,7 @@ impl UserTagStore {
                 let seed = yaml_default.unwrap_or_default();
                 let seed_json =
                     serde_json::to_value(&seed).unwrap_or(serde_json::json!([]));
-                let inserted = sqlx::query(
+                let inserted = q(
                     "INSERT INTO boom_user_tag_config (id, headers) VALUES (1, $1)",
                 )
                 .bind(&seed_json)
@@ -94,7 +93,7 @@ impl UserTagStore {
                     // adopt whatever it wrote. Any non-race error resurfaces
                     // through this read (row absent → fetch_one fails).
                     Err(_) => {
-                        let v: serde_json::Value = sqlx::query_scalar(
+                        let v: serde_json::Value = qs::<serde_json::Value>(
                             "SELECT headers FROM boom_user_tag_config WHERE id = 1",
                         )
                         .fetch_one(pool)
@@ -112,17 +111,17 @@ impl UserTagStore {
     /// DB first, memory only on success).
     pub async fn set_headers_db(
         &self,
-        pool: &PgPool,
+        pool: &DbPool,
         headers: Vec<String>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), DbError> {
         let json = serde_json::to_value(&headers).unwrap_or(serde_json::json!([]));
-        boom_core::gaussdb_upsert!(
+        boom_db::gaussdb_upsert!(
             pool,
-            || sqlx::query(
+            || q(
                 "UPDATE boom_user_tag_config SET headers = $1, updated_at = NOW() WHERE id = 1",
             )
             .bind(&json),
-            || sqlx::query(
+            || q(
                 "INSERT INTO boom_user_tag_config (id, headers) VALUES (1, $1)",
             )
             .bind(&json)

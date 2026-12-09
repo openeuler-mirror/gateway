@@ -4,6 +4,7 @@ use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use boom_db::qa;
 use chrono::Utc;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
@@ -380,7 +381,7 @@ pub async fn login(
     // and is litellm-compatible. Prefix (if any) participates in the hash.
     let token_hash = hash_token(&api_key);
 
-    let row_result: Result<Option<(Option<String>, Option<String>, Option<bool>)>, _> = sqlx::query_as(
+    let row_result: Result<Option<(Option<String>, Option<String>, Option<bool>)>, _> = qa(
         r#"SELECT user_id, key_alias, blocked FROM "boom_verification_token" WHERE token = $1"#,
     )
     .bind(&token_hash)

@@ -6,8 +6,8 @@
 //! stage2 result (design U3).
 
 use super::decision::{
-    stage2_gate, stage_candidates, select_best, ErrorClass, ErrorDispatch,
-    FallbackStage, RollbackRoute, Stage2Gate,
+    select_best, stage2_gate, stage_candidates, ErrorClass, ErrorDispatch, FallbackStage,
+    RollbackRoute, Stage2Gate,
 };
 
 /// Everything the retry orchestration needs from the calling context.
@@ -95,11 +95,12 @@ async fn swap_fc_guard(
     key_alias: Option<String>,
     key_hash: Option<&str>,
     model: &str,
-) -> (Option<boom_flowcontrol::FlowControlGuard>, Result<(), GatewayError>) {
+) -> (
+    Option<boom_flowcontrol::FlowControlGuard>,
+    Result<(), GatewayError>,
+) {
     drop(old_guard); // release the failed deployment's slot first
-    let timeout = std::time::Duration::from_secs(
-        ctx.fc_queue_timeout_secs,
-    );
+    let timeout = std::time::Duration::from_secs(ctx.fc_queue_timeout_secs);
     match ctx
         .flow_controller
         .acquire(
@@ -130,7 +131,11 @@ async fn swap_fc_guard(
         // guard, NOT an error. Treating it as one would wrongly reject every
         // rollback to an unconfigured deployment (e2e-caught).
         Err(boom_flowcontrol::FlowControlError::NoSlot) => (None, Ok(())),
-        Err(boom_flowcontrol::FlowControlError::ContextExceeded { context_chars, max_context, .. }) => (
+        Err(boom_flowcontrol::FlowControlError::ContextExceeded {
+            context_chars,
+            max_context,
+            ..
+        }) => (
             None,
             Err(GatewayError::RateLimitExceeded {
                 retry_after_secs: None,
@@ -177,9 +182,11 @@ impl Drop for TerminalGuard<'_> {
     fn drop(&mut self) {
         if !self.settled {
             if self.cross {
-                self.stats.record_s2_cancelled(self.model, self.from, self.to);
+                self.stats
+                    .record_s2_cancelled(self.model, self.from, self.to);
             } else {
-                self.stats.record_s1_cancelled(self.model, self.from, self.to);
+                self.stats
+                    .record_s1_cancelled(self.model, self.from, self.to);
             }
         }
     }
@@ -223,12 +230,12 @@ async fn rollback<T, F>(
 ) -> RollbackOutcome<T>
 where
     F: for<'a> Fn(
-            Arc<dyn Provider>,
-            &'a ChatCompletionRequest,
-            Option<ProviderCallContext>,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<T, GatewayError>> + Send + 'a>,
-        >,
+        Arc<dyn Provider>,
+        &'a ChatCompletionRequest,
+        Option<ProviderCallContext>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<T, GatewayError>> + Send + 'a>,
+    >,
 {
     let dispatch = ErrorDispatch::of(first_error, ctx.patterns);
     // Chain entry — every capable-pool trigger counts exactly once (inv ①).
@@ -257,12 +264,15 @@ where
         // PROVABLY futile — the error already told us the request exceeds
         // it, retrying on a same-or-smaller declared instance just burns
         // a seconds-level round trip.
-        let declared =
-            stage_candidates(route.candidates, Some(&failed_provider), ErrorClass::Context);
+        let declared = stage_candidates(
+            route.candidates,
+            Some(&failed_provider),
+            ErrorClass::Context,
+        );
         match dispatch.requested_tokens {
             Some(requested) => declared
                 .into_iter()
-                .filter(|c| c.max_context_tokens().map_or(true, |t| t >= requested))
+                .filter(|c| c.max_context_tokens().is_none_or(|t| t >= requested))
                 .collect(),
             None => declared,
         }
@@ -343,9 +353,13 @@ where
             route.model,
         )
         .await;
-        if let Some(ref ge) = guard_err.as_ref().err() {
-            ctx.stats
-                .record_s1_guard_error(route.model, ge, failed_deployment_id.as_deref(), new_id.as_deref());
+        if let Some(ge) = guard_err.as_ref().err() {
+            ctx.stats.record_s1_guard_error(
+                route.model,
+                ge,
+                failed_deployment_id.as_deref(),
+                new_id.as_deref(),
+            );
         }
         let retry_start = std::time::Instant::now();
         let guard_failed = guard_err.is_err();
@@ -381,8 +395,12 @@ where
             // Guard-swap failure is terminal (no call was made) — counted
             // as guard_error, does NOT flow into stage2 (inv ②).
             Err(ref e) if !guard_failed => {
-                ctx.stats
-                    .record_s1_error(route.model, e, failed_deployment_id.as_deref(), new_id.as_deref());
+                ctx.stats.record_s1_error(
+                    route.model,
+                    e,
+                    failed_deployment_id.as_deref(),
+                    new_id.as_deref(),
+                );
             }
             Err(_) => {}
         }
@@ -469,10 +487,7 @@ where
     // undeclared sibling (same deployment config ≈ same ceiling — which is
     // why stage1 keeps the declared-only rule for context errors).
     let mut s2_cands = stage_candidates(&t_pool, None, dispatch.class);
-    if s2_cands.is_empty()
-        && dispatch.class == ErrorClass::Context
-        && !t_pool.is_empty()
-    {
+    if s2_cands.is_empty() && dispatch.class == ErrorClass::Context && !t_pool.is_empty() {
         s2_cands = t_pool.clone();
     }
     if s2_cands.is_empty() {
@@ -499,7 +514,8 @@ where
             .record_s2_no_target(route.model, Some(first_error), from_id);
         return finish(last, failed_deployment_id, hops, serving_model);
     };
-    ctx.stats.record_s2_selected(route.model, from_id, p2.deployment_id());
+    ctx.stats
+        .record_s2_selected(route.model, from_id, p2.deployment_id());
 
     let new_id = p2.deployment_id().map(str::to_string);
     // Cancellation backstop for the stage2 hop (same rationale as stage1).
@@ -527,7 +543,7 @@ where
         target_model,
     )
     .await;
-    if let Some(ref ge) = guard_err.as_ref().err() {
+    if let Some(ge) = guard_err.as_ref().err() {
         ctx.stats
             .record_s2_guard_error(route.model, ge, from_id, new_id.as_deref());
     }
@@ -555,13 +571,8 @@ where
     });
     match &result {
         Ok(_) => {
-            ctx.stats.record_s2_success(
-                route.model,
-                first_error,
-                ms,
-                from_id,
-                new_id.as_deref(),
-            );
+            ctx.stats
+                .record_s2_success(route.model, first_error, ms, from_id, new_id.as_deref());
         }
         Err(ref e) if !guard_failed => {
             ctx.stats
@@ -589,12 +600,12 @@ where
 /// deployment. The merged `gateway_headers` map was composed for the
 /// FAILED deployment (routes.rs compose_gateway_headers: gateway-injected
 /// > deployment custom > client whitelist); a verbatim retry would carry
-/// the OLD deployment's customs to the NEW one — wrong upstream identity
-/// (e2e RB-002: instance-tagging headers made the retry hit the same
-/// injected failure). Gateway-injected and whitelist entries survive; the
-/// new deployment's customs fill their place (compose-order preserved:
-/// whitelist wins name collisions, matching the original precedence's
-/// intent for surviving entries).
+/// > the OLD deployment's customs to the NEW one — wrong upstream identity
+/// > (e2e RB-002: instance-tagging headers made the retry hit the same
+/// > injected failure). Gateway-injected and whitelist entries survive; the
+/// > new deployment's customs fill their place (compose-order preserved:
+/// > whitelist wins name collisions, matching the original precedence's
+/// > intent for surviving entries).
 fn rebind_custom_headers(
     req: &mut ChatCompletionRequest,
     from: &Arc<dyn Provider>,
@@ -615,14 +626,14 @@ fn rebind_custom_headers(
 /// terminal; guard failures do not chain into stage2). Only swap_fc_guard
 /// produces these two variants; a provider call never does.
 fn is_guard_failure<T>(result: &Result<T, GatewayError>) -> bool {
-    match result {
-        Err(GatewayError::FlowControlQueueTimeout { .. }) => true,
-        Err(GatewayError::RateLimitExceeded {
-            limit_type: "flow_control_context",
-            ..
-        }) => true,
-        _ => false,
-    }
+    matches!(
+        result,
+        Err(GatewayError::FlowControlQueueTimeout { .. })
+            | Err(GatewayError::RateLimitExceeded {
+                limit_type: "flow_control_context",
+                ..
+            })
+    )
 }
 
 fn finish<T>(

@@ -1,6 +1,6 @@
 use chrono::NaiveDateTime;
 use serde::Deserialize;
-use sqlx::FromRow;
+use boom_db::FromRow;
 
 /// Maps to `boom_verification_token` table (formerly litellm's `LiteLLM_VerificationToken`).
 /// Only includes fields needed for key authentication.
@@ -23,7 +23,7 @@ pub struct VerificationToken {
     /// Expiration time (null = never expires).
     pub expires: Option<NaiveDateTime>,
     /// Allowed models. May contain model names or model group names (e.g. "all-team-models").
-    pub models: Vec<String>,
+    pub models: boom_db::StrVec,
     pub aliases: Option<serde_json::Value>,
     pub config: Option<serde_json::Value>,
     pub user_id: Option<String>,
@@ -38,8 +38,8 @@ pub struct VerificationToken {
     /// Budget period duration string (e.g. "1d", "7d", "30d").
     pub budget_duration: Option<String>,
     pub budget_reset_at: Option<NaiveDateTime>,
-    pub allowed_cache_controls: Option<Vec<String>>,
-    pub allowed_routes: Option<Vec<String>>,
+    pub allowed_cache_controls: Option<boom_db::StrVec>,
+    pub allowed_routes: Option<boom_db::StrVec>,
     pub model_spend: Option<serde_json::Value>,
     pub model_max_budget: Option<serde_json::Value>,
     pub budget_id: Option<String>,
@@ -52,6 +52,6 @@ pub struct VerificationToken {
 /// Maps to `boom_team_table` (formerly litellm's `LiteLLM_TeamTable`) — only the fields we need.
 #[derive(Debug, Clone, FromRow)]
 pub struct TeamRow {
-    pub models: Vec<String>,
+    pub models: boom_db::StrVec,
     pub team_alias: Option<String>,
 }

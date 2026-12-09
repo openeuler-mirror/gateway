@@ -11,8 +11,8 @@
 
 pub mod migrations;
 
+use boom_db::{q, qa, DbError, DbPool};
 use serde_json::Value;
-use sqlx::PgPool;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResponseStoreError {
@@ -21,7 +21,7 @@ pub enum ResponseStoreError {
     #[error("response not found")]
     NotFound,
     #[error("database error: {0}")]
-    Db(#[from] sqlx::Error),
+    Db(#[from] DbError),
 }
 
 pub type StoreResult<T> = Result<T, ResponseStoreError>;
@@ -67,7 +67,7 @@ pub struct PersistTurn {
 /// the handler surfaces that as the P0-style 400 for `previous_response_id`.
 #[derive(Clone)]
 pub struct ResponseStore {
-    pool: Option<PgPool>,
+    pool: Option<DbPool>,
     /// Last-seen tunables from the boom_config general_settings row,
     /// refreshed by every mirror sync (boot / reload). Reads stay cheap and
     /// lock-free.
@@ -75,8 +75,11 @@ pub struct ResponseStore {
 }
 
 impl ResponseStore {
-    pub fn new(pool: Option<PgPool>) -> Self {
-        Self { pool, settings: Default::default() }
+    pub fn new(pool: Option<DbPool>) -> Self {
+        Self {
+            pool,
+            settings: Default::default(),
+        }
     }
 
     pub fn disabled() -> Self {
@@ -104,9 +107,13 @@ impl ResponseStore {
     }
 
     /// Load the continuation checkpoint for `response_id` scoped to `key_hash`.
-    pub async fn rehydrate(&self, response_id: &str, key_hash: &str) -> StoreResult<RehydratedTurn> {
+    pub async fn rehydrate(
+        &self,
+        response_id: &str,
+        key_hash: &str,
+    ) -> StoreResult<RehydratedTurn> {
         let pool = self.pool.as_ref().ok_or(ResponseStoreError::Disabled)?;
-        let row = sqlx::query_as::<_, (serde_json::Value, Option<Value>)>(
+        let row = qa::<(serde_json::Value, Option<Value>)>(
             "SELECT history_item_ids, tools_json FROM boom_response \
              WHERE id = $1 AND key_hash = $2 AND expires_at > NOW()",
         )
@@ -127,14 +134,13 @@ impl ResponseStore {
             .unwrap_or_default();
 
         // Bulk fetch, order restored in application code (ADR-02 hot path).
-        let item_rows = sqlx::query_as::<_, (String, Value)>(
+        let item_rows = qa::<(String, Value)>(
             "SELECT id, data FROM boom_response_item WHERE response_id = $1",
         )
         .bind(response_id)
         .fetch_all(pool)
         .await?;
-        let by_id: std::collections::HashMap<String, Value> =
-            item_rows.into_iter().collect();
+        let by_id: std::collections::HashMap<String, Value> = item_rows.into_iter().collect();
 
         let items = history_ids
             .iter()
@@ -170,7 +176,12 @@ impl ResponseStore {
 
         let mut history_ids: Vec<Value> = Vec::with_capacity(items.len());
         for item in &mut items {
-            if item.get("id").and_then(|v| v.as_str()).unwrap_or_default().is_empty() {
+            if item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .is_empty()
+            {
                 item["id"] = Value::String(format!("it_{}", uuid::Uuid::new_v4().simple()));
             }
             history_ids.push(Value::String(
@@ -181,7 +192,7 @@ impl ResponseStore {
         let mut tx = pool.begin().await?;
         // Vec<Value> would bind as jsonb[] — wrap into one JSONB value.
         let tools_json: Option<Value> = turn.tools.as_ref().map(|t| serde_json::json!(t));
-        sqlx::query(
+        q(
             "INSERT INTO boom_response \
              (id, previous_response_id, key_hash, model, instructions, tools_json, \
               history_item_ids, status, response_json, expires_at) \
@@ -197,18 +208,18 @@ impl ResponseStore {
         .bind(&turn.status)
         .bind(&turn.response_json)
         .bind(turn.ttl_secs as i64)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
 
         for (seq, item) in items.iter().enumerate() {
-            sqlx::query(
+            q(
                 "INSERT INTO boom_response_item (id, response_id, seq, data) VALUES ($1, $2, $3, $4)",
             )
             .bind(item["id"].as_str().unwrap_or_default())
             .bind(&turn.response_id)
             .bind(seq as i32)
             .bind(item)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
         }
         tx.commit().await?;
@@ -218,7 +229,7 @@ impl ResponseStore {
     /// Fetch a stored response's final object (GET /v1/responses/{id}).
     pub async fn get(&self, response_id: &str, key_hash: &str) -> StoreResult<Option<Value>> {
         let pool = self.pool.as_ref().ok_or(ResponseStoreError::Disabled)?;
-        let row = sqlx::query_as::<_, (Value,)>(
+        let row = qa::<(Value,)>(
             "SELECT response_json FROM boom_response \
              WHERE id = $1 AND key_hash = $2 AND expires_at > NOW()",
         )
@@ -232,7 +243,7 @@ impl ResponseStore {
     /// Drop expired checkpoints (items cascade). Returns rows removed.
     pub async fn prune_expired(&self) -> StoreResult<u64> {
         let pool = self.pool.as_ref().ok_or(ResponseStoreError::Disabled)?;
-        let result = sqlx::query("DELETE FROM boom_response WHERE expires_at < NOW()")
+        let result = q("DELETE FROM boom_response WHERE expires_at < NOW()")
             .execute(pool)
             .await?;
         Ok(result.rows_affected())
@@ -249,7 +260,7 @@ mod tests {
     /// production (fd97457: the upsert conflict clause; 2026-10: the PG 9.4
     /// interval-builder function in the persist INSERT). This self-scan
     /// fails the build if any construct the 9.2 kernel lacks is
-    /// reintroduced. Upserts must use `boom_core::gaussdb_upsert!`; interval
+    /// reintroduced. Upserts must use `boom_db::gaussdb_upsert!`; interval
     /// math must use `INTERVAL '..'` literals.
     #[test]
     fn sql_avoids_gaussdb_missing_constructs() {
@@ -265,7 +276,7 @@ mod tests {
             assert!(
                 !src.contains(b.as_str()),
                 "SQL construct `{b}` is not available on the GaussDB (PG 9.2) \
-                 deployment target — use boom_core::gaussdb_upsert! for upserts \
+                 deployment target — use boom_db::gaussdb_upsert! for upserts \
                  and `INTERVAL '..'` literals for interval math",
             );
         }
@@ -273,9 +284,9 @@ mod tests {
 
     /// DB-backed tests run only when a test database is provided; otherwise
     /// they soft-skip (local runs without PG stay green).
-    async fn test_pool() -> Option<PgPool> {
+    async fn test_pool() -> Option<DbPool> {
         let url = std::env::var("BOOM_RESPONSES_TEST_DATABASE_URL").ok()?;
-        match sqlx::PgPool::connect(&url).await {
+        match boom_db::connect_main_pool(&url).await {
             Ok(pool) => {
                 migrations::run(&pool).await.expect("migrations");
                 // Each run starts from a clean slate for its own ids.
@@ -350,11 +361,15 @@ mod tests {
         let store = ResponseStore::new(Some(pool));
         let id = format!("resp_test_{}", uuid::Uuid::new_v4().simple());
         store
-            .persist_turn(turn(&id, "key-dup", vec![
-                json!({ "type": "message", "id": "m1", "role": "user", "content": "q" }),
-                json!({ "type": "message", "id": "m1", "role": "user", "content": "q" }),
-                json!({ "type": "message", "role": "assistant", "content": "a" }),
-            ]))
+            .persist_turn(turn(
+                &id,
+                "key-dup",
+                vec![
+                    json!({ "type": "message", "id": "m1", "role": "user", "content": "q" }),
+                    json!({ "type": "message", "id": "m1", "role": "user", "content": "q" }),
+                    json!({ "type": "message", "role": "assistant", "content": "a" }),
+                ],
+            ))
             .await
             .unwrap();
 
@@ -373,7 +388,11 @@ mod tests {
         let store = ResponseStore::new(Some(pool));
         let id = format!("resp_test_{}", uuid::Uuid::new_v4().simple());
         store
-            .persist_turn(turn(&id, "key-a", vec![json!({ "type": "message", "role": "user", "content": "x" })]))
+            .persist_turn(turn(
+                &id,
+                "key-a",
+                vec![json!({ "type": "message", "role": "user", "content": "x" })],
+            ))
             .await
             .unwrap();
 
@@ -396,7 +415,11 @@ mod tests {
         };
         let store = ResponseStore::new(Some(pool));
         let id = format!("resp_test_{}", uuid::Uuid::new_v4().simple());
-        let mut t = turn(&id, "key-a", vec![json!({ "type": "message", "role": "user", "content": "x" })]);
+        let mut t = turn(
+            &id,
+            "key-a",
+            vec![json!({ "type": "message", "role": "user", "content": "x" })],
+        );
         t.ttl_secs = 0; // expires immediately
         store.persist_turn(t).await.unwrap();
         assert!(matches!(
@@ -464,9 +487,15 @@ pub struct ResponsesStoreSettings {
     #[serde(default)]
     pub force_persist: bool,
 }
-fn default_enabled() -> bool { true }
-fn default_ttl() -> u64 { 2_592_000 }
-fn default_max_items() -> usize { 1000 }
+fn default_enabled() -> bool {
+    true
+}
+fn default_ttl() -> u64 {
+    2_592_000
+}
+fn default_max_items() -> usize {
+    1000
+}
 
 impl Default for ResponsesStoreSettings {
     fn default() -> Self {

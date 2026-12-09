@@ -9,6 +9,7 @@ debug-tools = []
 
 [dependencies]
 boom-core = { path = "../boom-core" }
+boom-db = { path = "../boom-db" }
 boom-flowcontrol = { path = "../boom-flowcontrol" }
 boom-limiter = { path = "../boom-limiter" }
 boom-routing = { path = "../boom-routing" }
@@ -18,6 +19,7 @@ boom-promptlog = { path = "../boom-promptlog" }
 boom-gatekeeper = { path = "../boom-gatekeeper" }
 boom-state = { path = "../boom-state" }
 axum = { workspace = true }
+# FromRow derive 生成代码引用 ::sqlx 绝对路径——仅链接用途，源码零 sqlx 引用
 sqlx = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -32,3 +34,5 @@ reqwest = { workspace = true }
 dashmap = { workspace = true }
 rust_decimal = { workspace = true }
 csv = { workspace = true }
+[lints]
+workspace = true

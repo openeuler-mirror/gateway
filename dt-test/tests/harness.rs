@@ -109,7 +109,10 @@ fn simple_chat_request_builds_minimal_request() {
     let req = simple_chat_request("qwen-max", "你好");
     assert_eq!(req.model, "qwen-max");
     assert_eq!(req.messages.len(), 1);
-    assert!(matches!(req.messages[0].role, boom_core::types::MessageRole::User));
+    assert!(matches!(
+        req.messages[0].role,
+        boom_core::types::MessageRole::User
+    ));
     assert!(matches!(&req.messages[0].content, MessageContent::Text(t) if t == "你好"));
     // 其余字段保持默认（未设置）
     assert_eq!(req.temperature, None);
@@ -208,6 +211,10 @@ async fn test_server_serves_router_and_stops_on_drop() {
     // Drop → 任务 abort、监听关闭 → 同一 client 再连被拒
     drop(server);
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    let err = client.get(&ping_url).send().await.err().expect("connection closed after drop");
+    let err = client
+        .get(&ping_url)
+        .send()
+        .await
+        .expect_err("connection closed after drop");
     assert!(err.is_connect(), "expected connect error, got {err:?}");
 }

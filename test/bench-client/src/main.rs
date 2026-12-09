@@ -4,7 +4,6 @@
 //! keys (randomly rotated per request, to exercise the DB auth path) and
 //! collects HDR histograms for TTFT + E2E latency plus error breakdowns.
 
-use bytes::Bytes;
 use clap::Parser;
 use futures_util::StreamExt;
 use hdrhistogram::Histogram;
@@ -88,7 +87,7 @@ struct Shared {
 }
 
 enum Outcome {
-    Ok { ttft: Duration, e2e: Duration, bytes_in: u64, bytes_out: u64 },
+    Ok { ttft: Duration, e2e: Duration },
     Err(ErrKind),
 }
 
@@ -390,7 +389,7 @@ async fn send_one(shared: &Shared) -> Outcome {
                     return Outcome::Err(ErrKind::Parse);
                 }
                 let e2e = start.elapsed();
-                Outcome::Ok { ttft: e2e, e2e, bytes_in: bytes.len() as u64, bytes_out: body_bytes }
+                Outcome::Ok { ttft: e2e, e2e }
             }
             Err(e) => {
                 if e.is_timeout() { Outcome::Err(ErrKind::Timeout) }
@@ -404,7 +403,6 @@ async fn consume_stream(resp: reqwest::Response, start: Instant) -> Outcome {
     let mut stream = resp.bytes_stream();
     let mut ttft_set = false;
     let mut ttft = Duration::ZERO;
-    let mut total_bytes_in: u64 = 0;
     let mut saw_done = false;
     // Two end-of-stream signals are accepted:
     //   (1) `data: [DONE]` sentinel — sent by mock-backend directly, and by
@@ -444,7 +442,6 @@ async fn consume_stream(resp: reqwest::Response, start: Instant) -> Outcome {
                     ttft_set = true;
                 }
                 let n = bytes.len() as u64;
-                total_bytes_in += n;
                 BYTES_IN.fetch_add(n, Ordering::Relaxed);
                 if !saw_done {
                     let bytes_ref: &[u8] = bytes.as_ref();
@@ -497,7 +494,7 @@ async fn consume_stream(resp: reqwest::Response, start: Instant) -> Outcome {
     if !ttft_set { return Outcome::Err(ErrKind::Stream); }
     if !saw_done { return Outcome::Err(ErrKind::Stream); }
     let e2e = start.elapsed();
-    Outcome::Ok { ttft, e2e, bytes_in: total_bytes_in, bytes_out: 0 }
+    Outcome::Ok { ttft, e2e }
 }
 
 fn memmem(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -597,7 +594,7 @@ struct Percentiles {
 
 impl Percentiles {
     fn from_hist(h: &Histogram<u64>) -> Self {
-        if h.len() == 0 {
+        if h.is_empty() {
             return Self::default();
         }
         Percentiles {
@@ -681,7 +678,7 @@ async fn aggregate_stats(
 
 fn record_outcome(outcome: Outcome, ttft: &mut Histogram<u64>, e2e: &mut Histogram<u64>) {
     match outcome {
-        Outcome::Ok { ttft: t, e2e: e, bytes_in: _, bytes_out: _ } => {
+        Outcome::Ok { ttft: t, e2e: e } => {
             let _ = ttft.record(t.as_micros() as u64);
             let _ = e2e.record(e.as_micros() as u64);
             OK.fetch_add(1, Ordering::Relaxed);
@@ -717,12 +714,12 @@ fn print_live(ttft: &Histogram<u64>, e2e: &Histogram<u64>, start: Instant) {
     let errtmo = ERR_TMO.load(Ordering::Relaxed);
     let errcnt = ERR_CNT.load(Ordering::Relaxed);
     let elapsed = start.elapsed().as_secs_f64();
-    let ttft_p50 = if ttft.len() > 0 { ttft.value_at_quantile(0.5) } else { 0 };
-    let ttft_p99 = if ttft.len() > 0 { ttft.value_at_quantile(0.99) } else { 0 };
-    let ttft_mean = if ttft.len() > 0 { ttft.mean() } else { 0.0 };
-    let e2e_p50 = if e2e.len() > 0 { e2e.value_at_quantile(0.5) } else { 0 };
-    let e2e_p99 = if e2e.len() > 0 { e2e.value_at_quantile(0.99) } else { 0 };
-    let e2e_mean = if e2e.len() > 0 { e2e.mean() } else { 0.0 };
+    let ttft_p50 = if !ttft.is_empty() { ttft.value_at_quantile(0.5) } else { 0 };
+    let ttft_p99 = if !ttft.is_empty() { ttft.value_at_quantile(0.99) } else { 0 };
+    let ttft_mean = if !ttft.is_empty() { ttft.mean() } else { 0.0 };
+    let e2e_p50 = if !e2e.is_empty() { e2e.value_at_quantile(0.5) } else { 0 };
+    let e2e_p99 = if !e2e.is_empty() { e2e.value_at_quantile(0.99) } else { 0 };
+    let e2e_mean = if !e2e.is_empty() { e2e.mean() } else { 0.0 };
     tracing::info!(
         elapsed_s = format!("{:.1}", elapsed),
         sent, ok, err429, err5xx, errtmo, errcnt,

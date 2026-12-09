@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 boom-core = { path = "../boom-core" }
-sqlx = { workspace = true }
+boom-db = { path = "../boom-db" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -15,3 +15,5 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+[lints]
+workspace = true

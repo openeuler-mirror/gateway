@@ -1,9 +1,8 @@
 use boom_core::provider::Provider;
+use boom_db::{q, qa, qs, DbError, DbPool, Dialect, FromRow, Json};
 use dashmap::DashMap;
 use rust_decimal::Decimal;
 use serde::Serialize;
-use sqlx::Row;
-use sqlx::PgPool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -67,9 +66,14 @@ impl ModelCostRate {
     /// Compute total cost for a request given token counts.
     /// When `cached_input_cost_per_token` is zero, cache hits are billed
     /// at the regular input rate (legacy behavior).
-    pub fn compute_cost(&self, input_tokens: u64, cached_tokens: u64, output_tokens: u64) -> Decimal {
-        let (regular_input, cached_input, output) = self
-            .compute_cost_breakdown(input_tokens, cached_tokens, output_tokens);
+    pub fn compute_cost(
+        &self,
+        input_tokens: u64,
+        cached_tokens: u64,
+        output_tokens: u64,
+    ) -> Decimal {
+        let (regular_input, cached_input, output) =
+            self.compute_cost_breakdown(input_tokens, cached_tokens, output_tokens);
         regular_input + cached_input + output
     }
 
@@ -125,7 +129,7 @@ pub struct DeploymentStore {
 
 /// Full deployment row from boom_model_deployment table.
 /// Used for list queries and snapshots.
-#[derive(Debug, sqlx::FromRow, Serialize)]
+#[derive(Debug, FromRow, Serialize)]
 pub struct DeploymentRow {
     pub id: uuid::Uuid,
     pub model_name: String,
@@ -183,7 +187,7 @@ pub struct DeploymentRow {
 /// `reload_model_deployments` can apply EVERY in-memory consumer of a row in
 /// one place — not just the provider list. Dropping columns here re-introduces
 /// the "saved in web UI but not effective until manual reload" class of bug.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, FromRow)]
 pub struct DeploymentProviderRow {
     pub model_name: String,
     pub litellm_model: String,
@@ -224,7 +228,7 @@ pub struct DeploymentProviderRow {
 }
 
 /// Minimal deployment row used by boom-main health monitor.
-#[derive(Debug, sqlx::FromRow, Clone)]
+#[derive(Debug, FromRow, Clone)]
 pub struct DeploymentHealthTarget {
     pub model_name: String,
     pub deployment_id: String,
@@ -283,19 +287,103 @@ pub const DEPLOYMENT_CORE_COLUMNS: &[&str] = &[
 /// Build an INSERT statement for `boom_model_deployment` from the canonical
 /// column list. `source_literal` is `'yaml'` or `'db'` — hardcoded into the
 /// VALUES as a literal so it can never be parameter-injected by accident.
-fn deployment_insert_sql(source_literal: &'static str) -> String {
+/// `RETURNING id` is PG-only（MySQL 走客户端生成 id + 显式插入，见
+/// [`insert_and_fetch_id`]——`LAST_INSERT_ID()` 只对 AUTO_INCREMENT 列
+/// 有效，`BINARY(16)` UUID 主键恒返 0）。
+fn deployment_insert_sql(source_literal: &'static str, dialect: Dialect) -> String {
     let cols = DEPLOYMENT_CORE_COLUMNS.join(", ");
-    let placeholders = (1..=DEPLOYMENT_CORE_COLUMNS.len())
-        .map(|i| format!("${}", i))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "INSERT INTO boom_model_deployment ({cols}, source) VALUES ({placeholders}, '{src}') RETURNING id",
-        cols = cols,
-        placeholders = placeholders,
-        src = source_literal,
-    )
+    match dialect {
+        Dialect::Pg => {
+            let placeholders = (1..=DEPLOYMENT_CORE_COLUMNS.len())
+                .map(|i| format!("${}", i))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "INSERT INTO boom_model_deployment ({cols}, source) \
+                 VALUES ({placeholders}, '{src}') RETURNING id",
+                cols = cols,
+                placeholders = placeholders,
+                src = source_literal,
+            )
+        }
+        // MySQL：id 列显式在最前（$1），业务列顺延 $2..$29。
+        Dialect::MySql => {
+            let placeholders = (2..=DEPLOYMENT_CORE_COLUMNS.len() + 1)
+                .map(|i| format!("${}", i))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "INSERT INTO boom_model_deployment (id, {cols}, source) \
+                 VALUES ($1, {placeholders}, '{src}')",
+                cols = cols,
+                placeholders = placeholders,
+                src = source_literal,
+            )
+        }
+    }
 }
+
+/// `update_db` 的 PG SQL：CTE 捕获语句快照的 pre-update model_name
+/// （RETURNING 只能看到新行像）。§9 强制函数：列覆盖测试直接断言本常量。
+const UPDATE_DB_SQL_PG: &str = r#"WITH old AS (
+                   SELECT model_name FROM boom_model_deployment WHERE id = $1
+               )
+               UPDATE boom_model_deployment
+               SET model_name = $2, litellm_model = $3,
+                   api_key = COALESCE($4, api_key),
+                   api_key_env = $5,
+                   api_base = COALESCE($6, api_base),
+                   api_version = COALESCE($7, api_version),
+                   aws_region_name = COALESCE($8, aws_region_name),
+                   aws_access_key_id = COALESCE($9, aws_access_key_id),
+                   aws_secret_access_key = COALESCE($10, aws_secret_access_key),
+                   rpm = $11, tpm = $12, timeout = $13, headers = $14,
+                   temperature = $15, max_tokens = $16, enabled = $17,
+                   auto_disabled = CASE WHEN $17 = true THEN false
+                                       WHEN enabled IS NOT FALSE AND $17 = false THEN false
+                                       ELSE auto_disabled END,
+                   deployment_id = COALESCE(NULLIF($18, ''), deployment_id),
+                   quota_count_ratio = $19,
+                   max_inflight_queue_len = $20, max_context_len = $21,
+                   client_type_header = $22,
+                   serve_not_match = $23,
+                   model_info = COALESCE($24, model_info),
+                   allowed_teams = $25,
+                   visibility = $26,
+                   max_context_tokens = $27,
+                   request_defaults = $28,
+                   updated_at = NOW()
+               WHERE id = $1
+               RETURNING (SELECT model_name FROM old) AS old_model_name"#;
+
+/// `update_db` 的 MySQL SQL：无 CTE+RETURNING——FOR UPDATE 锁行取旧名后
+/// 普通 UPDATE（同 SET 列表；列覆盖测试同样断言本常量）。
+const UPDATE_DB_SQL_MYSQL: &str = r#"UPDATE boom_model_deployment
+                   SET model_name = $2, litellm_model = $3,
+                   api_key = COALESCE($4, api_key),
+                   api_key_env = $5,
+                   api_base = COALESCE($6, api_base),
+                   api_version = COALESCE($7, api_version),
+                   aws_region_name = COALESCE($8, aws_region_name),
+                   aws_access_key_id = COALESCE($9, aws_access_key_id),
+                   aws_secret_access_key = COALESCE($10, aws_secret_access_key),
+                   rpm = $11, tpm = $12, timeout = $13, headers = $14,
+                   temperature = $15, max_tokens = $16, enabled = $17,
+                   auto_disabled = CASE WHEN $17 = true THEN false
+                                       WHEN enabled IS NOT FALSE AND $17 = false THEN false
+                                       ELSE auto_disabled END,
+                   deployment_id = COALESCE(NULLIF($18, ''), deployment_id),
+                   quota_count_ratio = $19,
+                   max_inflight_queue_len = $20, max_context_len = $21,
+                   client_type_header = $22,
+                   serve_not_match = $23,
+                   model_info = COALESCE($24, model_info),
+                   allowed_teams = $25,
+                   visibility = $26,
+                   max_context_tokens = $27,
+                   request_defaults = $28,
+                   updated_at = NOW()
+                   WHERE id = $1"#;
 
 /// Serialize a team ACL for the JSONB `allowed_teams` column.
 /// None is stored as SQL NULL; Some(list) as a JSON array.
@@ -484,7 +572,8 @@ impl DeploymentStore {
         if targets.is_empty() {
             self.rollback_targets.remove(model);
         } else {
-            self.rollback_targets.insert(model.to_string(), targets.to_vec());
+            self.rollback_targets
+                .insert(model.to_string(), targets.to_vec());
         }
     }
 
@@ -495,10 +584,8 @@ impl DeploymentStore {
 
     /// All targets from DB (config export / write-back snapshot — the
     /// disaster-recovery artifact must carry them, design §3.2).
-    pub async fn rollback_targets_db(
-        pool: &PgPool,
-    ) -> Result<Vec<(String, String)>, sqlx::Error> {
-        sqlx::query_as(
+    pub async fn rollback_targets_db(pool: &DbPool) -> Result<Vec<(String, String)>, DbError> {
+        qa::<(String, String)>(
             r#"SELECT model_name, target_model FROM boom_model_rollback_target
                ORDER BY model_name, priority, target_model"#,
         )
@@ -509,14 +596,14 @@ impl DeploymentStore {
     /// Seed targets from YAML into an EMPTY boom_model_rollback_target
     /// (first boot). Runs on the seed transaction; the marker row makes the
     /// whole pass once-only.
-    pub async fn seed_rollback_targets_db(
-        conn: &mut sqlx::PgConnection,
+    pub async fn seed_rollback_targets_db<E: boom_db::BiExec>(
+        mut conn: E,
         targets: &[(String, String)],
-    ) -> Result<usize, sqlx::Error> {
+    ) -> Result<usize, DbError> {
         let mut n = 0;
         for (i, (model, target)) in targets.iter().enumerate() {
             // No ON CONFLICT (GaussDB): UPDATE first, INSERT if 0 rows.
-            let updated = sqlx::query(
+            let updated = q(
                 "UPDATE boom_model_rollback_target \
                  SET priority = $3, updated_at = NOW() \
                  WHERE model_name = $1 AND target_model = $2",
@@ -524,19 +611,19 @@ impl DeploymentStore {
             .bind(model)
             .bind(target)
             .bind(i as i32)
-            .execute(&mut *conn)
+            .execute(&mut conn)
             .await?;
             let n_rows = if updated.rows_affected() > 0 {
                 updated.rows_affected() as usize
             } else {
-                let res = sqlx::query(
+                let res = q(
                     "INSERT INTO boom_model_rollback_target (model_name, target_model, priority) \
                      VALUES ($1, $2, $3)",
                 )
                 .bind(model)
                 .bind(target)
                 .bind(i as i32)
-                .execute(&mut *conn)
+                .execute(&mut conn)
                 .await?;
                 res.rows_affected() as usize
             };
@@ -550,23 +637,22 @@ impl DeploymentStore {
     /// In-memory `deployment_count` is NOT this: an all-disabled group keeps
     /// 0 live providers while its rows (and re-enable path) still exist.
     pub async fn model_group_exists_db(
-        pool: &PgPool,
+        pool: &DbPool,
         model_name: &str,
-    ) -> Result<bool, sqlx::Error> {
-        let row: Option<(i64,)> = sqlx::query_as(
-            r#"SELECT 1 FROM boom_model_deployment WHERE model_name = $1 LIMIT 1"#,
-        )
-        .bind(model_name)
-        .fetch_optional(pool)
-        .await?;
+    ) -> Result<bool, DbError> {
+        let row: Option<(i64,)> =
+            qa::<(i64,)>(r#"SELECT 1 FROM boom_model_deployment WHERE model_name = $1 LIMIT 1"#)
+                .bind(model_name)
+                .fetch_optional(pool)
+                .await?;
         Ok(row.is_some())
     }
 
     /// Full reload from DB (small table — no incremental need). Called by the
     /// boot/reload reconciler and the CATEGORY_ROUTING watcher branch after a
     /// peer writes a target. Replaces the map wholesale: DB is the authority.
-    pub async fn reload_rollback_targets_db(&self, pool: &PgPool) -> Result<(), sqlx::Error> {
-        let rows: Vec<(String, String, i32)> = sqlx::query_as(
+    pub async fn reload_rollback_targets_db(&self, pool: &DbPool) -> Result<(), DbError> {
+        let rows: Vec<(String, String, i32)> = qa::<(String, String, i32)>(
             r#"SELECT model_name, target_model, priority FROM boom_model_rollback_target
                ORDER BY model_name, priority, target_model"#,
         )
@@ -605,23 +691,23 @@ impl DeploymentStore {
     /// construction.
     pub async fn set_rollback_targets_db(
         &self,
-        pool: &PgPool,
+        pool: &DbPool,
         model_name: &str,
         targets: &[String],
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), DbError> {
         let mut tx = pool
             .begin()
             .await
-            .map_err(|e| sqlx::Error::Configuration(Box::new(e)))?;
-        sqlx::query("DELETE FROM boom_model_rollback_target WHERE model_name = $1")
+            .map_err(|e| DbError::Configuration(Box::new(e)))?;
+        q("DELETE FROM boom_model_rollback_target WHERE model_name = $1")
             .bind(model_name)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
         for (i, t) in targets.iter().enumerate() {
             // No ON CONFLICT (GaussDB, same as router_policy.rs): UPDATE
             // first, INSERT if 0 rows. We already DELETEd all rows for this
             // model, so the INSERT only races with a concurrent writer.
-            let updated = sqlx::query(
+            let updated = q(
                 "UPDATE boom_model_rollback_target \
                  SET priority = $3, updated_at = NOW() \
                  WHERE model_name = $1 AND target_model = $2",
@@ -629,31 +715,30 @@ impl DeploymentStore {
             .bind(model_name)
             .bind(t)
             .bind(i as i32)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
             if updated.rows_affected() == 0 {
-                sqlx::query(
+                q(
                     "INSERT INTO boom_model_rollback_target (model_name, target_model, priority) \
                      VALUES ($1, $2, $3)",
                 )
                 .bind(model_name)
                 .bind(t)
                 .bind(i as i32)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await?;
             }
         }
         tx.commit()
             .await
-            .map_err(|e| sqlx::Error::Configuration(Box::new(e)))?;
+            .map_err(|e| DbError::Configuration(Box::new(e)))?;
         if targets.is_empty() {
             self.rollback_targets.remove(model_name);
         } else {
             self.rollback_targets
                 .insert(model_name.to_string(), targets.to_vec());
         }
-        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING)
-            .await;
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
         Ok(())
     }
 
@@ -665,11 +750,11 @@ impl DeploymentStore {
     /// cleaned, for the delete/rename reply (non-silent operator feedback).
     pub async fn cleanup_rollback_targets_db(
         &self,
-        pool: &PgPool,
+        pool: &DbPool,
         gone_model: &str,
-    ) -> Result<Vec<String>, sqlx::Error> {
+    ) -> Result<Vec<String>, DbError> {
         // Names of models that referenced the gone model (report BEFORE deleting).
-        let referrers: Vec<(String,)> = sqlx::query_as(
+        let referrers: Vec<(String,)> = qa::<(String,)>(
             r#"SELECT model_name FROM boom_model_rollback_target WHERE target_model = $1"#,
         )
         .bind(gone_model)
@@ -677,7 +762,7 @@ impl DeploymentStore {
         .await?;
         let referrers: Vec<String> = referrers.into_iter().map(|(m,)| m).collect();
 
-        let res = sqlx::query(
+        let res = q(
             r#"DELETE FROM boom_model_rollback_target
                WHERE model_name = $1 OR target_model = $1"#,
         )
@@ -687,22 +772,16 @@ impl DeploymentStore {
         if res.rows_affected() > 0 {
             // Memory: drop the gone model's own entry + every referrer entry.
             self.rollback_targets.remove(gone_model);
-            self.rollback_targets.retain(|_k, v| !v.iter().any(|t| t.as_str() == gone_model));
-            boom_state::revision::bump_best_effort(
-                pool,
-                boom_state::revision::CATEGORY_ROUTING,
-            )
-            .await;
+            self.rollback_targets
+                .retain(|_k, v| !v.iter().any(|t| t.as_str() == gone_model));
+            boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING)
+                .await;
         }
         Ok(referrers)
     }
 
     /// Replace all deployments for a model name.
-    pub fn set_deployments(
-        &self,
-        model_name: String,
-        providers: Vec<Arc<dyn Provider>>,
-    ) -> bool {
+    pub fn set_deployments(&self, model_name: String, providers: Vec<Arc<dyn Provider>>) -> bool {
         self.rr_counters.remove(&model_name);
         self.deployments.insert(model_name, providers);
         true
@@ -857,12 +936,14 @@ impl DeploymentStore {
         self.deployments.len()
     }
 
+    /// Whether no models are configured.
+    pub fn is_empty(&self) -> bool {
+        self.deployments.is_empty()
+    }
+
     /// Total deployment count across all models.
     pub fn total_deployments(&self) -> usize {
-        self.deployments
-            .iter()
-            .map(|r| r.value().len())
-            .sum()
+        self.deployments.iter().map(|r| r.value().len()).sum()
     }
 
     /// Reverse lookup: find the model_name that owns a deployment with the given deployment_id.
@@ -888,7 +969,9 @@ impl DeploymentStore {
     /// "never configured" — the empty list suppresses wildcard fallthrough.
     pub fn remove_deployment_by_deployment_id(&self, deployment_id: &str) {
         for mut entry in self.deployments.iter_mut() {
-            entry.value_mut().retain(|p| p.deployment_id() != Some(deployment_id));
+            entry
+                .value_mut()
+                .retain(|p| p.deployment_id() != Some(deployment_id));
         }
     }
 
@@ -900,17 +983,24 @@ impl DeploymentStore {
     /// caller guarantees the table is empty and the seed is serialized by an
     /// advisory lock. deployment_id is auto-generated when missing, matching
     /// `create_db` (FlowController requires a non-empty id to register a slot).
-    pub async fn seed_rows_db(
-        conn: &mut sqlx::PgConnection,
+    pub async fn seed_rows_db<E: boom_db::BiExec>(
+        mut conn: E,
         deployments: &[DeploymentInput],
-    ) -> Result<usize, sqlx::Error> {
-        let insert_sql = deployment_insert_sql("yaml");
+    ) -> Result<usize, DbError> {
+        let dialect = conn.dialect();
+        let insert_sql = deployment_insert_sql("yaml", dialect);
         for d in deployments {
             let deployment_id: String = match &d.deployment_id {
                 Some(id) if !id.is_empty() => id.clone(),
                 _ => uuid::Uuid::new_v4().to_string(),
             };
-            sqlx::query(&insert_sql)
+            // MySql arm 的 INSERT 以 (id, …) 开头——$1 是行主键（客户端
+            // 生成 v4；BINARY(16) 非自增，LAST_INSERT_ID 不可用）。
+            let mut query = q(insert_sql.as_str());
+            if dialect == Dialect::MySql {
+                query = query.bind(uuid::Uuid::new_v4());
+            }
+            query
                 .bind(&d.model_name)
                 .bind(&d.litellm_model)
                 .bind(&d.api_key)
@@ -941,18 +1031,23 @@ impl DeploymentStore {
                 // 27" on every fresh-DB YAML boot (e2e-caught).
                 .bind(d.max_context_tokens)
                 .bind(&d.request_defaults)
-                .execute(&mut *conn)
+                .execute(&mut conn)
                 .await?;
         }
 
-        tracing::info!("Seeded {} deployment(s) from YAML into DB", deployments.len());
+        tracing::info!(
+            "Seeded {} deployment(s) from YAML into DB",
+            deployments.len()
+        );
         Ok(deployments.len())
     }
 
     /// Load every enabled deployment row (provider creation happens in
     /// caller). The DB is the runtime authority — no source filter.
-    pub async fn load_all_enabled_rows(pool: &sqlx::PgPool) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
-        sqlx::query_as::<_, DeploymentProviderRow>(&format!(
+    pub async fn load_all_enabled_rows(
+        pool: &boom_db::DbPool,
+    ) -> Result<Vec<DeploymentProviderRow>, DbError> {
+        qa::<DeploymentProviderRow>(format!(
             r#"SELECT {PROVIDER_ROW_COLUMNS}
                FROM boom_model_deployment
                WHERE enabled IS NOT FALSE
@@ -966,8 +1061,8 @@ impl DeploymentStore {
     /// reconcile removal diff uses this — a model whose rows are all disabled
     /// must keep an EMPTY provider list ("configured but all down"), not be
     /// removed from the store ("never configured" falls through to '*').
-    pub async fn distinct_model_names(pool: &sqlx::PgPool) -> Result<Vec<String>, sqlx::Error> {
-        sqlx::query_scalar::<_, String>(
+    pub async fn distinct_model_names(pool: &boom_db::DbPool) -> Result<Vec<String>, DbError> {
+        qs::<String>(
             r#"SELECT DISTINCT model_name FROM boom_model_deployment ORDER BY model_name"#,
         )
         .fetch_all(pool)
@@ -975,8 +1070,10 @@ impl DeploymentStore {
     }
 
     /// Load all deployment rows that can be probed by the health monitor.
-    pub async fn list_health_check_targets(pool: &sqlx::PgPool) -> Result<Vec<DeploymentHealthTarget>, sqlx::Error> {
-        sqlx::query_as::<_, DeploymentHealthTarget>(
+    pub async fn list_health_check_targets(
+        pool: &boom_db::DbPool,
+    ) -> Result<Vec<DeploymentHealthTarget>, DbError> {
+        qa::<DeploymentHealthTarget>(
             r#"SELECT model_name, deployment_id, api_base, enabled, auto_disabled
                FROM boom_model_deployment
                WHERE deployment_id IS NOT NULL
@@ -990,8 +1087,10 @@ impl DeploymentStore {
     /// (`enabled=false AND auto_disabled=true`). This is the alert
     /// reconciler's source of truth: manual disables have
     /// `auto_disabled=false` and are excluded.
-    pub async fn list_auto_disabled(pool: &sqlx::PgPool) -> Result<Vec<DeploymentHealthTarget>, sqlx::Error> {
-        sqlx::query_as::<_, DeploymentHealthTarget>(
+    pub async fn list_auto_disabled(
+        pool: &boom_db::DbPool,
+    ) -> Result<Vec<DeploymentHealthTarget>, DbError> {
+        qa::<DeploymentHealthTarget>(
             r#"SELECT model_name, deployment_id, api_base, enabled, auto_disabled
                FROM boom_model_deployment
                WHERE enabled = false AND auto_disabled = true AND deployment_id IS NOT NULL
@@ -1002,8 +1101,11 @@ impl DeploymentStore {
     }
 
     /// Load enabled deployment rows for a specific model (for reload after update/delete).
-    pub async fn load_model_rows(pool: &sqlx::PgPool, model_name: &str) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
-        sqlx::query_as::<_, DeploymentProviderRow>(&format!(
+    pub async fn load_model_rows(
+        pool: &boom_db::DbPool,
+        model_name: &str,
+    ) -> Result<Vec<DeploymentProviderRow>, DbError> {
+        qa::<DeploymentProviderRow>(format!(
             r#"SELECT {PROVIDER_ROW_COLUMNS}
                FROM boom_model_deployment
                WHERE model_name = $1 AND enabled IS NOT FALSE
@@ -1019,8 +1121,10 @@ impl DeploymentStore {
     /// wildcard reload after a per-model CRUD rebuilds "*" from this set
     /// instead of leaving stale Arc<dyn Provider> entries pointing at removed
     /// deployments.
-    pub async fn load_wildcard_rows(pool: &sqlx::PgPool) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
-        sqlx::query_as::<_, DeploymentProviderRow>(&format!(
+    pub async fn load_wildcard_rows(
+        pool: &boom_db::DbPool,
+    ) -> Result<Vec<DeploymentProviderRow>, DbError> {
+        qa::<DeploymentProviderRow>(format!(
             r#"SELECT {PROVIDER_ROW_COLUMNS}
                FROM boom_model_deployment
                WHERE serve_not_match = true AND enabled IS NOT FALSE
@@ -1034,10 +1138,10 @@ impl DeploymentStore {
     /// template — the re-rate set after a template CRUD. Includes disabled
     /// rows: cost metadata survives enable/disable flips.
     pub async fn models_using_cost_template(
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         template_name: &str,
-    ) -> Result<Vec<String>, sqlx::Error> {
-        let rows: Vec<(String,)> = sqlx::query_as(
+    ) -> Result<Vec<String>, DbError> {
+        let rows: Vec<(String,)> = qa::<(String,)>(
             r#"SELECT DISTINCT model_name FROM boom_model_deployment
                WHERE model_info->>'cost_template' = $1"#,
         )
@@ -1053,12 +1157,163 @@ impl DeploymentStore {
     /// requires a non-empty deployment_id to register a slot, so without this
     /// auto-generation, web-configured `max_inflight` / `max_context` would
     /// silently no-op (the root cause of stats page showing no inflight data).
-    pub async fn create_db(pool: &sqlx::PgPool, input: &DeploymentInput) -> Result<uuid::Uuid, sqlx::Error> {
+    pub async fn create_db(
+        pool: &boom_db::DbPool,
+        input: &DeploymentInput,
+    ) -> Result<uuid::Uuid, DbError> {
+        Self::insert_and_fetch_id(pool, input, "db").await
+    }
+
+    /// Insert a deployment row tagged source='yaml' — the explicit
+    /// "import from YAML" path (Dashboard button). Same shape as
+    /// [`Self::create_db`] but keeps the yaml provenance so imported rows are
+    /// distinguishable from web-CRUD rows, matching what the boot seed writes.
+    pub async fn insert_yaml_source_db(
+        pool: &boom_db::DbPool,
+        input: &DeploymentInput,
+    ) -> Result<uuid::Uuid, DbError> {
+        Self::insert_and_fetch_id(pool, input, "yaml").await
+    }
+
+    /// INSERT + 新行 ID 的方言双轨（两条 create 路径共用）：
+    /// - PG：`INSERT … RETURNING id`，单语句原子取回。
+    /// - MySQL：id 由客户端生成（v4，与 PG `gen_random_uuid()` 等熵）并
+    ///   显式插入 id 列——`LAST_INSERT_ID()` 只对 AUTO_INCREMENT 列有效，
+    ///   `BINARY(16)` 主键恒返 0，无法反查。
+    async fn insert_and_fetch_id(
+        pool: &boom_db::DbPool,
+        input: &DeploymentInput,
+        source: &'static str,
+    ) -> Result<uuid::Uuid, DbError> {
         let deployment_id: String = match &input.deployment_id {
             Some(d) if !d.is_empty() => d.clone(),
             _ => uuid::Uuid::new_v4().to_string(),
         };
-        let row = sqlx::query(&deployment_insert_sql("db"))
+        match pool.dialect() {
+            Dialect::Pg => {
+                let (id,) = qa::<(uuid::Uuid,)>(deployment_insert_sql(source, Dialect::Pg))
+                    .bind(&input.model_name)
+                    .bind(&input.litellm_model)
+                    .bind(&input.api_key)
+                    .bind(input.api_key_env.unwrap_or(false))
+                    .bind(&input.api_base)
+                    .bind(&input.api_version)
+                    .bind(&input.aws_region_name)
+                    .bind(&input.aws_access_key_id)
+                    .bind(&input.aws_secret_access_key)
+                    .bind(input.rpm)
+                    .bind(input.tpm)
+                    .bind(input.timeout)
+                    .bind(&input.headers)
+                    .bind(input.temperature)
+                    .bind(input.max_tokens)
+                    .bind(input.enabled)
+                    .bind(&deployment_id)
+                    .bind(input.quota_count_ratio)
+                    .bind(input.max_inflight_queue_len)
+                    .bind(input.max_context_len)
+                    .bind(input.client_type_header)
+                    .bind(input.serve_not_match)
+                    .bind(
+                        input
+                            .model_info
+                            .as_ref()
+                            .unwrap_or(&serde_json::Value::Null),
+                    )
+                    .bind(allowed_teams_json(&input.allowed_teams))
+                    .bind(visibility_str(input.visibility))
+                    .bind(input.max_context_tokens)
+                    .bind(&input.request_defaults)
+                    .fetch_one(pool)
+                    .await?;
+                Ok(id)
+            }
+            Dialect::MySql => {
+                let id = uuid::Uuid::new_v4();
+                let mut conn = pool.acquire().await?;
+                q(deployment_insert_sql(source, Dialect::MySql))
+                    .bind(id)
+                    .bind(&input.model_name)
+                    .bind(&input.litellm_model)
+                    .bind(&input.api_key)
+                    .bind(input.api_key_env.unwrap_or(false))
+                    .bind(&input.api_base)
+                    .bind(&input.api_version)
+                    .bind(&input.aws_region_name)
+                    .bind(&input.aws_access_key_id)
+                    .bind(&input.aws_secret_access_key)
+                    .bind(input.rpm)
+                    .bind(input.tpm)
+                    .bind(input.timeout)
+                    .bind(&input.headers)
+                    .bind(input.temperature)
+                    .bind(input.max_tokens)
+                    .bind(input.enabled)
+                    .bind(&deployment_id)
+                    .bind(input.quota_count_ratio)
+                    .bind(input.max_inflight_queue_len)
+                    .bind(input.max_context_len)
+                    .bind(input.client_type_header)
+                    .bind(input.serve_not_match)
+                    .bind(
+                        input
+                            .model_info
+                            .as_ref()
+                            .unwrap_or(&serde_json::Value::Null),
+                    )
+                    .bind(allowed_teams_json(&input.allowed_teams))
+                    .bind(visibility_str(input.visibility))
+                    .bind(input.max_context_tokens)
+                    .bind(&input.request_defaults)
+                    .execute(&mut conn)
+                    .await?;
+                Ok(id)
+            }
+        }
+    }
+
+    /// Read the current defaults and lock the deployment until the caller
+    /// writes its update, so an omitted field cannot overwrite a concurrent edit.
+    pub async fn request_defaults_for_update<E: boom_db::BiExec>(
+        mut conn: E,
+        id: uuid::Uuid,
+    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, DbError> {
+        let defaults = qs::<Json<serde_json::Map<String, serde_json::Value>>>(
+            "SELECT request_defaults FROM boom_model_deployment WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut conn)
+        .await?;
+        Ok(defaults.map(|defaults| defaults.0))
+    }
+
+    /// Update a deployment in DB by ID. Returns the row's previous
+    /// model_name (None = row not found) so callers can converge the old
+    /// model group in memory when the update renamed it — otherwise the old
+    /// key keeps stale providers and lingers in /v1/models until a full
+    /// reload.
+    pub async fn update_db<E: boom_db::BiExec>(
+        mut conn: E,
+        id: uuid::Uuid,
+        input: &DeploymentInput,
+    ) -> Result<Option<String>, DbError> {
+        if conn.dialect() == Dialect::MySql {
+            // MySQL 无 CTE+RETURNING 形状：先 FOR UPDATE 锁行取旧名再
+            // UPDATE（调用方传入事务连接，两步同事务原子——锁保持到
+            // commit；池直连时存在窗口，生产调用点全为事务）。
+            let old: Option<(Option<String>,)> =
+                qa::<(Option<String>,)>(
+                    "SELECT model_name FROM boom_model_deployment WHERE id = $1 FOR UPDATE",
+                )
+                .bind(id)
+                .fetch_optional(&mut conn)
+                .await?;
+            let old_model_name = match old {
+                Some(name) => name.0,
+                None => return Ok(None),
+            };
+            q(UPDATE_DB_SQL_MYSQL)
+            .bind(id)
             .bind(&input.model_name)
             .bind(&input.litellm_model)
             .bind(&input.api_key)
@@ -1075,132 +1330,29 @@ impl DeploymentStore {
             .bind(input.temperature)
             .bind(input.max_tokens)
             .bind(input.enabled)
-            .bind(&deployment_id)
+            .bind(&input.deployment_id)
             .bind(input.quota_count_ratio)
             .bind(input.max_inflight_queue_len)
             .bind(input.max_context_len)
             .bind(input.client_type_header)
             .bind(input.serve_not_match)
-            .bind(input.model_info.as_ref().unwrap_or(&serde_json::Value::Null))
+            .bind(
+                input
+                    .model_info
+                    .as_ref()
+                    .unwrap_or(&serde_json::Value::Null),
+            )
             .bind(allowed_teams_json(&input.allowed_teams))
             .bind(visibility_str(input.visibility))
             .bind(input.max_context_tokens)
             .bind(&input.request_defaults)
-            .fetch_one(pool)
+            .execute(&mut conn)
             .await?;
-
-        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING)
-            .await;
-        Ok(row.get("id"))
-    }
-
-    /// Insert a deployment row tagged source='yaml' — the explicit
-    /// "import from YAML" path (Dashboard button). Same shape as
-    /// [`Self::create_db`] but keeps the yaml provenance so imported rows are
-    /// distinguishable from web-CRUD rows, matching what the boot seed writes.
-    pub async fn insert_yaml_source_db(
-        pool: &sqlx::PgPool,
-        input: &DeploymentInput,
-    ) -> Result<uuid::Uuid, sqlx::Error> {
-        let deployment_id: String = match &input.deployment_id {
-            Some(d) if !d.is_empty() => d.clone(),
-            _ => uuid::Uuid::new_v4().to_string(),
-        };
-        let row = sqlx::query(&deployment_insert_sql("yaml"))
-            .bind(&input.model_name)
-            .bind(&input.litellm_model)
-            .bind(&input.api_key)
-            .bind(input.api_key_env.unwrap_or(false))
-            .bind(&input.api_base)
-            .bind(&input.api_version)
-            .bind(&input.aws_region_name)
-            .bind(&input.aws_access_key_id)
-            .bind(&input.aws_secret_access_key)
-            .bind(input.rpm)
-            .bind(input.tpm)
-            .bind(input.timeout)
-            .bind(&input.headers)
-            .bind(&input.temperature)
-            .bind(&input.max_tokens)
-            .bind(&input.enabled)
-            .bind(&deployment_id)
-            .bind(input.quota_count_ratio)
-            .bind(input.max_inflight_queue_len)
-            .bind(input.max_context_len)
-            .bind(input.client_type_header)
-            .bind(input.serve_not_match)
-            .bind(input.model_info.as_ref().unwrap_or(&serde_json::Value::Null))
-            .bind(allowed_teams_json(&input.allowed_teams))
-            .bind(visibility_str(input.visibility))
-            .bind(input.max_context_tokens)
-            .bind(&input.request_defaults)
-            .fetch_one(pool)
-            .await?;
-
-        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING)
-            .await;
-        Ok(row.get("id"))
-    }
-
-    /// Read the current defaults and lock the deployment until the caller
-    /// writes its update, so an omitted field cannot overwrite a concurrent edit.
-    pub async fn request_defaults_for_update(
-        conn: &mut sqlx::PgConnection,
-        id: uuid::Uuid,
-    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, sqlx::Error> {
-        let defaults = sqlx::query_scalar::<_, sqlx::types::Json<_>>(
-            "SELECT request_defaults FROM boom_model_deployment WHERE id = $1 FOR UPDATE",
-        )
-        .bind(id)
-        .fetch_optional(conn)
-        .await?;
-        Ok(defaults.map(|defaults| defaults.0))
-    }
-
-    /// Update a deployment in DB by ID. Returns the row's previous
-    /// model_name (None = row not found) so callers can converge the old
-    /// model group in memory when the update renamed it — otherwise the old
-    /// key keeps stale providers and lingers in /v1/models until a full
-    /// reload.
-    pub async fn update_db(
-        conn: &mut sqlx::PgConnection,
-        id: uuid::Uuid,
-        input: &DeploymentInput,
-    ) -> Result<Option<String>, sqlx::Error> {
-        // The CTE captures the pre-update model_name from the statement's
-        // snapshot; RETURNING alone can only see the new row image.
-        let result = sqlx::query(
-            r#"WITH old AS (
-                   SELECT model_name FROM boom_model_deployment WHERE id = $1
-               )
-               UPDATE boom_model_deployment
-               SET model_name = $2, litellm_model = $3,
-                   api_key = COALESCE($4, api_key),
-                   api_key_env = $5,
-                   api_base = COALESCE($6, api_base),
-                   api_version = COALESCE($7, api_version),
-                   aws_region_name = COALESCE($8, aws_region_name),
-                   aws_access_key_id = COALESCE($9, aws_access_key_id),
-                   aws_secret_access_key = COALESCE($10, aws_secret_access_key),
-                   rpm = $11, tpm = $12, timeout = $13, headers = $14,
-                   temperature = $15, max_tokens = $16, enabled = $17,
-                   auto_disabled = CASE WHEN $17 = true THEN false
-                                       WHEN enabled IS NOT FALSE AND $17 = false THEN false
-                                       ELSE auto_disabled END,
-                   deployment_id = COALESCE(NULLIF($18, ''), deployment_id),
-                   quota_count_ratio = $19,
-                   max_inflight_queue_len = $20, max_context_len = $21,
-                   client_type_header = $22,
-                   serve_not_match = $23,
-                   model_info = COALESCE($24, model_info),
-                   allowed_teams = $25,
-                   visibility = $26,
-                   max_context_tokens = $27,
-                   request_defaults = $28,
-                   updated_at = NOW()
-               WHERE id = $1
-               RETURNING (SELECT model_name FROM old) AS old_model_name"#,
-        )
+            return Ok(old_model_name);
+        }
+        // PG：CTE 捕获语句快照的 pre-update model_name；RETURNING 只能
+        // 看到新行像。
+        let result = qa::<(Option<String>,)>(UPDATE_DB_SQL_PG)
         .bind(id)
         .bind(&input.model_name)
         .bind(&input.litellm_model)
@@ -1224,20 +1376,28 @@ impl DeploymentStore {
         .bind(input.max_context_len)
         .bind(input.client_type_header)
         .bind(input.serve_not_match)
-        .bind(input.model_info.as_ref().unwrap_or(&serde_json::Value::Null))
+        .bind(
+            input
+                .model_info
+                .as_ref()
+                .unwrap_or(&serde_json::Value::Null),
+        )
         .bind(allowed_teams_json(&input.allowed_teams))
         .bind(visibility_str(input.visibility))
         .bind(input.max_context_tokens)
         .bind(&input.request_defaults)
-        .fetch_optional(conn)
+        .fetch_optional(&mut conn)
         .await?;
-        Ok(result.map(|row| row.get::<Option<String>, _>("old_model_name")).flatten())
+        Ok(result.and_then(|(old_model_name,)| old_model_name))
     }
 
     /// Delete a deployment from DB by ID. Returns (model_name, deployment_id) of the deleted row.
-    pub async fn delete_db(pool: &sqlx::PgPool, id: uuid::Uuid) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    pub async fn delete_db(
+        pool: &boom_db::DbPool,
+        id: uuid::Uuid,
+    ) -> Result<Option<(String, Option<String>)>, DbError> {
         // Get info before deleting.
-        let info: Option<(String, Option<String>)> = sqlx::query_as(
+        let info: Option<(String, Option<String>)> = qa::<(String, Option<String>)>(
             r#"SELECT model_name, deployment_id FROM boom_model_deployment WHERE id = $1"#,
         )
         .bind(id)
@@ -1249,13 +1409,12 @@ impl DeploymentStore {
             None => return Ok(None),
         };
 
-        sqlx::query(r#"DELETE FROM boom_model_deployment WHERE id = $1"#)
+        q(r#"DELETE FROM boom_model_deployment WHERE id = $1"#)
             .bind(id)
             .execute(pool)
             .await?;
 
-        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING)
-            .await;
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
         Ok(Some((model_name, deployment_id)))
     }
 
@@ -1264,16 +1423,42 @@ impl DeploymentStore {
     /// Deliberately NO revision bump: this is a runtime health event from
     /// this instance's connectivity view, not a config edit — peers keep
     /// their own health judgment (only the CRUD methods broadcast).
-    pub async fn auto_disable_db(pool: &sqlx::PgPool, deployment_id: &str) -> Result<Option<String>, sqlx::Error> {
-        let row: Option<(String,)> = sqlx::query_as(
-            r#"UPDATE boom_model_deployment
-               SET enabled = false, auto_disabled = true, updated_at = NOW()
-               WHERE deployment_id = $1 AND enabled IS NOT FALSE
-               RETURNING model_name"#,
-        )
-        .bind(deployment_id)
-        .fetch_optional(pool)
-        .await?;
+    pub async fn auto_disable_db(
+        pool: &boom_db::DbPool,
+        deployment_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        let row: Option<(String,)> = if pool.dialect() == Dialect::MySql {
+            // MySQL 无 RETURNING：WHERE 保证 affected>0 ⇔ 本次翻转
+            // （false→true 恒变化），翻转后回读即本次禁用的行。
+            let res = q(
+                "UPDATE boom_model_deployment \
+                 SET enabled = false, auto_disabled = true, updated_at = NOW() \
+                 WHERE deployment_id = $1 AND enabled IS NOT FALSE",
+            )
+            .bind(deployment_id)
+            .execute(pool)
+            .await?;
+            if res.rows_affected() == 0 {
+                None
+            } else {
+                qa::<(String,)>(
+                    "SELECT model_name FROM boom_model_deployment WHERE deployment_id = $1",
+                )
+                .bind(deployment_id)
+                .fetch_optional(pool)
+                .await?
+            }
+        } else {
+            qa::<(String,)>(
+                r#"UPDATE boom_model_deployment
+                   SET enabled = false, auto_disabled = true, updated_at = NOW()
+                   WHERE deployment_id = $1 AND enabled IS NOT FALSE
+                   RETURNING model_name"#,
+            )
+            .bind(deployment_id)
+            .fetch_optional(pool)
+            .await?
+        };
 
         if row.is_none() {
             tracing::warn!(
@@ -1286,16 +1471,41 @@ impl DeploymentStore {
     /// Auto-enable: set enabled=true, auto_disabled=false. Returns the
     /// model_name of the re-enabled deployment, or None if not found.
     /// Deliberately NO revision bump (health event, see auto_disable_db).
-    pub async fn auto_enable_db(pool: &sqlx::PgPool, deployment_id: &str) -> Result<Option<String>, sqlx::Error> {
-        let row: Option<(String,)> = sqlx::query_as(
-            r#"UPDATE boom_model_deployment
-               SET enabled = true, auto_disabled = false, updated_at = NOW()
-               WHERE deployment_id = $1 AND auto_disabled = true
-               RETURNING model_name"#,
-        )
-        .bind(deployment_id)
-        .fetch_optional(pool)
-        .await?;
+    pub async fn auto_enable_db(
+        pool: &boom_db::DbPool,
+        deployment_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        let row: Option<(String,)> = if pool.dialect() == Dialect::MySql {
+            // 同 auto_disable_db 的双轨形状。
+            let res = q(
+                "UPDATE boom_model_deployment \
+                 SET enabled = true, auto_disabled = false, updated_at = NOW() \
+                 WHERE deployment_id = $1 AND auto_disabled = true",
+            )
+            .bind(deployment_id)
+            .execute(pool)
+            .await?;
+            if res.rows_affected() == 0 {
+                None
+            } else {
+                qa::<(String,)>(
+                    "SELECT model_name FROM boom_model_deployment WHERE deployment_id = $1",
+                )
+                .bind(deployment_id)
+                .fetch_optional(pool)
+                .await?
+            }
+        } else {
+            qa::<(String,)>(
+                r#"UPDATE boom_model_deployment
+                   SET enabled = true, auto_disabled = false, updated_at = NOW()
+                   WHERE deployment_id = $1 AND auto_disabled = true
+                   RETURNING model_name"#,
+            )
+            .bind(deployment_id)
+            .fetch_optional(pool)
+            .await?
+        };
 
         if row.is_none() {
             tracing::warn!(
@@ -1305,8 +1515,58 @@ impl DeploymentStore {
         }
         Ok(row.map(|(name,)| name))
     }
-    pub async fn list_all_db(pool: &sqlx::PgPool) -> Result<Vec<DeploymentRow>, sqlx::Error> {
-        sqlx::query_as::<_, DeploymentRow>(&format!(
+    /// Unconditionally set `enabled` by deployment_id (operator semantics
+    /// — enabling clears `auto_disabled`, disabling preserves it,
+    /// mirroring update_db's CASE). Unlike the auto_* health events this
+    /// is a config-style edit, so it bumps CATEGORY_ROUTING.
+    /// Returns the model_name(s) of the updated rows (empty = not found).
+    pub async fn set_enabled_db(
+        pool: &boom_db::DbPool,
+        deployment_id: &str,
+        enabled: bool,
+    ) -> Result<Vec<String>, DbError> {
+        let rows: Vec<(String,)> = if pool.dialect() == Dialect::MySql {
+            // PG RETURNING 对幂等更新（值已相同）仍返回行；MySQL
+            // changed-rows 不计——按目标态回读对齐 PG 语义。
+            q(
+                "UPDATE boom_model_deployment \
+                 SET enabled = $2, \
+                     auto_disabled = CASE WHEN $2 THEN false ELSE auto_disabled END, \
+                     updated_at = NOW() \
+                 WHERE deployment_id = $1",
+            )
+            .bind(deployment_id)
+            .bind(enabled)
+            .execute(pool)
+            .await?;
+            qa::<(String,)>(
+                "SELECT model_name FROM boom_model_deployment \
+                 WHERE deployment_id = $1 AND enabled = $2",
+            )
+            .bind(deployment_id)
+            .bind(enabled)
+            .fetch_all(pool)
+            .await?
+        } else {
+            qa::<(String,)>(
+                r#"UPDATE boom_model_deployment
+                   SET enabled = $2,
+                       auto_disabled = CASE WHEN $2 THEN false ELSE auto_disabled END,
+                       updated_at = NOW()
+                   WHERE deployment_id = $1
+                   RETURNING model_name"#,
+            )
+            .bind(deployment_id)
+            .bind(enabled)
+            .fetch_all(pool)
+            .await?
+        };
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
+        Ok(rows.into_iter().map(|(name,)| name).collect())
+    }
+
+    pub async fn list_all_db(pool: &boom_db::DbPool) -> Result<Vec<DeploymentRow>, DbError> {
+        qa::<DeploymentRow>(format!(
             "SELECT {} FROM boom_model_deployment ORDER BY model_name, created_at",
             DEPLOYMENT_ROW_SELECT_COLUMNS,
         ))
@@ -1320,8 +1580,8 @@ impl DeploymentStore {
     /// state — turning "disable" into "delete" on export/re-seed. Routing
     /// exclusion is handled by the loader, which filters disabled rows for
     /// the in-memory routing table.
-    pub async fn snapshot_db(pool: &sqlx::PgPool) -> Result<Vec<DeploymentRow>, sqlx::Error> {
-        sqlx::query_as::<_, DeploymentRow>(SNAPSHOT_DB_SQL)
+    pub async fn snapshot_db(pool: &boom_db::DbPool) -> Result<Vec<DeploymentRow>, DbError> {
+        qa::<DeploymentRow>(SNAPSHOT_DB_SQL)
             .fetch_all(pool)
             .await
     }
@@ -1337,54 +1597,48 @@ impl Default for DeploymentStore {
 mod tests {
     use super::*;
 
-    /// UPDATE statement must mention every column in `DEPLOYMENT_CORE_COLUMNS`.
-    /// This is the architectural forcing function — adding a column to the
-    /// const without updating the UPDATE SQL fails the build. See
+    /// UPDATE statements (both dialects) must mention every column in
+    /// `DEPLOYMENT_CORE_COLUMNS`. This is the architectural forcing function —
+    /// adding a column to the const without updating the UPDATE SQL fails the
+    /// build. The assertions run directly on the consts `update_db` executes,
+    /// so they cannot drift from the real statements. See
     /// CLAUDE.md §9 配置字段单一真相源.
     #[test]
     fn update_sql_mentions_all_core_columns() {
-        // Mirror of the UPDATE statement in `update_db`. Kept here (not scraped
-        // from the function body) so the test fails loudly if someone changes
-        // the SQL without updating the const-aware check.
-        let update_sql = r#"
-            UPDATE boom_model_deployment
-            SET model_name = $2, litellm_model = $3,
-                api_key = COALESCE($4, api_key),
-                api_key_env = $5,
-                api_base = COALESCE($6, api_base),
-                api_version = COALESCE($7, api_version),
-                aws_region_name = COALESCE($8, aws_region_name),
-                aws_access_key_id = COALESCE($9, aws_access_key_id),
-                aws_secret_access_key = COALESCE($10, aws_secret_access_key),
-                rpm = $11, tpm = $12, timeout = $13, headers = $14,
-                temperature = $15, max_tokens = $16, enabled = $17,
-                deployment_id = COALESCE(NULLIF($18, ''), deployment_id),
-                quota_count_ratio = $19,
-                max_inflight_queue_len = $20, max_context_len = $21,
-                client_type_header = $22,
-                serve_not_match = $23,
-                model_info = COALESCE($24, model_info),
-                allowed_teams = $25,
-                visibility = $26,
-                max_context_tokens = $27,
-                request_defaults = $28
-        "#;
-        for col in DEPLOYMENT_CORE_COLUMNS {
-            let needle = format!(" {} ", col);
+        for (dialect, update_sql) in [("pg", UPDATE_DB_SQL_PG), ("mysql", UPDATE_DB_SQL_MYSQL)] {
+            for col in DEPLOYMENT_CORE_COLUMNS {
+                let needle = format!(" {} ", col);
+                assert!(
+                    update_sql.contains(&needle)
+                        || update_sql.contains(&format!("{} =", col)),
+                    "column `{}` is in DEPLOYMENT_CORE_COLUMNS but missing from update_db \
+                     {dialect} SQL.\n\
+                     Add it to the UPDATE statement in `deployment_store.rs::update_db`.\n\
+                     See CLAUDE.md §9.",
+                    col,
+                );
+            }
+            // Empty-string deployment_id must keep the existing id — same guard
+            // as the insert paths' `!d.is_empty()` (FlowController keys on it).
             assert!(
-                update_sql.contains(&needle) || update_sql.contains(&format!("{} =", col)),
-                "column `{}` is in DEPLOYMENT_CORE_COLUMNS but missing from update_db SQL.\n\
-                 Add it to the UPDATE statement in `deployment_store.rs::update_db`.\n\
-                 See CLAUDE.md §9.",
-                col,
+                update_sql.contains("NULLIF($18, '')"),
+                "update_db {dialect} must treat empty deployment_id as 'keep existing'"
             );
         }
-        // Empty-string deployment_id must keep the existing id — same guard
-        // as the insert paths' `!d.is_empty()` (FlowController keys on it).
-        assert!(
-            update_sql.contains("NULLIF($18, '')"),
-            "update_db must treat empty deployment_id as 'keep existing'"
-        );
+        // 双轨 SET 列表必须逐字一致（只有 CTE/RETURNING/WHERE 尾部差异）。
+        let pg_set = UPDATE_DB_SQL_PG
+            .split("SET")
+            .nth(1)
+            .and_then(|s| s.split("WHERE id = $1\n               RETURNING").next())
+            .unwrap()
+            .trim_end();
+        let mysql_set = UPDATE_DB_SQL_MYSQL
+            .split("SET")
+            .nth(1)
+            .and_then(|s| s.split("WHERE id = $1").next())
+            .unwrap()
+            .trim_end();
+        assert_eq!(pg_set, mysql_set);
     }
 
     /// INSERT (both 'yaml' and 'db' variants) must mention every core column.
@@ -1393,7 +1647,7 @@ mod tests {
     #[test]
     fn insert_sql_mentions_all_core_columns() {
         for source in ["yaml", "db"] {
-            let sql = deployment_insert_sql(source);
+            let sql = deployment_insert_sql(source, Dialect::Pg);
             for col in DEPLOYMENT_CORE_COLUMNS {
                 // Match column-name boundaries (not substrings of other names).
                 let needle = format!(", {},", col);
@@ -1439,26 +1693,35 @@ mod tests {
     fn insert_bind_chains_match_core_column_count() {
         let src = include_str!("deployment_store.rs");
         for fname in ["fn seed_rows_db", "fn create_db"] {
-            let start = src.find(fname).unwrap_or_else(|| {
-                panic!("function `{}` not found in source", fname)
-            });
+            let start = src
+                .find(fname)
+                .unwrap_or_else(|| panic!("function `{}` not found in source", fname));
             let body = &src[start..];
             // The bind chain ends at the first terminal call — different
             // executors are used across the INSERT paths (.execute / .fetch_*).
-            let end = [".execute(", ".fetch_one(", ".fetch_all(", ".fetch_optional("]
-                .iter()
-                .filter_map(|t| body.find(t))
-                .min()
-                .unwrap_or_else(|| panic!("no executor call after `{}`", fname));
+            let end = [
+                ".execute(",
+                ".fetch_one(",
+                ".fetch_all(",
+                ".fetch_optional(",
+            ]
+            .iter()
+            .filter_map(|t| body.find(t))
+            .min()
+            .unwrap_or_else(|| panic!("no executor call after `{}`", fname));
             let chain = &body[..end];
             let binds = chain.matches(".bind(").count();
+            // MySql arm 的 INSERT 以 (id, …) 开头：客户端生成的主键占
+            // 链首一个额外 bind（BINARY(16) 非自增、LAST_INSERT_ID 不可用）。
+            let has_mysql_id_bind = chain.contains("bind(uuid::Uuid::new_v4())");
+            let expected = DEPLOYMENT_CORE_COLUMNS.len() + usize::from(has_mysql_id_bind);
             assert_eq!(
                 binds,
-                DEPLOYMENT_CORE_COLUMNS.len(),
+                expected,
                 "`{}` binds {} value(s) but INSERT has {} column(s) — add the missing .bind() (CLAUDE.md §9)",
                 fname,
                 binds,
-                DEPLOYMENT_CORE_COLUMNS.len(),
+                expected,
             );
         }
     }
@@ -1472,13 +1735,17 @@ mod tests {
     #[test]
     fn snapshot_db_includes_disabled_rows() {
         assert!(
-            !SNAPSHOT_DB_SQL.to_lowercase().contains("enabled is not false"),
+            !SNAPSHOT_DB_SQL
+                .to_lowercase()
+                .contains("enabled is not false"),
             "snapshot_db SQL must NOT filter by enabled. \
              Putting `WHERE enabled IS NOT FALSE` back here causes disabled \
              deployments to be lost on YAML round-trip. See CLAUDE.md §9."
         );
         assert!(
-            SNAPSHOT_DB_SQL.to_lowercase().contains("order by model_name"),
+            SNAPSHOT_DB_SQL
+                .to_lowercase()
+                .contains("order by model_name"),
             "snapshot_db SQL must ORDER BY model_name for deterministic output"
         );
     }
@@ -1488,7 +1755,11 @@ mod tests {
     fn core_columns_has_no_duplicates() {
         let mut seen = std::collections::HashSet::new();
         for col in DEPLOYMENT_CORE_COLUMNS {
-            assert!(seen.insert(*col), "duplicate column `{}` in DEPLOYMENT_CORE_COLUMNS", col);
+            assert!(
+                seen.insert(*col),
+                "duplicate column `{}` in DEPLOYMENT_CORE_COLUMNS",
+                col
+            );
         }
     }
 
@@ -1497,10 +1768,7 @@ mod tests {
     #[test]
     fn allowed_teams_json_roundtrip() {
         assert!(allowed_teams_json(&None).is_null());
-        assert_eq!(
-            parse_allowed_teams(&Some(allowed_teams_json(&None))),
-            None
-        );
+        assert_eq!(parse_allowed_teams(&Some(allowed_teams_json(&None))), None);
 
         let acl = Some(vec!["team-a".to_string(), "team-b".to_string()]);
         let encoded = allowed_teams_json(&acl);
@@ -1551,10 +1819,7 @@ mod tests {
             visibility_from_db(&Some("garbage".into()), &None),
             VisibilityState::Normal
         );
-        assert_eq!(
-            visibility_from_db(&None, &None),
-            VisibilityState::Normal
-        );
+        assert_eq!(visibility_from_db(&None, &None), VisibilityState::Normal);
         assert_eq!(visibility_str(ModelVisibility::Public), "public");
     }
 }

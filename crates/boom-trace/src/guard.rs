@@ -112,9 +112,11 @@ impl TraceGuard {
     /// Stamp an attribute on the active span. No-op when the guard is
     /// `None` (see `start` — handler should call via `Option::as_mut`).
     pub fn set_attribute(&self, key: &str, value: SpanAttributeValue) {
-        let _ = self.registry.with_span_mut(&self.request_id, |s: &mut RequestSpan| {
-            s.set_attribute(key, value);
-        });
+        let _ = self
+            .registry
+            .with_span_mut(&self.request_id, |s: &mut RequestSpan| {
+                s.set_attribute(key, value);
+            });
     }
 
     /// Convenience: set the `boom-gateway.llm_request` body attribute.
@@ -128,9 +130,11 @@ impl TraceGuard {
         max_body_bytes: usize,
         capture_tool_details: bool,
     ) {
-        let _ = self.registry.with_span_mut(&self.request_id, |s: &mut RequestSpan| {
-            s.set_llm_request(body, max_body_bytes, capture_tool_details);
-        });
+        let _ = self
+            .registry
+            .with_span_mut(&self.request_id, |s: &mut RequestSpan| {
+                s.set_llm_request(body, max_body_bytes, capture_tool_details);
+            });
     }
 
     /// Refresh `gen_ai.input.messages` (+markers) and `gen_ai.tool.definitions`
@@ -142,24 +146,30 @@ impl TraceGuard {
         max_body_bytes: usize,
         capture_tool_details: bool,
     ) {
-        let _ = self.registry.with_span_mut(&self.request_id, |s: &mut RequestSpan| {
-            s.set_provider_bound_request(body, max_body_bytes, capture_tool_details);
-        });
+        let _ = self
+            .registry
+            .with_span_mut(&self.request_id, |s: &mut RequestSpan| {
+                s.set_provider_bound_request(body, max_body_bytes, capture_tool_details);
+            });
     }
 
     /// Replace the per-attempt upstream records on the active span.
     pub fn record_upstream_attempts(&self, attempts: Vec<UpstreamAttempt>) {
-        let _ = self.registry.with_span_mut(&self.request_id, |s: &mut RequestSpan| {
-            s.record_upstream_attempts(attempts);
-        });
+        let _ = self
+            .registry
+            .with_span_mut(&self.request_id, |s: &mut RequestSpan| {
+                s.record_upstream_attempts(attempts);
+            });
     }
 
     /// Convenience: set the `boom-gateway.llm_response` body attribute.
     /// Same retention-cap semantics as `set_llm_request`.
     pub fn set_llm_response(&self, body: Arc<serde_json::Value>, max_body_bytes: usize) {
-        let _ = self.registry.with_span_mut(&self.request_id, |s: &mut RequestSpan| {
-            s.set_llm_response(body, max_body_bytes);
-        });
+        let _ = self
+            .registry
+            .with_span_mut(&self.request_id, |s: &mut RequestSpan| {
+                s.set_llm_response(body, max_body_bytes);
+            });
     }
 
     /// Mark the span as ending in error. Drop will call `finalize_error`
@@ -167,12 +177,18 @@ impl TraceGuard {
     pub fn mark_error(&mut self, error_type: String, message: String) {
         self.errored = true;
         self.error_message = Some(message);
-        let _ = self.registry.with_span_mut(&self.request_id, |s: &mut RequestSpan| {
-            s.set_error_type(error_type);
-            if !s.attributes.iter().any(|(key, _)| key == "gen_ai.response.finish_reasons") {
-                s.set_response_finish_reasons(&["error".to_string()]);
-            }
-        });
+        let _ = self
+            .registry
+            .with_span_mut(&self.request_id, |s: &mut RequestSpan| {
+                s.set_error_type(error_type);
+                if !s
+                    .attributes
+                    .iter()
+                    .any(|(key, _)| key == "gen_ai.response.finish_reasons")
+                {
+                    s.set_response_finish_reasons(&["error".to_string()]);
+                }
+            });
     }
 
     // ---- Metrics data setters (issue #49) ----
@@ -180,7 +196,9 @@ impl TraceGuard {
     // values are consumed once at finalize by `MetricsRecorder`.
 
     pub fn set_queue_wait_ms(&self, ms: u64) {
-        let _ = self.registry.with_span_mut(&self.request_id, |s| s.set_queue_wait_ms(ms));
+        let _ = self
+            .registry
+            .with_span_mut(&self.request_id, |s| s.set_queue_wait_ms(ms));
     }
 
     pub fn set_routing_duration_ms(&self, ms: u64) {
@@ -190,11 +208,15 @@ impl TraceGuard {
     }
 
     pub fn set_ttft_ms(&self, ms: u64) {
-        let _ = self.registry.with_span_mut(&self.request_id, |s| s.set_ttft_ms(ms));
+        let _ = self
+            .registry
+            .with_span_mut(&self.request_id, |s| s.set_ttft_ms(ms));
     }
 
     pub fn set_duration_ms(&self, ms: u64) {
-        let _ = self.registry.with_span_mut(&self.request_id, |s| s.set_duration_ms(ms));
+        let _ = self
+            .registry
+            .with_span_mut(&self.request_id, |s| s.set_duration_ms(ms));
     }
 
     pub fn set_chunk_stats(&self, count: u64, gen_ms: u64) {
@@ -218,16 +240,20 @@ impl TraceGuard {
 
     /// Record the actual deployment provider type for `gen_ai.provider.name`.
     pub fn set_provider_type(&self, provider_type: &str) {
-        let _ = self.registry.with_span_mut(&self.request_id, |s: &mut RequestSpan| {
-            s.set_provider_type(provider_type.to_string());
-        });
+        let _ = self
+            .registry
+            .with_span_mut(&self.request_id, |s: &mut RequestSpan| {
+                s.set_provider_type(provider_type.to_string());
+            });
     }
 
     /// Record the actual response model, overriding the routing-time target when known.
     pub fn set_response_model(&self, model: &str) {
-        let _ = self.registry.with_span_mut(&self.request_id, |s: &mut RequestSpan| {
-            s.set_response_model(model.to_string());
-        });
+        let _ = self
+            .registry
+            .with_span_mut(&self.request_id, |s: &mut RequestSpan| {
+                s.set_response_model(model.to_string());
+            });
     }
 
     /// Record the actual provider response identifier, if non-empty.
@@ -235,16 +261,23 @@ impl TraceGuard {
         if response_id.trim().is_empty() {
             return;
         }
-        let _ = self.registry.with_span_mut(&self.request_id, |s: &mut RequestSpan| {
-            s.set_attribute("gen_ai.response.id", boom_core::trace::SpanAttributeValue::String(response_id.to_string()));
-        });
+        let _ = self
+            .registry
+            .with_span_mut(&self.request_id, |s: &mut RequestSpan| {
+                s.set_attribute(
+                    "gen_ai.response.id",
+                    boom_core::trace::SpanAttributeValue::String(response_id.to_string()),
+                );
+            });
     }
 
     /// Record finish reasons in choice order as a GenAI string array.
     pub fn set_response_finish_reasons(&self, reasons: &[String]) {
-        let _ = self.registry.with_span_mut(&self.request_id, |s: &mut RequestSpan| {
-            s.set_response_finish_reasons(reasons);
-        });
+        let _ = self
+            .registry
+            .with_span_mut(&self.request_id, |s: &mut RequestSpan| {
+                s.set_response_finish_reasons(reasons);
+            });
     }
 
     /// Upstream dispatch marker: stamps the span and bumps
@@ -298,10 +331,8 @@ mod tests {
     use boom_core::TraceApi;
 
     fn make_w3c() -> W3cContext {
-        let mut ctx = parse_traceparent(
-            "00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01",
-        )
-        .unwrap();
+        let mut ctx =
+            parse_traceparent("00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01").unwrap();
         ctx.trace_state = "opencode_user_id=demo_user".to_string();
         ctx
     }
@@ -410,17 +441,14 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod response_metadata_tests {
     use super::*;
     use crate::context::parse_traceparent;
 
     fn make_w3c() -> W3cContext {
-        let mut ctx = parse_traceparent(
-            "00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01",
-        )
-        .unwrap();
+        let mut ctx =
+            parse_traceparent("00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01").unwrap();
         ctx.trace_state = "opencode_user_id=demo_user".to_string();
         ctx
     }
@@ -448,10 +476,13 @@ mod response_metadata_tests {
         assert_eq!(error_type.as_deref(), Some("upstream_error"));
         let has_error_reason = reg.with_span_mut("req-error-type", |s| {
             s.attributes.iter().any(|(k, v)| {
-                k == "gen_ai.response.finish_reasons" && matches!(v, SpanAttributeValue::Json(reasons) if reasons.as_array().map_or(false, |items| items.len() == 1 && items[0] == "error"))
+                k == "gen_ai.response.finish_reasons" && matches!(v, SpanAttributeValue::Json(reasons) if reasons.as_array().is_some_and(|items| items.len() == 1 && items[0] == "error"))
             })
         }).expect("span exists");
-        assert!(has_error_reason, "mark_error must stamp finish_reasons=[error] when absent");
+        assert!(
+            has_error_reason,
+            "mark_error must stamp finish_reasons=[error] when absent"
+        );
         drop(guard);
     }
 
@@ -475,10 +506,13 @@ mod response_metadata_tests {
         guard.mark_error("upstream_error".to_string(), "boom".to_string());
         let preserved = reg.with_span_mut("req-error-existing-reason", |s| {
             s.attributes.iter().any(|(k, v)| {
-                k == "gen_ai.response.finish_reasons" && matches!(v, SpanAttributeValue::Json(reasons) if reasons.as_array().map_or(false, |items| items.len() == 1 && items[0] == "stop"))
+                k == "gen_ai.response.finish_reasons" && matches!(v, SpanAttributeValue::Json(reasons) if reasons.as_array().is_some_and(|items| items.len() == 1 && items[0] == "stop"))
             })
         }).expect("span exists");
-        assert!(preserved, "provider-reported finish reason must not be overwritten");
+        assert!(
+            preserved,
+            "provider-reported finish reason must not be overwritten"
+        );
         drop(guard);
     }
 
@@ -507,7 +541,7 @@ mod response_metadata_tests {
                 k == "gen_ai.response.id" && matches!(v, SpanAttributeValue::String(id) if id == "resp-1")
             }));
             assert!(s.attributes.iter().any(|(k, v)| {
-                k == "gen_ai.response.finish_reasons" && matches!(v, SpanAttributeValue::Json(reasons) if reasons.as_array().map_or(false, |items| items.len() == 2))
+                k == "gen_ai.response.finish_reasons" && matches!(v, SpanAttributeValue::Json(reasons) if reasons.as_array().is_some_and(|items| items.len() == 2))
             }));
         });
     }

@@ -19,13 +19,13 @@
 //! Rate limiting (plan_charge) stays in the handler scope — it is NOT passed
 //! into this module. The two-phase commit (peek → commit) is preserved.
 
+use arc_swap::ArcSwap;
+use boom_config::Config;
 use boom_core::kv_event::{KvIndexBackend, StorageTier};
 use boom_core::provider::Provider;
 use boom_core::types::ChatCompletionRequest;
-use boom_config::Config;
 use boom_routing::Router;
 use std::sync::Arc;
-use arc_swap::ArcSwap;
 use tokio::sync::Semaphore;
 
 /// Result of kvc-aware routing. When kvc is disabled or no match found,
@@ -185,7 +185,7 @@ impl KvcOrchestrator {
         };
         let kv_hit_blocks = selection.kv_hit_blocks;
         let kv_input_blocks = selection.kv_input_blocks;
-        let trie_max_blocks = config.router_settings.kvc_aware.max_blocks.max(0) as i64;
+        let trie_max_blocks = config.router_settings.kvc_aware.max_blocks as i64;
         let trie_blocks = Some(kv_index.block_count() as i64);
 
         Some(RouteResult {
@@ -293,13 +293,21 @@ mod tests {
                 .collect()
         }
         fn remove_worker(&self, _worker_id: &str) {}
-        fn block_count(&self) -> usize { 0 }
+        fn block_count(&self) -> usize {
+            0
+        }
         fn model_names(&self) -> std::collections::HashSet<String> {
             std::collections::HashSet::new()
         }
         fn debug_dump(
             &self,
-        ) -> Vec<(String, u64, Vec<String>, boom_core::kv_event::StorageTier, u64)> {
+        ) -> Vec<(
+            String,
+            u64,
+            Vec<String>,
+            boom_core::kv_event::StorageTier,
+            u64,
+        )> {
             Vec::new()
         }
         fn record_request_prefix(
@@ -315,17 +323,17 @@ mod tests {
             if prefix_bytes.is_empty() {
                 return;
             }
-            self.sink
-                .0
-                .lock()
-                .unwrap()
-                .push((model.to_string(), worker_id.to_string(), prefix_bytes.to_vec()));
+            self.sink.0.lock().unwrap().push((
+                model.to_string(),
+                worker_id.to_string(),
+                prefix_bytes.to_vec(),
+            ));
         }
     }
 
     fn handle_with(sink: &RecordSink) -> Arc<ArcSwap<Option<Arc<dyn KvIndexBackend>>>> {
         Arc::new(ArcSwap::from_pointee(Some(
-            Arc::new(RecordingIndex { sink: sink.clone() }) as Arc<dyn KvIndexBackend>
+            Arc::new(RecordingIndex { sink: sink.clone() }) as Arc<dyn KvIndexBackend>,
         )))
     }
 
@@ -353,7 +361,10 @@ mod tests {
         let sink = RecordSink::default();
         let handle = handle_with(&sink);
         KvcOrchestrator::record_prefix_now(&handle, "m", "w1", b"");
-        assert!(sink.0.lock().unwrap().is_empty(), "empty prefix must not record");
+        assert!(
+            sink.0.lock().unwrap().is_empty(),
+            "empty prefix must not record"
+        );
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -384,10 +395,18 @@ mod tests {
         ) -> Result<boom_core::types::ChatStream, boom_core::GatewayError> {
             unimplemented!()
         }
-        fn name(&self) -> &str { "fake" }
-        fn models(&self) -> &[String] { &[] }
-        fn deployment_id(&self) -> Option<&str> { Some(self.dep) }
-        fn kv_worker_id(&self) -> Option<&str> { Some(self.worker) }
+        fn name(&self) -> &str {
+            "fake"
+        }
+        fn models(&self) -> &[String] {
+            &[]
+        }
+        fn deployment_id(&self) -> Option<&str> {
+            Some(self.dep)
+        }
+        fn kv_worker_id(&self) -> Option<&str> {
+            Some(self.worker)
+        }
     }
 
     /// 真实组件 rig：TokenPrefixIndex（512B 块）+ 内存 DeploymentStore（2 实例）
@@ -404,11 +423,17 @@ mod tests {
         let store = Arc::new(boom_routing::DeploymentStore::new());
         store.add_deployment(
             "m",
-            Arc::new(IdentityProvider { dep: "d1", worker: "w1" }) as Arc<dyn Provider>,
+            Arc::new(IdentityProvider {
+                dep: "d1",
+                worker: "w1",
+            }) as Arc<dyn Provider>,
         );
         store.add_deployment(
             "m",
-            Arc::new(IdentityProvider { dep: "d2", worker: "w2" }) as Arc<dyn Provider>,
+            Arc::new(IdentityProvider {
+                dep: "d2",
+                worker: "w2",
+            }) as Arc<dyn Provider>,
         );
 
         let policy = boom_routing::KvcAwarePolicy::new(
@@ -422,7 +447,11 @@ mod tests {
             Arc::new(boom_routing::AliasStore::new()),
             Arc::new(policy),
         ));
-        (KvcOrchestrator::new(handle.clone(), router.clone()), handle, router)
+        (
+            KvcOrchestrator::new(handle.clone(), router.clone()),
+            handle,
+            router,
+        )
     }
 
     fn kvc_config() -> Config {
@@ -483,8 +512,14 @@ mod tests {
         assert!(!r1.prefix_bytes.is_empty(), "prefix must be computed");
         let r2 = route_once(&orch, &router, &req).await;
         assert_eq!(r2.kv_hit_blocks, Some(0), "second route must stay cold");
-        let blocks = (**handle.load()).as_ref().map(|i| i.block_count()).unwrap_or(0);
-        assert_eq!(blocks, 0, "route() must NOT record (route-time learning removed)");
+        let blocks = (**handle.load())
+            .as_ref()
+            .map(|i| i.block_count())
+            .unwrap_or(0);
+        assert_eq!(
+            blocks, 0,
+            "route() must NOT record (route-time learning removed)"
+        );
     }
 
     #[tokio::test]
@@ -532,7 +567,10 @@ mod tests {
             Some(0),
             "unrecorded (failed) prefix must stay cold — no tie, no re-hit"
         );
-        let blocks = (**handle.load()).as_ref().map(|i| i.block_count()).unwrap_or(0);
+        let blocks = (**handle.load())
+            .as_ref()
+            .map(|i| i.block_count())
+            .unwrap_or(0);
         assert_eq!(blocks, 0);
     }
 }

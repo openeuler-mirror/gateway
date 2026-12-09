@@ -1,14 +1,16 @@
 use chrono::Timelike;
 use dashmap::DashMap;
 use futures::Stream;
-use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+
+use boom_db::{q, qa, qs, DbError, FromRow};
 
 /// Convert Decimal USD → integer micros (1e-6 USD) for DB storage.
 /// Local copy to avoid a cross-crate dependency on boom-quota.
@@ -125,11 +127,8 @@ impl RateLimitPlan {
             .map(|w| w.window_secs)
             .filter(|s| !base_secs.contains(s))
             .collect();
-        let merged = Self::merge_shorthand(
-            self.window_limits.clone(),
-            self.rpm_limit,
-            self.tpm_limit,
-        );
+        let merged =
+            Self::merge_shorthand(self.window_limits.clone(), self.rpm_limit, self.tpm_limit);
         (self.concurrency_limit, merged, stale)
     }
 
@@ -153,8 +152,7 @@ impl RateLimitPlan {
             .iter()
             .any(|w| w.window_secs == 60 && w.tokens.is_some());
 
-        let need_new_60s = rpm.is_some() && !has_60s_counts
-            || tpm.is_some() && !has_60s_tokens;
+        let need_new_60s = rpm.is_some() && !has_60s_counts || tpm.is_some() && !has_60s_tokens;
         if !need_new_60s {
             return windows;
         }
@@ -206,11 +204,9 @@ impl RateLimitPlan {
                 let (j, b_start, b_end) = ranges[b];
                 let a_ranges = expand_range(a_start, a_end);
                 let b_ranges = expand_range(b_start, b_end);
-                let overlap = a_ranges.iter().any(|ra| {
-                    b_ranges
-                        .iter()
-                        .any(|rb| ra.0.max(rb.0) < ra.1.min(rb.1))
-                });
+                let overlap = a_ranges
+                    .iter()
+                    .any(|ra| b_ranges.iter().any(|rb| ra.0.max(rb.0) < ra.1.min(rb.1)));
                 if overlap {
                     return Err(format!(
                         "schedule slots {} and {} overlap in time",
@@ -264,9 +260,8 @@ impl ScheduleSlot {
             Some(pair) => pair,
             None => return false,
         };
-        let now = chrono::Utc::now().with_timezone(
-            &chrono::FixedOffset::east_opt(8 * 3600).unwrap(),
-        );
+        let now =
+            chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap());
         let current_min = now.hour() * 60 + now.minute();
         if start_min <= end_min {
             // Same day: e.g. 9:00-21:00
@@ -424,36 +419,40 @@ impl PlanStore {
     /// first would collide. `None` clears the default without setting a new
     /// one. Returns Ok(false) when the target plan does not exist.
     pub async fn set_default_db(
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         plan_store: &PlanStore,
         name: Option<&str>,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         Self::set_default_flag_db(pool, plan_store, name, false).await
     }
 
     /// Team-plan variant — swaps `is_default_team` the same way.
     pub async fn set_default_team_db(
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         plan_store: &PlanStore,
         name: Option<&str>,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         Self::set_default_flag_db(pool, plan_store, name, true).await
     }
 
     async fn set_default_flag_db(
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         plan_store: &PlanStore,
         name: Option<&str>,
         team: bool,
-    ) -> Result<bool, sqlx::Error> {
-        let flag_col = if team { "is_default_team" } else { "is_default" };
+    ) -> Result<bool, DbError> {
+        let flag_col = if team {
+            "is_default_team"
+        } else {
+            "is_default"
+        };
         let mut tx = pool.begin().await?;
         if let Some(name) = name {
-            let exists: bool = sqlx::query_scalar::<_, bool>(
+            let exists: bool = qs::<bool>(
                 r#"SELECT EXISTS(SELECT 1 FROM boom_rate_limit_plan WHERE name = $1)"#,
             )
             .bind(name)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut tx)
             .await?;
             if !exists {
                 tx.rollback().await?;
@@ -461,12 +460,12 @@ impl PlanStore {
             }
         }
         let clear = format!("UPDATE boom_rate_limit_plan SET {flag_col} = false WHERE {flag_col}");
-        sqlx::query(&clear).execute(&mut *tx).await?;
+        q(clear.as_str()).execute(&mut tx).await?;
         if let Some(name) = name {
             let set = format!(
                 "UPDATE boom_rate_limit_plan SET {flag_col} = true, updated_at = NOW() WHERE name = $1"
             );
-            sqlx::query(&set).bind(name).execute(&mut *tx).await?;
+            q(set.as_str()).bind(name).execute(&mut tx).await?;
         }
         tx.commit().await?;
 
@@ -563,7 +562,9 @@ impl PlanStore {
 
     /// Get the plan name assigned to a team (for display purposes).
     pub fn get_team_plan_name(&self, team_id: &str) -> Option<String> {
-        self.team_assignments.get(team_id).map(|n| n.value().clone())
+        self.team_assignments
+            .get(team_id)
+            .map(|n| n.value().clone())
     }
 
     /// Get the effective plan name for a team — explicit assignment if any,
@@ -676,8 +677,7 @@ impl PlanStore {
     /// does NOT fall back to default_plan at runtime. The user has actively
     /// opted out of plan-based limits.
     pub fn assign_key_no_plan(&self, key_hash: &str) {
-        self.key_assignments
-            .insert(key_hash.to_string(), None);
+        self.key_assignments.insert(key_hash.to_string(), None);
     }
 
     pub fn unassign_key(&self, key_hash: &str) -> bool {
@@ -814,11 +814,10 @@ impl PlanStore {
     /// "no plan" assignments (Some(None)) are preserved — the user opted out
     /// of plan-based limits and that intent survives reloads.
     pub fn cleanup_assignments(&self) {
-        self.key_assignments
-            .retain(|_, explicit| match explicit {
-                None => true,                  // explicit "no plan" — keep
-                Some(name) => self.plans.contains_key(name),
-            });
+        self.key_assignments.retain(|_, explicit| match explicit {
+            None => true, // explicit "no plan" — keep
+            Some(name) => self.plans.contains_key(name),
+        });
         self.team_assignments
             .retain(|_, plan_name| self.plans.contains_key(plan_name));
     }
@@ -827,12 +826,10 @@ impl PlanStore {
     /// Returns the count of removed entries.
     pub fn cleanup_concurrency(&self) -> usize {
         let before = self.key_concurrency_counters.len() + self.team_concurrency_counters.len();
-        self.key_concurrency_counters.retain(|_, counter| {
-            counter.load(Ordering::Relaxed) > 0
-        });
-        self.team_concurrency_counters.retain(|_, counter| {
-            counter.load(Ordering::Relaxed) > 0
-        });
+        self.key_concurrency_counters
+            .retain(|_, counter| counter.load(Ordering::Relaxed) > 0);
+        self.team_concurrency_counters
+            .retain(|_, counter| counter.load(Ordering::Relaxed) > 0);
         let after = self.key_concurrency_counters.len() + self.team_concurrency_counters.len();
         before - after
     }
@@ -854,7 +851,7 @@ impl Default for PlanStore {
 /// limit columns (a plan is a generic template — `type` only gates which
 /// entity it can be assigned to). The old `key_*` / `team_*` columns were
 /// dropped/renamed by `plan_alter_ddl`.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, FromRow)]
 pub struct PlanRow {
     pub name: String,
     pub r#type: Option<String>,
@@ -897,51 +894,85 @@ impl PlanStore {
     /// columns. Runs on a transaction connection held by the caller
     /// (`seed_if_empty`) — the caller guarantees the table is empty and the
     /// seed is serialized by an advisory lock.
-    pub async fn seed_plans_db(
-        conn: &mut sqlx::PgConnection,
+    pub async fn seed_plans_db<E: boom_db::BiExec>(
+        mut conn: E,
         plans: &[(String, &RateLimitPlan)],
         default_plan_name: Option<&str>,
         default_team_plan_name: Option<&str>,
-    ) -> Result<usize, sqlx::Error> {
+    ) -> Result<usize, DbError> {
         for (name, pc) in plans {
             let wl = serde_json::to_value(&pc.window_limits).unwrap_or(serde_json::json!([]));
             let schedule_json = serde_json::to_value(
-                pc.schedule.iter().map(|s| serde_json::json!({
-                    "hours": s.hours,
-                    "concurrency_limit": s.concurrency_limit,
-                    "rpm_limit": s.rpm_limit,
-                    "tpm_limit": s.tpm_limit,
-                    "window_limits": s.window_limits,
-                })).collect::<Vec<_>>(),
-            ).unwrap_or(serde_json::json!([]));
+                pc.schedule
+                    .iter()
+                    .map(|s| {
+                        serde_json::json!({
+                            "hours": s.hours,
+                            "concurrency_limit": s.concurrency_limit,
+                            "rpm_limit": s.rpm_limit,
+                            "tpm_limit": s.tpm_limit,
+                            "window_limits": s.window_limits,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap_or(serde_json::json!([]));
             let is_default = default_plan_name == Some(name.as_str());
             let is_default_team = default_team_plan_name == Some(name.as_str());
-            let type_str = match pc.r#type { PlanType::Key => "key", PlanType::Team => "team" };
+            let type_str = match pc.r#type {
+                PlanType::Key => "key",
+                PlanType::Team => "team",
+            };
 
-            sqlx::query(PLAN_SEED_INSERT_SQL)
-            .bind(name)
-            .bind(type_str)
-            .bind(&pc.member_plan)
-            .bind(pc.concurrency_limit.map(|v| v as i32))
-            .bind(pc.rpm_limit.map(|v| v as i64))
-            .bind(pc.tpm_limit.map(|v| v as i64))
-            .bind(&wl)
-            .bind(pc.total_token_limit.map(|v| v as i64))
-            .bind(pc.total_cost_limit.map(decimal_to_micros))
-            .bind(&schedule_json)
-            .bind(is_default)
-            .bind(is_default_team)
-            .execute(&mut *conn)
-            .await?;
+            q(PLAN_SEED_INSERT_SQL)
+                .bind(name)
+                .bind(type_str)
+                .bind(&pc.member_plan)
+                .bind(pc.concurrency_limit.map(|v| v as i32))
+                .bind(pc.rpm_limit.map(|v| v as i64))
+                .bind(pc.tpm_limit.map(|v| v as i64))
+                .bind(&wl)
+                .bind(pc.total_token_limit.map(|v| v as i64))
+                .bind(pc.total_cost_limit.map(decimal_to_micros))
+                .bind(&schedule_json)
+                .bind(is_default)
+                .bind(is_default_team)
+                .execute(&mut conn)
+                .await?;
         }
 
         tracing::info!("Seeded {} plan(s) from YAML into DB", plans.len());
         Ok(plans.len())
     }
 
+    /// Adopt-pass backfill of the default_team_plan pointer for databases
+    /// from the dual-source era: the old sync persisted is_default (key
+    /// plans) but default_team_plan lived only in memory + YAML. Clears
+    /// any existing flag rows, then sets the named plan; returns rows
+    /// affected by the set (0 = plan name not in DB — caller warns).
+    /// Runs on the caller's transaction connection (`seed_if_empty`),
+    /// before the seed marker lands (exactly-once).
+    pub async fn adopt_default_team_plan_db<E: boom_db::BiExec>(
+        mut conn: E,
+        plan_name: &str,
+    ) -> Result<u64, DbError> {
+        q(
+            "UPDATE boom_rate_limit_plan SET is_default_team = false WHERE is_default_team",
+        )
+        .execute(&mut conn)
+        .await?;
+        let adopted = q(
+            "UPDATE boom_rate_limit_plan SET is_default_team = true, updated_at = NOW() WHERE name = $1",
+        )
+        .bind(plan_name)
+        .execute(&mut conn)
+        .await?;
+        Ok(adopted.rows_affected())
+    }
+
     /// Restore key→plan assignments from DB.
-    pub async fn restore_assignments_from_db(&self, pool: &sqlx::PgPool) {
-        match sqlx::query_as::<_, (String, Option<String>)>(
+    pub async fn restore_assignments_from_db(&self, pool: &boom_db::DbPool) {
+        match qa::<(String, Option<String>)>(
             r#"SELECT key_hash, plan_name FROM boom_key_plan_assignment"#,
         )
         .fetch_all(pool)
@@ -961,8 +992,8 @@ impl PlanStore {
     }
 
     /// Restore team→plan assignments from DB.
-    pub async fn restore_team_assignments_from_db(&self, pool: &sqlx::PgPool) {
-        match sqlx::query_as::<_, (String, String)>(
+    pub async fn restore_team_assignments_from_db(&self, pool: &boom_db::DbPool) {
+        match qa::<(String, String)>(
             r#"SELECT team_id, plan_name FROM boom_team_plan_assignment"#,
         )
         .fetch_all(pool)
@@ -988,14 +1019,16 @@ impl PlanStore {
     /// reading the survivors, so admission decisions continue on the old
     /// state while the diff applies. Explicit no-plan rows
     /// (plan_name NULL → Some(None)) keep their three-state meaning.
-    pub async fn reconcile_assignments_from_db(&self, pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
-        let rows = sqlx::query_as::<_, (String, Option<String>)>(
+    pub async fn reconcile_assignments_from_db(
+        &self,
+        pool: &boom_db::DbPool,
+    ) -> Result<(), DbError> {
+        let rows = qa::<(String, Option<String>)>(
             r#"SELECT key_hash, plan_name FROM boom_key_plan_assignment"#,
         )
         .fetch_all(pool)
         .await?;
-        let desired: std::collections::HashMap<String, Option<String>> =
-            rows.into_iter().collect();
+        let desired: std::collections::HashMap<String, Option<String>> = rows.into_iter().collect();
         let stale: Vec<String> = self
             .key_assignments
             .iter()
@@ -1014,7 +1047,7 @@ impl PlanStore {
             "Reconciled key→plan assignments from DB"
         );
 
-        let rows = sqlx::query_as::<_, (String, String)>(
+        let rows = qa::<(String, String)>(
             r#"SELECT team_id, plan_name FROM boom_team_plan_assignment"#,
         )
         .fetch_all(pool)
@@ -1044,24 +1077,37 @@ impl PlanStore {
     }
 
     /// Upsert a plan in DB (source='db') and update memory.
-    pub async fn upsert_plan_db(&self, pool: &sqlx::PgPool, plan: &RateLimitPlan) -> Result<(), sqlx::Error> {
+    pub async fn upsert_plan_db(
+        &self,
+        pool: &boom_db::DbPool,
+        plan: &RateLimitPlan,
+    ) -> Result<(), DbError> {
         let wl = serde_json::to_value(&plan.window_limits).unwrap_or(serde_json::json!([]));
         let schedule_json = serde_json::to_value(
-            plan.schedule.iter().map(|s| serde_json::json!({
-                "hours": s.hours,
-                "concurrency_limit": s.concurrency_limit,
-                "rpm_limit": s.rpm_limit,
-                "tpm_limit": s.tpm_limit,
-                "window_limits": s.window_limits,
-            })).collect::<Vec<_>>(),
-        ).unwrap_or(serde_json::json!([]));
+            plan.schedule
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "hours": s.hours,
+                        "concurrency_limit": s.concurrency_limit,
+                        "rpm_limit": s.rpm_limit,
+                        "tpm_limit": s.tpm_limit,
+                        "window_limits": s.window_limits,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or(serde_json::json!([]));
 
         let name = &plan.name;
-        let type_str = match plan.r#type { PlanType::Key => "key", PlanType::Team => "team" };
+        let type_str = match plan.r#type {
+            PlanType::Key => "key",
+            PlanType::Team => "team",
+        };
 
-        boom_core::gaussdb_upsert!(
+        boom_db::gaussdb_upsert!(
             pool,
-            || sqlx::query(
+            || q(
                 r#"UPDATE boom_rate_limit_plan
                    SET type = $2, member_plan = $3,
                        concurrency_limit = $4, rpm_limit = $5,
@@ -1081,7 +1127,7 @@ impl PlanStore {
             .bind(plan.total_token_limit.map(|v| v as i64))
             .bind(plan.total_cost_limit.map(decimal_to_micros))
             .bind(&schedule_json),
-            || sqlx::query(
+            || q(
                 r#"INSERT INTO boom_rate_limit_plan
                    (name, type, member_plan,
                     concurrency_limit, rpm_limit, tpm_limit,
@@ -1113,31 +1159,31 @@ impl PlanStore {
     /// referencing the plan are removed in the same call — orphaned
     /// assignments must not survive the delete (they would resurrect as
     /// silent default-plan followers on the next restore).
-    pub async fn delete_plan_db(&self, pool: &sqlx::PgPool, name: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(r#"DELETE FROM boom_rate_limit_plan WHERE name = $1"#)
+    pub async fn delete_plan_db(
+        &self,
+        pool: &boom_db::DbPool,
+        name: &str,
+    ) -> Result<bool, DbError> {
+        let result = q(r#"DELETE FROM boom_rate_limit_plan WHERE name = $1"#)
             .bind(name)
             .execute(pool)
             .await?;
 
         if result.rows_affected() > 0 {
-            sqlx::query(r#"DELETE FROM boom_key_plan_assignment WHERE plan_name = $1"#)
+            q(r#"DELETE FROM boom_key_plan_assignment WHERE plan_name = $1"#)
                 .bind(name)
                 .execute(pool)
                 .await?;
-            sqlx::query(r#"DELETE FROM boom_team_plan_assignment WHERE plan_name = $1"#)
+            q(r#"DELETE FROM boom_team_plan_assignment WHERE plan_name = $1"#)
                 .bind(name)
                 .execute(pool)
                 .await?;
             self.delete_plan(name);
             // Plan deletion also removes assignment rows — both categories
             // changed for peers.
-            boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_PLAN)
+            boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_PLAN).await;
+            boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ASSIGNMENT)
                 .await;
-            boom_state::revision::bump_best_effort(
-                pool,
-                boom_state::revision::CATEGORY_ASSIGNMENT,
-            )
-            .await;
             Ok(true)
         } else {
             Ok(false)
@@ -1150,56 +1196,33 @@ impl PlanStore {
     /// cannot dirty the `boom_key_plan_assignment` table. The in-memory
     /// `assign_key` call after the DB write is a no-op type-wise (already
     /// validated); it just applies the assignment to memory.
-    pub async fn assign_key_db(&self, pool: &sqlx::PgPool, key_hash: &str, plan_name: &str) -> Result<(), String> {
+    pub async fn assign_key_db(
+        &self,
+        pool: &boom_db::DbPool,
+        key_hash: &str,
+        plan_name: &str,
+    ) -> Result<(), String> {
         self.validate_plan_for_key(plan_name, key_hash)?;
-        // GaussDB-compatible upsert: UPDATE → INSERT → UPDATE (no ON CONFLICT support).
-        let updated = sqlx::query(
-            r#"UPDATE boom_key_plan_assignment SET plan_name = $2 WHERE key_hash = $1"#,
+        upsert_plan_assignment(
+            pool,
+            "boom_key_plan_assignment",
+            "key_hash",
+            key_hash,
+            Some(plan_name),
         )
-        .bind(key_hash)
-        .bind(plan_name)
-        .execute(pool)
         .await
-        .map_err(|e| format!("DB error: {}", e))?;
-        if updated.rows_affected() == 0 {
-            if let Err(insert_err) = sqlx::query(
-                r#"INSERT INTO boom_key_plan_assignment (key_hash, plan_name, assigned_at)
-                   VALUES ($1, $2, NOW())"#,
-            )
-            .bind(key_hash)
-            .bind(plan_name)
-            .execute(pool)
-            .await
-            {
-                // INSERT lost a race (duplicate key) or hit a transient error.
-                // Retry the UPDATE, but verify it actually landed: a 0-row
-                // retry means the assignment never reached the DB, and
-                // returning Ok would leave memory-only state that disappears
-                // on restart — the caller must see this to roll the key back.
-                let retry = sqlx::query(
-                    r#"UPDATE boom_key_plan_assignment SET plan_name = $2 WHERE key_hash = $1"#,
-                )
-                .bind(key_hash)
-                .bind(plan_name)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("DB error: {}", e))?;
-                if retry.rows_affected() == 0 {
-                    return Err(format!(
-                        "Failed to persist plan assignment '{}' (INSERT error: {})",
-                        plan_name, insert_err
-                    ));
-                }
-            }
-        }
+        .map_err(|e| match e {
+            UpsertAssignmentError::Db(err) => format!("DB error: {}", err),
+            UpsertAssignmentError::NotLanded(insert_err) => format!(
+                "Failed to persist plan assignment '{}' (INSERT error: {})",
+                plan_name, insert_err
+            ),
+        })?;
 
         // DB succeeded — now safe to update memory.
         self.apply_key_assignment(key_hash, plan_name);
-        boom_state::revision::bump_best_effort(
-            pool,
-            boom_state::revision::CATEGORY_ASSIGNMENT,
-        )
-        .await;
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ASSIGNMENT)
+            .await;
         Ok(())
     }
 
@@ -1216,60 +1239,40 @@ impl PlanStore {
     /// that disappears on restart.
     pub async fn assign_key_no_plan_db(
         &self,
-        pool: &sqlx::PgPool,
+        pool: &boom_db::DbPool,
         key_hash: &str,
     ) -> Result<(), String> {
-        let updated = sqlx::query(
-            r#"UPDATE boom_key_plan_assignment SET plan_name = NULL WHERE key_hash = $1"#,
+        upsert_plan_assignment(
+            pool,
+            "boom_key_plan_assignment",
+            "key_hash",
+            key_hash,
+            None,
         )
-        .bind(key_hash)
-        .execute(pool)
         .await
-        .map_err(|e| format!("DB error: {}", e))?;
-        if updated.rows_affected() == 0 {
-            if let Err(insert_err) = sqlx::query(
-                r#"INSERT INTO boom_key_plan_assignment (key_hash, plan_name, assigned_at)
-                   VALUES ($1, NULL, NOW())"#,
-            )
-            .bind(key_hash)
-            .execute(pool)
-            .await
-            {
-                // INSERT failed (e.g. concurrent race, or plan_name column is
-                // still NOT NULL because assignment_alter_ddl was silently
-                // swallowed). Retry UPDATE — if it still affects 0 rows, the
-                // row never landed in DB; surface the error so the caller
-                // knows memory-only state would be a lie.
-                let retry = sqlx::query(
-                    r#"UPDATE boom_key_plan_assignment SET plan_name = NULL WHERE key_hash = $1"#,
-                )
-                .bind(key_hash)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("DB error: {}", e))?;
-                if retry.rows_affected() == 0 {
-                    return Err(format!(
-                        "Failed to persist 'no plan' assignment (INSERT error: {}). \
-                         The boom_key_plan_assignment.plan_name column may still be NOT NULL — \
-                         check that assignment_alter_ddl ran successfully on this DB.",
-                        insert_err
-                    ));
-                }
-            }
-        }
+        .map_err(|e| match e {
+            UpsertAssignmentError::Db(err) => format!("DB error: {}", err),
+            UpsertAssignmentError::NotLanded(insert_err) => format!(
+                "Failed to persist 'no plan' assignment (INSERT error: {}). \
+                 The boom_key_plan_assignment.plan_name column may still be NOT NULL — \
+                 check that assignment_alter_ddl ran successfully on this DB.",
+                insert_err
+            ),
+        })?;
 
         self.assign_key_no_plan(key_hash);
-        boom_state::revision::bump_best_effort(
-            pool,
-            boom_state::revision::CATEGORY_ASSIGNMENT,
-        )
-        .await;
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ASSIGNMENT)
+            .await;
         Ok(())
     }
 
     /// Unassign a key from its plan in DB and memory.
-    pub async fn unassign_key_db(&self, pool: &sqlx::PgPool, key_hash: &str) -> Result<bool, String> {
-        let result = sqlx::query(r#"DELETE FROM boom_key_plan_assignment WHERE key_hash = $1"#)
+    pub async fn unassign_key_db(
+        &self,
+        pool: &boom_db::DbPool,
+        key_hash: &str,
+    ) -> Result<bool, String> {
+        let result = q(r#"DELETE FROM boom_key_plan_assignment WHERE key_hash = $1"#)
             .bind(key_hash)
             .execute(pool)
             .await
@@ -1277,11 +1280,8 @@ impl PlanStore {
 
         if result.rows_affected() > 0 {
             self.unassign_key(key_hash);
-            boom_state::revision::bump_best_effort(
-                pool,
-                boom_state::revision::CATEGORY_ASSIGNMENT,
-            )
-            .await;
+            boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ASSIGNMENT)
+                .await;
             Ok(true)
         } else {
             Ok(false)
@@ -1292,59 +1292,49 @@ impl PlanStore {
     ///
     /// Type check runs first — before any DB write — so a type=key plan
     /// cannot dirty the `boom_team_plan_assignment` table.
-    pub async fn assign_team_db(&self, pool: &sqlx::PgPool, team_id: &str, plan_name: &str) -> Result<(), String> {
+    pub async fn assign_team_db(
+        &self,
+        pool: &boom_db::DbPool,
+        team_id: &str,
+        plan_name: &str,
+    ) -> Result<(), String> {
         self.validate_plan_for_team(plan_name, team_id)?;
-        let updated = sqlx::query(
-            r#"UPDATE boom_team_plan_assignment SET plan_name = $2 WHERE team_id = $1"#,
-        )
-        .bind(team_id)
-        .bind(plan_name)
-        .execute(pool)
-        .await
-        .map_err(|e| format!("DB error: {}", e))?;
-        if updated.rows_affected() == 0 {
-            if let Err(_) = sqlx::query(
-                r#"INSERT INTO boom_team_plan_assignment (team_id, plan_name, assigned_at)
-                   VALUES ($1, $2, NOW())"#,
-            )
-            .bind(team_id)
-            .bind(plan_name)
-            .execute(pool)
-            .await
-            {
-                sqlx::query(
-                    r#"UPDATE boom_team_plan_assignment SET plan_name = $2 WHERE team_id = $1"#,
-                )
-                .bind(team_id)
-                .bind(plan_name)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("DB error: {}", e))?;
-            }
-        }
-        self.apply_team_assignment(team_id, plan_name);
-        boom_state::revision::bump_best_effort(
+        upsert_plan_assignment(
             pool,
-            boom_state::revision::CATEGORY_ASSIGNMENT,
+            "boom_team_plan_assignment",
+            "team_id",
+            team_id,
+            Some(plan_name),
         )
-        .await;
+        .await
+        .map_err(|e| match e {
+            UpsertAssignmentError::Db(err) => format!("DB error: {}", err),
+            UpsertAssignmentError::NotLanded(insert_err) => format!(
+                "Failed to persist team plan assignment '{}' (INSERT error: {})",
+                plan_name, insert_err
+            ),
+        })?;
+        self.apply_team_assignment(team_id, plan_name);
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ASSIGNMENT)
+            .await;
         Ok(())
     }
 
     /// Unassign a team from its plan in DB and memory.
-    pub async fn unassign_team_db(&self, pool: &sqlx::PgPool, team_id: &str) -> Result<bool, String> {
-        let result = sqlx::query(r#"DELETE FROM boom_team_plan_assignment WHERE team_id = $1"#)
+    pub async fn unassign_team_db(
+        &self,
+        pool: &boom_db::DbPool,
+        team_id: &str,
+    ) -> Result<bool, String> {
+        let result = q(r#"DELETE FROM boom_team_plan_assignment WHERE team_id = $1"#)
             .bind(team_id)
             .execute(pool)
             .await
             .map_err(|e| format!("DB error: {}", e))?;
         if result.rows_affected() > 0 {
             self.unassign_team(team_id);
-            boom_state::revision::bump_best_effort(
-                pool,
-                boom_state::revision::CATEGORY_ASSIGNMENT,
-            )
-            .await;
+            boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ASSIGNMENT)
+                .await;
             Ok(true)
         } else {
             Ok(false)
@@ -1352,11 +1342,65 @@ impl PlanStore {
     }
 
     /// Snapshot all plans from DB (for config export).
-    pub async fn snapshot_plans_db(pool: &sqlx::PgPool) -> Result<Vec<PlanRow>, sqlx::Error> {
-        sqlx::query_as::<_, PlanRow>(PLAN_SNAPSHOT_SELECT_SQL)
+    pub async fn snapshot_plans_db(pool: &boom_db::DbPool) -> Result<Vec<PlanRow>, DbError> {
+        qa::<PlanRow>(PLAN_SNAPSHOT_SELECT_SQL)
             .fetch_all(pool)
             .await
     }
+}
+
+/// Failure modes of [`upsert_plan_assignment`].
+enum UpsertAssignmentError {
+    /// A statement hit a DB error (first UPDATE, INSERT, or retry UPDATE).
+    Db(DbError),
+    /// The INSERT failed AND the retry UPDATE affected 0 rows — the row never
+    /// landed, so callers must not apply memory state on top of it.
+    NotLanded(DbError),
+}
+
+/// Persist a plan-assignment row with the GaussDB-compatible upsert
+/// (no ON CONFLICT support): UPDATE → 0 rows → INSERT → on failure → UPDATE
+/// again. `plan_name = None` writes the explicit "no plan" NULL row.
+///
+/// The retry is verified: 0 affected rows means the row never reached the DB,
+/// and returning Ok would leave memory-only state that disappears on restart.
+/// `table` / `key_col` are fixed constants from this file, not user input.
+async fn upsert_plan_assignment(
+    pool: &boom_db::DbPool,
+    table: &str,
+    key_col: &str,
+    key_val: &str,
+    plan_name: Option<&str>,
+) -> Result<(), UpsertAssignmentError> {
+    let update_sql = format!(r#"UPDATE {table} SET plan_name = $2 WHERE {key_col} = $1"#);
+    let insert_sql = format!(
+        r#"INSERT INTO {table} ({key_col}, plan_name, assigned_at) VALUES ($1, $2, NOW())"#
+    );
+    let updated = q(update_sql.as_str())
+        .bind(key_val)
+        .bind(plan_name)
+        .execute(pool)
+        .await
+        .map_err(UpsertAssignmentError::Db)?;
+    if updated.rows_affected() == 0 {
+        if let Err(insert_err) = q(insert_sql.as_str())
+            .bind(key_val)
+            .bind(plan_name)
+            .execute(pool)
+            .await
+        {
+            let retry = q(update_sql.as_str())
+                .bind(key_val)
+                .bind(plan_name)
+                .execute(pool)
+                .await
+                .map_err(UpsertAssignmentError::Db)?;
+            if retry.rows_affected() == 0 {
+                return Err(UpsertAssignmentError::NotLanded(insert_err));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Convert a DB plan row to a RateLimitPlan.
@@ -1439,7 +1483,10 @@ fn parse_window_limits(value: &serde_json::Value) -> Vec<WindowLimit> {
                         .and_then(|v| v.as_f64())
                         .and_then(Decimal::from_f64)
                 });
-            let window_secs = obj.get("window_secs").and_then(|v| v.as_u64()).unwrap_or(60);
+            let window_secs = obj
+                .get("window_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(60);
             out.push(WindowLimit {
                 counts,
                 tokens,
@@ -1452,25 +1499,31 @@ fn parse_window_limits(value: &serde_json::Value) -> Vec<WindowLimit> {
 }
 
 fn parse_schedule(value: &serde_json::Value) -> Vec<ScheduleSlot> {
-    value.as_array().map(|arr| {
-        arr.iter().filter_map(|item| {
-            let obj = item.as_object()?;
-            let empty_arr = serde_json::Value::Array(vec![]);
-            let conc = obj.get("concurrency_limit")
-                .and_then(|v| v.as_u64()).map(|v| v as u32);
-            let rpm = obj.get("rpm_limit")
-                .and_then(|v| v.as_u64());
-            let tpm = obj.get("tpm_limit").and_then(|v| v.as_u64());
-            let wl = parse_window_limits(obj.get("window_limits").unwrap_or(&empty_arr));
-            Some(ScheduleSlot {
-                hours: obj.get("hours")?.as_str()?.to_string(),
-                concurrency_limit: conc,
-                rpm_limit: rpm,
-                tpm_limit: tpm,
-                window_limits: wl,
-            })
-        }).collect()
-    }).unwrap_or_default()
+    value
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let empty_arr = serde_json::Value::Array(vec![]);
+                    let conc = obj
+                        .get("concurrency_limit")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32);
+                    let rpm = obj.get("rpm_limit").and_then(|v| v.as_u64());
+                    let tpm = obj.get("tpm_limit").and_then(|v| v.as_u64());
+                    let wl = parse_window_limits(obj.get("window_limits").unwrap_or(&empty_arr));
+                    Some(ScheduleSlot {
+                        hours: obj.get("hours")?.as_str()?.to_string(),
+                        concurrency_limit: conc,
+                        rpm_limit: rpm,
+                        tpm_limit: tpm,
+                        window_limits: wl,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 // ────────────────────────────────────────────────────────────
@@ -1502,10 +1555,7 @@ pub struct GuardedStream<S> {
 
 impl<S> GuardedStream<S> {
     pub fn new(inner: S, guard: Option<ConcurrencyGuard>) -> Self {
-        Self {
-            inner,
-            guard,
-        }
+        Self { inner, guard }
     }
 }
 
@@ -1578,7 +1628,11 @@ mod tests {
             .map(|m| m.field)
             .collect();
         fn to_column(f: &str) -> &str {
-            if f == "total_cost_limit" { "total_cost_limit_micros" } else { f }
+            if f == "total_cost_limit" {
+                "total_cost_limit_micros"
+            } else {
+                f
+            }
         }
 
         for sql in [PLAN_SEED_INSERT_SQL, PLAN_SNAPSHOT_SELECT_SQL] {
@@ -1608,7 +1662,11 @@ mod tests {
             "schedule",
         ];
         for col in operator_columns {
-            let field = if col == "total_cost_limit_micros" { "total_cost_limit" } else { col };
+            let field = if col == "total_cost_limit_micros" {
+                "total_cost_limit"
+            } else {
+                col
+            };
             assert!(
                 manifest_fields.contains(&field),
                 "boom_rate_limit_plan column `{}` is missing from \
@@ -1818,8 +1876,14 @@ mod tests {
     fn test_schedule_overlap_ok_for_complementary_slots() {
         let mut plan = RateLimitPlan::default_for_test();
         plan.schedule = vec![
-            ScheduleSlot { hours: "9:00-21:00".to_string(), ..Default::default() },
-            ScheduleSlot { hours: "21:00-9:00".to_string(), ..Default::default() },
+            ScheduleSlot {
+                hours: "9:00-21:00".to_string(),
+                ..Default::default()
+            },
+            ScheduleSlot {
+                hours: "21:00-9:00".to_string(),
+                ..Default::default()
+            },
         ];
         assert!(plan.validate_schedule_overlap().is_ok());
     }
@@ -1830,11 +1894,21 @@ mod tests {
     fn test_schedule_overlap_rejects_nested_range() {
         let mut plan = RateLimitPlan::default_for_test();
         plan.schedule = vec![
-            ScheduleSlot { hours: "9:00-21:00".to_string(), ..Default::default() },
-            ScheduleSlot { hours: "10:00-11:00".to_string(), ..Default::default() },
+            ScheduleSlot {
+                hours: "9:00-21:00".to_string(),
+                ..Default::default()
+            },
+            ScheduleSlot {
+                hours: "10:00-11:00".to_string(),
+                ..Default::default()
+            },
         ];
         let err = plan.validate_schedule_overlap().unwrap_err();
-        assert!(err.contains("overlap"), "error must mention overlap: {}", err);
+        assert!(
+            err.contains("overlap"),
+            "error must mention overlap: {}",
+            err
+        );
         // Slot numbers are 1-indexed for user-facing display.
         assert!(err.contains("1") && err.contains("2"));
     }
@@ -1846,9 +1920,18 @@ mod tests {
     fn test_schedule_overlap_rejects_identical_cross_midnight_pair() {
         let mut plan = RateLimitPlan::default_for_test();
         plan.schedule = vec![
-            ScheduleSlot { hours: "21:00-9:00".to_string(), ..Default::default() },
-            ScheduleSlot { hours: "9:00-21:00".to_string(), ..Default::default() },
-            ScheduleSlot { hours: "21:00-9:00".to_string(), ..Default::default() },
+            ScheduleSlot {
+                hours: "21:00-9:00".to_string(),
+                ..Default::default()
+            },
+            ScheduleSlot {
+                hours: "9:00-21:00".to_string(),
+                ..Default::default()
+            },
+            ScheduleSlot {
+                hours: "21:00-9:00".to_string(),
+                ..Default::default()
+            },
         ];
         assert!(plan.validate_schedule_overlap().is_err());
     }

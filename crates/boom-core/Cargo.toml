@@ -13,7 +13,6 @@ tokio = { workspace = true }
 futures = { workspace = true }
 uuid = { workspace = true }
 dashmap = { workspace = true }
-sqlx = { workspace = true }
 rust_decimal = { workspace = true }
 # synthetic trace id derivation (trace.rs) — shared by both OTLP channels
 sha2 = { workspace = true }
@@ -21,3 +20,5 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 serde_yaml = { workspace = true }
+[lints]
+workspace = true

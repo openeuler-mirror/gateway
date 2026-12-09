@@ -247,25 +247,29 @@ impl KvIndexBackend for TokenPrefixIndex {
                     return;
                 }
                 let trie_key = hash_block_bytes(block_bytes);
-                let effective_hash = if *local_hash == 0 { trie_key } else { *local_hash };
+                let effective_hash = if *local_hash == 0 {
+                    trie_key
+                } else {
+                    *local_hash
+                };
                 // Get root Arc — scope-limit the DashMap RefMut to avoid holding
                 // the shard write lock during LRU eviction (which calls tries.get).
                 let root_arc = {
-                    let entry = self
-                        .tries
-                        .entry(model.to_string())
-                        .or_insert_with(|| {
-                            self.nodes.fetch_add(1, Ordering::Relaxed);
-                            Arc::new(RwLock::new(Block::default()))
-                        });
+                    let entry = self.tries.entry(model.to_string()).or_insert_with(|| {
+                        self.nodes.fetch_add(1, Ordering::Relaxed);
+                        Arc::new(RwLock::new(Block::default()))
+                    });
                     entry.clone()
                 }; // RefMut dropped — shard lock released
-                // Find parent via block_lookup (O(1)) or fall back to root
+                   // Find parent via block_lookup (O(1)) or fall back to root
                 let parent = match parent_hash {
                     None => root_arc.clone(),
                     Some(ph) => {
                         let key = (model.to_string(), worker_id.clone(), *ph);
-                        self.block_lookup.get(&key).map(|r| r.clone()).unwrap_or_else(|| root_arc.clone())
+                        self.block_lookup
+                            .get(&key)
+                            .map(|r| r.clone())
+                            .unwrap_or_else(|| root_arc.clone())
                     }
                 };
                 let child = {
@@ -367,14 +371,11 @@ impl KvIndexBackend for TokenPrefixIndex {
         }
         let request_hashes: Vec<u64> = (0..n_full)
             .map(|i| {
-                hash_block_bytes(
-                    &prefix_bytes[i * self.block_size..(i + 1) * self.block_size],
-                )
+                hash_block_bytes(&prefix_bytes[i * self.block_size..(i + 1) * self.block_size])
             })
             .collect();
 
-        let candidate_set: HashSet<String> =
-            candidate_worker_ids.iter().cloned().collect();
+        let candidate_set: HashSet<String> = candidate_worker_ids.iter().cloned().collect();
 
         let root = match self.tries.get(model) {
             Some(r) => r.clone(),
@@ -634,7 +635,7 @@ impl KvIndexBackend for TokenPrefixIndex {
             }
             // Phase 2: deepest-first, so a chain of shells unwinds bottom-up
             // within a single sweep.
-            edges.sort_by(|a, b| b.3.cmp(&a.3));
+            edges.sort_by_key(|e| std::cmp::Reverse(e.3));
             for (parent, key, child, _) in edges {
                 let mut pguard = parent.write();
                 let still_child = pguard
@@ -685,7 +686,11 @@ impl KvIndexBackend for TokenPrefixIndex {
             // every even-depth level.
             let mut stack: Vec<(SharedBlock, u64, Option<u64>)> = vec![(root, 0, None)];
             while let Some((node, depth, trie_key)) = stack.pop() {
-                let (workers_list, tier, children): (Vec<String>, StorageTier, Vec<(u64, SharedBlock)>) = {
+                let (workers_list, tier, children): (
+                    Vec<String>,
+                    StorageTier,
+                    Vec<(u64, SharedBlock)>,
+                ) = {
                     let guard = node.read();
                     let workers: Vec<String> = guard.workers.keys().cloned().collect();
                     let tier = guard
@@ -694,8 +699,11 @@ impl KvIndexBackend for TokenPrefixIndex {
                         .max_by_key(|t| t.priority_score().to_bits())
                         .copied()
                         .unwrap_or(StorageTier::Gpu);
-                    let cs: Vec<(u64, SharedBlock)> =
-                        guard.children.iter().map(|(&k, v)| (k, v.clone())).collect();
+                    let cs: Vec<(u64, SharedBlock)> = guard
+                        .children
+                        .iter()
+                        .map(|(&k, v)| (k, v.clone()))
+                        .collect();
                     (workers, tier, cs)
                 };
                 if let Some(tk) = trie_key {
@@ -761,7 +769,11 @@ impl TokenPrefixIndex {
             .iter()
             .map(|b| {
                 let trie_key = hash_block_bytes(&b.block_bytes);
-                let effective_hash = if b.local_hash == 0 { trie_key } else { b.local_hash };
+                let effective_hash = if b.local_hash == 0 {
+                    trie_key
+                } else {
+                    b.local_hash
+                };
                 (trie_key, effective_hash, b.storage_tier)
             })
             .collect();
@@ -774,12 +786,7 @@ impl TokenPrefixIndex {
     /// path re-derives them from raw block bytes in apply_store_batch.
     ///
     /// Trie walk FIRST: insert ALL blocks into the trie structure.
-    fn apply_prepared(
-        &self,
-        model: &str,
-        worker_id: &str,
-        prepared: Vec<(u64, u64, StorageTier)>,
-    ) {
+    fn apply_prepared(&self, model: &str, worker_id: &str, prepared: Vec<(u64, u64, StorageTier)>) {
         if prepared.is_empty() {
             return;
         }
@@ -796,13 +803,10 @@ impl TokenPrefixIndex {
         // find_matches (tries.get → shard read lock) on the same model →
         // gateway freeze.
         let root_arc = {
-            let entry = self
-                .tries
-                .entry(model.to_string())
-                .or_insert_with(|| {
-                    self.nodes.fetch_add(1, Ordering::Relaxed);
-                    Arc::new(RwLock::new(Block::default()))
-                });
+            let entry = self.tries.entry(model.to_string()).or_insert_with(|| {
+                self.nodes.fetch_add(1, Ordering::Relaxed);
+                Arc::new(RwLock::new(Block::default()))
+            });
             entry.clone()
         }; // RefMut dropped — shard write lock released
         let mut current = root_arc;
@@ -824,7 +828,9 @@ impl TokenPrefixIndex {
             // Phase B: lock child, insert worker claim + block_lookup
             {
                 let mut child_guard = child.write();
-                child_guard.workers.insert(worker_id.to_string(), storage_tier);
+                child_guard
+                    .workers
+                    .insert(worker_id.to_string(), storage_tier);
             } // child write released
 
             // Phase C: register in block_lookup for O(1) eviction
@@ -871,7 +877,13 @@ impl TokenPrefixIndex {
 mod tests {
     use super::*;
 
-    fn store_event(model: &str, worker: &str, _hash: u64, parent_hash: Option<u64>, bytes: Vec<u8>) -> GatewayKvEvent {
+    fn store_event(
+        model: &str,
+        worker: &str,
+        _hash: u64,
+        parent_hash: Option<u64>,
+        bytes: Vec<u8>,
+    ) -> GatewayKvEvent {
         // local_hash=0 → effective_hash = trie_key = hash_block_bytes(bytes)
         // This makes parent_hash refer to the parent's trie_key consistently.
         GatewayKvEvent::Store {
@@ -909,7 +921,11 @@ mod tests {
         idx.apply_event(&store_event("m", "w0", 0, None, b1.clone()));
         idx.apply_event(&store_event("m", "w0", 0, Some(h1), b2.clone()));
         idx.apply_event(&store_event("m", "w0", 0, Some(h2), b3.clone()));
-        let matches = idx.find_matches("m", &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], &["w0".to_string()]);
+        let matches = idx.find_matches(
+            "m",
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            &["w0".to_string()],
+        );
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].match_depth, 3);
     }
@@ -931,16 +947,28 @@ mod tests {
     fn test_evict_single_block() {
         let idx = TokenPrefixIndex::new(4, 500_000);
         // Use record_request_prefix for chain (reliable chain building)
-        idx.record_request_prefix("m", "w0", &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], StorageTier::Gpu);
+        idx.record_request_prefix(
+            "m",
+            "w0",
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            StorageTier::Gpu,
+        );
         // Lookup key of block 2 is chain-scoped: chain(eff₁, content₂).
-        let h2 = chain_block_hash(hash_block_bytes(&[1, 2, 3, 4]), hash_block_bytes(&[5, 6, 7, 8]));
+        let h2 = chain_block_hash(
+            hash_block_bytes(&[1, 2, 3, 4]),
+            hash_block_bytes(&[5, 6, 7, 8]),
+        );
         idx.apply_event(&GatewayKvEvent::EvictBlocks {
             model: "m".to_string(),
             worker_id: "w0".to_string(),
             block_hashes: vec![h2],
             storage_tier: None,
         });
-        let matches = idx.find_matches("m", &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], &["w0".to_string()]);
+        let matches = idx.find_matches(
+            "m",
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            &["w0".to_string()],
+        );
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].match_depth, 1);
     }
@@ -956,8 +984,12 @@ mod tests {
             storage_tier: None,
         });
         assert_eq!(idx.block_count(), 0);
-        assert!(idx.find_matches("m", &[1, 2, 3, 4], &["w0".to_string()]).is_empty());
-        assert!(idx.find_matches("m2", &[10, 20, 30, 40], &["w0".to_string()]).is_empty());
+        assert!(idx
+            .find_matches("m", &[1, 2, 3, 4], &["w0".to_string()])
+            .is_empty());
+        assert!(idx
+            .find_matches("m2", &[10, 20, 30, 40], &["w0".to_string()])
+            .is_empty());
     }
 
     #[test]
@@ -1140,10 +1172,7 @@ mod tests {
         // would have caught it, unlike the old dump-only check.)
         idx.sweep_stale();
         let root = idx.tries.get("m").expect("model root").value().clone();
-        assert!(
-            root.read().children.is_empty(),
-            "shells should be swept"
-        );
+        assert!(root.read().children.is_empty(), "shells should be swept");
         assert!(idx.debug_dump().is_empty());
         // Only the root survives the sweep.
         assert_eq!(idx.node_count(), 1);
@@ -1216,7 +1245,11 @@ mod tests {
         assert_eq!(idx.block_count(), 0);
         idx.sweep_stale();
         assert_eq!(idx.sweep_attempts.load(Ordering::Relaxed), 1);
-        assert_eq!(idx.node_count(), 1, "all 50k shells reclaimed in one gated sweep");
+        assert_eq!(
+            idx.node_count(),
+            1,
+            "all 50k shells reclaimed in one gated sweep"
+        );
     }
 
     #[test]
@@ -1231,7 +1264,12 @@ mod tests {
         // stuck after TTL expiry.
         let idx = TokenPrefixIndex::new(4, 1_000_000);
         // Prefix: A, B, A — block A content appears at depth 1 AND depth 3.
-        idx.record_request_prefix("m", "w0", &[1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4], StorageTier::Gpu);
+        idx.record_request_prefix(
+            "m",
+            "w0",
+            &[1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4],
+            StorageTier::Gpu,
+        );
         // root + A1 + B + A2 = 4 nodes; with chain-scoped lookup keys all
         // three block positions are separately counted (previously the
         // duplicate A overwrote the first lookup entry).
@@ -1316,7 +1354,10 @@ mod tests {
         let m_rec = idx_record.find_matches("m", prefix, &["w0".to_string()]);
         let m_evt = idx_event.find_matches("m", prefix, &["w0".to_string()]);
         assert_eq!(m_rec.len(), m_evt.len());
-        assert_eq!(m_rec.first().map(|m| m.match_depth), m_evt.first().map(|m| m.match_depth));
+        assert_eq!(
+            m_rec.first().map(|m| m.match_depth),
+            m_evt.first().map(|m| m.match_depth)
+        );
         // And eviction sees the same chain-scoped lookup keys on both paths.
         idx_record.prune_expired(std::time::Duration::ZERO);
         idx_event.prune_expired(std::time::Duration::ZERO);
@@ -1369,7 +1410,7 @@ mod tests {
         let depth = 50_000;
         let mut prefix: Vec<u8> = Vec::with_capacity(depth * block_size);
         for i in 0..depth {
-            prefix.extend(std::iter::repeat((i % 256) as u8).take(block_size));
+            prefix.extend(std::iter::repeat_n((i % 256) as u8, block_size));
         }
         let idx = TokenPrefixIndex::new(block_size, 10_000_000);
         idx.record_request_prefix("m", "w0", &prefix, StorageTier::Gpu);
@@ -1378,9 +1419,17 @@ mod tests {
         assert_eq!(idx.node_count(), depth + 1);
 
         idx.prune_expired(std::time::Duration::ZERO);
-        assert_eq!(idx.block_count(), 0, "repeated content must be fully evictable at depth");
+        assert_eq!(
+            idx.block_count(),
+            0,
+            "repeated content must be fully evictable at depth"
+        );
         idx.sweep_stale();
-        assert_eq!(idx.node_count(), 1, "no immortal shells from repeated content");
+        assert_eq!(
+            idx.node_count(),
+            1,
+            "no immortal shells from repeated content"
+        );
         drop(idx);
     }
 
@@ -1431,7 +1480,11 @@ mod tests {
 
         // Shared trie shape: one chain of n_blocks nodes; every worker claims
         // each node, and each (worker, position) pair is one lookup entry.
-        assert_eq!(idx.block_count(), workers.len() * n_blocks, "exact claim count, no drift");
+        assert_eq!(
+            idx.block_count(),
+            workers.len() * n_blocks,
+            "exact claim count, no drift"
+        );
         assert_eq!(idx.node_count(), n_blocks + 1);
         for w in &workers {
             let m = idx.find_matches("m", &prefix, std::slice::from_ref(w));

@@ -16,18 +16,17 @@
 //! - kv_event.rs：StorageTier::priority_score + serde lowercase
 //! - otlp_config.rs：OtlpConfig::default 字段默认值
 
+use boom_core::kv_event::StorageTier;
 use boom_core::normalize::{
     convert_image_source, convert_tool_choice_for_anthropic, ensure_role_alternation,
     host_of_api_base,
 };
 use boom_core::provider::{ProviderBilling, ProviderCost, RawCaptureChannel};
 use boom_core::types::{
-    is_hard_blocked_header, AuthIdentity, CompletionPrompt,
-    CompletionRequest, ContentPart, ImageUrl, Message, MessageContent, MessageRole, Usage,
-    WindowLimit,
+    is_hard_blocked_header, AuthIdentity, CompletionPrompt, CompletionRequest, ContentPart,
+    ImageUrl, Message, MessageContent, MessageRole, Usage, WindowLimit,
 };
-use boom_core::kv_event::StorageTier;
-use boom_core::{DebugErrorEntry, DebugErrorStore, GatewayError, OtlpConfig, is_valid_prefix};
+use boom_core::{is_valid_prefix, DebugErrorEntry, DebugErrorStore, GatewayError, OtlpConfig};
 
 use rust_decimal::Decimal;
 
@@ -96,14 +95,21 @@ fn error_status_code_all_variants() {
     assert_eq!(GatewayError::AuthError("x".into()).status_code(), 401);
     assert_eq!(rate_limit_exceeded().status_code(), 429);
     assert_eq!(
-        GatewayError::ConcurrencyExceeded { limit: 1, message: "x".into() }.status_code(),
+        GatewayError::ConcurrencyExceeded {
+            limit: 1,
+            message: "x".into()
+        }
+        .status_code(),
         429
     );
     assert_eq!(GatewayError::ModelNotFound("m".into()).status_code(), 404);
     assert_eq!(GatewayError::ProviderError("p".into()).status_code(), 502);
     assert_eq!(
-        GatewayError::UpstreamParseError { parse_error: "e".into(), raw_body: "b".into() }
-            .status_code(),
+        GatewayError::UpstreamParseError {
+            parse_error: "e".into(),
+            raw_body: "b".into()
+        }
+        .status_code(),
         502
     );
     assert_eq!(GatewayError::BudgetExceeded.status_code(), 402);
@@ -113,7 +119,11 @@ fn error_status_code_all_variants() {
     assert_eq!(GatewayError::ModelNotAllowed("m".into()).status_code(), 403);
     assert_eq!(GatewayError::UpstreamTimeout.status_code(), 504);
     assert_eq!(
-        GatewayError::UpstreamError { status: 500, message: "x".into() }.status_code(),
+        GatewayError::UpstreamError {
+            status: 500,
+            message: "x".into()
+        }
+        .status_code(),
         502
     );
     assert_eq!(GatewayError::NotSupported("e".into()).status_code(), 404);
@@ -135,7 +145,11 @@ fn error_status_code_all_variants() {
 fn error_upstream_status_code_constant_regardless_of_status() {
     for s in [400u16, 401, 403, 429, 500, 502, 503] {
         assert_eq!(
-            GatewayError::UpstreamError { status: s, message: "x".into() }.status_code(),
+            GatewayError::UpstreamError {
+                status: s,
+                message: "x".into()
+            }
+            .status_code(),
             502
         );
     }
@@ -148,7 +162,11 @@ fn error_upstream_status_code_constant_regardless_of_status() {
 fn error_should_log_to_db_excludes_expected_rejections() {
     // false — 太频繁不单独审计
     assert!(!rate_limit_exceeded().should_log_to_db());
-    assert!(!GatewayError::ConcurrencyExceeded { limit: 1, message: "x".into() }.should_log_to_db());
+    assert!(!GatewayError::ConcurrencyExceeded {
+        limit: 1,
+        message: "x".into()
+    }
+    .should_log_to_db());
     assert!(!GatewayError::BudgetExceeded.should_log_to_db());
     assert!(!GatewayError::FlowControlQueueTimeout {
         deployment_id: "d".into(),
@@ -161,14 +179,21 @@ fn error_should_log_to_db_excludes_expected_rejections() {
     assert!(GatewayError::AuthError("x".into()).should_log_to_db());
     assert!(GatewayError::ModelNotFound("m".into()).should_log_to_db());
     assert!(GatewayError::ProviderError("p".into()).should_log_to_db());
-    assert!(GatewayError::UpstreamParseError { parse_error: "e".into(), raw_body: "b".into() }
-        .should_log_to_db());
+    assert!(GatewayError::UpstreamParseError {
+        parse_error: "e".into(),
+        raw_body: "b".into()
+    }
+    .should_log_to_db());
     assert!(GatewayError::ConfigError("c".into()).should_log_to_db());
     assert!(GatewayError::KeyExpired.should_log_to_db());
     assert!(GatewayError::KeyBlocked.should_log_to_db());
     assert!(GatewayError::ModelNotAllowed("m".into()).should_log_to_db());
     assert!(GatewayError::UpstreamTimeout.should_log_to_db());
-    assert!(GatewayError::UpstreamError { status: 500, message: "x".into() }.should_log_to_db());
+    assert!(GatewayError::UpstreamError {
+        status: 500,
+        message: "x".into()
+    }
+    .should_log_to_db());
     assert!(GatewayError::NotSupported("e".into()).should_log_to_db());
     assert!(GatewayError::UnsupportedMode("m".into()).should_log_to_db());
     assert!(GatewayError::InternalError("i".into()).should_log_to_db());
@@ -181,7 +206,11 @@ fn error_should_log_to_db_excludes_expected_rejections() {
 fn error_should_dedup_log_whitelist() {
     // 白名单成员
     assert!(rate_limit_exceeded().should_dedup_log());
-    assert!(GatewayError::ConcurrencyExceeded { limit: 1, message: "x".into() }.should_dedup_log());
+    assert!(GatewayError::ConcurrencyExceeded {
+        limit: 1,
+        message: "x".into()
+    }
+    .should_dedup_log());
     assert!(GatewayError::BudgetExceeded.should_dedup_log());
     assert!(GatewayError::FlowControlQueueTimeout {
         deployment_id: "d".into(),
@@ -196,11 +225,18 @@ fn error_should_dedup_log_whitelist() {
     assert!(GatewayError::AuthError("bad key".into()).should_dedup_log());
     assert!(GatewayError::ProviderError("upstream".into()).should_dedup_log());
     assert!(GatewayError::UpstreamTimeout.should_dedup_log());
-    assert!(GatewayError::UpstreamError { status: 500, message: "x".into() }.should_dedup_log());
+    assert!(GatewayError::UpstreamError {
+        status: 500,
+        message: "x".into()
+    }
+    .should_dedup_log());
 
     // 非白名单 — 保留全量日志
-    assert!(!GatewayError::UpstreamParseError { parse_error: "e".into(), raw_body: "b".into() }
-        .should_dedup_log());
+    assert!(!GatewayError::UpstreamParseError {
+        parse_error: "e".into(),
+        raw_body: "b".into()
+    }
+    .should_dedup_log());
     assert!(!GatewayError::ConfigError("cfg".into()).should_dedup_log());
     assert!(!GatewayError::InternalError("boom".into()).should_dedup_log());
     assert!(!GatewayError::NotSupported("embeddings".into()).should_dedup_log());
@@ -214,7 +250,10 @@ fn error_should_dedup_log_whitelist() {
 fn error_dedup_superset_of_non_db() {
     let non_db = [
         rate_limit_exceeded(),
-        GatewayError::ConcurrencyExceeded { limit: 1, message: "x".into() },
+        GatewayError::ConcurrencyExceeded {
+            limit: 1,
+            message: "x".into(),
+        },
         GatewayError::BudgetExceeded,
         GatewayError::FlowControlQueueTimeout {
             deployment_id: "d".into(),
@@ -234,7 +273,10 @@ fn error_dedup_superset_of_non_db() {
         GatewayError::AuthError("bad key".into()),
         GatewayError::ProviderError("upstream".into()),
         GatewayError::UpstreamTimeout,
-        GatewayError::UpstreamError { status: 500, message: "x".into() },
+        GatewayError::UpstreamError {
+            status: 500,
+            message: "x".into(),
+        },
     ];
     for e in &dedup_but_db {
         assert!(e.should_dedup_log());
@@ -250,15 +292,38 @@ fn error_dedup_superset_of_non_db() {
 fn error_is_deployment_failure_classification() {
     // 确定性部署失败
     assert!(GatewayError::ProviderError("up".into()).is_deployment_failure());
-    assert!(GatewayError::UpstreamParseError { parse_error: "e".into(), raw_body: "b".into() }
-        .is_deployment_failure());
-    assert!(GatewayError::UpstreamError { status: 401, message: "x".into() }.is_deployment_failure());
-    assert!(GatewayError::UpstreamError { status: 403, message: "x".into() }.is_deployment_failure());
+    assert!(GatewayError::UpstreamParseError {
+        parse_error: "e".into(),
+        raw_body: "b".into()
+    }
+    .is_deployment_failure());
+    assert!(GatewayError::UpstreamError {
+        status: 401,
+        message: "x".into()
+    }
+    .is_deployment_failure());
+    assert!(GatewayError::UpstreamError {
+        status: 403,
+        message: "x".into()
+    }
+    .is_deployment_failure());
 
     // UpstreamError 非 401/403 → false（可自愈）
-    assert!(!GatewayError::UpstreamError { status: 500, message: "x".into() }.is_deployment_failure());
-    assert!(!GatewayError::UpstreamError { status: 429, message: "x".into() }.is_deployment_failure());
-    assert!(!GatewayError::UpstreamError { status: 502, message: "x".into() }.is_deployment_failure());
+    assert!(!GatewayError::UpstreamError {
+        status: 500,
+        message: "x".into()
+    }
+    .is_deployment_failure());
+    assert!(!GatewayError::UpstreamError {
+        status: 429,
+        message: "x".into()
+    }
+    .is_deployment_failure());
+    assert!(!GatewayError::UpstreamError {
+        status: 502,
+        message: "x".into()
+    }
+    .is_deployment_failure());
 
     // 其余全部 false
     assert!(!GatewayError::AuthError("x".into()).is_deployment_failure());
@@ -275,31 +340,63 @@ fn error_is_deployment_failure_classification() {
 /// DT-CORE-07：error_type 每变体的 OpenAI 风格类型串。
 #[test]
 fn error_type_all_variants() {
-    assert_eq!(GatewayError::AuthError("x".into()).error_type(), "authentication_error");
+    assert_eq!(
+        GatewayError::AuthError("x".into()).error_type(),
+        "authentication_error"
+    );
     assert_eq!(rate_limit_exceeded().error_type(), "rpm_limit");
     assert_eq!(
-        GatewayError::ConcurrencyExceeded { limit: 1, message: "x".into() }.error_type(),
+        GatewayError::ConcurrencyExceeded {
+            limit: 1,
+            message: "x".into()
+        }
+        .error_type(),
         "concurrency_exceeded"
     );
-    assert_eq!(GatewayError::ModelNotFound("m".into()).error_type(), "model_not_found");
-    assert_eq!(GatewayError::ProviderError("p".into()).error_type(), "provider_error");
     assert_eq!(
-        GatewayError::UpstreamParseError { parse_error: "e".into(), raw_body: "b".into() }
-            .error_type(),
+        GatewayError::ModelNotFound("m".into()).error_type(),
+        "model_not_found"
+    );
+    assert_eq!(
+        GatewayError::ProviderError("p".into()).error_type(),
+        "provider_error"
+    );
+    assert_eq!(
+        GatewayError::UpstreamParseError {
+            parse_error: "e".into(),
+            raw_body: "b".into()
+        }
+        .error_type(),
         "upstream_parse_error"
     );
     assert_eq!(GatewayError::BudgetExceeded.error_type(), "budget_exceeded");
-    assert_eq!(GatewayError::ConfigError("c".into()).error_type(), "internal_error");
+    assert_eq!(
+        GatewayError::ConfigError("c".into()).error_type(),
+        "internal_error"
+    );
     assert_eq!(GatewayError::KeyExpired.error_type(), "key_expired");
     assert_eq!(GatewayError::KeyBlocked.error_type(), "key_blocked");
-    assert_eq!(GatewayError::ModelNotAllowed("m".into()).error_type(), "model_not_allowed");
+    assert_eq!(
+        GatewayError::ModelNotAllowed("m".into()).error_type(),
+        "model_not_allowed"
+    );
     assert_eq!(GatewayError::UpstreamTimeout.error_type(), "timeout");
     assert_eq!(
-        GatewayError::UpstreamError { status: 500, message: "x".into() }.error_type(),
+        GatewayError::UpstreamError {
+            status: 500,
+            message: "x".into()
+        }
+        .error_type(),
         "upstream_error"
     );
-    assert_eq!(GatewayError::NotSupported("e".into()).error_type(), "not_supported");
-    assert_eq!(GatewayError::UnsupportedMode("m".into()).error_type(), "unsupported_mode_error");
+    assert_eq!(
+        GatewayError::NotSupported("e".into()).error_type(),
+        "not_supported"
+    );
+    assert_eq!(
+        GatewayError::UnsupportedMode("m".into()).error_type(),
+        "unsupported_mode_error"
+    );
     assert_eq!(
         GatewayError::FlowControlQueueTimeout {
             deployment_id: "d".into(),
@@ -309,7 +406,10 @@ fn error_type_all_variants() {
         .error_type(),
         "flow_control_timeout"
     );
-    assert_eq!(GatewayError::InternalError("i".into()).error_type(), "internal_error");
+    assert_eq!(
+        GatewayError::InternalError("i".into()).error_type(),
+        "internal_error"
+    );
 }
 
 /// DT-CORE-08：RateLimitExceeded.error_type 透传 limit_type 字段（非恒定串）。
@@ -341,7 +441,9 @@ fn error_client_blocked_variant_mapping() {
     assert_eq!(e.client_block_code(), Some("bad-ua"));
     assert!(!e.should_dedup_log());
     // 非 ClientBlocked 变体无封禁码（响应体 code 走默认数字状态码路径）
-    assert!(GatewayError::AuthError("x".into()).client_block_code().is_none());
+    assert!(GatewayError::AuthError("x".into())
+        .client_block_code()
+        .is_none());
     assert!(GatewayError::UpstreamTimeout.client_block_code().is_none());
 }
 
@@ -351,16 +453,29 @@ fn error_client_blocked_variant_mapping() {
 #[test]
 fn error_raw_upstream_body_only_for_parse_error() {
     assert_eq!(
-        GatewayError::UpstreamParseError { parse_error: "e".into(), raw_body: "BODY".into() }
-            .raw_upstream_body(),
+        GatewayError::UpstreamParseError {
+            parse_error: "e".into(),
+            raw_body: "BODY".into()
+        }
+        .raw_upstream_body(),
         Some("BODY")
     );
-    assert_eq!(GatewayError::ProviderError("p".into()).raw_upstream_body(), None);
     assert_eq!(
-        GatewayError::UpstreamError { status: 500, message: "x".into() }.raw_upstream_body(),
+        GatewayError::ProviderError("p".into()).raw_upstream_body(),
         None
     );
-    assert_eq!(GatewayError::InternalError("i".into()).raw_upstream_body(), None);
+    assert_eq!(
+        GatewayError::UpstreamError {
+            status: 500,
+            message: "x".into()
+        }
+        .raw_upstream_body(),
+        None
+    );
+    assert_eq!(
+        GatewayError::InternalError("i".into()).raw_upstream_body(),
+        None
+    );
 }
 
 // ═════════════════════════════════════════════════════════════
@@ -428,7 +543,10 @@ fn normalize_alternation_tool_user_pairs_trigger_separator() {
         let mut m = vec![msg(a, "1"), msg(b, "2")];
         ensure_role_alternation(&mut m);
         assert_eq!(m.len(), 3, "pair ({pair_desc}) should insert separator");
-        assert!(matches!(m[1].role, MessageRole::User), "separator must be user");
+        assert!(
+            matches!(m[1].role, MessageRole::User),
+            "separator must be user"
+        );
     }
 }
 
@@ -511,8 +629,10 @@ fn convert_tool_choice_required_maps_to_any() {
     assert!(!strip);
 
     // parallel=false 同样加 disable_parallel
-    let (tc2, _) =
-        convert_tool_choice_for_anthropic(&Some(serde_json::json!({"type": "required"})), Some(false));
+    let (tc2, _) = convert_tool_choice_for_anthropic(
+        &Some(serde_json::json!({"type": "required"})),
+        Some(false),
+    );
     assert_eq!(tc2.unwrap()["disable_parallel_tool_use"], true);
 }
 
@@ -597,18 +717,33 @@ fn convert_image_source_unknown_type() {
 /// DT-CORE-27：IPv4 + 端口 + 路径 / 主机名 / 裸 host。
 #[test]
 fn host_of_api_base_ipv4_and_hostname() {
-    assert_eq!(host_of_api_base("http://192.0.2.1:8000/v1"), Some("192.0.2.1".into()));
-    assert_eq!(host_of_api_base("http://worker-0/v1"), Some("worker-0".into()));
+    assert_eq!(
+        host_of_api_base("http://192.0.2.1:8000/v1"),
+        Some("192.0.2.1".into())
+    );
+    assert_eq!(
+        host_of_api_base("http://worker-0/v1"),
+        Some("worker-0".into())
+    );
     assert_eq!(host_of_api_base("http://host:8000"), Some("host".into()));
     assert_eq!(host_of_api_base("192.0.2.1"), Some("192.0.2.1".into()));
-    assert_eq!(host_of_api_base("https://api.example.com:443/v1/chat"), Some("api.example.com".into()));
+    assert_eq!(
+        host_of_api_base("https://api.example.com:443/v1/chat"),
+        Some("api.example.com".into())
+    );
 }
 
 /// DT-CORE-28：IPv6 字面量（带/不带端口）去括号返回裸 host。
 #[test]
 fn host_of_api_base_ipv6_literal() {
-    assert_eq!(host_of_api_base("http://[2001:db8::1]:8000/v1"), Some("2001:db8::1".into()));
-    assert_eq!(host_of_api_base("http://[2001:db8::1]/v1"), Some("2001:db8::1".into()));
+    assert_eq!(
+        host_of_api_base("http://[2001:db8::1]:8000/v1"),
+        Some("2001:db8::1".into())
+    );
+    assert_eq!(
+        host_of_api_base("http://[2001:db8::1]/v1"),
+        Some("2001:db8::1".into())
+    );
     assert_eq!(host_of_api_base("http://[::1]:8080"), Some("::1".into()));
 }
 
@@ -814,7 +949,7 @@ fn provider_billing_accumulates_usage_nested() {
         prompt_tokens_details: Some(boom_core::types::PromptTokensDetails {
             cached_tokens: Some(40),
         }),
-    completion_tokens_details: None,
+        completion_tokens_details: None,
     });
     b.add_actual_usage(&Usage {
         prompt_tokens: 10,
@@ -875,7 +1010,10 @@ fn raw_capture_response_frames_join() {
     let c = RawCaptureChannel::default();
     c.push_response_frame("data: {\"a\":1}".to_string());
     c.push_response_frame("data: [DONE]".to_string());
-    assert_eq!(c.take_response_body().as_deref(), Some("data: {\"a\":1}\n\ndata: [DONE]"));
+    assert_eq!(
+        c.take_response_body().as_deref(),
+        Some("data: {\"a\":1}\n\ndata: [DONE]")
+    );
     assert_eq!(c.take_response_body(), None); // take 后清空
 
     let c2 = RawCaptureChannel::default();
@@ -918,7 +1056,13 @@ fn hard_blocked_header_policy() {
 /// DT-CORE-46：普通自定义 header 放行。
 #[test]
 fn hard_blocked_header_allows_ordinary() {
-    for n in ["x-request-id", "user-agent", "anthropic-beta", "x-custom", "content-type"] {
+    for n in [
+        "x-request-id",
+        "user-agent",
+        "anthropic-beta",
+        "x-custom",
+        "content-type",
+    ] {
         assert!(!is_hard_blocked_header(n), "{n} must be allowed");
     }
 }
@@ -992,9 +1136,15 @@ fn message_normalize_reasoning_extracts_and_collapses_text() {
     let mut m = Message {
         role: MessageRole::Assistant,
         content: MessageContent::Parts(vec![
-            ContentPart::Reasoning { reasoning: "think1".into() },
-            ContentPart::Text { text: "hello".into() },
-            ContentPart::Reasoning { reasoning: "think2".into() },
+            ContentPart::Reasoning {
+                reasoning: "think1".into(),
+            },
+            ContentPart::Text {
+                text: "hello".into(),
+            },
+            ContentPart::Reasoning {
+                reasoning: "think2".into(),
+            },
         ]),
         name: None,
         tool_calls: None,
@@ -1012,9 +1162,9 @@ fn message_normalize_reasoning_extracts_and_collapses_text() {
 fn message_normalize_reasoning_only_parts() {
     let mut m = Message {
         role: MessageRole::Assistant,
-        content: MessageContent::Parts(vec![
-            ContentPart::Reasoning { reasoning: "only".into() },
-        ]),
+        content: MessageContent::Parts(vec![ContentPart::Reasoning {
+            reasoning: "only".into(),
+        }]),
         name: None,
         tool_calls: None,
         tool_call_id: None,
@@ -1031,10 +1181,15 @@ fn message_normalize_reasoning_keeps_multipart() {
     let mut m = Message {
         role: MessageRole::Assistant,
         content: MessageContent::Parts(vec![
-            ContentPart::Reasoning { reasoning: "r".into() },
+            ContentPart::Reasoning {
+                reasoning: "r".into(),
+            },
             ContentPart::Text { text: "t".into() },
             ContentPart::ImageUrl {
-                image_url: ImageUrl { url: "u".into(), detail: None },
+                image_url: ImageUrl {
+                    url: "u".into(),
+                    detail: None,
+                },
             },
         ]),
         name: None,
@@ -1086,9 +1241,14 @@ fn content_part_serde_roundtrip() {
     let cases = vec![
         ContentPart::Text { text: "hi".into() },
         ContentPart::ImageUrl {
-            image_url: ImageUrl { url: "https://x/i.png".into(), detail: Some("high".into()) },
+            image_url: ImageUrl {
+                url: "https://x/i.png".into(),
+                detail: Some("high".into()),
+            },
         },
-        ContentPart::Reasoning { reasoning: "think".into() },
+        ContentPart::Reasoning {
+            reasoning: "think".into(),
+        },
     ];
     for c in &cases {
         let json = serde_json::to_string(c).expect("serialize");
@@ -1136,16 +1296,22 @@ fn content_part_deserialize_edge_cases() {
 fn window_limit_is_empty() {
     assert!(WindowLimit::default().is_empty());
 
-    let mut w = WindowLimit::default();
-    w.counts = Some(10);
+    let w = WindowLimit {
+        counts: Some(10),
+        ..Default::default()
+    };
     assert!(!w.is_empty());
 
-    let mut w = WindowLimit::default();
-    w.tokens = Some(100);
+    let w = WindowLimit {
+        tokens: Some(100),
+        ..Default::default()
+    };
     assert!(!w.is_empty());
 
-    let mut w = WindowLimit::default();
-    w.costs = Some(Decimal::from(1));
+    let w = WindowLimit {
+        costs: Some(Decimal::from(1)),
+        ..Default::default()
+    };
     assert!(!w.is_empty());
 
     // default window_secs = 60 但不影响 is_empty
@@ -1155,10 +1321,7 @@ fn window_limit_is_empty() {
 /// DT-CORE-57：deserialize_window_limit_vec 接受紧凑数组形式 [counts, tokens, costs, window_secs]。
 #[test]
 fn deserialize_window_limit_vec_array_form() {
-    let json = serde_json::json!([
-        [10, 100, "0.5", 60],
-        [null, null, null, 120]
-    ]);
+    let json = serde_json::json!([[10, 100, "0.5", 60], [null, null, null, 120]]);
     let v: Vec<WindowLimit> = serde_json::from_value(json).unwrap();
     assert_eq!(v.len(), 2);
     assert_eq!(v[0].counts, Some(10));
@@ -1249,7 +1412,10 @@ fn usage_lenient_deserialize() {
     assert_eq!(u.total_tokens, 0);
 
     // 浮点数 → 截断为 u32
-    let u: Usage = serde_json::from_str(r#"{"prompt_tokens":12.9,"completion_tokens":3.0,"total_tokens":15.7}"#).unwrap();
+    let u: Usage = serde_json::from_str(
+        r#"{"prompt_tokens":12.9,"completion_tokens":3.0,"total_tokens":15.7}"#,
+    )
+    .unwrap();
     assert_eq!(u.prompt_tokens, 12);
     assert_eq!(u.completion_tokens, 3);
     assert_eq!(u.total_tokens, 15);
@@ -1303,17 +1469,32 @@ fn tool_call_lenient_string_fields() {
 /// DT-CORE-63：MessageRole 序列化为小写；未知角色回退到 Unknown。
 #[test]
 fn message_role_serde_lowercase_and_unknown_fallback() {
-    assert_eq!(serde_json::to_string(&MessageRole::User).unwrap(), r#""user""#);
-    assert_eq!(serde_json::to_string(&MessageRole::Assistant).unwrap(), r#""assistant""#);
-    assert_eq!(serde_json::to_string(&MessageRole::System).unwrap(), r#""system""#);
-    assert_eq!(serde_json::to_string(&MessageRole::Tool).unwrap(), r#""tool""#);
+    assert_eq!(
+        serde_json::to_string(&MessageRole::User).unwrap(),
+        r#""user""#
+    );
+    assert_eq!(
+        serde_json::to_string(&MessageRole::Assistant).unwrap(),
+        r#""assistant""#
+    );
+    assert_eq!(
+        serde_json::to_string(&MessageRole::System).unwrap(),
+        r#""system""#
+    );
+    assert_eq!(
+        serde_json::to_string(&MessageRole::Tool).unwrap(),
+        r#""tool""#
+    );
 
     // 未知角色 → Unknown（#[serde(other)]）
     let r: MessageRole = serde_json::from_str(r#""developer""#).unwrap();
     assert!(matches!(r, MessageRole::Unknown));
     let r: MessageRole = serde_json::from_str(r#""function""#).unwrap();
     assert!(matches!(r, MessageRole::Unknown));
-    assert_eq!(serde_json::to_string(&MessageRole::Unknown).unwrap(), r#""unknown""#);
+    assert_eq!(
+        serde_json::to_string(&MessageRole::Unknown).unwrap(),
+        r#""unknown""#
+    );
 }
 
 /// DT-CORE-64：StopSequence 单字符串与数组两种 untagged 形式。
@@ -1324,7 +1505,9 @@ fn stop_sequence_untagged_forms() {
     assert!(matches!(s, StopSequence::Single(ref t) if t == "<stop>"));
 
     let s: StopSequence = serde_json::from_str(r#"["a","b"]"#).unwrap();
-    assert!(matches!(s, StopSequence::Multiple(ref v) if v == &vec!["a".to_string(), "b".to_string()]));
+    assert!(
+        matches!(s, StopSequence::Multiple(ref v) if v == &vec!["a".to_string(), "b".to_string()])
+    );
 }
 
 // ═════════════════════════════════════════════════════════════
@@ -1436,8 +1619,7 @@ fn message_content_default_and_untagged() {
     assert!(matches!(c, MessageContent::Text(ref t) if t == "hi"));
 
     // Parts（数组）
-    let c: MessageContent =
-        serde_json::from_str(r#"[{"type":"text","text":"a"}]"#).unwrap();
+    let c: MessageContent = serde_json::from_str(r#"[{"type":"text","text":"a"}]"#).unwrap();
     assert!(matches!(c, MessageContent::Parts(ref p) if p.len() == 1));
 
     // Null
@@ -1458,7 +1640,10 @@ fn window_limit_vec_via_annotated_field() {
     assert_eq!(p.window_limits.len(), 2);
     assert_eq!(p.window_limits[0].counts, Some(5));
     assert_eq!(p.window_limits[0].tokens, Some(100));
-    assert_eq!(p.window_limits[0].costs, Some(Decimal::try_from(0.5f64).unwrap()));
+    assert_eq!(
+        p.window_limits[0].costs,
+        Some(Decimal::try_from(0.5f64).unwrap())
+    );
     assert_eq!(p.window_limits[0].window_secs, 60);
     assert_eq!(p.window_limits[1].counts, Some(7));
     assert!(p.window_limits[1].tokens.is_none());
@@ -1468,7 +1653,10 @@ fn window_limit_vec_via_annotated_field() {
     let err = serde_json::from_str::<boom_limiter::RateLimitPlan>(
         r#"{"name":"p","window_limits":[[1,2,3]]}"#,
     );
-    assert!(err.is_err(), "3-element array matches neither Helper variant");
+    assert!(
+        err.is_err(),
+        "3-element array matches neither Helper variant"
+    );
 }
 
 /// DT-CORE-72：lenient 反序列化的类型错误分支 —— 非数字/非字符串值报错
@@ -1510,9 +1698,13 @@ fn normalize_empty_tools_folds_empty_array_to_absent() {
     // 非空数组保持
     req.tools = Some(vec![serde_json::from_value(serde_json::json!({
         "type":"function","function":{"name":"f","parameters":{"type":"object"}}
-    })).unwrap()]);
+    }))
+    .unwrap()]);
     req.normalize_empty_tools();
-    assert!(req.tools.as_ref().is_some_and(|t| t.len() == 1), "non-empty kept");
+    assert!(
+        req.tools.as_ref().is_some_and(|t| t.len() == 1),
+        "non-empty kept"
+    );
 
     // 缺席保持缺席（不 panic）
     req.tools = None;

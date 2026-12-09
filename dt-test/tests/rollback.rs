@@ -90,7 +90,10 @@ impl Provider for RbProvider {
         &self,
         request: &ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, GatewayError> {
-        self.seen.lock().unwrap().push(request.gateway_headers.clone());
+        self.seen
+            .lock()
+            .unwrap()
+            .push(request.gateway_headers.clone());
         if self.ok {
             Ok(ok_response())
         } else {
@@ -105,7 +108,9 @@ impl Provider for RbProvider {
         &self,
         _request: &ChatCompletionRequest,
     ) -> Result<ChatStream, GatewayError> {
-        Err(GatewayError::ConfigError("stream not used in chain tests".into()))
+        Err(GatewayError::ConfigError(
+            "stream not used in chain tests".into(),
+        ))
     }
 }
 
@@ -135,7 +140,6 @@ fn e500() -> GatewayError {
 }
 
 struct Rig {
-    store: Arc<DeploymentStore>,
     router: Arc<Router>,
     fc: Arc<FlowController>,
     stats: Arc<RollbackStats>,
@@ -199,7 +203,8 @@ async fn run_chain(
         candidates: &pool,
     };
     let failed_id = failed.deployment_id().unwrap().to_string();
-    let req: ChatCompletionRequest = serde_json::from_str(r#"{"model":"m","messages":[]}"#).unwrap();
+    let req: ChatCompletionRequest =
+        serde_json::from_str(r#"{"model":"m","messages":[]}"#).unwrap();
     let targets: Vec<String> = target.map(|t| vec![t.to_string()]).unwrap_or_default();
     let out = attempt_rollback_call(
         &rig.rb_ctx(),
@@ -250,9 +255,8 @@ fn prov(p: RbProvider) -> Arc<dyn Provider> {
 async fn stage1_context_error_picks_best_declared_tier() {
     let a1 = prov(RbProvider::failing("a1", Some(200_000), 400, CTX_250K));
     let a2 = prov(RbProvider::new("a2", Some(1_000_000)));
-    let (store, router) = router_with(&[("m", vec![a1.clone(), a2.clone()])]);
+    let (_, router) = router_with(&[("m", vec![a1.clone(), a2.clone()])]);
     let rig = Rig {
-        store,
         router,
         fc: Arc::new(FlowController::new()),
         stats: Arc::new(RollbackStats::new()),
@@ -287,13 +291,10 @@ async fn stage1_failure_falls_through_to_stage2_cross_model() {
     let a1 = prov(RbProvider::failing("a1", Some(200_000), 500, "internal"));
     let a2 = prov(RbProvider::failing("a2", Some(1_000_000), 500, "internal"));
     let b1 = prov(RbProvider::new("b1", Some(1_000_000)));
-    let (store, router) = router_with(&[
-        ("a", vec![a1.clone(), a2.clone()]),
-        ("b", vec![b1.clone()]),
-    ]);
+    let (store, router) =
+        router_with(&[("a", vec![a1.clone(), a2.clone()]), ("b", vec![b1.clone()])]);
     store.set_rollback_target_mem("a", Some("b"));
     let rig = Rig {
-        store,
         router,
         fc: Arc::new(FlowController::new()),
         stats: Arc::new(RollbackStats::new()),
@@ -332,9 +333,8 @@ async fn stage1_failure_falls_through_to_stage2_cross_model() {
 async fn availability_error_all_undeclared_pool_still_rolls_back() {
     let u1 = prov(RbProvider::failing("u1", None, 500, "internal"));
     let u2 = prov(RbProvider::new("u2", None));
-    let (store, router) = router_with(&[("m", vec![u1.clone(), u2.clone()])]);
+    let (_, router) = router_with(&[("m", vec![u1.clone(), u2.clone()])]);
     let rig = Rig {
-        store,
         router,
         fc: Arc::new(FlowController::new()),
         stats: Arc::new(RollbackStats::new()),
@@ -364,9 +364,8 @@ async fn context_error_on_sole_declared_rescued_by_undeclared_fallback() {
     let a1 = prov(RbProvider::failing("a1", Some(200_000), 400, CTX_250K));
     let u1 = prov(RbProvider::new("u1", None)); // 未声明兄弟，健康
     let u2 = prov(RbProvider::new("u2", None));
-    let (store, router) = router_with(&[("m", vec![a1.clone(), u1.clone(), u2.clone()])]);
+    let (_, router) = router_with(&[("m", vec![a1.clone(), u1.clone(), u2.clone()])]);
     let rig = Rig {
-        store,
         router,
         fc: Arc::new(FlowController::new()),
         stats: Arc::new(RollbackStats::new()),
@@ -396,9 +395,8 @@ async fn context_error_on_sole_declared_rescued_by_undeclared_fallback() {
 async fn context_error_all_undeclared_pool_stage1_fallback() {
     let u1 = prov(RbProvider::failing("u1", None, 400, CTX_250K));
     let u2 = prov(RbProvider::new("u2", None));
-    let (store, router) = router_with(&[("m", vec![u1.clone(), u2.clone()])]);
+    let (_, router) = router_with(&[("m", vec![u1.clone(), u2.clone()])]);
     let rig = Rig {
-        store,
         router,
         fc: Arc::new(FlowController::new()),
         stats: Arc::new(RollbackStats::new()),
@@ -433,23 +431,36 @@ async fn context_error_all_undeclared_target_tries_once() {
     let (store, router) = router_with(&[("m", vec![u1.clone()]), ("t", vec![t1.clone()])]);
     store.set_rollback_target_mem("m", Some("t"));
     let rig = Rig {
-        store,
         router,
         fc: Arc::new(FlowController::new()),
         stats: Arc::new(RollbackStats::new()),
         pat: patterns(),
     };
 
-    let ran = run_chain(&rig, "m", vec![u1.clone()], u1.clone(), &ctx_error(), Some("t")).await;
+    let ran = run_chain(
+        &rig,
+        "m",
+        vec![u1.clone()],
+        u1.clone(),
+        &ctx_error(),
+        Some("t"),
+    )
+    .await;
 
-    assert!(ran.retried && ran.ok, "cross-model plain-order retry must rescue");
+    assert!(
+        ran.retried && ran.ok,
+        "cross-model plain-order retry must rescue"
+    );
     assert_eq!(ran.stage, Some(FallbackStage::Cross));
     assert_eq!(ran.serving.as_deref(), Some("t1"));
     assert_eq!(ran.hops, 1); // stage1 从未发火（源池全未声明）
 
     let s = rig.stats.snapshot();
     assert_eq!((s.s1_no_candidate, s.s2_selected, s.s2_success), (1, 1, 1));
-    assert_eq!(s.s2_no_target, 0, "all-undeclared target must NOT count as no_target");
+    assert_eq!(
+        s.s2_no_target, 0,
+        "all-undeclared target must NOT count as no_target"
+    );
 }
 
 /// 上下文错误 + 全未声明池 → stage1 无候选（声明=能力证明），由
@@ -461,14 +472,21 @@ async fn context_error_undeclared_pool_rescued_by_declared_target() {
     let (store, router) = router_with(&[("m", vec![u1.clone()]), ("b", vec![b1.clone()])]);
     store.set_rollback_target_mem("m", Some("b"));
     let rig = Rig {
-        store,
         router,
         fc: Arc::new(FlowController::new()),
         stats: Arc::new(RollbackStats::new()),
         pat: patterns(),
     };
 
-    let ran = run_chain(&rig, "m", vec![u1.clone()], u1.clone(), &ctx_error(), Some("b")).await;
+    let ran = run_chain(
+        &rig,
+        "m",
+        vec![u1.clone()],
+        u1.clone(),
+        &ctx_error(),
+        Some("b"),
+    )
+    .await;
 
     assert!(ran.retried && ran.ok);
     assert_eq!(ran.stage, Some(FallbackStage::Cross));
@@ -484,9 +502,8 @@ async fn context_error_undeclared_pool_rescued_by_declared_target() {
 #[tokio::test]
 async fn single_instance_no_target_is_no_retry() {
     let u1 = prov(RbProvider::failing("u1", None, 500, "internal"));
-    let (store, router) = router_with(&[("m", vec![u1.clone()])]);
+    let (_, router) = router_with(&[("m", vec![u1.clone()])]);
     let rig = Rig {
-        store,
         router,
         fc: Arc::new(FlowController::new()),
         stats: Arc::new(RollbackStats::new()),
@@ -506,13 +523,10 @@ async fn gate_skips_stage2_when_target_cannot_fit() {
     let a1 = prov(RbProvider::failing("a1", Some(500_000), 400, CTX_250K));
     let a2 = prov(RbProvider::failing("a2", Some(500_000), 400, CTX_250K));
     let t1 = prov(RbProvider::new("t1", Some(200_000)));
-    let (store, router) = router_with(&[
-        ("m", vec![a1.clone(), a2.clone()]),
-        ("t", vec![t1.clone()]),
-    ]);
+    let (store, router) =
+        router_with(&[("m", vec![a1.clone(), a2.clone()]), ("t", vec![t1.clone()])]);
     store.set_rollback_target_mem("m", Some("t"));
     let rig = Rig {
-        store,
         router,
         fc: Arc::new(FlowController::new()),
         stats: Arc::new(RollbackStats::new()),
@@ -545,10 +559,14 @@ async fn gate_skips_stage2_when_target_cannot_fit() {
 #[tokio::test]
 async fn stage1_error_without_target_returns_stage1_error() {
     let a1 = prov(RbProvider::failing("a1", Some(200_000), 500, "internal"));
-    let a2 = prov(RbProvider::failing("a2", Some(1_000_000), 502, "bad gateway"));
-    let (store, router) = router_with(&[("m", vec![a1.clone(), a2.clone()])]);
+    let a2 = prov(RbProvider::failing(
+        "a2",
+        Some(1_000_000),
+        502,
+        "bad gateway",
+    ));
+    let (_, router) = router_with(&[("m", vec![a1.clone(), a2.clone()])]);
     let rig = Rig {
-        store,
         router,
         fc: Arc::new(FlowController::new()),
         stats: Arc::new(RollbackStats::new()),
@@ -578,9 +596,8 @@ async fn mixed_pool_availability_uses_undeclared_as_lowest_bucket() {
     // 200K 声明实例失败 → 未声明实例是合法候选（最低档）。
     let a1 = prov(RbProvider::failing("a1", Some(200_000), 500, "internal"));
     let u1 = prov(RbProvider::new("u1", None));
-    let (store, router) = router_with(&[("m", vec![a1.clone(), u1.clone()])]);
+    let (_, router) = router_with(&[("m", vec![a1.clone(), u1.clone()])]);
     let rig = Rig {
-        store,
         router,
         fc: Arc::new(FlowController::new()),
         stats: Arc::new(RollbackStats::new()),
@@ -610,13 +627,11 @@ async fn stage1_retry_rebinds_custom_headers() {
             .with_custom_header("x-e2e-instance", "a"),
     );
     let b_conc = std::sync::Arc::new(
-        RbProvider::new("a2", Some(1_000_000))
-            .with_custom_header("x-e2e-instance", "b"),
+        RbProvider::new("a2", Some(1_000_000)).with_custom_header("x-e2e-instance", "b"),
     );
     let b: Arc<dyn Provider> = b_conc.clone();
-    let (store, router) = router_with(&[("m", vec![a.clone(), b.clone()])]);
+    let (_, router) = router_with(&[("m", vec![a.clone(), b.clone()])]);
     let rig = Rig {
-        store,
         router,
         fc: Arc::new(FlowController::new()),
         stats: Arc::new(RollbackStats::new()),
@@ -653,14 +668,11 @@ async fn stats_invariants_after_mixed_runs() {
     let a1 = prov(RbProvider::failing("a1", Some(200_000), 500, "internal"));
     let a2 = prov(RbProvider::failing("a2", Some(1_000_000), 500, "internal"));
     let b1 = prov(RbProvider::new("b1", Some(1_000_000)));
-    let (store, router) = router_with(&[
-        ("m", vec![a1.clone(), a2.clone()]),
-        ("b", vec![b1.clone()]),
-    ]);
+    let (store, router) =
+        router_with(&[("m", vec![a1.clone(), a2.clone()]), ("b", vec![b1.clone()])]);
     store.set_rollback_target_mem("m", Some("b"));
     let store_handle = store.clone();
     let rig = Rig {
-        store,
         router,
         fc: Arc::new(FlowController::new()),
         stats: Arc::new(RollbackStats::new()),
@@ -740,10 +752,9 @@ impl Provider for HangingProvider {
 async fn cancelled_mid_retry_closes_invariant3() {
     let failed = prov(RbProvider::failing("d1", None, 500, "boom"));
     let hang: Arc<dyn Provider> = Arc::new(HangingProvider { dep: "d2" });
-    let (store, router) = router_with(&[("m", vec![failed.clone(), hang.clone()])]);
+    let (_, router) = router_with(&[("m", vec![failed.clone(), hang.clone()])]);
     let stats = Arc::new(RollbackStats::new());
     let rig = Rig {
-        store,
         router,
         fc: Arc::new(FlowController::new()),
         stats: stats.clone(),
@@ -757,8 +768,12 @@ async fn cancelled_mid_retry_closes_invariant3() {
         prefix_bytes: b"",
         candidates: &[failed.clone(), hang.clone()],
     };
-    let req: ChatCompletionRequest = serde_json::from_str(r#"{"model":"m","messages":[]}"#).unwrap();
-    let first_error = GatewayError::UpstreamError { status: 500, message: "boom".into() };
+    let req: ChatCompletionRequest =
+        serde_json::from_str(r#"{"model":"m","messages":[]}"#).unwrap();
+    let first_error = GatewayError::UpstreamError {
+        status: 500,
+        message: "boom".into(),
+    };
 
     let ctx = rig.rb_ctx();
     let fut = attempt_rollback_call(
@@ -776,7 +791,10 @@ async fn cancelled_mid_retry_closes_invariant3() {
     );
     // 外部超时 ≈ 客户端断开：drop 整条链 future（挂起的重试被中止）。
     let out = tokio::time::timeout(std::time::Duration::from_millis(100), fut).await;
-    assert!(out.is_err(), "hanging retry must not resolve within the window");
+    assert!(
+        out.is_err(),
+        "hanging retry must not resolve within the window"
+    );
 
     let s = stats.snapshot();
     assert_eq!(s.s1_selected, 1, "selection happened before the hang");

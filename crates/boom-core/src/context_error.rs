@@ -23,6 +23,7 @@
 //! - max tokens: after `length is ` (GLM "maximum input length is 204799",
 //!   vLLM "maximum context length is 262144") or the Anthropic shape
 //!   `<n> tokens > <m> maximum`.
+//!
 //! All scanners are flat `while` loops over byte slices — no recursion, no
 //! regex engine, bounded stack by construction.
 
@@ -277,12 +278,23 @@ mod tests {
         assert_eq!(extract_error_code(WRAPPER_BODY), None);
         // The message IS reachable through the wrapper.
         let msg = extract_error_message(WRAPPER_BODY).expect("message extracted");
-        assert!(msg.starts_with("This model's maximum context length is"), "{}", msg);
+        assert!(
+            msg.starts_with("This model's maximum context length is"),
+            "{}",
+            msg
+        );
         // Canonical format: reason snippet + HTTP(status), never
         // "unknown"/"HTTP_400".
-        let e = GatewayError::UpstreamError { status: 400, message: WRAPPER_BODY.to_string() };
+        let e = GatewayError::UpstreamError {
+            status: 400,
+            message: WRAPPER_BODY.to_string(),
+        };
         let code = error_code_of(&e);
-        assert!(code.starts_with("This model's maximum context length is"), "{}", code);
+        assert!(
+            code.starts_with("This model's maximum context length is"),
+            "{}",
+            code
+        );
         assert!(code.ends_with("HTTP(400)"), "{}", code);
         assert!(!code.contains("HTTP_400"));
         assert!(!code.contains("unknown"));
@@ -303,7 +315,10 @@ mod tests {
         // 既有键继续计数
         pm.record_error_code("retry_error", "shape-0");
         assert_eq!(
-            pm.error_codes.get("retry_error:shape-0").unwrap().load(Ordering::Relaxed),
+            pm.error_codes
+                .get("retry_error:shape-0")
+                .unwrap()
+                .load(Ordering::Relaxed),
             2
         );
     }
@@ -311,7 +326,10 @@ mod tests {
     #[test]
     fn wrapper_body_with_string_code_is_found() {
         let body = r#"boom: {"error":{"code":"InputTokenExceeded","message":"x"}}"#;
-        assert_eq!(extract_error_code(body).as_deref(), Some("InputTokenExceeded"));
+        assert_eq!(
+            extract_error_code(body).as_deref(),
+            Some("InputTokenExceeded")
+        );
     }
 
     #[test]
@@ -383,7 +401,8 @@ mod tests {
     #[test]
     fn malformed_numbers_dont_panic_or_block_match() {
         // 溢出 u64 的数字串：跳过，不 panic，匹配保持
-        let raw = "maximum context length is 99999999999999999999999999 tokens. you requested 12 tokens";
+        let raw =
+            "maximum context length is 99999999999999999999999999 tokens. you requested 12 tokens";
         let m = identify(400, raw, &default_patterns());
         assert!(m.is_match());
         assert_eq!(m.requested_tokens, Some(12));
@@ -419,14 +438,39 @@ mod tests {
 
     #[test]
     fn number_after_scanner_basics() {
-        assert_eq!(number_after("you requested 42 tokens", "requested", " token"), Some(42));
-        assert_eq!(number_after("requested 7 tokens twice: requested 8 tokens", "requested", " token"), Some(7));
-        assert_eq!(number_after("requested 9 people", "requested", " token"), None);
+        assert_eq!(
+            number_after("you requested 42 tokens", "requested", " token"),
+            Some(42)
+        );
+        assert_eq!(
+            number_after(
+                "requested 7 tokens twice: requested 8 tokens",
+                "requested",
+                " token"
+            ),
+            Some(7)
+        );
+        assert_eq!(
+            number_after("requested 9 people", "requested", " token"),
+            None
+        );
         assert_eq!(number_after("nothing here", "requested", " token"), None);
-        assert_eq!(number_after("a tokens > 5 maximum", " tokens > ", " maximum"), Some(5));
-        assert_eq!(number_after(" tokens >  maximum", " tokens > ", " maximum"), None);
-        assert_eq!(number_before("210000 tokens > 200000 maximum", " tokens > "), Some(210000));
-        assert_eq!(number_before("no digits tokens > 5 maximum", " tokens > "), None);
+        assert_eq!(
+            number_after("a tokens > 5 maximum", " tokens > ", " maximum"),
+            Some(5)
+        );
+        assert_eq!(
+            number_after(" tokens >  maximum", " tokens > ", " maximum"),
+            None
+        );
+        assert_eq!(
+            number_before("210000 tokens > 200000 maximum", " tokens > "),
+            Some(210000)
+        );
+        assert_eq!(
+            number_before("no digits tokens > 5 maximum", " tokens > "),
+            None
+        );
         assert_eq!(number_before("nothing", " tokens > "), None);
     }
 }
@@ -620,9 +664,7 @@ impl PerModelRollback {
             _ => return, // no deployment identity — nothing useful to tally
         };
         let key = format!("{}:{}|{}", event, code, edge);
-        if self.deploys.len() >= Self::MAX_DISTINCT_DEPLOYS
-            && !self.deploys.contains_key(&key)
-        {
+        if self.deploys.len() >= Self::MAX_DISTINCT_DEPLOYS && !self.deploys.contains_key(&key) {
             return;
         }
         self.deploys
@@ -674,11 +716,7 @@ impl PerModelRollback {
                 .collect(),
             avg_retry_ms: {
                 let count = self.retry_success_n.load(Relaxed);
-                if count > 0 {
-                    Some(self.retry_ms_sum.load(Relaxed) / count)
-                } else {
-                    None
-                }
+                self.retry_ms_sum.load(Relaxed).checked_div(count)
             },
         }
     }
@@ -694,7 +732,10 @@ impl RollbackStats {
     fn record_model(&self, model: &str, event: &str) {
         // entry() is upsert semantics — single shard lock acquisition
         // regardless of key existence (vs get_mut + entry double lock).
-        self.models.entry(model.to_string()).or_default().record(event);
+        self.models
+            .entry(model.to_string())
+            .or_default()
+            .record(event);
     }
 
     /// Record an error code for a specific model and event type.
@@ -761,12 +802,7 @@ impl RollbackStats {
 
     /// Chain entry: a provider Err on a capable pool. Every chain counts
     /// exactly one trigger, whatever happens after.
-    pub fn record_trigger(
-        &self,
-        model: &str,
-        error: &GatewayError,
-        from: Option<&str>,
-    ) -> String {
+    pub fn record_trigger(&self, model: &str, error: &GatewayError, from: Option<&str>) -> String {
         Self::rb_bump(&self.triggers);
         self.record_model(model, "trigger");
         let code = error_code_of(error);
@@ -908,12 +944,7 @@ impl RollbackStats {
     /// below the parsed requested tokens — provably futile, skipped
     /// (design §4.2). `error` = the original context error (code feeds the
     /// tree).
-    pub fn record_s2_gate_skipped(
-        &self,
-        model: &str,
-        error: &GatewayError,
-        from: Option<&str>,
-    ) {
+    pub fn record_s2_gate_skipped(&self, model: &str, error: &GatewayError, from: Option<&str>) {
         Self::rb_bump(&self.s2_gate_skipped);
         self.record_model(model, "s2_gate_skipped");
         let code = error_code_of(error);
@@ -1049,7 +1080,6 @@ impl RollbackStats {
     }
 }
 
-
 /// Extract the upstream error code from an error body (e.g. "InputTokenExceeded").
 /// Returns None for non-JSON bodies or bodies without an error.code field.
 /// Used by the rollback stats to show WHY each model's errors occurred.
@@ -1112,7 +1142,11 @@ fn shorten(s: &str, max: usize) -> Option<String> {
         }
     }
     let short = short.trim_end().to_string();
-    if short.is_empty() { None } else { Some(short) }
+    if short.is_empty() {
+        None
+    } else {
+        Some(short)
+    }
 }
 
 /// Extract error.message from JSON body, shortened to 40 chars.
@@ -1124,9 +1158,7 @@ fn extract_error_message(body: &str) -> Option<String> {
 
 /// First non-empty line, shortened to 40 chars.
 fn first_line_snippet(body: &str) -> Option<String> {
-    let line = body.lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())?;
+    let line = body.lines().map(str::trim).find(|l| !l.is_empty())?;
     shorten(line, 40)
 }
 
@@ -1138,4 +1170,3 @@ fn extract_error_code(body: &str) -> Option<String> {
     let v = error_object(body)?;
     v.get("error")?.get("code")?.as_str().map(str::to_string)
 }
-

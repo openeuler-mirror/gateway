@@ -7,7 +7,7 @@ use boom_core::key_format::is_valid_prefix;
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
-use sqlx::FromRow;
+use boom_db::{q, qa, qs, FromRow};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -129,12 +129,8 @@ fn validate_key_limits(
     // An empty string is the dashboard's "clear this field" signal, so only
     // non-blank values are format-checked.
     if let Some(raw) = budget_duration {
-        if !raw.trim().is_empty()
-            && boom_core::types::parse_budget_duration_secs(raw).is_none()
-        {
-            return Err(
-                "Invalid budget_duration: expected <n><s|m|h|d|w>, e.g. 30d".to_string()
-            );
+        if !raw.trim().is_empty() && boom_core::types::parse_budget_duration_secs(raw).is_none() {
+            return Err("Invalid budget_duration: expected <n><s|m|h|d|w>, e.g. 30d".to_string());
         }
     }
     Ok(())
@@ -174,8 +170,8 @@ fn budget_plan_conflict(
 
 /// Current stored `max_budget` for a key (update payloads use COALESCE
 /// semantics — an absent field leaves the stored value in force).
-async fn state_key_budget(db_pool: &sqlx::PgPool, token_hash: &str) -> Option<f64> {
-    sqlx::query_scalar::<_, Option<f64>>(
+async fn state_key_budget(db_pool: &boom_db::DbPool, token_hash: &str) -> Option<f64> {
+    qs::<Option<f64>>(
         r#"SELECT max_budget FROM "boom_verification_token" WHERE token = $1"#,
     )
     .bind(token_hash)
@@ -186,8 +182,8 @@ async fn state_key_budget(db_pool: &sqlx::PgPool, token_hash: &str) -> Option<f6
 }
 
 /// Current stored `team_id` for a key (None row → None; NULL column → None).
-async fn state_key_team(db_pool: &sqlx::PgPool, token_hash: &str) -> Option<String> {
-    sqlx::query_scalar::<_, Option<String>>(
+async fn state_key_team(db_pool: &boom_db::DbPool, token_hash: &str) -> Option<String> {
+    qs::<Option<String>>(
         r#"SELECT team_id FROM "boom_verification_token" WHERE token = $1"#,
     )
     .bind(token_hash)
@@ -205,8 +201,8 @@ async fn state_key_team(db_pool: &sqlx::PgPool, token_hash: &str) -> Option<Stri
 /// Returns `true` when the row is gone (deleted now or already absent) and
 /// `false` when the DELETE failed. Callers must surface the `false` case:
 /// the orphan token is still a valid, unlimited key and needs manual cleanup.
-async fn rollback_inserted_key(pool: &sqlx::PgPool, token_hash: &str) -> bool {
-    match sqlx::query(r#"DELETE FROM "boom_verification_token" WHERE token = $1"#)
+async fn rollback_inserted_key(pool: &boom_db::DbPool, token_hash: &str) -> bool {
+    match q(r#"DELETE FROM "boom_verification_token" WHERE token = $1"#)
         .bind(token_hash)
         .execute(pool)
         .await
@@ -281,10 +277,7 @@ pub async fn upsert_plan(
     };
 
     if let Err(msg) = plan.validate_schedule_overlap() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": msg })),
-        ));
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))));
     }
 
     // Persist to DB via PlanStore. A write failure must not be reported as
@@ -355,7 +348,12 @@ pub async fn set_default_plan(
         None => return Json(json!({"error": "Database not available"})).into_response(),
     };
     if let Some(ref name) = req.plan_name {
-        if !state.plan_store.list_plans().iter().any(|p| &p.name == name) {
+        if !state
+            .plan_store
+            .list_plans()
+            .iter()
+            .any(|p| &p.name == name)
+        {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error": format!("plan '{}' not found", name)})),
@@ -364,9 +362,19 @@ pub async fn set_default_plan(
         }
     }
     let result = if req.team {
-        boom_limiter::PlanStore::set_default_team_db(db_pool, &state.plan_store, req.plan_name.as_deref()).await
+        boom_limiter::PlanStore::set_default_team_db(
+            db_pool,
+            &state.plan_store,
+            req.plan_name.as_deref(),
+        )
+        .await
     } else {
-        boom_limiter::PlanStore::set_default_db(db_pool, &state.plan_store, req.plan_name.as_deref()).await
+        boom_limiter::PlanStore::set_default_db(
+            db_pool,
+            &state.plan_store,
+            req.plan_name.as_deref(),
+        )
+        .await
     };
     match result {
         Ok(true) => Json(json!({
@@ -530,18 +538,19 @@ pub async fn set_trace_metrics_enabled(
                 .into_response()
         }
     };
-    match crate::config_kv::set_bool(db_pool, crate::config_kv::TRACE_METRICS_ENABLED, req.enabled)
-        .await
+    match crate::config_kv::set_bool(
+        db_pool,
+        crate::config_kv::TRACE_METRICS_ENABLED,
+        req.enabled,
+    )
+    .await
     {
         Ok(()) => {
             state.trace.set_metrics_enabled(req.enabled).await;
             // Cross-instance: peers re-adopt the KV switch on their next
             // revision poll (≤5s).
-            boom_state::revision::bump_best_effort(
-                db_pool,
-                boom_state::revision::CATEGORY_TRACE,
-            )
-            .await;
+            boom_state::revision::bump_best_effort(db_pool, boom_state::revision::CATEGORY_TRACE)
+                .await;
             tracing::info!(enabled = req.enabled, "Trace metrics switch updated");
             Json(json!({"ok": true, "enabled": req.enabled})).into_response()
         }
@@ -583,18 +592,17 @@ pub async fn set_decision_base(
     Extension(state): Extension<std::sync::Arc<DashboardState>>,
     Json(req): Json<SetDecisionBaseRequest>,
 ) -> Response {
-    let db_pool = match &state.db_pool {
-        Some(pool) => pool,
-        None => {
-            return (
+    let db_pool =
+        match &state.db_pool {
+            Some(pool) => pool,
+            None => return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
                     "error": "Database not available — decision base is a DB-backed cluster switch"
                 })),
             )
-                .into_response()
-        }
-    };
+                .into_response(),
+        };
     match crate::config_kv::set_bool(db_pool, crate::config_kv::DECISION_BASE_SHARED, req.shared)
         .await
     {
@@ -936,8 +944,8 @@ struct KeyRow {
     tag: Option<String>,
     user_id: Option<String>,
     team_id: Option<String>,
-    /// litellm stores models as text[] in PostgreSQL.
-    models: Vec<String>,
+    /// litellm stores models as text[] in PostgreSQL (JSON in MySQL).
+    models: boom_db::StrVec,
     blocked: Option<bool>,
     rpm_limit: Option<i64>,
     tpm_limit: Option<i64>,
@@ -998,7 +1006,7 @@ pub async fn list_keys(
 
     // Fetch ALL keys from DB (no LIMIT/OFFSET) for global usage sorting.
     let rows: Vec<KeyRow> = if let Some(ref pattern) = search_pattern {
-        match sqlx::query_as(
+        match qa(
             r#"SELECT token, key_name, key_alias, key_prefix, tag, user_id, team_id, models,
                       blocked, rpm_limit, tpm_limit, max_parallel_requests, max_budget,
                       budget_duration, expires, metadata, created_at
@@ -1020,7 +1028,7 @@ pub async fn list_keys(
             }
         }
     } else {
-        match sqlx::query_as(
+        match qa(
             r#"SELECT token, key_name, key_alias, key_prefix, tag, user_id, team_id, models,
                       blocked, rpm_limit, tpm_limit, max_parallel_requests, max_budget,
                       budget_duration, expires, metadata, created_at
@@ -1132,15 +1140,22 @@ pub async fn list_keys(
                         let mut max_secs: Option<u64> = None;
                         for w in &effective {
                             if w.counts.is_some() {
-                                dim_secs[0] = Some(dim_secs[0].map_or(w.window_secs, |s| s.max(w.window_secs)));
+                                dim_secs[0] = Some(
+                                    dim_secs[0].map_or(w.window_secs, |s| s.max(w.window_secs)),
+                                );
                             }
                             if w.tokens.is_some() {
-                                dim_secs[1] = Some(dim_secs[1].map_or(w.window_secs, |s| s.max(w.window_secs)));
+                                dim_secs[1] = Some(
+                                    dim_secs[1].map_or(w.window_secs, |s| s.max(w.window_secs)),
+                                );
                             }
                             if w.costs.is_some() {
-                                dim_secs[2] = Some(dim_secs[2].map_or(w.window_secs, |s| s.max(w.window_secs)));
+                                dim_secs[2] = Some(
+                                    dim_secs[2].map_or(w.window_secs, |s| s.max(w.window_secs)),
+                                );
                             }
-                            max_secs = Some(max_secs.map_or(w.window_secs, |s| s.max(w.window_secs)));
+                            max_secs =
+                                Some(max_secs.map_or(w.window_secs, |s| s.max(w.window_secs)));
                         }
                         let fallback = max_secs;
                         let pick = |secs: Option<u64>, dim: usize| -> (Option<u64>, u64) {
@@ -1172,19 +1187,28 @@ pub async fn list_keys(
                         let million = rust_decimal::Decimal::from(1_000_000u64);
                         let mut window_limited = false;
                         for w in &effective {
-                            let usage = match windows.iter().find(|u| u.window_secs == w.window_secs) {
-                                Some(u) => u,
-                                None => continue,
-                            };
+                            let usage =
+                                match windows.iter().find(|u| u.window_secs == w.window_secs) {
+                                    Some(u) => u,
+                                    None => continue,
+                                };
                             if let Some(c) = w.counts {
-                                if usage.counts >= c { window_limited = true; break; }
+                                if usage.counts >= c {
+                                    window_limited = true;
+                                    break;
+                                }
                             }
                             if let Some(tk) = w.tokens {
-                                if usage.tokens >= tk { window_limited = true; break; }
+                                if usage.tokens >= tk {
+                                    window_limited = true;
+                                    break;
+                                }
                             }
                             if let Some(cost) = w.costs {
-                                if rust_decimal::Decimal::from(usage.costs_micros) >= cost * million {
-                                    window_limited = true; break;
+                                if rust_decimal::Decimal::from(usage.costs_micros) >= cost * million
+                                {
+                                    window_limited = true;
+                                    break;
                                 }
                             }
                         }
@@ -1199,10 +1223,11 @@ pub async fn list_keys(
             // DB truth (boom_rate_limit_cumulative, ≤ one quota_sync interval
             // stale), NOT boom_verification_token.spend (litellm legacy column
             // we never write).
-            let key_scope = boom_limiter::QuotaScope::Key { key_hash: r.token.clone() };
+            let key_scope = boom_limiter::QuotaScope::Key {
+                key_hash: r.token.clone(),
+            };
             let cum_db = cumulative_db.get(&key_scope);
-            let total_cost_micros =
-                cum_db.map(|c| c.display.total_cost_micros).unwrap_or(0);
+            let total_cost_micros = cum_db.map(|c| c.display.total_cost_micros).unwrap_or(0);
             let total_cost = rust_decimal::Decimal::from(total_cost_micros)
                 / rust_decimal::Decimal::from(1_000_000);
 
@@ -1221,7 +1246,13 @@ pub async fn list_keys(
                         .unwrap_or(0);
                     let d = rust_decimal::Decimal::from(micros)
                         / rust_decimal::Decimal::from(1_000_000);
-                    (d.to_string(), format!("period({raw})", raw = r.budget_duration.clone().unwrap_or_default()))
+                    (
+                        d.to_string(),
+                        format!(
+                            "period({raw})",
+                            raw = r.budget_duration.clone().unwrap_or_default()
+                        ),
+                    )
                 })
                 .unwrap_or_else(|| (total_cost.to_string(), "lifetime".to_string()));
 
@@ -1381,9 +1412,7 @@ pub async fn list_keys(
             "no_plan" => keys.retain(|k| {
                 k.get("plan_assignment_kind").and_then(|v| v.as_str()) == Some("no_plan")
             }),
-            name => keys.retain(|k| {
-                k.get("plan_name").and_then(|v| v.as_str()) == Some(name)
-            }),
+            name => keys.retain(|k| k.get("plan_name").and_then(|v| v.as_str()) == Some(name)),
         }
     }
 
@@ -1489,14 +1518,17 @@ pub async fn create_key(
     //     Delegating to PlanStore prevents this pre-check from drifting out
     //     of sync when assignment-side rules change.
     if let Some(Some(ref plan_name)) = req.plan_name {
-        if let Err(msg) = state.plan_store.validate_plan_for_key(plan_name, &token_hash) {
+        if let Err(msg) = state
+            .plan_store
+            .validate_plan_for_key(plan_name, &token_hash)
+        {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
         }
     }
 
     // 1c. Check key_alias dedup (if provided).
     if let Some(ref alias) = req.key_alias {
-        let exists: bool = sqlx::query_scalar(
+        let exists: bool = qs(
             r#"SELECT EXISTS(SELECT 1 FROM "boom_verification_token" WHERE key_alias = $1)"#,
         )
         .bind(alias)
@@ -1525,7 +1557,7 @@ pub async fn create_key(
 
     // 3. INSERT into DB. (key_name defaults to key_alias)
     let key_name = req.key_name.or(req.key_alias.clone());
-    let result = sqlx::query(
+    let result = q(
         r#"INSERT INTO "boom_verification_token"
            (token, key_name, key_alias, key_prefix, tag, user_id, team_id, models, spend, blocked,
             rpm_limit, tpm_limit, max_parallel_requests, max_budget, budget_duration, expires,
@@ -1582,7 +1614,8 @@ pub async fn create_key(
                 let rolled_back = rollback_inserted_key(db_pool, &token_hash).await;
                 let msg = if rolled_back {
                     format!(
-                        "Key creation failed: could not persist 'no plan' assignment: {}", e
+                        "Key creation failed: could not persist 'no plan' assignment: {}",
+                        e
                     )
                 } else {
                     format!(
@@ -1599,12 +1632,15 @@ pub async fn create_key(
             }
         }
         Some(Some(ref plan_name)) => {
-            let is_default = state.plan_store.get_default_plan_name().as_deref()
-                == Some(plan_name.as_str());
+            let is_default =
+                state.plan_store.get_default_plan_name().as_deref() == Some(plan_name.as_str());
             let result = if is_default {
                 state.plan_store.assign_key(&token_hash, plan_name)
             } else {
-                state.plan_store.assign_key_db(db_pool, &token_hash, plan_name).await
+                state
+                    .plan_store
+                    .assign_key_db(db_pool, &token_hash, plan_name)
+                    .await
             };
             if let Err(e) = result {
                 tracing::error!(
@@ -1615,7 +1651,8 @@ pub async fn create_key(
                 let rolled_back = rollback_inserted_key(db_pool, &token_hash).await;
                 let msg = if rolled_back {
                     format!(
-                        "Key creation failed: could not assign plan '{}': {}", plan_name, e
+                        "Key creation failed: could not assign plan '{}': {}",
+                        plan_name, e
                     )
                 } else {
                     format!(
@@ -1682,7 +1719,7 @@ pub async fn update_key(
     // Check key_alias uniqueness if provided.
     if let Some(ref alias) = req.key_alias {
         if !alias.is_empty() {
-            let exists: bool = sqlx::query_scalar(
+            let exists: bool = qs(
                 r#"SELECT EXISTS(SELECT 1 FROM "boom_verification_token" WHERE key_alias = $1 AND token != $2)"#,
             )
             .bind(alias)
@@ -1739,25 +1776,25 @@ pub async fn update_key(
         if !budget_touched && !team_touched {
             {} // fall through: unrelated-field edits pass
         } else {
-        let effective_budget = req
-            .max_budget
-            .or(state_key_budget(&db_pool, &token_hash).await);
-        let effective_team = match req.team_id.as_deref() {
-            // Some("") clears the team — no team layer for the conflict check.
-            Some("") => None,
-            // Some(team) reassigns; None keeps the stored value.
-            Some(_) => req.team_id.clone(),
-            None => state_key_team(&db_pool, &token_hash).await,
-        };
-        let explicit_3state = state.plan_store.get_plan_name_explicit(&token_hash);
-        if let Some(msg) = budget_plan_conflict(
-            &state.plan_store,
-            effective_budget,
-            &explicit_3state,
-            effective_team.as_deref(),
-        ) {
-            return (StatusCode::BAD_REQUEST, msg).into_response();
-        }
+            let effective_budget = req
+                .max_budget
+                .or(state_key_budget(db_pool, &token_hash).await);
+            let effective_team = match req.team_id.as_deref() {
+                // Some("") clears the team — no team layer for the conflict check.
+                Some("") => None,
+                // Some(team) reassigns; None keeps the stored value.
+                Some(_) => req.team_id.clone(),
+                None => state_key_team(db_pool, &token_hash).await,
+            };
+            let explicit_3state = state.plan_store.get_plan_name_explicit(&token_hash);
+            if let Some(msg) = budget_plan_conflict(
+                &state.plan_store,
+                effective_budget,
+                &explicit_3state,
+                effective_team.as_deref(),
+            ) {
+                return (StatusCode::BAD_REQUEST, msg).into_response();
+            }
         }
     }
 
@@ -1773,14 +1810,10 @@ pub async fn update_key(
     // (must exist in boom_team_table), None → leave untouched. We bind the
     // validated Option<&str> separately so SQL `COALESCE($N, team_id)` keeps
     // the old value when client omitted the field.
-    let team_id_resolved: Option<&str> = match req.team_id.as_deref() {
-        None => None,
-        Some("") => Some(""),
-        Some(id) => Some(id),
-    };
+    let team_id_resolved: Option<&str> = req.team_id.as_deref();
     if let Some(id) = team_id_resolved {
         if !id.is_empty() {
-            let exists: bool = sqlx::query_scalar(
+            let exists: bool = qs(
                 r#"SELECT EXISTS(SELECT 1 FROM boom_team_table WHERE team_id = $1)"#,
             )
             .bind(id)
@@ -1802,7 +1835,7 @@ pub async fn update_key(
         .as_deref()
         .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok());
 
-    let result = sqlx::query(
+    let result = q(
         r#"UPDATE "boom_verification_token"
            SET key_name = COALESCE($2, key_name),
                key_alias = COALESCE($3, key_alias),
@@ -1853,11 +1886,7 @@ pub async fn update_key(
                 .await;
             Json(json!({"ok": true})).into_response()
         }
-        Ok(_) => (
-            axum::http::StatusCode::NOT_FOUND,
-            "Key not found",
-        )
-            .into_response(),
+        Ok(_) => (axum::http::StatusCode::NOT_FOUND, "Key not found").into_response(),
         Err(e) => {
             tracing::error!("Dashboard update_key failed: {}", e);
             (
@@ -1881,7 +1910,7 @@ pub async fn block_key(
         }
     };
 
-    let result = sqlx::query(
+    let result = q(
         r#"UPDATE "boom_verification_token" SET blocked = true, updated_at = NOW() WHERE token = $1"#,
     )
     .bind(&token_hash)
@@ -1902,11 +1931,7 @@ pub async fn block_key(
                 .await;
             Json(json!({"ok": true})).into_response()
         }
-        Ok(_) => (
-            axum::http::StatusCode::NOT_FOUND,
-            "Key not found",
-        )
-            .into_response(),
+        Ok(_) => (axum::http::StatusCode::NOT_FOUND, "Key not found").into_response(),
         Err(e) => {
             tracing::error!("Dashboard block_key failed: {}", e);
             (
@@ -1930,7 +1955,7 @@ pub async fn unblock_key(
         }
     };
 
-    let result = sqlx::query(
+    let result = q(
         r#"UPDATE "boom_verification_token" SET blocked = false, updated_at = NOW() WHERE token = $1"#,
     )
     .bind(&token_hash)
@@ -1951,11 +1976,7 @@ pub async fn unblock_key(
                 .await;
             Json(json!({"ok": true})).into_response()
         }
-        Ok(_) => (
-            axum::http::StatusCode::NOT_FOUND,
-            "Key not found",
-        )
-            .into_response(),
+        Ok(_) => (axum::http::StatusCode::NOT_FOUND, "Key not found").into_response(),
         Err(e) => {
             tracing::error!("Dashboard unblock_key failed: {}", e);
             (
@@ -1999,12 +2020,10 @@ pub async fn delete_key(
         tracing::warn!(error = %e, "delete_key: unassign_key_db failed (continuing)");
     }
 
-    let result = sqlx::query(
-        r#"DELETE FROM "boom_verification_token" WHERE token = $1"#,
-    )
-    .bind(&token_hash)
-    .execute(db_pool)
-    .await;
+    let result = q(r#"DELETE FROM "boom_verification_token" WHERE token = $1"#)
+        .bind(&token_hash)
+        .execute(db_pool)
+        .await;
 
     match result {
         Ok(r) if r.rows_affected() > 0 => {
@@ -2020,18 +2039,14 @@ pub async fn delete_key(
                 .await;
             Json(json!({"ok": true})).into_response()
         }
-        Ok(_) => (
-            axum::http::StatusCode::NOT_FOUND,
-            "Key not found",
-        )
-            .into_response(),
+        Ok(_) => (axum::http::StatusCode::NOT_FOUND, "Key not found").into_response(),
         Err(e) => {
             tracing::error!("Dashboard delete_key failed: {}", e);
             (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal error",
             )
-            .into_response()
+                .into_response()
         }
     }
 }
@@ -2114,12 +2129,9 @@ pub async fn assign_key(
     if let (Some(db_pool), Some(Some(_))) = (&state.db_pool, &req.plan_name) {
         let budget = state_key_budget(db_pool, &req.key_hash).await;
         let team = state_key_team(db_pool, &req.key_hash).await;
-        if let Some(msg) = budget_plan_conflict(
-            &state.plan_store,
-            budget,
-            &req.plan_name,
-            team.as_deref(),
-        ) {
+        if let Some(msg) =
+            budget_plan_conflict(&state.plan_store, budget, &req.plan_name, team.as_deref())
+        {
             return (axum::http::StatusCode::BAD_REQUEST, msg).into_response();
         }
     }
@@ -2130,7 +2142,11 @@ pub async fn assign_key(
     match req.plan_name {
         Some(None) => {
             if let Some(ref pool) = state.db_pool {
-                match state.plan_store.assign_key_no_plan_db(pool, &req.key_hash).await {
+                match state
+                    .plan_store
+                    .assign_key_no_plan_db(pool, &req.key_hash)
+                    .await
+                {
                     Ok(()) => Json(json!({"ok": true})).into_response(),
                     Err(e) => (axum::http::StatusCode::BAD_REQUEST, e).into_response(),
                 }
@@ -2141,7 +2157,11 @@ pub async fn assign_key(
         }
         Some(Some(ref name)) => {
             if let Some(ref pool) = state.db_pool {
-                match state.plan_store.assign_key_db(pool, &req.key_hash, name).await {
+                match state
+                    .plan_store
+                    .assign_key_db(pool, &req.key_hash, name)
+                    .await
+                {
                     Ok(()) => Json(json!({"ok": true})).into_response(),
                     Err(e) => (axum::http::StatusCode::BAD_REQUEST, e).into_response(),
                 }
@@ -2189,8 +2209,8 @@ pub struct AssignTeamRequest {
 /// Reject assigning a team plan when member keys carry a live budget — the
 /// fallback-only policy would silently disable every one of them (same rule
 /// as the per-key paths, applied at the team layer).
-async fn team_has_budgeted_members(db_pool: &sqlx::PgPool, team_id: &str) -> i64 {
-    sqlx::query_scalar::<_, i64>(
+async fn team_has_budgeted_members(db_pool: &boom_db::DbPool, team_id: &str) -> i64 {
+    qs::<i64>(
         r#"SELECT COUNT(*) FROM "boom_verification_token"
             WHERE team_id = $1 AND max_budget IS NOT NULL AND max_budget > 0"#,
     )
@@ -2233,10 +2253,7 @@ pub async fn assign_team_plan(
             Err(e) => (axum::http::StatusCode::BAD_REQUEST, e).into_response(),
         }
     } else {
-        match state
-            .plan_store
-            .assign_team(&req.team_id, &req.plan_name)
-        {
+        match state.plan_store.assign_team(&req.team_id, &req.plan_name) {
             Ok(()) => Json(json!({"ok": true})).into_response(),
             Err(e) => (axum::http::StatusCode::BAD_REQUEST, e).into_response(),
         }
@@ -2279,10 +2296,12 @@ pub async fn get_key_usage(
     // Cluster-wide DB truth (≤ one quota_sync interval stale); falls back to
     // empty windows when no DB is configured or the query fails.
     let db_windows = match &state.db_pool {
-        Some(pool) => boom_limiter::peek_key_windows_db(pool, &key_hash).await.unwrap_or_else(|e| {
-            tracing::error!("Dashboard get_key_usage query failed: {}", e);
-            Vec::new()
-        }),
+        Some(pool) => boom_limiter::peek_key_windows_db(pool, &key_hash)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!("Dashboard get_key_usage query failed: {}", e);
+                Vec::new()
+            }),
         None => Vec::new(),
     };
     let windows: Vec<Value> = db_windows
@@ -2327,7 +2346,11 @@ pub async fn batch_create_keys(
 
     for req in reqs {
         match insert_single_key(&state, db_pool, req).await {
-            CreateOutcome::Created { key, token_hash, key_alias } => {
+            CreateOutcome::Created {
+                key,
+                token_hash,
+                key_alias,
+            } => {
                 created.push(json!({
                     "key": key,
                     "token_hash": token_hash,
@@ -2371,7 +2394,7 @@ enum CreateOutcome {
 /// batch endpoint and the file-import endpoint stay in lockstep.
 async fn insert_single_key(
     state: &DashboardState,
-    db_pool: &sqlx::PgPool,
+    db_pool: &boom_db::DbPool,
     req: CreateKeyRequest,
 ) -> CreateOutcome {
     // Validate prefix and tag up front so batch/import paths reject bad
@@ -2423,7 +2446,7 @@ async fn insert_single_key(
     }
     // Dedup check on key_alias.
     if let Some(ref alias) = req.key_alias {
-        let exists: bool = sqlx::query_scalar(
+        let exists: bool = qs(
             r#"SELECT EXISTS(SELECT 1 FROM "boom_verification_token" WHERE key_alias = $1)"#,
         )
         .bind(alias)
@@ -2445,7 +2468,11 @@ async fn insert_single_key(
     // before inserting — same rule the assignment path enforces, via the
     // shared PlanStore validation so the two stay in lockstep.
     if let Some(Some(ref plan_name)) = req.plan_name {
-        if state.plan_store.validate_plan_for_key(plan_name, &token_hash).is_err() {
+        if state
+            .plan_store
+            .validate_plan_for_key(plan_name, &token_hash)
+            .is_err()
+        {
             return CreateOutcome::Skipped {
                 key_alias: req.key_alias,
                 reason: "invalid_plan",
@@ -2464,7 +2491,7 @@ async fn insert_single_key(
     }
     let key_name = req.key_name.clone().or(req.key_alias.clone());
 
-    let result = sqlx::query(
+    let result = q(
         r#"INSERT INTO "boom_verification_token"
            (token, key_name, key_alias, key_prefix, tag, user_id, team_id, models, spend, blocked,
             rpm_limit, tpm_limit, max_parallel_requests, max_budget, budget_duration, expires,
@@ -2507,7 +2534,11 @@ async fn insert_single_key(
                         let rolled_back = rollback_inserted_key(db_pool, &token_hash).await;
                         return CreateOutcome::Skipped {
                             key_alias: req.key_alias,
-                            reason: if rolled_back { "assignment_failed" } else { "rollback_failed" },
+                            reason: if rolled_back {
+                                "assignment_failed"
+                            } else {
+                                "rollback_failed"
+                            },
                         };
                     }
                 }
@@ -2517,7 +2548,10 @@ async fn insert_single_key(
                     let result = if is_default {
                         state.plan_store.assign_key(&token_hash, plan_name)
                     } else {
-                        state.plan_store.assign_key_db(db_pool, &token_hash, plan_name).await
+                        state
+                            .plan_store
+                            .assign_key_db(db_pool, &token_hash, plan_name)
+                            .await
                     };
                     if let Err(e) = result {
                         tracing::error!(
@@ -2528,7 +2562,11 @@ async fn insert_single_key(
                         let rolled_back = rollback_inserted_key(db_pool, &token_hash).await;
                         return CreateOutcome::Skipped {
                             key_alias: req.key_alias,
-                            reason: if rolled_back { "assignment_failed" } else { "rollback_failed" },
+                            reason: if rolled_back {
+                                "assignment_failed"
+                            } else {
+                                "rollback_failed"
+                            },
                         };
                     }
                 }
@@ -2560,7 +2598,7 @@ const IMPORT_FIELD_NAME: &str = "file";
 /// giant uploads (an admin pasting a 100MB log file by mistake) OOMing the
 /// handler — admin permission is already required, but defense in depth.
 /// 1 MiB comfortably covers 10k-line payloads at expected per-row sizes.
-const IMPORT_MAX_BYTES: usize = 1 * 1024 * 1024;
+const IMPORT_MAX_BYTES: usize = 1024 * 1024;
 
 /// Hard upper bound on parsed rows. Even below the byte cap, a malicious or
 /// buggy file with extreme per-line density shouldn't trigger unbounded
@@ -2643,7 +2681,10 @@ pub async fn import_keys(
     let truncated = parsed_reqs.len() > IMPORT_MAX_ROWS;
     let parsed_total = parsed_reqs.len();
     let parsed_reqs = if truncated {
-        parsed_reqs.into_iter().take(IMPORT_MAX_ROWS).collect::<Vec<_>>()
+        parsed_reqs
+            .into_iter()
+            .take(IMPORT_MAX_ROWS)
+            .collect::<Vec<_>>()
     } else {
         parsed_reqs
     };
@@ -2660,7 +2701,11 @@ pub async fn import_keys(
     let mut skipped = Vec::new();
     for req in parsed_reqs {
         match insert_single_key(&state, db_pool, req.clone()).await {
-            CreateOutcome::Created { key, token_hash, key_alias } => {
+            CreateOutcome::Created {
+                key,
+                token_hash,
+                key_alias,
+            } => {
                 created_with_req.push((req, key.clone()));
                 created.push(json!({
                     "key": key,
@@ -2707,28 +2752,41 @@ pub async fn import_keys(
 /// plus a trailing `api_key` column; `models` is rejoined with `|` to round-
 /// trip the in-cell separator. JSONL output adds an `api_key` field to each
 /// object, preserving the original field set.
-fn build_key_download(
-    original_name: &str,
-    created: &[(CreateKeyRequest, String)],
-) -> Value {
+fn build_key_download(original_name: &str, created: &[(CreateKeyRequest, String)]) -> Value {
     if created.is_empty() {
         return Value::Null;
     }
 
-    let stem = original_name.rsplit_once('.').map(|(s, _)| s).unwrap_or(original_name);
-    let ext = original_name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    let stem = original_name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(original_name);
+    let ext = original_name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase());
     let (ext, content, mime) = match ext.as_deref() {
         Some("csv") => {
             let mut buf = Vec::new();
             {
                 let mut wtr = csv::Writer::from_writer(&mut buf);
                 // Header must mirror CsvKeyRow field order, plus api_key.
-                let _ = wtr.write_record(&[
-                    "key_alias", "key_name", "key_prefix", "tag",
-                    "user_id", "team_id", "models",
-                    "rpm_limit", "tpm_limit", "max_parallel_requests",
-                    "max_budget", "budget_duration",
-                    "expires", "metadata", "plan_name", "api_key",
+                let _ = wtr.write_record([
+                    "key_alias",
+                    "key_name",
+                    "key_prefix",
+                    "tag",
+                    "user_id",
+                    "team_id",
+                    "models",
+                    "rpm_limit",
+                    "tpm_limit",
+                    "max_parallel_requests",
+                    "max_budget",
+                    "budget_duration",
+                    "expires",
+                    "metadata",
+                    "plan_name",
+                    "api_key",
                 ]);
                 for (req, key) in created {
                     let _ = wtr.write_record(&[
@@ -2738,16 +2796,17 @@ fn build_key_download(
                         req.tag.clone().unwrap_or_default(),
                         req.user_id.clone().unwrap_or_default(),
                         req.team_id.clone().unwrap_or_default(),
-                        req.models.as_ref()
-                            .map(|v| v.join("|"))
-                            .unwrap_or_default(),
+                        req.models.as_ref().map(|v| v.join("|")).unwrap_or_default(),
                         req.rpm_limit.map(|v| v.to_string()).unwrap_or_default(),
                         req.tpm_limit.map(|v| v.to_string()).unwrap_or_default(),
-                        req.max_parallel_requests.map(|v| v.to_string()).unwrap_or_default(),
+                        req.max_parallel_requests
+                            .map(|v| v.to_string())
+                            .unwrap_or_default(),
                         req.max_budget.map(|v| v.to_string()).unwrap_or_default(),
                         req.budget_duration.clone().unwrap_or_default(),
                         req.expires.clone().unwrap_or_default(),
-                        req.metadata.as_ref()
+                        req.metadata
+                            .as_ref()
                             .map(|v| v.to_string())
                             .unwrap_or_default(),
                         req.plan_name
@@ -2760,7 +2819,11 @@ fn build_key_download(
                 }
                 let _ = wtr.flush();
             }
-            ("csv".to_string(), String::from_utf8_lossy(&buf).to_string(), "text/csv")
+            (
+                "csv".to_string(),
+                String::from_utf8_lossy(&buf).to_string(),
+                "text/csv",
+            )
         }
         _ => {
             // Default to JSONL — covers .jsonl uploads and the unlikely case
@@ -2920,10 +2983,7 @@ fn parse_csv(bytes: &[u8]) -> (Vec<CreateKeyRequest>, Vec<Value>) {
             // Option<Option<String>>. Non-empty string → Some(Some(name));
             // empty/missing → None (use default at runtime). "Explicit no-plan"
             // cannot be expressed in CSV; use JSONL import/export instead.
-            plan_name: row
-                .plan_name
-                .filter(|s| !s.is_empty())
-                .map(|s| Some(s)),
+            plan_name: row.plan_name.filter(|s| !s.is_empty()).map(Some),
         });
     }
     (reqs, errors)
@@ -3102,7 +3162,15 @@ pub async fn create_model(
 ) -> Response {
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
 
-    if state.admin_tx.send(crate::state::AdminCommand::CreateModel { req, reply: reply_tx }).await.is_err() {
+    if state
+        .admin_tx
+        .send(crate::state::AdminCommand::CreateModel {
+            req,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             "Admin command handler unavailable",
@@ -3129,7 +3197,16 @@ pub async fn update_model(
 ) -> Response {
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
 
-    if state.admin_tx.send(crate::state::AdminCommand::UpdateModel { id, req, reply: reply_tx }).await.is_err() {
+    if state
+        .admin_tx
+        .send(crate::state::AdminCommand::UpdateModel {
+            id,
+            req,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             "Admin command handler unavailable",
@@ -3155,7 +3232,15 @@ pub async fn delete_model(
 ) -> Response {
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
 
-    if state.admin_tx.send(crate::state::AdminCommand::DeleteModel { id, reply: reply_tx }).await.is_err() {
+    if state
+        .admin_tx
+        .send(crate::state::AdminCommand::DeleteModel {
+            id,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             "Admin command handler unavailable",
@@ -3334,7 +3419,8 @@ pub async fn create_alias(
     Json(json!({
         "ok": true,
         "alias_name": req.alias_name,
-    })).into_response()
+    }))
+    .into_response()
 }
 
 pub async fn update_alias(
@@ -3356,7 +3442,11 @@ pub async fn update_alias(
         hidden: req.hidden,
     };
 
-    match state.alias_store.update_db(db_pool, &alias_name, &input).await {
+    match state
+        .alias_store
+        .update_db(db_pool, &alias_name, &input)
+        .await
+    {
         Ok(true) => Json(json!({"ok": true})).into_response(),
         Ok(false) => Json(json!({"error": "Alias not found"})).into_response(),
         Err(e) => {
@@ -3384,7 +3474,8 @@ pub async fn delete_alias(
             Json(json!({
                 "ok": true,
                 "alias_name": alias_name,
-            })).into_response()
+            }))
+            .into_response()
         }
         Ok(false) => Json(json!({"error": "Alias not found"})).into_response(),
         Err(e) => {
@@ -3527,7 +3618,11 @@ pub async fn update_client_block_rule(
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
 
-    match state.block_rule_store.update_db(db_pool, &rule_name, &input).await {
+    match state
+        .block_rule_store
+        .update_db(db_pool, &rule_name, &input)
+        .await
+    {
         Ok(true) => Json(json!({
             "ok": true,
             "blocklist_enabled": state.block_rule_store.is_enabled(),
@@ -3596,7 +3691,7 @@ pub struct ListLogsQuery {
     /// instance id, e.g. "127.0.0.1:8080"). ILIKE for prefix matching.
     pub instance_id: Option<String>,
     pub client_ip: Option<String>,
-    /// Time window: "1h" / "6h" (default) / "24h" / "3d" / "7d" / "30d" / "all".
+    /// Time window: "1h" / "6h" / "24h" (default) / "3d" / "7d" / "30d" / "all".
     /// Bounds the scan to the created_at index range so filters only apply within
     /// the window instead of scanning the whole ever-growing log table.
     pub range: Option<String>,
@@ -3606,10 +3701,10 @@ pub struct ListLogsQuery {
     pub skip_count: bool,
 }
 
-const DEFAULT_LOGS_RANGE: &str = "6h";
+const DEFAULT_LOGS_RANGE: &str = "24h";
 
 /// Resolve the range param to a lower bound on created_at.
-/// Unknown values fall back to the 6h default.
+/// Unknown values fall back to the 24h default.
 fn logs_range_from(range: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let now = chrono::Utc::now();
     match range {
@@ -3620,11 +3715,9 @@ fn logs_range_from(range: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         "3d" => Some(now - chrono::Duration::days(3)),
         "7d" => Some(now - chrono::Duration::days(7)),
         "30d" => Some(now - chrono::Duration::days(30)),
-        _ => Some(now - chrono::Duration::hours(6)),
+        _ => Some(now - chrono::Duration::hours(24)),
     }
 }
-
-
 
 pub async fn list_logs(
     _session: AdminSession,
@@ -3776,7 +3869,7 @@ pub async fn create_team(
     // renderTeamModels/formatTeamModels — no migration needed.
     let models = req.models;
 
-    let result = sqlx::query(
+    let result = q(
         r#"INSERT INTO boom_team_table (team_id, team_alias, models, created_at, updated_at)
            VALUES ($1, $2, $3, NOW(), NOW())"#,
     )
@@ -3791,17 +3884,15 @@ pub async fn create_team(
             // No member keys exist yet, so no peer cache is stale today —
             // the bump keeps the "every auth-class DB write broadcasts"
             // rule uniform and future-proof.
-            boom_state::revision::bump_best_effort(
-                db_pool,
-                boom_state::revision::CATEGORY_AUTH,
-            )
-            .await;
+            boom_state::revision::bump_best_effort(db_pool, boom_state::revision::CATEGORY_AUTH)
+                .await;
             Json(json!({
                 "ok": true,
                 "team_id": req.team_id,
                 "team_alias": req.team_alias,
                 "models": models,
-            })).into_response()
+            }))
+            .into_response()
         }
         Err(e) => {
             let msg = e.to_string();
@@ -3809,10 +3900,15 @@ pub async fn create_team(
                 return (
                     axum::http::StatusCode::CONFLICT,
                     format!("team_id '{}' already exists", req.team_id),
-                ).into_response();
+                )
+                    .into_response();
             }
             tracing::error!("Dashboard create_team failed: {}", e);
-            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal error",
+            )
+                .into_response()
         }
     }
 }
@@ -3840,7 +3936,7 @@ pub async fn update_team(
     // with ["all-team-models"] render correctly via renderTeamModels.
     let models = req.models;
 
-    let result = sqlx::query(
+    let result = q(
         r#"UPDATE boom_team_table
            SET team_alias = COALESCE($2, team_alias),
                models = COALESCE($3, models),
@@ -3858,7 +3954,7 @@ pub async fn update_team(
             // Team models/alias are baked into each key's auth cache entry,
             // so a team edit must evict every member key's cached entry.
             // Single-table query on a small admin table, low-frequency path.
-            let member_tokens: Vec<String> = sqlx::query_scalar(
+            let member_tokens: Vec<String> = qs(
                 r#"SELECT token FROM "boom_verification_token" WHERE team_id = $1"#,
             )
             .bind(&team_id)
@@ -3885,7 +3981,11 @@ pub async fn update_team(
         Ok(_) => (axum::http::StatusCode::NOT_FOUND, "Team not found").into_response(),
         Err(e) => {
             tracing::error!("Dashboard update_team failed: {}", e);
-            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal error",
+            )
+                .into_response()
         }
     }
 }
@@ -3901,43 +4001,42 @@ pub async fn delete_team(
     };
 
     // Check if team has keys.
-    let key_count: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*) FROM boom_verification_token WHERE team_id = $1"#,
-    )
-    .bind(&team_id)
-    .fetch_one(db_pool)
-    .await
-    .unwrap_or(0);
+    let key_count: i64 =
+        qs(r#"SELECT COUNT(*) FROM boom_verification_token WHERE team_id = $1"#)
+            .bind(&team_id)
+            .fetch_one(db_pool)
+            .await
+            .unwrap_or(0);
 
     if key_count > 0 {
         return (
             axum::http::StatusCode::CONFLICT,
             format!("Cannot delete team: {} key(s) still assigned", key_count),
-        ).into_response();
+        )
+            .into_response();
     }
 
-    let result = sqlx::query(
-        r#"DELETE FROM boom_team_table WHERE team_id = $1"#,
-    )
-    .bind(&team_id)
-    .execute(db_pool)
-    .await;
+    let result = q(r#"DELETE FROM boom_team_table WHERE team_id = $1"#)
+        .bind(&team_id)
+        .execute(db_pool)
+        .await;
 
     match result {
         Ok(r) if r.rows_affected() > 0 => {
             // Team had no keys (checked above), so no peer auth cache holds
             // it — bump anyway for rule uniformity.
-            boom_state::revision::bump_best_effort(
-                db_pool,
-                boom_state::revision::CATEGORY_AUTH,
-            )
-            .await;
+            boom_state::revision::bump_best_effort(db_pool, boom_state::revision::CATEGORY_AUTH)
+                .await;
             Json(json!({"ok": true, "team_id": team_id})).into_response()
         }
         Ok(_) => (axum::http::StatusCode::NOT_FOUND, "Team not found").into_response(),
         Err(e) => {
             tracing::error!("Dashboard delete_team failed: {}", e);
-            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal error",
+            )
+                .into_response()
         }
     }
 }
@@ -3962,9 +4061,8 @@ pub async fn get_daily_stats(
     Query(params): Query<DailyStatsParams>,
     Extension(state): Extension<Arc<DashboardState>>,
 ) -> Response {
-    let range = match boom_audit::StatsRange::from_param(
-        params.range.as_deref().unwrap_or("today"),
-    ) {
+    let range = match boom_audit::StatsRange::from_param(params.range.as_deref().unwrap_or("today"))
+    {
         Some(r) => r,
         None => {
             return Json(json!({
@@ -4037,9 +4135,8 @@ pub async fn get_model_detail(
     Query(params): Query<DailyStatsParams>,
     Extension(state): Extension<Arc<DashboardState>>,
 ) -> Response {
-    let range = match boom_audit::StatsRange::from_param(
-        params.range.as_deref().unwrap_or("today"),
-    ) {
+    let range = match boom_audit::StatsRange::from_param(params.range.as_deref().unwrap_or("today"))
+    {
         Some(r) => r,
         None => {
             return Json(json!({
@@ -4069,7 +4166,10 @@ pub async fn get_model_detail(
         // Refresh failed: serve the last good snapshot rather than an
         // unavailable page — stale data beats no data on a dashboard.
         Err(e) => {
-            tracing::warn!("Model detail refresh failed ({model}, {}): {e}", range.as_str());
+            tracing::warn!(
+                "Model detail refresh failed ({model}, {}): {e}",
+                range.as_str()
+            );
             state.analytics.model.current(&key)
         }
     };
@@ -4096,9 +4196,8 @@ pub async fn get_consumption_stats(
     Query(params): Query<DailyStatsParams>,
     Extension(state): Extension<Arc<DashboardState>>,
 ) -> Response {
-    let range = match boom_audit::StatsRange::from_param(
-        params.range.as_deref().unwrap_or("today"),
-    ) {
+    let range = match boom_audit::StatsRange::from_param(params.range.as_deref().unwrap_or("today"))
+    {
         Some(r) => r,
         None => {
             return Json(json!({
@@ -4154,9 +4253,8 @@ pub async fn get_consumption_key_detail(
     Query(params): Query<DailyStatsParams>,
     Extension(state): Extension<Arc<DashboardState>>,
 ) -> Response {
-    let range = match boom_audit::StatsRange::from_param(
-        params.range.as_deref().unwrap_or("today"),
-    ) {
+    let range = match boom_audit::StatsRange::from_param(params.range.as_deref().unwrap_or("today"))
+    {
         Some(r) => r,
         None => {
             return Json(json!({
@@ -4200,9 +4298,8 @@ pub async fn get_schedule_stats(
     Query(params): Query<DailyStatsParams>,
     Extension(state): Extension<Arc<DashboardState>>,
 ) -> Response {
-    let range = match boom_audit::StatsRange::from_param(
-        params.range.as_deref().unwrap_or("today"),
-    ) {
+    let range = match boom_audit::StatsRange::from_param(params.range.as_deref().unwrap_or("today"))
+    {
         Some(r) => r,
         None => {
             return Json(json!({
@@ -4258,9 +4355,8 @@ pub async fn get_instance_stats(
     Query(params): Query<DailyStatsParams>,
     Extension(state): Extension<Arc<DashboardState>>,
 ) -> Response {
-    let range = match boom_audit::StatsRange::from_param(
-        params.range.as_deref().unwrap_or("today"),
-    ) {
+    let range = match boom_audit::StatsRange::from_param(params.range.as_deref().unwrap_or("today"))
+    {
         Some(r) => r,
         None => {
             return Json(json!({
@@ -4323,12 +4419,14 @@ pub async fn get_inflight_stats(
     let dispatched_keys = state.flow_controller.get_dispatched_keys();
 
     // Build lookup: deployment_id → queued waiter entries.
-    let queued_map: HashMap<&str, &Vec<boom_flowcontrol::QueuedWaiterEntry>> = queued_waiters.iter()
+    let queued_map: HashMap<&str, &Vec<boom_flowcontrol::QueuedWaiterEntry>> = queued_waiters
+        .iter()
         .map(|q| (q.deployment_id.as_str(), &q.waiters))
         .collect();
 
     // Build lookup: deployment_id → dispatched key entries.
-    let dispatched_map: HashMap<&str, &Vec<boom_flowcontrol::DispatchedKeyEntry>> = dispatched_keys.iter()
+    let dispatched_map: HashMap<&str, &Vec<boom_flowcontrol::DispatchedKeyEntry>> = dispatched_keys
+        .iter()
         .map(|d| (d.deployment_id.as_str(), &d.keys))
         .collect();
 
@@ -4336,26 +4434,40 @@ pub async fn get_inflight_stats(
 
     // 1. All FlowControl deployments (primary data source).
     for fc in &flowcontrol_stats {
-        let model = state.deployment_store.find_model_by_deployment_id(&fc.deployment_id)
+        let model = state
+            .deployment_store
+            .find_model_by_deployment_id(&fc.deployment_id)
             .unwrap_or_else(|| "-".to_string());
-        let queued_keys: Vec<serde_json::Value> = queued_map.get(fc.deployment_id.as_str())
-            .map(|entries| entries.iter().map(|e| json!({
-                "key_alias": e.key_alias,
-                "is_vip": e.is_vip,
-            })).collect())
+        let queued_keys: Vec<serde_json::Value> = queued_map
+            .get(fc.deployment_id.as_str())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "key_alias": e.key_alias,
+                            "is_vip": e.is_vip,
+                        })
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
-        let key_stats = aggregate_dispatched_keys(dispatched_map.get(fc.deployment_id.as_str()).copied());
-        rows.insert(fc.deployment_id.clone(), json!({
-            "model": model,
-            "deployment_id": fc.deployment_id,
-            "fc_queue": fc.waiters + fc.vip_waiters,
-            "in_reqs": fc.current_inflight,
-            "in_reqs_max": fc.max_inflight,
-            "in_context": fc.current_context,
-            "in_context_max": fc.max_context,
-            "queued_keys": queued_keys,
-            "key_stats": key_stats,
-        }));
+        let key_stats =
+            aggregate_dispatched_keys(dispatched_map.get(fc.deployment_id.as_str()).copied());
+        rows.insert(
+            fc.deployment_id.clone(),
+            json!({
+                "model": model,
+                "deployment_id": fc.deployment_id,
+                "fc_queue": fc.waiters + fc.vip_waiters,
+                "in_reqs": fc.current_inflight,
+                "in_reqs_max": fc.max_inflight,
+                "in_context": fc.current_context,
+                "in_context_max": fc.max_context,
+                "queued_keys": queued_keys,
+                "key_stats": key_stats,
+            }),
+        );
     }
 
     // 2. Per-deployment fallback — deployments without FC config.
@@ -4366,17 +4478,20 @@ pub async fn get_inflight_stats(
         if covered_deployments.contains(&d.deployment_id) {
             continue;
         }
-        rows.insert(d.deployment_id.clone(), json!({
-            "model": d.model,
-            "deployment_id": d.deployment_id,
-            "fc_queue": 0,
-            "in_reqs": d.inflight_requests,
-            "in_reqs_max": 0,
-            "in_context": d.inflight_input_chars,
-            "in_context_max": 0,
-            "queued_keys": [],
-            "key_stats": [],
-        }));
+        rows.insert(
+            d.deployment_id.clone(),
+            json!({
+                "model": d.model,
+                "deployment_id": d.deployment_id,
+                "fc_queue": 0,
+                "in_reqs": d.inflight_requests,
+                "in_reqs_max": 0,
+                "in_context": d.inflight_input_chars,
+                "in_context_max": 0,
+                "queued_keys": [],
+                "key_stats": [],
+            }),
+        );
     }
 
     // 3. Fill in the rest from DeploymentStore — deployments with no FC
@@ -4391,17 +4506,19 @@ pub async fn get_inflight_stats(
         if let Some(providers) = state.deployment_store.get_providers(model_name) {
             for p in &providers {
                 if let Some(did) = p.deployment_id() {
-                    rows.entry(did.to_string()).or_insert_with(|| json!({
-                        "model": model_name,
-                        "deployment_id": did,
-                        "fc_queue": 0,
-                        "in_reqs": 0,
-                        "in_reqs_max": 0,
-                        "in_context": 0,
-                        "in_context_max": 0,
-                        "queued_keys": [],
-                        "key_stats": [],
-                    }));
+                    rows.entry(did.to_string()).or_insert_with(|| {
+                        json!({
+                            "model": model_name,
+                            "deployment_id": did,
+                            "fc_queue": 0,
+                            "in_reqs": 0,
+                            "in_reqs_max": 0,
+                            "in_context": 0,
+                            "in_context_max": 0,
+                            "queued_keys": [],
+                            "key_stats": [],
+                        })
+                    });
                 }
             }
         }
@@ -4419,7 +4536,10 @@ pub async fn get_inflight_stats(
         let b_disabled = bm == "-";
         a_disabled.cmp(&b_disabled).then_with(|| {
             am.cmp(bm).then_with(|| {
-                a["deployment_id"].as_str().unwrap_or("").cmp(b["deployment_id"].as_str().unwrap_or(""))
+                a["deployment_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["deployment_id"].as_str().unwrap_or(""))
             })
         })
     });
@@ -4501,7 +4621,9 @@ pub async fn list_instances(
 }
 
 /// Aggregate dispatched key entries by key_alias, returning per-key request counts.
-fn aggregate_dispatched_keys(keys: Option<&Vec<boom_flowcontrol::DispatchedKeyEntry>>) -> Vec<serde_json::Value> {
+fn aggregate_dispatched_keys(
+    keys: Option<&Vec<boom_flowcontrol::DispatchedKeyEntry>>,
+) -> Vec<serde_json::Value> {
     let entries = match keys {
         Some(e) => e,
         None => return Vec::new(),
@@ -4513,14 +4635,21 @@ fn aggregate_dispatched_keys(keys: Option<&Vec<boom_flowcontrol::DispatchedKeyEn
         e.0 += 1;
         e.1 = e.1 || entry.is_vip;
     }
-    let mut result: Vec<serde_json::Value> = acc.into_iter()
-        .map(|(alias, (count, is_vip))| json!({
-            "key_alias": alias,
-            "request_count": count,
-            "is_vip": is_vip,
-        }))
+    let mut result: Vec<serde_json::Value> = acc
+        .into_iter()
+        .map(|(alias, (count, is_vip))| {
+            json!({
+                "key_alias": alias,
+                "request_count": count,
+                "is_vip": is_vip,
+            })
+        })
         .collect();
-    result.sort_by(|a, b| b["request_count"].as_u64().cmp(&a["request_count"].as_u64()));
+    result.sort_by(|a, b| {
+        b["request_count"]
+            .as_u64()
+            .cmp(&a["request_count"].as_u64())
+    });
     result
 }
 
@@ -4528,22 +4657,9 @@ fn aggregate_dispatched_keys(keys: Option<&Vec<boom_flowcontrol::DispatchedKeyEn
 // Deployment 24h Summary (off the auto-refresh path)
 // ═══════════════════════════════════════════════════════════
 
-#[derive(Debug, sqlx::FromRow)]
-struct DeploymentSummaryRow {
-    deployment_id: String,
-    total_requests: i64,
-    input_count: i64,
-    sum_input_tokens: i64,
-    output_count: i64,
-    sum_output_tokens: i64,
-    ttft_count: i64,
-    sum_ttft_ms: i64,
-    sum_cached_tokens: i64,
-    sum_cache_input_tokens: i64,
-}
-
 /// GET /admin/stats/deployments/summary — 24h per-deployment aggregates.
 /// Computed on demand (page load + Refresh button), NOT on the 3s auto-poll.
+/// SQL lives in boom-audit (§3 table ownership).
 pub async fn get_deployment_summary_24h(
     _session: AdminSession,
     Extension(state): Extension<Arc<DashboardState>>,
@@ -4553,33 +4669,7 @@ pub async fn get_deployment_summary_24h(
         None => return Json(json!({"error": "Database not available"})).into_response(),
     };
 
-    let rows_res = async {
-        let mut tx = begin_with_timeout(pool).await?;
-        let rows = sqlx::query_as::<_, DeploymentSummaryRow>(
-            r#"SELECT
-                 deployment_id,
-                 COUNT(*)::bigint AS total_requests,
-                 COUNT(input_tokens)::bigint AS input_count,
-                 COALESCE(SUM(input_tokens), 0)::bigint AS sum_input_tokens,
-                 COUNT(output_tokens)::bigint AS output_count,
-                 COALESCE(SUM(output_tokens), 0)::bigint AS sum_output_tokens,
-                 COUNT(ttft_ms)::bigint AS ttft_count,
-                 COALESCE(SUM(ttft_ms), 0)::bigint AS sum_ttft_ms,
-                 COALESCE(SUM(CASE WHEN cached_tokens IS NOT NULL AND COALESCE(input_tokens, 0) > 0 THEN cached_tokens END), 0)::bigint AS sum_cached_tokens,
-                 COALESCE(SUM(CASE WHEN cached_tokens IS NOT NULL AND COALESCE(input_tokens, 0) > 0 THEN input_tokens END), 0)::bigint AS sum_cache_input_tokens
-               FROM boom_request_log
-               WHERE created_at >= NOW() - INTERVAL '24 hours'
-                 AND deployment_id IS NOT NULL
-                 AND status_code >= 200 AND status_code < 300
-               GROUP BY deployment_id"#,
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok::<_, sqlx::Error>(rows)
-    }.await;
-
-    let rows = match rows_res {
+    let rows = match boom_audit::analytics::query_deployment_summary_24h(pool).await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("Failed to query deployment summary: {}", e);
@@ -4587,13 +4677,22 @@ pub async fn get_deployment_summary_24h(
         }
     };
 
-    let deployments: Vec<serde_json::Value> = rows.into_iter()
+    let deployments: Vec<serde_json::Value> = rows
+        .into_iter()
         .map(|r| {
             let avg = |sum: i64, count: i64| -> Option<f64> {
-                if count == 0 { None } else { Some(sum as f64 / count as f64) }
+                if count == 0 {
+                    None
+                } else {
+                    Some(sum as f64 / count as f64)
+                }
             };
             let prefix_hit = |cached: i64, input: i64| -> Option<f64> {
-                if input > 0 { Some(cached as f64 / input as f64 * 100.0) } else { None }
+                if input > 0 {
+                    Some(cached as f64 / input as f64 * 100.0)
+                } else {
+                    None
+                }
             };
             json!({
                 "deployment_id": r.deployment_id,
@@ -4611,7 +4710,8 @@ pub async fn get_deployment_summary_24h(
     Json(json!({
         "deployments": deployments,
         "window_hours": 24,
-    })).into_response()
+    }))
+    .into_response()
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -4652,7 +4752,10 @@ pub async fn rollback_self_test(
         .map(|g| g.clone())
         .unwrap_or_default();
     let m = boom_core::context_error::identify(status, &req.body, &patterns);
-    let e = boom_core::GatewayError::UpstreamError { status, message: req.body.clone() };
+    let e = boom_core::GatewayError::UpstreamError {
+        status,
+        message: req.body.clone(),
+    };
     let code = boom_core::context_error::error_code_of(&e);
     Json(json!({
         "matched": m.matched,
@@ -4663,8 +4766,6 @@ pub async fn rollback_self_test(
     }))
     .into_response()
 }
-
-
 
 pub async fn get_rollback_stats(
     _session: AdminSession,
@@ -4831,12 +4932,12 @@ fn pool_json(
     let context_ok = stage1_ok;
     let targets = state.deployment_store.rollback_targets_of(model);
     let target = targets.first().cloned(); // backward compat: first target for single-target checks
-    // Multi-target capability (review 2026-11-30): the chain tries ANY
-    // target in priority order (attempt.rs usable.find(gate)) — the label
-    // must reflect that, not just the first entry. `plain` (rescue via an
-    // all-undeclared target pool) only when EVERY usable target is
-    // undeclared; any declared target offers the declared-tier path, which
-    // is not the plain one-shot.
+                                           // Multi-target capability (review 2026-11-30): the chain tries ANY
+                                           // target in priority order (attempt.rs usable.find(gate)) — the label
+                                           // must reflect that, not just the first entry. `plain` (rescue via an
+                                           // all-undeclared target pool) only when EVERY usable target is
+                                           // undeclared; any declared target offers the declared-tier path, which
+                                           // is not the plain one-shot.
     let (stage2_ok, stage2_reason, stage2_plain) = if targets.is_empty() {
         (false, "unset", false)
     } else {
@@ -4895,8 +4996,10 @@ fn pool_json(
     })
 }
 
-fn declared_len<'a>(rows: &[&'a boom_routing::DeploymentRow]) -> usize {
-    rows.iter().filter(|r| r.max_context_tokens.is_some()).count()
+fn declared_len(rows: &[&boom_routing::DeploymentRow]) -> usize {
+    rows.iter()
+        .filter(|r| r.max_context_tokens.is_some())
+        .count()
 }
 // ═══════════════════════════════════════════════════════════
 // KVC Scheduler Stats (global counters, process lifetime)
@@ -4916,40 +5019,6 @@ pub async fn get_kvc_scheduler_stats(
 // KVC Hit Calibration (predicted trie hit vs actual cached_tokens)
 // ═══════════════════════════════════════════════════════════
 
-/// One cell of the 10×10 joint distribution: requests whose predicted
-/// (trie) hit ratio fell into `pred_bin` and actual (backend cached_tokens)
-/// ratio into `actual_bin`. Bins are deciles — bin 0 = [0%,10%), bin 9 =
-/// [90%,100%].
-#[derive(Debug, sqlx::FromRow)]
-struct KvcCalibCell {
-    pred_bin: i32,
-    actual_bin: i32,
-    n: i64,
-}
-
-/// Exact aggregates over the same population as the grid. Ratios are kept as
-/// raw sums so the frontend gets precise averages (bin midpoints would lose
-/// precision). over/under use the ±10pt threshold on the exact per-request
-/// ratios; diag (|diff| ≤ 10pt) = n − over − under.
-#[derive(Debug, sqlx::FromRow)]
-struct KvcCalibAgg {
-    n: i64,
-    sum_pred_hit: Option<i64>,
-    sum_pred_input: Option<i64>,
-    sum_actual_hit: Option<i64>,
-    sum_actual_input: Option<i64>,
-    over_n: Option<i64>,
-    under_n: Option<i64>,
-}
-
-/// Count of kvc-decision requests excluded from the calibration (no usable
-/// backend token numbers — no response, or the backend reported no usage).
-/// Surfaced as a footnote so "n" is never silently smaller than expected.
-#[derive(Debug, sqlx::FromRow)]
-struct KvcCalibExcluded {
-    excluded: i64,
-}
-
 pub async fn get_kvc_calibration(
     _session: AdminSession,
     Extension(state): Extension<Arc<DashboardState>>,
@@ -4960,7 +5029,8 @@ pub async fn get_kvc_calibration(
         Err(e) => return Json(json!({"error": e})).into_response(),
     };
     // Calibration is a DB aggregation — the 1h in-memory shortcut does not
-    // apply (logs live in boom_request_log only).
+    // apply (logs live in boom_request_log only). SQL lives in boom-audit
+    // (§3 table ownership).
     let window = parsed.resolved.to_window();
     let pool = match &state.db_pool {
         Some(p) => p,
@@ -4969,78 +5039,14 @@ pub async fn get_kvc_calibration(
     let from = window.from;
     let to = window.to;
 
-    let res = async {
-        let mut tx = begin_with_timeout(pool).await?;
-
-        // Joint 10×10 grid. kv_input_blocks > 0 selects exactly the requests
-        // where the kvc policy made a real decision with at least one prefix
-        // block (degraded/short-prefix requests have 0 and carry no
-        // comparable prediction).
-        let cells = sqlx::query_as::<_, KvcCalibCell>(
-            r#"SELECT
-                 LEAST(FLOOR(kv_hit_blocks::float * 10 / kv_input_blocks), 9)::int AS pred_bin,
-                 LEAST(FLOOR(cached_tokens::float * 10 / input_tokens), 9)::int AS actual_bin,
-                 COUNT(*)::bigint AS n
-               FROM boom_request_log
-               WHERE created_at >= $1 AND created_at < $2
-                 AND kv_input_blocks > 0
-                 AND input_tokens > 0
-                 AND cached_tokens IS NOT NULL
-               GROUP BY 1, 2"#,
-        )
-        .bind(from)
-        .bind(to)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let agg = sqlx::query_as::<_, KvcCalibAgg>(
-            r#"SELECT
-                 COUNT(*)::bigint AS n,
-                 SUM(kv_hit_blocks)::bigint AS sum_pred_hit,
-                 SUM(kv_input_blocks)::bigint AS sum_pred_input,
-                 SUM(cached_tokens)::bigint AS sum_actual_hit,
-                 SUM(input_tokens)::bigint AS sum_actual_input,
-                 SUM(CASE WHEN kv_hit_blocks::float / kv_input_blocks
-                            - cached_tokens::float / input_tokens > 0.10
-                          THEN 1 ELSE 0 END)::bigint AS over_n,
-                 SUM(CASE WHEN cached_tokens::float / input_tokens
-                            - kv_hit_blocks::float / kv_input_blocks > 0.10
-                          THEN 1 ELSE 0 END)::bigint AS under_n
-               FROM boom_request_log
-               WHERE created_at >= $1 AND created_at < $2
-                 AND kv_input_blocks > 0
-                 AND input_tokens > 0
-                 AND cached_tokens IS NOT NULL"#,
-        )
-        .bind(from)
-        .bind(to)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        let excluded = sqlx::query_as::<_, KvcCalibExcluded>(
-            r#"SELECT COUNT(*)::bigint AS excluded
-               FROM boom_request_log
-               WHERE created_at >= $1 AND created_at < $2
-                 AND kv_input_blocks > 0
-                 AND (input_tokens IS NULL OR input_tokens = 0 OR cached_tokens IS NULL)"#,
-        )
-        .bind(from)
-        .bind(to)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-        Ok::<_, sqlx::Error>((cells, agg, excluded))
-    }
-    .await;
-
-    let (cells, agg, excluded) = match res {
+    let calib = match boom_audit::analytics::query_kvc_calibration(pool, from, to).await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("Failed to query kvc calibration: {}", e);
             return Json(json!({"error": e.to_string()})).into_response();
         }
     };
+    let (cells, agg, excluded) = (calib.cells, calib.agg, calib.excluded);
 
     let n = agg.n.max(0) as u64;
     let avg_pred = if agg.sum_pred_input.unwrap_or(0) > 0 {
@@ -5072,7 +5078,7 @@ pub async fn get_kvc_calibration(
             "under_n": under,
             "diag_n": diag,
         },
-        "excluded": excluded.excluded.max(0) as u64,
+        "excluded": excluded.max(0) as u64,
     }))
     .into_response()
 }
@@ -5104,42 +5110,12 @@ pub async fn get_audit_log_stats(
 
 use crate::stats_timeseries::{ResolvedRange, StatsRangeQuery, TimeWindow};
 
-#[derive(Debug, sqlx::FromRow)]
-struct AgentBucketRow {
-    bucket_epoch: i64,
-    total: i64,
-    anthropic: i64,
-    input_tokens_total: i64,
-    input_tokens_anthropic: i64,
-    output_tokens_total: i64,
-    output_tokens_anthropic: i64,
-}
-
-#[derive(Debug, sqlx::FromRow)]
-struct RateBucketRow {
-    bucket_epoch: i64,
-    model_name: String,
-    deployment_id: String,
-    total: i64,
-}
-
 fn window_json(w: &TimeWindow) -> serde_json::Value {
     json!({
         "from": w.from.to_rfc3339(),
         "to": w.to.to_rfc3339(),
         "bucket_secs": w.bucket_secs,
     })
-}
-
-/// Begin a dashboard-query transaction with a hard `statement_timeout`.
-/// SET LOCAL scopes the timeout to this transaction only, so it never leaks
-/// into other queries sharing the dashboard pool.
-pub(crate) async fn begin_with_timeout(pool: &sqlx::PgPool) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET LOCAL statement_timeout = '10s'")
-        .execute(&mut *tx)
-        .await?;
-    Ok(tx)
 }
 
 pub async fn get_request_rate_stats(
@@ -5161,8 +5137,7 @@ pub async fn get_request_rate_stats(
         // be summed by minute. Only meaningful for the 1h window (60 × 1min).
         let expected_min: Vec<i64> = buckets.iter().map(|t| t.timestamp() / 60).collect();
         let first_min = expected_min.first().copied().unwrap_or(0);
-        let expected_ts: Vec<String> = buckets.into_iter()
-            .map(|t| t.to_rfc3339()).collect();
+        let expected_ts: Vec<String> = buckets.into_iter().map(|t| t.to_rfc3339()).collect();
 
         // Reshape per-deployment snapshots into per-model groups. Each model
         // group carries a fixed, alphabetically-ordered deployment_id list and
@@ -5170,8 +5145,10 @@ pub async fn get_request_rate_stats(
         // render stacked bars with stable segment positions across buckets.
         let mut total_counts: Vec<u64> = vec![0u64; expected_ts.len()];
         // model -> (deployment_id -> bucket counts)
-        let mut by_model: std::collections::BTreeMap<String, std::collections::HashMap<String, Vec<u64>>> =
-            std::collections::BTreeMap::new();
+        let mut by_model: std::collections::BTreeMap<
+            String,
+            std::collections::HashMap<String, Vec<u64>>,
+        > = std::collections::BTreeMap::new();
 
         for (dep_id, model, data) in all.into_iter() {
             // Tracker has exactly 60 buckets aligned to (now - 59min) .. now,
@@ -5211,11 +5188,9 @@ pub async fn get_request_rate_stats(
                         if inst.instance_id == *state.instance_id {
                             continue; // Self renders from live memory.
                         }
-                        let Some(t) = inst
-                            .snapshot
-                            .as_deref()
-                            .and_then(|s| serde_json::from_str::<boom_core::InstanceTelemetry>(s).ok())
-                        else {
+                        let Some(t) = inst.snapshot.as_deref().and_then(|s| {
+                            serde_json::from_str::<boom_core::InstanceTelemetry>(s).ok()
+                        }) else {
                             continue;
                         };
                         if t.rate_1h.base_min == 0 {
@@ -5227,7 +5202,8 @@ pub async fn get_request_rate_stats(
                                 if c == 0 {
                                     continue;
                                 }
-                                let min = t.rate_1h.base_min.saturating_sub((n - 1 - i) as u64) as i64;
+                                let min =
+                                    t.rate_1h.base_min.saturating_sub((n - 1 - i) as u64) as i64;
                                 // The 1h window is [now-60min, now) while the
                                 // tracker's newest bucket is the current wall
                                 // minute — the local pass zips tracker bucket
@@ -5273,7 +5249,8 @@ pub async fn get_request_rate_stats(
             // buckets and across reloads.
             let mut dep_order: Vec<String> = dep_counts.keys().cloned().collect();
             dep_order.sort();
-            let segments_per_dep: Vec<(String, &Vec<u64>)> = dep_order.iter()
+            let segments_per_dep: Vec<(String, &Vec<u64>)> = dep_order
+                .iter()
                 .map(|d| (d.clone(), dep_counts.get(d).unwrap()))
                 .collect();
             charts.push(json!({
@@ -5286,7 +5263,8 @@ pub async fn get_request_rate_stats(
         return Json(json!({
             "window": window_json(&window),
             "charts": charts,
-        })).into_response();
+        }))
+        .into_response();
     }
 
     let window = parsed.resolved.to_window();
@@ -5300,29 +5278,10 @@ pub async fn get_request_rate_stats(
     let to = window.to;
     let from_epoch = from.timestamp();
 
-    let rows_res = async {
-        let mut tx = begin_with_timeout(pool).await?;
-        let rows = sqlx::query_as::<_, RateBucketRow>(
-            r#"SELECT
-                 (FLOOR((EXTRACT(EPOCH FROM created_at) - $1) / $2) * $2 + $1)::bigint AS bucket_epoch,
-                 COALESCE(model_name, '-') AS model_name,
-                 COALESCE(deployment_id, '_unknown') AS deployment_id,
-                 COUNT(*)::bigint AS total
-               FROM boom_request_log
-               WHERE created_at >= $3 AND created_at < $4
-                 AND status_code = 200
-               GROUP BY 1, 2, 3
-               ORDER BY 2, 3, 1"#,
-        )
-        .bind(from_epoch)
-        .bind(bucket_secs)
-        .bind(from)
-        .bind(to)
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok::<_, sqlx::Error>(rows)
-    }.await;
+    // SQL lives in boom-audit (§3 table ownership).
+    let rows_res =
+        boom_audit::analytics::query_request_rate_buckets(pool, from_epoch, bucket_secs, from, to)
+            .await;
 
     let rows = match rows_res {
         Ok(r) => r,
@@ -5332,7 +5291,11 @@ pub async fn get_request_rate_stats(
         }
     };
 
-    let expected: Vec<i64> = window.expected_buckets().into_iter().map(|t| t.timestamp()).collect();
+    let expected: Vec<i64> = window
+        .expected_buckets()
+        .into_iter()
+        .map(|t| t.timestamp())
+        .collect();
 
     // Group by model → deployment_id → bucket count. Deployments are ordered
     // alphabetically per model so stacked-bar segment positions are stable.
@@ -5341,12 +5304,17 @@ pub async fn get_request_rate_stats(
     // models keep their historical series under the name they served under.
     let mut total_by_bucket: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
     // model -> (deployment_id -> (bucket_epoch -> count))
-    let mut by_model: std::collections::BTreeMap<String, std::collections::HashMap<String, std::collections::HashMap<i64, i64>>> =
-        std::collections::BTreeMap::new();
+    let mut by_model: std::collections::BTreeMap<
+        String,
+        std::collections::HashMap<String, std::collections::HashMap<i64, i64>>,
+    > = std::collections::BTreeMap::new();
 
     for row in rows {
-        by_model.entry(row.model_name).or_default()
-            .entry(row.deployment_id).or_default()
+        by_model
+            .entry(row.model_name)
+            .or_default()
+            .entry(row.deployment_id)
+            .or_default()
             .insert(row.bucket_epoch, row.total);
         *total_by_bucket.entry(row.bucket_epoch).or_insert(0) += row.total;
     }
@@ -5364,15 +5332,21 @@ pub async fn get_request_rate_stats(
         let mut dep_order: Vec<String> = dep_map.keys().cloned().collect();
         dep_order.sort();
         // For each expected bucket, build a segment array in dep_order.
-        let events: Vec<serde_json::Value> = expected.iter().map(|ep| {
-            let ts = chrono::DateTime::<chrono::Utc>::from_timestamp(*ep, 0)
-                .unwrap_or_else(chrono::Utc::now);
-            let segments: Vec<serde_json::Value> = dep_order.iter().map(|d| {
-                let cnt = dep_map.get(d).and_then(|m| m.get(ep)).copied().unwrap_or(0);
-                json!({ "deployment_id": d, "count": cnt })
-            }).collect();
-            json!({ "ts": ts.to_rfc3339(), "segments": segments })
-        }).collect();
+        let events: Vec<serde_json::Value> = expected
+            .iter()
+            .map(|ep| {
+                let ts = chrono::DateTime::<chrono::Utc>::from_timestamp(*ep, 0)
+                    .unwrap_or_else(chrono::Utc::now);
+                let segments: Vec<serde_json::Value> = dep_order
+                    .iter()
+                    .map(|d| {
+                        let cnt = dep_map.get(d).and_then(|m| m.get(ep)).copied().unwrap_or(0);
+                        json!({ "deployment_id": d, "count": cnt })
+                    })
+                    .collect();
+                json!({ "ts": ts.to_rfc3339(), "segments": segments })
+            })
+            .collect();
         charts.push(json!({
             "model": model,
             "deployments": dep_order,
@@ -5383,29 +5357,37 @@ pub async fn get_request_rate_stats(
     Json(json!({
         "window": window_json(&window),
         "charts": charts,
-    })).into_response()
+    }))
+    .into_response()
 }
 
 fn build_rate_events(
     expected: &[i64],
     counts: &std::collections::HashMap<i64, i64>,
 ) -> Vec<serde_json::Value> {
-    expected.iter().map(|ep| {
-        let ts = chrono::DateTime::<chrono::Utc>::from_timestamp(*ep, 0)
-            .unwrap_or_else(chrono::Utc::now);
-        json!({
-            "ts": ts.to_rfc3339(),
-            "count": counts.get(ep).copied().unwrap_or(0),
+    expected
+        .iter()
+        .map(|ep| {
+            let ts = chrono::DateTime::<chrono::Utc>::from_timestamp(*ep, 0)
+                .unwrap_or_else(chrono::Utc::now);
+            json!({
+                "ts": ts.to_rfc3339(),
+                "count": counts.get(ep).copied().unwrap_or(0),
+            })
         })
-    }).collect()
+        .collect()
 }
 
 /// Build events for the _total chart (no segments).
 fn build_rate_events_simple(expected_ts: &[String], counts: &[u64]) -> Vec<serde_json::Value> {
-    expected_ts.iter().enumerate().map(|(i, ts)| {
-        let c = counts.get(i).copied().unwrap_or(0);
-        json!({ "ts": ts, "count": c })
-    }).collect()
+    expected_ts
+        .iter()
+        .enumerate()
+        .map(|(i, ts)| {
+            let c = counts.get(i).copied().unwrap_or(0);
+            json!({ "ts": ts, "count": c })
+        })
+        .collect()
 }
 
 /// Build events for a per-model chart with per-deployment segments.
@@ -5415,13 +5397,20 @@ fn build_rate_events_segmented(
     expected_ts: &[String],
     segments_per_dep: &[(String, &Vec<u64>)],
 ) -> Vec<serde_json::Value> {
-    expected_ts.iter().enumerate().map(|(i, ts)| {
-        let segs: Vec<serde_json::Value> = segments_per_dep.iter().map(|(dep, counts)| {
-            let c = counts.get(i).copied().unwrap_or(0);
-            json!({ "deployment_id": dep, "count": c })
-        }).collect();
-        json!({ "ts": ts, "segments": segs })
-    }).collect()
+    expected_ts
+        .iter()
+        .enumerate()
+        .map(|(i, ts)| {
+            let segs: Vec<serde_json::Value> = segments_per_dep
+                .iter()
+                .map(|(dep, counts)| {
+                    let c = counts.get(i).copied().unwrap_or(0);
+                    json!({ "deployment_id": dep, "count": c })
+                })
+                .collect();
+            json!({ "ts": ts, "segments": segs })
+        })
+        .collect()
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -5441,25 +5430,34 @@ pub async fn get_agent_stats(
     if parsed.use_memory {
         let snap = state.agent_stats.snapshot();
         let window = parsed.resolved.to_window();
-        let expected_ts: Vec<String> = window.expected_buckets().into_iter()
-            .map(|t| t.to_rfc3339()).collect();
+        let expected_ts: Vec<String> = window
+            .expected_buckets()
+            .into_iter()
+            .map(|t| t.to_rfc3339())
+            .collect();
         // Tracker has 60 buckets aligned to (now - 59min) .. now; pair each by index.
-        let events: Vec<serde_json::Value> = snap.events.into_iter().enumerate()
-            .map(|(i, b)| json!({
-                "ts": expected_ts.get(i).cloned().unwrap_or_default(),
-                "total": b.total,
-                "anthropic": b.anthropic,
-                "input_tokens_total": b.input_tokens_total,
-                "input_tokens_anthropic": b.input_tokens_anthropic,
-                "output_tokens_total": b.output_tokens_total,
-                "output_tokens_anthropic": b.output_tokens_anthropic,
-            }))
+        let events: Vec<serde_json::Value> = snap
+            .events
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| {
+                json!({
+                    "ts": expected_ts.get(i).cloned().unwrap_or_default(),
+                    "total": b.total,
+                    "anthropic": b.anthropic,
+                    "input_tokens_total": b.input_tokens_total,
+                    "input_tokens_anthropic": b.input_tokens_anthropic,
+                    "output_tokens_total": b.output_tokens_total,
+                    "output_tokens_anthropic": b.output_tokens_anthropic,
+                })
+            })
             .collect();
         return Json(json!({
             "window": window_json(&window),
             "events": events,
             "summary": serde_json::to_value(&snap.summary).unwrap_or_default(),
-        })).into_response();
+        }))
+        .into_response();
     }
 
     let window = parsed.resolved.to_window();
@@ -5473,32 +5471,9 @@ pub async fn get_agent_stats(
     let to = window.to;
     let from_epoch = from.timestamp();
 
-    let rows_res = async {
-        let mut tx = begin_with_timeout(pool).await?;
-        let rows = sqlx::query_as::<_, AgentBucketRow>(
-            r#"SELECT
-                 (FLOOR((EXTRACT(EPOCH FROM created_at) - $1) / $2) * $2 + $1)::bigint AS bucket_epoch,
-                 COUNT(*)::bigint AS total,
-                 COUNT(CASE WHEN api_path LIKE '/v1/messages%' THEN 1 END)::bigint AS anthropic,
-                 COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens_total,
-                 COALESCE(SUM(CASE WHEN api_path LIKE '/v1/messages%' THEN input_tokens END), 0)::bigint AS input_tokens_anthropic,
-                 COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens_total,
-                 COALESCE(SUM(CASE WHEN api_path LIKE '/v1/messages%' THEN output_tokens END), 0)::bigint AS output_tokens_anthropic
-               FROM boom_request_log
-               WHERE created_at >= $3 AND created_at < $4
-                 AND status_code = 200
-               GROUP BY 1
-               ORDER BY 1"#,
-        )
-        .bind(from_epoch)
-        .bind(bucket_secs)
-        .bind(from)
-        .bind(to)
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok::<_, sqlx::Error>(rows)
-    }.await;
+    // SQL lives in boom-audit (§3 table ownership).
+    let rows_res =
+        boom_audit::analytics::query_agent_buckets(pool, from_epoch, bucket_secs, from, to).await;
 
     let rows = match rows_res {
         Ok(r) => r,
@@ -5508,9 +5483,8 @@ pub async fn get_agent_stats(
         }
     };
 
-    let by_epoch: std::collections::HashMap<i64, AgentBucketRow> = rows.into_iter()
-        .map(|r| (r.bucket_epoch, r))
-        .collect();
+    let by_epoch: std::collections::HashMap<i64, boom_audit::analytics::AgentBucketRow> =
+        rows.into_iter().map(|r| (r.bucket_epoch, r)).collect();
 
     let mut events: Vec<serde_json::Value> = Vec::new();
     let mut total: u64 = 0;
@@ -5548,7 +5522,11 @@ pub async fn get_agent_stats(
             "output_tokens_anthropic": oa,
         }));
     }
-    let ratio = if total == 0 { 0.0 } else { anthropic as f64 / total as f64 };
+    let ratio = if total == 0 {
+        0.0
+    } else {
+        anthropic as f64 / total as f64
+    };
     let input_token_ratio = if input_tokens_total == 0 {
         0.0
     } else {
@@ -5574,7 +5552,8 @@ pub async fn get_agent_stats(
             "output_tokens_anthropic": output_tokens_anthropic,
             "output_token_ratio": output_token_ratio,
         },
-    })).into_response()
+    }))
+    .into_response()
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -5646,7 +5625,10 @@ pub async fn toggle_debug(
     // prompt-log config: raw upstream exchange recording is solely owned by
     // `prompt_log.capture_raw_upstream` — coupling them here silently enabled
     // full request-body capture for every request while debugging.
-    tracing::info!(enabled = req.enabled, "Debug toggled (debug error recording only)");
+    tracing::info!(
+        enabled = req.enabled,
+        "Debug toggled (debug error recording only)"
+    );
     Json(json!({
         "ok": true,
         "enabled": req.enabled,
@@ -5693,11 +5675,7 @@ pub async fn reload_config(
 
     match reply_rx.await {
         Ok(Ok(msg)) => Json(json!({"ok": true, "message": msg})).into_response(),
-        Ok(Err(msg)) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            msg,
-        )
-            .into_response(),
+        Ok(Err(msg)) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
         Err(_) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             "Admin command handler dropped reply",
@@ -5976,7 +5954,9 @@ pub struct PingOtlpEndpointRequest {
     #[serde(default = "default_ping_timeout_secs")]
     pub timeout_secs: u64,
 }
-fn default_ping_timeout_secs() -> u64 { 5 }
+fn default_ping_timeout_secs() -> u64 {
+    5
+}
 
 pub async fn ping_otlp_endpoint(
     _session: AdminSession,
@@ -5984,8 +5964,7 @@ pub async fn ping_otlp_endpoint(
     Json(req): Json<PingOtlpEndpointRequest>,
 ) -> Response {
     if req.endpoint.trim().is_empty() {
-        return Json(json!({"ok": false, "error": "endpoint not configured"}))
-            .into_response();
+        return Json(json!({"ok": false, "error": "endpoint not configured"})).into_response();
     }
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     if state
@@ -6112,7 +6091,10 @@ pub async fn toggle_prompt_log(
     Extension(state): Extension<Arc<DashboardState>>,
     Json(req): Json<PromptLogToggleRequest>,
 ) -> Json<Value> {
-    let new_cfg = state.prompt_log_query.full_config().with_enabled(req.enabled);
+    let new_cfg = state
+        .prompt_log_query
+        .full_config()
+        .with_enabled(req.enabled);
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let _ = state
         .admin_tx
@@ -6252,11 +6234,7 @@ pub async fn get_prompt_log_entry(
 /// frontend renders a single consistent error surface.
 fn prompt_log_proxy_error(reason: String) -> Response {
     tracing::warn!(reason = %reason, "cross-instance prompt-log fetch failed");
-    (
-        StatusCode::BAD_GATEWAY,
-        Json(json!({"error": reason})),
-    )
-        .into_response()
+    (StatusCode::BAD_GATEWAY, Json(json!({"error": reason}))).into_response()
 }
 
 /// Serve a prompt-log entry from a peer instance. Prompt-log segments are
@@ -6290,7 +6268,9 @@ async fn proxy_prompt_log_entry(
         ));
     };
     let Some(advertised) = inst.advertise_addr.as_deref() else {
-        return prompt_log_proxy_error(format!("instance '{target}' does not advertise an address"));
+        return prompt_log_proxy_error(format!(
+            "instance '{target}' does not advertise an address"
+        ));
     };
     // A wildcard bind (0.0.0.0 / ::) is not routable from peers — resolve
     // it to the registered hostname, the same identity takeover arbitration
@@ -6306,12 +6286,9 @@ async fn proxy_prompt_log_entry(
     let Ok(mut url) = reqwest::Url::parse(&format!("http://{addr}/")) else {
         return prompt_log_proxy_error(format!("invalid peer address '{addr}'"));
     };
-    url.path_segments_mut()
-        .ok()
-        .and_then(|mut seg| {
-            seg.extend(["internal", "prompt-log", "entry", request_id]);
-            Some(())
-        });
+    if let Ok(mut seg) = url.path_segments_mut() {
+        seg.extend(["internal", "prompt-log", "entry", request_id]);
+    }
 
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
@@ -6322,8 +6299,8 @@ async fn proxy_prompt_log_entry(
     };
     match client.get(url).bearer_auth(master_key).send().await {
         Ok(resp) => {
-            let status = StatusCode::from_u16(resp.status().as_u16())
-                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let body = resp.bytes().await.unwrap_or_default();
             (
                 status,
@@ -6344,7 +6321,7 @@ async fn proxy_prompt_log_entry(
 // have served traffic on this instance.
 // ═══════════════════════════════════════════════════════════
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, FromRow)]
 struct QuotaKeyRow {
     token: String,
     key_alias: Option<String>,
@@ -6369,25 +6346,24 @@ pub async fn quota_overview(
     };
 
     // 1. Teams metadata (now includes models array).
-    let team_rows: Vec<(String, Option<String>, Option<Vec<String>>)> = match sqlx::query_as(
-        "SELECT team_id, team_alias, models FROM boom_team_table",
-    )
-    .fetch_all(db_pool)
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!("quota_overview teams query failed: {}", e);
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("quota_overview teams query failed: {e}"),
-            )
-                .into_response();
-        }
-    };
+    let team_rows: Vec<(String, Option<String>, Option<boom_db::StrVec>)> =
+        match qa("SELECT team_id, team_alias, models FROM boom_team_table")
+            .fetch_all(db_pool)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("quota_overview teams query failed: {}", e);
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("quota_overview teams query failed: {e}"),
+                )
+                    .into_response();
+            }
+        };
 
     // 2. Keys-per-team counts.
-    let key_count_rows: Vec<(Option<String>, i64)> = match sqlx::query_as(
+    let key_count_rows: Vec<(Option<String>, i64)> = match qa(
         "SELECT team_id, COUNT(*)::BIGINT FROM boom_verification_token GROUP BY team_id",
     )
     .fetch_all(db_pool)
@@ -6405,22 +6381,21 @@ pub async fn quota_overview(
     };
 
     // 3. token → team_id (so we can bucket key-level cumulative by team).
-    let token_team_rows: Vec<(String, Option<String>)> = match sqlx::query_as(
-        "SELECT token, team_id FROM boom_verification_token",
-    )
-    .fetch_all(db_pool)
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!("quota_overview token_team query failed: {}", e);
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("quota_overview token_team query failed: {e}"),
-            )
-                .into_response();
-        }
-    };
+    let token_team_rows: Vec<(String, Option<String>)> =
+        match qa("SELECT token, team_id FROM boom_verification_token")
+            .fetch_all(db_pool)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("quota_overview token_team query failed: {}", e);
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("quota_overview token_team query failed: {e}"),
+                )
+                    .into_response();
+            }
+        };
 
     // 4. Cumulative counters (team scope for team totals, key scope for the
     // no-team rollup) — one batched DB read; cluster-wide truth, at most one
@@ -6476,17 +6451,18 @@ pub async fn quota_overview(
     for (tid, n) in &key_count_rows {
         match tid {
             Some(t) => {
-                team_key_count.entry(t.clone()).and_modify(|v| *v += n).or_insert(*n);
+                team_key_count
+                    .entry(t.clone())
+                    .and_modify(|v| *v += n)
+                    .or_insert(*n);
             }
             None => no_team_key_count += n,
         }
     }
 
     // team_id of each token (for no-team cumulative aggregation).
-    let token_team: std::collections::HashMap<String, Option<String>> = token_team_rows
-        .iter()
-        .cloned()
-        .collect();
+    let token_team: std::collections::HashMap<String, Option<String>> =
+        token_team_rows.iter().cloned().collect();
 
     // No-team cumulative: sum the DB key counters of tokens whose
     // team_id IS NULL.
@@ -6525,37 +6501,40 @@ pub async fn quota_overview(
                 .clone()
                 .or_else(|| state.plan_store.get_default_team_plan_name());
             // Resolve full plan to compute effective limits.
-            let effective_limits = state
-                .plan_store
-                .resolve_team_plan(&team_id)
-                .map(|p| {
-                    let (concurrency_limit, window_limits, _) = p.effective_limits();
-                    // rpm_limit is the 60s counts dimension (folded into window_limits).
-                    let rpm_limit = window_limits
-                        .iter()
-                        .find(|w| w.window_secs == 60)
-                        .and_then(|w| w.counts);
-                    let wl_json: Vec<serde_json::Value> = window_limits
-                        .iter()
-                        .map(|w| {
-                            let counts = w.counts.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null);
-                            let tokens = w.tokens.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null);
-                            let costs = w
-                                .costs
-                                .map(|c| serde_json::Value::String(c.to_string()))
-                                .unwrap_or(serde_json::Value::Null);
-                            serde_json::json!([counts, tokens, costs, w.window_secs])
-                        })
-                        .collect();
-                    json!({
-                        "concurrency_limit": concurrency_limit,
-                        "rpm_limit": rpm_limit,
-                        "tpm_limit": p.tpm_limit,
-                        "window_limits": wl_json,
-                        "total_token_limit": p.total_token_limit,
-                        "total_cost_limit": p.total_cost_limit.map(|c| c.to_string()),
+            let effective_limits = state.plan_store.resolve_team_plan(&team_id).map(|p| {
+                let (concurrency_limit, window_limits, _) = p.effective_limits();
+                // rpm_limit is the 60s counts dimension (folded into window_limits).
+                let rpm_limit = window_limits
+                    .iter()
+                    .find(|w| w.window_secs == 60)
+                    .and_then(|w| w.counts);
+                let wl_json: Vec<serde_json::Value> = window_limits
+                    .iter()
+                    .map(|w| {
+                        let counts = w
+                            .counts
+                            .map(serde_json::Value::from)
+                            .unwrap_or(serde_json::Value::Null);
+                        let tokens = w
+                            .tokens
+                            .map(serde_json::Value::from)
+                            .unwrap_or(serde_json::Value::Null);
+                        let costs = w
+                            .costs
+                            .map(|c| serde_json::Value::String(c.to_string()))
+                            .unwrap_or(serde_json::Value::Null);
+                        serde_json::json!([counts, tokens, costs, w.window_secs])
                     })
-                });
+                    .collect();
+                json!({
+                    "concurrency_limit": concurrency_limit,
+                    "rpm_limit": rpm_limit,
+                    "tpm_limit": p.tpm_limit,
+                    "window_limits": wl_json,
+                    "total_token_limit": p.total_token_limit,
+                    "total_cost_limit": p.total_cost_limit.map(|c| c.to_string()),
+                })
+            });
             let prompt_log_excluded = excluded_teams.iter().any(|t| t == &team_id);
             json!({
                 "team_id": team_id,
@@ -6576,12 +6555,11 @@ pub async fn quota_overview(
     teams.sort_by(|a, b| {
         let ca = a["total_cost_micros"].as_i64().unwrap_or(0);
         let cb = b["total_cost_micros"].as_i64().unwrap_or(0);
-        cb.cmp(&ca)
-            .then_with(|| {
-                let ta = a["total_input_tokens"].as_i64().unwrap_or(0);
-                let tb = b["total_input_tokens"].as_i64().unwrap_or(0);
-                tb.cmp(&ta)
-            })
+        cb.cmp(&ca).then_with(|| {
+            let ta = a["total_input_tokens"].as_i64().unwrap_or(0);
+            let tb = b["total_input_tokens"].as_i64().unwrap_or(0);
+            tb.cmp(&ta)
+        })
     });
 
     let no_team = json!({
@@ -6655,9 +6633,10 @@ async fn quota_keys_inner(
     let (page, per_page) = normalize_pagination(q.page, q.per_page);
     let offset = (page - 1) * per_page;
 
-    let search_pattern = q.search.as_deref().map(|s| {
-        format!("%{}%", s.replace('%', "\\%").replace('_', "\\_"))
-    });
+    let search_pattern = q
+        .search
+        .as_deref()
+        .map(|s| format!("%{}%", s.replace('%', "\\%").replace('_', "\\_")));
 
     // Single-table query on boom_verification_token (no JOINs).
     let where_clause = match (&team_id, &search_pattern) {
@@ -6689,7 +6668,7 @@ async fn quota_keys_inner(
              FROM boom_verification_token{where_clause} \
              ORDER BY created_at DESC LIMIT ${limit_idx}"
         );
-        let mut query = sqlx::query_as::<_, QuotaKeyRow>(&sql);
+        let mut query = qa::<QuotaKeyRow>(sql.as_str());
         if let Some(tid) = &team_id {
             query = query.bind(tid);
         }
@@ -6731,7 +6710,7 @@ async fn quota_keys_inner(
             "SELECT token, key_alias, key_name, user_id, blocked, created_at FROM boom_verification_token{where_clause} ORDER BY {sort_clause} LIMIT ${limit_idx} OFFSET ${offset_idx}"
         );
 
-        let mut query = sqlx::query_as::<_, QuotaKeyRow>(&sql);
+        let mut query = qa::<QuotaKeyRow>(sql.as_str());
         if let Some(tid) = &team_id {
             query = query.bind(tid);
         }
@@ -6754,7 +6733,7 @@ async fn quota_keys_inner(
 
     // Total count with same WHERE.
     let count_sql = format!("SELECT COUNT(*) FROM boom_verification_token{where_clause}");
-    let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
+    let mut count_query = qs::<i64>(count_sql.as_str());
     if let Some(tid) = &team_id {
         count_query = count_query.bind(tid);
     }
@@ -6824,14 +6803,17 @@ async fn quota_keys_inner(
             Some("cost") => {
                 sortable.sort_by(|a, b| {
                     // DESC by tcost, tiebreak by tokens DESC.
-                    b.1.2.cmp(&a.1.2)
-                        .then_with(|| (b.1.0 + b.1.1).cmp(&(a.1.0 + a.1.1)))
+                    b.1 .2
+                        .cmp(&a.1 .2)
+                        .then_with(|| (b.1 .0 + b.1 .1).cmp(&(a.1 .0 + a.1 .1)))
                 });
             }
             Some("tokens") => {
                 sortable.sort_by(|a, b| {
                     // DESC by tin+tout, tiebreak by tcost DESC.
-                    (b.1.0 + b.1.1).cmp(&(a.1.0 + a.1.1)).then_with(|| b.1.2.cmp(&a.1.2))
+                    (b.1 .0 + b.1 .1)
+                        .cmp(&(a.1 .0 + a.1 .1))
+                        .then_with(|| b.1 .2.cmp(&a.1 .2))
                 });
             }
             _ => {}
@@ -6898,10 +6880,10 @@ pub async fn quota_key_windows(
         .plan_store
         .resolve_plan(&key_hash)
         .or_else(|| state.plan_store.get_default_plan());
-    let (_, plan_window_limits, _) = plan
-        .as_ref()
-        .map(|p| p.effective_limits())
-        .unwrap_or((None, vec![], vec![]));
+    let (_, plan_window_limits, _) =
+        plan.as_ref()
+            .map(|p| p.effective_limits())
+            .unwrap_or((None, vec![], vec![]));
     // rpm_limit is the 60s counts dimension (folded into window_limits).
     let plan_rpm = plan_window_limits
         .iter()
@@ -6937,13 +6919,17 @@ pub async fn quota_key_windows(
         std::collections::HashMap::new();
     for w in db_windows {
         let remaining = w.window_secs.saturating_sub(w.elapsed_secs);
-        let e = counts_by_secs.entry(w.window_secs).or_insert((0, remaining));
+        let e = counts_by_secs
+            .entry(w.window_secs)
+            .or_insert((0, remaining));
         e.0 = e.0.saturating_add(w.counts);
         if remaining < e.1 {
             e.1 = remaining;
         }
         if w.tokens > 0 {
-            let e = tokens_by_secs.entry(w.window_secs).or_insert((0, remaining));
+            let e = tokens_by_secs
+                .entry(w.window_secs)
+                .or_insert((0, remaining));
             e.0 = e.0.saturating_add(w.tokens);
             if remaining < e.1 {
                 e.1 = remaining;
@@ -6976,18 +6962,26 @@ pub async fn quota_key_windows(
         .iter()
         .map(|&secs| {
             let wl = plan_window_limits.iter().find(|w| w.window_secs == secs);
-            let counts_limit = wl.and_then(|w| w.counts).or(if secs == 60 { plan_rpm } else { None });
+            let counts_limit =
+                wl.and_then(|w| w.counts)
+                    .or(if secs == 60 { plan_rpm } else { None });
             let tokens_limit = wl.and_then(|w| w.tokens);
             let costs_limit = wl.and_then(|w| w.costs);
 
             let mut dims = serde_json::Map::new();
             if let Some(limit) = counts_limit {
                 let cur = counts_by_secs.get(&secs).map(|&(c, _)| c).unwrap_or(0);
-                dims.insert("counts".to_string(), json!({ "current": cur, "limit": limit }));
+                dims.insert(
+                    "counts".to_string(),
+                    json!({ "current": cur, "limit": limit }),
+                );
             }
             if let Some(limit) = tokens_limit {
                 let cur = tokens_by_secs.get(&secs).map(|&(c, _)| c).unwrap_or(0);
-                dims.insert("tokens".to_string(), json!({ "current": cur, "limit": limit }));
+                dims.insert(
+                    "tokens".to_string(),
+                    json!({ "current": cur, "limit": limit }),
+                );
             }
             if let Some(limit) = costs_limit {
                 let cur_micros = costs_by_secs.get(&secs).map(|&(c, _)| c).unwrap_or(0);
@@ -7106,7 +7100,7 @@ pub async fn quota_reset_team(
     };
 
     // Fetch member key hashes for cascade reset.
-    let member_keys: Vec<String> = match sqlx::query_scalar::<_, String>(
+    let member_keys: Vec<String> = match qs::<String>(
         r#"SELECT token FROM boom_verification_token WHERE team_id = $1"#,
     )
     .bind(&team_id)
@@ -7116,7 +7110,11 @@ pub async fn quota_reset_team(
         Ok(v) => v,
         Err(e) => {
             tracing::error!("quota_reset_team member fetch failed: {}", e);
-            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("member fetch failed: {e}")).into_response();
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("member fetch failed: {e}"),
+            )
+                .into_response();
         }
     };
 
@@ -7128,7 +7126,11 @@ pub async fn quota_reset_team(
     }
 
     let member_count = member_keys.len();
-    match state.limiter.reset_team_all(db_pool, &team_id, &member_keys).await {
+    match state
+        .limiter
+        .reset_team_all(db_pool, &team_id, &member_keys)
+        .await
+    {
         Ok(()) => {
             tracing::info!(team_id = %team_id, member_count, limiter_cleared, "Admin reset team quota");
             Json(json!({
@@ -7165,7 +7167,7 @@ pub async fn quota_reset_key_cumulative(
     // Look up the key's team (for rollup subtraction). None if no team.
     // team_id is a nullable column, so decode as Option<String> — otherwise a
     // NULL value fails to decode into String and the handler returns 500.
-    let team_id: Option<String> = match sqlx::query_scalar::<_, Option<String>>(
+    let team_id: Option<String> = match qs::<Option<String>>(
         r#"SELECT team_id FROM boom_verification_token WHERE token = $1"#,
     )
     .bind(&key_hash)
@@ -7233,11 +7235,7 @@ pub async fn quota_reset_key_windows(
         None => return Json(json!({"error": "Database not available"})).into_response(),
     };
     let limiter_cleared = state.limiter.clear_for_key(&key_hash);
-    match state
-        .limiter
-        .clear_key_windows_db(db_pool, &key_hash)
-        .await
-    {
+    match state.limiter.clear_key_windows_db(db_pool, &key_hash).await {
         Ok(quota_windows_cleared) => {
             tracing::info!(key_hash = %key_hash, limiter_cleared, quota_windows_cleared, "Admin reset key windows");
             Json(json!({
@@ -7270,7 +7268,7 @@ pub async fn quota_reset_team_cumulative(
         Some(pool) => pool,
         None => return Json(json!({"error": "Database not available"})).into_response(),
     };
-    let member_keys: Vec<String> = match sqlx::query_scalar::<_, String>(
+    let member_keys: Vec<String> = match qs::<String>(
         r#"SELECT token FROM boom_verification_token WHERE team_id = $1"#,
     )
     .bind(&team_id)
@@ -7325,7 +7323,7 @@ pub async fn quota_reset_team_windows(
         Some(pool) => pool,
         None => return Json(json!({"error": "Database not available"})).into_response(),
     };
-    let member_keys: Vec<String> = match sqlx::query_scalar::<_, String>(
+    let member_keys: Vec<String> = match qs::<String>(
         r#"SELECT token FROM boom_verification_token WHERE team_id = $1"#,
     )
     .bind(&team_id)
@@ -7406,19 +7404,14 @@ pub async fn get_stress_history(
     let meta = state.stressmon.timeseries(0).await;
 
     // Per-instance uptime for the uptime strip. Self comes from process
-    // meta (exact); peers are derived from the registry's started_at,
-    // computed DB-clock-side (NOW() - started_at) — started_at is
-    // rewritten on every takeover, so it tracks the current incarnation.
-    // Same liveness cutoff as boom_state::live_instances (heartbeat TTL).
+    // meta (exact); peers from boom-state's registry API (§3: the
+    // boom_instance_state SQL lives in boom-state).
     let mut uptimes = serde_json::Map::new();
     if let Some(pool) = &state.db_pool {
-        if let Ok(rows) = sqlx::query_as::<_, (String, i64)>(
-            r#"SELECT instance_id, EXTRACT(EPOCH FROM (NOW() - started_at))::bigint
-               FROM boom_instance_state
-               WHERE heartbeat_at >= NOW() - ($1 * interval '1 second')"#,
+        if let Ok(rows) = boom_state::registry::live_instance_uptimes(
+            pool,
+            std::time::Duration::from_secs(boom_state::INSTANCE_TTL_SECS),
         )
-        .bind(boom_state::INSTANCE_TTL_SECS as i64)
-        .fetch_all(pool)
         .await
         {
             for (id, secs) in rows {
@@ -7503,58 +7496,10 @@ fn default_anomaly_dim() -> String {
     "key_hash".to_string()
 }
 
-/// Whitelisted dimension column. The string is used directly as a SQL
-/// identifier after matching against this enum, so any caller-supplied
-/// value MUST pass through `parse_dim` before interpolation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnomalyDim {
-    KeyHash,
-    Model,
-    DeploymentId,
-    TeamId,
-}
-
-impl AnomalyDim {
-    /// The column name to GROUP BY. Lives in `boom_request_log` directly —
-    /// no JOIN needed for any of the four dimensions.
-    fn column(&self) -> &'static str {
-        match self {
-            AnomalyDim::KeyHash => "key_hash",
-            AnomalyDim::Model => "model",
-            AnomalyDim::DeploymentId => "deployment_id",
-            AnomalyDim::TeamId => "team_id",
-        }
-    }
-
-    /// Optional LEFT JOIN + alias column to surface a human-readable name
-    /// for the grouped id. Returns (join_clause, alias_column_select).
-    /// `join_clause` uses `rlog` as the alias for boom_request_log.
-    /// None for model/deployment_id — those columns already store the
-    /// human-facing name directly (no extra mapping layer).
-    fn alias_join(&self) -> Option<(&'static str, &'static str)> {
-        match self {
-            AnomalyDim::KeyHash => Some((
-                r##"LEFT JOIN "boom_verification_token" bvt ON bvt.token = rlog.key_hash"##,
-                "bvt.key_alias",
-            )),
-            AnomalyDim::TeamId => Some((
-                r##"LEFT JOIN "boom_team_table" bt ON bt.team_id = rlog.team_id"##,
-                "bt.team_alias",
-            )),
-            AnomalyDim::Model | AnomalyDim::DeploymentId => None,
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "key_hash" => Some(AnomalyDim::KeyHash),
-            "model" => Some(AnomalyDim::Model),
-            "deployment_id" => Some(AnomalyDim::DeploymentId),
-            "team_id" => Some(AnomalyDim::TeamId),
-            _ => None,
-        }
-    }
-}
+// Whitelisted dimension for the anomaly GROUP BY — `boom_audit::analytics::
+// AnomalyDim` (the interpolated column names belong to the audit query).
+// Display-name resolution for hash-like dims runs here (see
+// `fetch_anomaly_aliases`): the alias tables' DDL is homed in dashboard.
 
 /// Convert `range=1d|3d|7d` to seconds. Defaults to 1 day on any
 /// unrecognised input (the frontend only sends those three).
@@ -7595,10 +7540,7 @@ impl IqrBox {
         if iqr == 0.0 {
             return None;
         }
-        let v = match value {
-            Some(v) => v,
-            None => return None,
-        };
+        let v = value?;
         if v > upper {
             Some("high")
         } else if v < lower.max(0.0) {
@@ -7661,37 +7603,35 @@ impl IqrBox {
     }
 }
 
-#[derive(Debug, sqlx::FromRow)]
-struct CenterRow {
-    duration_p25: Option<f64>,
-    duration_p75: Option<f64>,
-    ttft_p25: Option<f64>,
-    ttft_p75: Option<f64>,
-    queue_p25: Option<f64>,
-    queue_p75: Option<f64>,
-    input_p25: Option<f64>,
-    input_p75: Option<f64>,
-    hit_rate_p25: Option<f64>,
-    hit_rate_p75: Option<f64>,
-    err_rate_avg: Option<f64>,
-}
-
-#[derive(Debug, sqlx::FromRow)]
-struct GroupRow {
-    group_key: Option<String>,
-    alias: Option<String>,
-    req_count: i64,
-    duration_avg: Option<f64>,
-    ttft_avg: Option<f64>,
-    queue_avg: Option<f64>,
-    input_avg: Option<f64>,
-    hit_rate_avg: Option<f64>,
-    err_rate: Option<f64>,
+/// Fetch (id → alias) for the anomaly display-name resolution. Empty map on
+/// any error — the page stays functional with raw keys (display-only
+/// decoration; same degradation the old LEFT JOIN had when the alias was
+/// unset). The SQL targets the alias tables whose DDL is homed in this
+/// crate (boom_verification_token / boom_team_table).
+async fn fetch_anomaly_aliases(
+    pool: &boom_db::DbPool,
+    sql: &str,
+    keys: &[String],
+) -> std::collections::HashMap<String, Option<String>> {
+    match qa::<(String, Option<String>)>(sql)
+        .bind(keys)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(e) => {
+            tracing::warn!(
+                "anomaly alias lookup failed (falling back to raw keys): {}",
+                e
+            );
+            Default::default()
+        }
+    }
 }
 
 /// `GET /dashboard/api/admin/debug/anomalies?range=1d&dim=key_hash`
 ///
-/// IQR-based outlier scan. Two SQL passes inside one transaction:
+/// IQR-based outlier scan. Two SQL passes in one audit-side query:
 ///   1. Compute population P25/P75 (and err-rate avg) for six metrics.
 ///   2. GROUP BY `dim`, compute per-group averages; require ≥10 requests
 ///      per group so a one-off request can't single-handedly flag a key.
@@ -7708,7 +7648,7 @@ pub async fn get_anomalies(
     Extension(state): Extension<Arc<DashboardState>>,
     Query(q): Query<AnomalyQuery>,
 ) -> Response {
-    let dim = match AnomalyDim::parse(&q.dim) {
+    let dim = match boom_audit::analytics::AnomalyDim::parse(&q.dim) {
         Some(d) => d,
         None => {
             return Json(json!({
@@ -7731,107 +7671,51 @@ pub async fn get_anomalies(
 
     let dim_col = dim.column();
 
-    let res: Result<(CenterRow, Vec<GroupRow>), sqlx::Error> = async {
-        let mut tx = begin_with_timeout(pool).await?;
-
-        // SQL 1: population IQR. percentile_cont ignores NULL inputs,
-        // so the CASE-wrapped hit-rate ratio skips rows without input_tokens.
-        let center = sqlx::query_as::<_, CenterRow>(
-            r#"SELECT
-                 percentile_cont(0.25) WITHIN GROUP (ORDER BY duration_ms)::float8   AS duration_p25,
-                 percentile_cont(0.75) WITHIN GROUP (ORDER BY duration_ms)::float8   AS duration_p75,
-                 percentile_cont(0.25) WITHIN GROUP (ORDER BY ttft_ms)::float8       AS ttft_p25,
-                 percentile_cont(0.75) WITHIN GROUP (ORDER BY ttft_ms)::float8       AS ttft_p75,
-                 percentile_cont(0.25) WITHIN GROUP (ORDER BY queue_wait_ms)::float8 AS queue_p25,
-                 percentile_cont(0.75) WITHIN GROUP (ORDER BY queue_wait_ms)::float8 AS queue_p75,
-                 percentile_cont(0.25) WITHIN GROUP (ORDER BY input_tokens)::float8 AS input_p25,
-                 percentile_cont(0.75) WITHIN GROUP (ORDER BY input_tokens)::float8 AS input_p75,
-                 percentile_cont(0.25) WITHIN GROUP (
-                   ORDER BY CASE WHEN cached_tokens IS NOT NULL AND input_tokens > 0
-                                 THEN cached_tokens::float8 / input_tokens
-                                 ELSE NULL END
-                 )::float8 AS hit_rate_p25,
-                 percentile_cont(0.75) WITHIN GROUP (
-                   ORDER BY CASE WHEN cached_tokens IS NOT NULL AND input_tokens > 0
-                                 THEN cached_tokens::float8 / input_tokens
-                                 ELSE NULL END
-                 )::float8 AS hit_rate_p75,
-                 avg(CASE WHEN status_code != 200 THEN 1.0::float8 ELSE 0.0::float8 END)::float8 AS err_rate_avg
-               FROM boom_request_log
-               WHERE created_at >= $1 AND created_at < $2"#,
-        )
-        .bind(from)
-        .bind(to)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        // SQL 2: per-group averages. `dim_col` is whitelisted via AnomalyDim.
-        // HAVING COUNT(*) >= 10 filters out low-volume groups so a one-shot
-        // slow request can't produce a misleading outlier.
-        //
-        // LEFT JOIN optional alias table (boom_verification_token / boom_team_table)
-        // so the frontend can display a human-readable name instead of the
-        // raw hash / team_id. COALESCE falls back to the raw value when the
-        // alias is unset. For model/deployment_id dims there is no extra
-        // mapping layer — the column already stores the human-facing name,
-        // so no JOIN is emitted and alias = group_key.
-        let alias_join = dim.alias_join();
-        let (join_clause, alias_select, group_by_extra) = match alias_join {
-            Some((jc, ac)) => (
-                jc,
-                format!("COALESCE({ac}, rlog.{dim_col}) AS alias"),
-                format!(", {ac}"),
-            ),
-            None => (
-                "",
-                format!("rlog.{dim_col} AS alias"),
-                String::new(),
-            ),
+    // SQL lives in boom-audit (§3 table ownership). The original inline
+    // query LEFT JOINed the alias tables for display names; that resolution
+    // now runs as a separate post-pass below — the alias tables' DDL is
+    // homed in dashboard, so audit aggregates its own table alone.
+    let (center, groups) =
+        match boom_audit::analytics::query_anomaly_scan(pool, from, to, dim).await {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = e.to_string();
+                let timeout_hint =
+                    msg.contains("statement timeout") || msg.contains("canceling statement");
+                tracing::error!("Failed to query anomalies: {}", msg);
+                return Json(json!({
+                    "error": msg,
+                    "timeout_hint": timeout_hint,
+                }))
+                .into_response();
+            }
         };
-        let groups_sql = format!(
-            r#"SELECT
-                 rlog.{dim_col} AS group_key,
-                 {alias_select},
-                 COUNT(*)::bigint AS req_count,
-                 avg(rlog.duration_ms)::float8 AS duration_avg,
-                 avg(rlog.ttft_ms)::float8     AS ttft_avg,
-                 avg(rlog.queue_wait_ms)::float8 AS queue_avg,
-                 avg(rlog.input_tokens)::float8 AS input_avg,
-                 avg(CASE WHEN rlog.cached_tokens IS NOT NULL AND rlog.input_tokens > 0
-                          THEN rlog.cached_tokens::float8 / rlog.input_tokens
-                          ELSE NULL END)::float8 AS hit_rate_avg,
-                 avg(CASE WHEN rlog.status_code != 200 THEN 1.0::float8 ELSE 0.0::float8 END)::float8 AS err_rate
-               FROM boom_request_log rlog
-               {join_clause}
-               WHERE rlog.created_at >= $1 AND rlog.created_at < $2
-                 AND rlog.{dim_col} IS NOT NULL
-               GROUP BY rlog.{dim_col}{group_by_extra}
-               HAVING COUNT(*) >= 10"#
-        );
-        let groups = sqlx::query_as::<_, GroupRow>(&groups_sql)
-            .bind(from)
-            .bind(to)
-            .fetch_all(&mut *tx)
-            .await?;
 
-        tx.commit().await?;
-        Ok::<_, sqlx::Error>((center, groups))
-    }
-    .await;
-
-    let (center, groups) = match res {
-        Ok(v) => v,
-        Err(e) => {
-            let msg = e.to_string();
-            let timeout_hint = msg.contains("statement timeout") || msg.contains("canceling statement");
-            tracing::error!("Failed to query anomalies: {}", msg);
-            return Json(json!({
-                "error": msg,
-                "timeout_hint": timeout_hint,
-            }))
-            .into_response();
-        }
-    };
+    // Display-name resolution: current alias for key_hash / team_id groups,
+    // from the alias tables homed in this crate. COALESCE semantics — a
+    // missing row or NULL alias falls back to the raw key. For
+    // model/deployment_id dims the column already stores the human-facing
+    // name, so no lookup and alias = group_key.
+    let keys: Vec<String> = groups.iter().filter_map(|g| g.group_key.clone()).collect();
+    let aliases: std::collections::HashMap<String, Option<String>> =
+        match dim {
+            boom_audit::analytics::AnomalyDim::KeyHash => fetch_anomaly_aliases(
+                pool,
+                r#"SELECT token, key_alias FROM "boom_verification_token" WHERE token = ANY($1)"#,
+                &keys,
+            )
+            .await,
+            boom_audit::analytics::AnomalyDim::TeamId => {
+                fetch_anomaly_aliases(
+                    pool,
+                    r#"SELECT team_id, team_alias FROM boom_team_table WHERE team_id = ANY($1)"#,
+                    &keys,
+                )
+                .await
+            }
+            boom_audit::analytics::AnomalyDim::Model
+            | boom_audit::analytics::AnomalyDim::DeploymentId => Default::default(),
+        };
 
     let duration_box = IqrBox::build(center.duration_p25, center.duration_p75);
     let ttft_box = IqrBox::build(center.ttft_p25, center.ttft_p75);
@@ -7909,9 +7793,14 @@ pub async fn get_anomalies(
         }
 
         if !metrics.is_empty() {
+            let alias = g
+                .group_key
+                .as_ref()
+                .and_then(|k| aliases.get(k).cloned().flatten())
+                .or_else(|| g.group_key.clone());
             outliers.push(json!({
                 "group_key": g.group_key,
-                "alias": g.alias,
+                "alias": alias,
                 "req_count": g.req_count,
                 "metrics": metrics,
                 "severity": severity_sum,
@@ -8057,8 +7946,7 @@ pub async fn ping_trace_otlp_endpoint(
     Json(req): Json<PingOtlpEndpointRequest>,
 ) -> Response {
     if req.endpoint.trim().is_empty() {
-        return Json(json!({"ok": false, "error": "endpoint not configured"}))
-            .into_response();
+        return Json(json!({"ok": false, "error": "endpoint not configured"})).into_response();
     }
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     if state
@@ -8103,7 +7991,9 @@ mod tests {
     fn validate_key_limits_rejects_invalid_values() {
         assert!(validate_key_limits(None, None, None, None, None).is_ok());
         assert!(validate_key_limits(Some(0), Some(0), Some(0.0), Some(0), None).is_ok());
-        assert!(validate_key_limits(Some(60), Some(1000), Some(12.5), Some(4), Some("30d")).is_ok());
+        assert!(
+            validate_key_limits(Some(60), Some(1000), Some(12.5), Some(4), Some("30d")).is_ok()
+        );
         // Empty/blank duration means "clear the field", not invalid input.
         assert!(validate_key_limits(None, None, None, None, Some("")).is_ok());
         assert!(validate_key_limits(None, None, None, None, Some("   ")).is_ok());
@@ -8137,8 +8027,7 @@ mod tests {
     /// (header-based mapping → missing field = None).
     #[test]
     fn csv_import_reads_max_parallel_requests() {
-        let with_column =
-            "key_alias,max_parallel_requests\nalice,1\nbob,\n";
+        let with_column = "key_alias,max_parallel_requests\nalice,1\nbob,\n";
         let (reqs, errors) = super::parse_csv(with_column.as_bytes());
         assert!(errors.is_empty(), "unexpected errors: {errors:?}");
         assert_eq!(reqs.len(), 2);
@@ -8156,6 +8045,7 @@ mod tests {
     ///   - field absent      → None             (use default_plan at runtime)
     ///   - `plan_name: null`  → Some(None)       (explicit "no plan")
     ///   - `plan_name: "x"`   → Some(Some("x"))  (assign to plan "x")
+    ///
     /// Regression guard: if the deserialize_some helper breaks, these will fail.
     #[test]
     fn create_key_request_plan_name_three_state_deserialization() {
@@ -8172,7 +8062,7 @@ mod tests {
     }
 
     #[test]
-    fn logs_range_from_supports_short_windows_and_defaults_to_6h() {
+    fn logs_range_from_supports_short_windows_and_defaults_to_24h() {
         let now = chrono::Utc::now();
         assert!(super::logs_range_from("all").is_none());
 
@@ -8190,6 +8080,6 @@ mod tests {
         assert_near_secs("3d", 3 * 86_400);
         assert_near_secs("7d", 7 * 86_400);
         assert_near_secs("30d", 30 * 86_400);
-        assert_near_secs("unknown", 6 * 3_600);
+        assert_near_secs("unknown", 24 * 3_600);
     }
 }

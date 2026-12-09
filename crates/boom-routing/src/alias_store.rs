@@ -1,7 +1,7 @@
+use boom_db::{q, qa, DbError, DbPool, FromRow};
 use dashmap::DashMap;
 use dashmap::DashSet;
 use serde::Serialize;
-use sqlx::PgPool;
 
 /// Column list for the alias upsert INSERT. Kept as a named const so the
 /// manifest cross-check test (tests::alias_sql_columns_match_manifest_fields)
@@ -20,7 +20,7 @@ pub struct AliasStore {
 }
 
 /// Row from boom_model_alias table.
-#[derive(Debug, sqlx::FromRow, Serialize)]
+#[derive(Debug, FromRow, Serialize)]
 pub struct AliasRow {
     pub alias_name: String,
     pub target_model: String,
@@ -102,6 +102,11 @@ impl AliasStore {
         self.aliases.len()
     }
 
+    /// Whether no aliases are configured.
+    pub fn is_empty(&self) -> bool {
+        self.aliases.is_empty()
+    }
+
     /// Number of hidden aliases.
     pub fn hidden_count(&self) -> usize {
         self.hidden.len()
@@ -112,19 +117,19 @@ impl AliasStore {
     /// Seed aliases from YAML into an EMPTY boom_model_alias table (DB
     /// first-boot import). Rows carry source='yaml' provenance. Runs on the
     /// transaction connection held by the caller (`seed_if_empty`).
-    pub async fn seed_rows_db(
-        conn: &mut sqlx::PgConnection,
+    pub async fn seed_rows_db<E: boom_db::BiExec>(
+        mut conn: E,
         aliases: &[(String, String, bool)],
-    ) -> Result<usize, sqlx::Error> {
+    ) -> Result<usize, DbError> {
         for (alias, target, is_hidden) in aliases {
-            sqlx::query(
+            q(
                 r#"INSERT INTO boom_model_alias (alias_name, target_model, hidden, source)
                    VALUES ($1, $2, $3, 'yaml')"#,
             )
             .bind(alias)
             .bind(target)
             .bind(is_hidden)
-            .execute(&mut *conn)
+            .execute(&mut conn)
             .await?;
         }
 
@@ -133,8 +138,8 @@ impl AliasStore {
     }
 
     /// List all aliases from DB (for dashboard).
-    pub async fn list_all_db(pool: &PgPool) -> Result<Vec<AliasRow>, sqlx::Error> {
-        sqlx::query_as::<_, AliasRow>(
+    pub async fn list_all_db(pool: &DbPool) -> Result<Vec<AliasRow>, DbError> {
+        qa::<AliasRow>(
             r#"SELECT alias_name, target_model, hidden, source, updated_at
                FROM boom_model_alias ORDER BY alias_name"#,
         )
@@ -143,10 +148,10 @@ impl AliasStore {
     }
 
     /// Create or upsert an alias in DB (source='db') and update memory.
-    pub async fn create_db(&self, pool: &PgPool, input: &AliasInput) -> Result<(), sqlx::Error> {
-        boom_core::gaussdb_upsert!(
+    pub async fn create_db(&self, pool: &DbPool, input: &AliasInput) -> Result<(), DbError> {
+        boom_db::gaussdb_upsert!(
             pool,
-            || sqlx::query(
+            || q(
                 r#"UPDATE boom_model_alias
                    SET target_model = $2, hidden = $3, source = 'db', updated_at = NOW()
                    WHERE alias_name = $1"#,
@@ -154,10 +159,10 @@ impl AliasStore {
             .bind(&input.alias_name)
             .bind(&input.target_model)
             .bind(input.hidden),
-            || sqlx::query(ALIAS_UPSERT_INSERT_SQL)
-            .bind(&input.alias_name)
-            .bind(&input.target_model)
-            .bind(input.hidden)
+            || q(ALIAS_UPSERT_INSERT_SQL)
+                .bind(&input.alias_name)
+                .bind(&input.target_model)
+                .bind(input.hidden)
         )?;
 
         self.set_alias(
@@ -165,14 +170,18 @@ impl AliasStore {
             input.target_model.clone(),
             input.hidden,
         );
-        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING)
-            .await;
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
         Ok(())
     }
 
     /// Update an alias in DB and memory.
-    pub async fn update_db(&self, pool: &PgPool, alias_name: &str, input: &AliasInput) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(
+    pub async fn update_db(
+        &self,
+        pool: &DbPool,
+        alias_name: &str,
+        input: &AliasInput,
+    ) -> Result<bool, DbError> {
+        let result = q(
             r#"UPDATE boom_model_alias
                SET target_model = $2, hidden = $3, updated_at = NOW()
                WHERE alias_name = $1"#,
@@ -199,13 +208,11 @@ impl AliasStore {
     }
 
     /// Delete an alias from DB and memory. Returns true if existed.
-    pub async fn delete_db(&self, pool: &PgPool, alias_name: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(
-            r#"DELETE FROM boom_model_alias WHERE alias_name = $1"#,
-        )
-        .bind(alias_name)
-        .execute(pool)
-        .await?;
+    pub async fn delete_db(&self, pool: &DbPool, alias_name: &str) -> Result<bool, DbError> {
+        let result = q(r#"DELETE FROM boom_model_alias WHERE alias_name = $1"#)
+            .bind(alias_name)
+            .execute(pool)
+            .await?;
 
         if result.rows_affected() > 0 {
             self.remove_alias(alias_name);
@@ -218,8 +225,8 @@ impl AliasStore {
     }
 
     /// Snapshot all aliases from DB (for config export).
-    pub async fn snapshot_db(pool: &PgPool) -> Result<Vec<(String, String)>, sqlx::Error> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
+    pub async fn snapshot_db(pool: &DbPool) -> Result<Vec<(String, String)>, DbError> {
+        let rows: Vec<(String, String)> = qa::<(String, String)>(
             r#"SELECT alias_name, target_model FROM boom_model_alias ORDER BY alias_name"#,
         )
         .fetch_all(pool)

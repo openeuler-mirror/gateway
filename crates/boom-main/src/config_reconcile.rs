@@ -21,13 +21,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use boom_config::Config;
+use boom_db::{q, qs, DbError, DbPool};
 use boom_flowcontrol::FlowController;
 use boom_gatekeeper::BlockRuleStore;
 use boom_limiter::{PlanStore, RateLimitPlan};
 use boom_routing::{
-    AliasStore, CostTemplateStore, DeploymentStore, DeploymentInput, RequestRateTracker,
+    AliasStore, CostTemplateStore, DeploymentInput, DeploymentStore, RequestRateTracker,
 };
-use sqlx::PgPool;
 
 // ═══════════════════════════════════════════════════════════
 // Seed (boot-time, one-shot, marker-guarded)
@@ -62,15 +62,15 @@ pub struct SeedOutcome {
 /// as the imports. A crash mid-seed leaves the marker absent and partially
 /// filled tables — the next boot re-runs the per-table empty checks and only
 /// fills the gaps.
-pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<SeedOutcome> {
+pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<SeedOutcome> {
     let mut tx = pool
         .begin()
         .await
         .map_err(|e| anyhow::anyhow!("seed: begin transaction: {}", e))?;
 
-    if let Err(e) = sqlx::query("SELECT pg_advisory_xact_lock($1)")
+    if let Err(e) = q("SELECT pg_advisory_xact_lock($1)")
         .bind(SEED_ADVISORY_LOCK_KEY)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
     {
         tracing::warn!(
@@ -80,9 +80,9 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
     }
 
     let marker: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM boom_config_meta WHERE key = $1")
+        qs("SELECT value FROM boom_config_meta WHERE key = $1")
             .bind(SEED_MARKER_KEY)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut tx)
             .await
             .map_err(|e| anyhow::anyhow!("seed: read marker: {}", e))?;
     if marker.is_some() {
@@ -95,8 +95,8 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
     let mut outcome = SeedOutcome::default();
 
     // ── Deployments ──
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_model_deployment")
-        .fetch_one(&mut *tx)
+    let count: i64 = qs("SELECT COUNT(*) FROM boom_model_deployment")
+        .fetch_one(&mut tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count deployments: {}", e))?;
     if count == 0 {
@@ -108,8 +108,8 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
     }
 
     // ── Aliases ──
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_model_alias")
-        .fetch_one(&mut *tx)
+    let count: i64 = qs("SELECT COUNT(*) FROM boom_model_alias")
+        .fetch_one(&mut tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count aliases: {}", e))?;
     if count == 0 {
@@ -135,8 +135,8 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
     // Same seed semantics as deployments/aliases: once-only on an empty
     // table, marker-gated. The YAML section comes from the export/write-back
     // (disaster-recovery artifact) or hand authoring.
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_model_rollback_target")
-        .fetch_one(&mut *tx)
+    let count: i64 = qs("SELECT COUNT(*) FROM boom_model_rollback_target")
+        .fetch_one(&mut tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count rollback targets: {}", e))?;
     if count == 0 && !config.rollback_targets.is_empty() {
@@ -156,8 +156,8 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
     }
 
     // ── Block rules ──
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_client_block_rule")
-        .fetch_one(&mut *tx)
+    let count: i64 = qs("SELECT COUNT(*) FROM boom_client_block_rule")
+        .fetch_one(&mut tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count block rules: {}", e))?;
     if count == 0 {
@@ -173,8 +173,8 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
     }
 
     // ── Plans (+ default pointers) ──
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_rate_limit_plan")
-        .fetch_one(&mut *tx)
+    let count: i64 = qs("SELECT COUNT(*) FROM boom_rate_limit_plan")
+        .fetch_one(&mut tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count plans: {}", e))?;
     if count == 0 {
@@ -182,10 +182,8 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
         let scratch = Arc::new(PlanStore::new());
         crate::state::load_plans_from_config(&scratch, config);
         let plan_list = scratch.list_plans();
-        let plans: Vec<(String, &RateLimitPlan)> = plan_list
-            .iter()
-            .map(|p| (p.name.clone(), p))
-            .collect();
+        let plans: Vec<(String, &RateLimitPlan)> =
+            plan_list.iter().map(|p| (p.name.clone(), p)).collect();
         let n = PlanStore::seed_plans_db(
             &mut tx,
             &plans,
@@ -200,19 +198,11 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
         // persisted is_default (key plans) but default_team_plan lived only
         // in memory + YAML. Backfill the flag exactly once, before the
         // marker lands. is_default needs no adopt — the old sync maintained
-        // it on every boot.
-        sqlx::query("UPDATE boom_rate_limit_plan SET is_default_team = false WHERE is_default_team")
-            .execute(&mut *tx)
+        // it on every boot. SQL lives in boom-limiter (§3 table ownership).
+        let adopted = PlanStore::adopt_default_team_plan_db(&mut tx, dtp)
             .await
             .map_err(|e| anyhow::anyhow!("seed: adopt default_team_plan: {}", e))?;
-        let adopted = sqlx::query(
-            "UPDATE boom_rate_limit_plan SET is_default_team = true, updated_at = NOW() WHERE name = $1",
-        )
-        .bind(dtp)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed: adopt default_team_plan: {}", e))?;
-        if adopted.rows_affected() == 0 {
+        if adopted == 0 {
             tracing::warn!(
                 plan = %dtp,
                 "default_team_plan not found in DB — team default will be unset"
@@ -221,8 +211,8 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
     }
 
     // ── Cost templates ──
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_cost_template")
-        .fetch_one(&mut *tx)
+    let count: i64 = qs("SELECT COUNT(*) FROM boom_cost_template")
+        .fetch_one(&mut tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count cost templates: {}", e))?;
     if count == 0 {
@@ -233,10 +223,10 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
     }
 
     // ── Marker (last, same transaction) ──
-    sqlx::query("INSERT INTO boom_config_meta (key, value) VALUES ($1, $2)")
+    q("INSERT INTO boom_config_meta (key, value) VALUES ($1, $2)")
         .bind(SEED_MARKER_KEY)
         .bind(serde_json::json!({ "seeded_by": env!("CARGO_PKG_VERSION") }))
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: write marker: {}", e))?;
 
@@ -259,7 +249,7 @@ pub async fn seed_if_empty(pool: &PgPool, config: &Config) -> anyhow::Result<See
 /// Stores the reconciler needs. Cost templates reconcile FIRST because
 /// deployment cost-rate derivation resolves through the CostTemplateStore.
 pub struct ReconcileDeps<'a> {
-    pub pool: &'a PgPool,
+    pub pool: &'a DbPool,
     pub deployment_store: &'a Arc<DeploymentStore>,
     pub alias_store: &'a Arc<AliasStore>,
     pub plan_store: &'a Arc<PlanStore>,
@@ -369,7 +359,7 @@ async fn reconcile_deployments(deps: &ReconcileDeps<'_>) -> anyhow::Result<()> {
 /// No wildcard reload — callers batching several models (reconcile) reload
 /// the wildcard once at the end instead of per model.
 pub async fn apply_model_rows_from_db(
-    pool: &PgPool,
+    pool: &DbPool,
     model_name: &str,
     deployment_store: &Arc<DeploymentStore>,
     flow_controller: &Arc<FlowController>,
@@ -446,7 +436,11 @@ pub async fn apply_model_rows_from_db(
     }
 
     // Per-model quota ratio (newest row wins; reset to 1 when no rows remain).
-    let ratio = rows.last().and_then(|r| r.quota_count_ratio).unwrap_or(1).max(0) as u64;
+    let ratio = rows
+        .last()
+        .and_then(|r| r.quota_count_ratio)
+        .unwrap_or(1)
+        .max(0) as u64;
     deployment_store.set_quota_ratio(model_name, ratio);
 
     // Per-model cost rate from model_info.cost_template — same shared
@@ -454,9 +448,14 @@ pub async fn apply_model_rows_from_db(
     // yields one (set_cost_rate removes the entry on a zero rate).
     let mut applied_cost = false;
     for row in &rows {
-        let Some(info_value) = row.model_info.as_ref() else { continue };
+        let Some(info_value) = row.model_info.as_ref() else {
+            continue;
+        };
         let Ok(info) = serde_json::from_value::<boom_config::ModelInfo>(info_value.clone()) else {
-            tracing::warn!(model = model_name, "failed to parse model_info JSON on deployment row");
+            tracing::warn!(
+                model = model_name,
+                "failed to parse model_info JSON on deployment row"
+            );
             continue;
         };
         if let Some(rate) =
@@ -474,10 +473,7 @@ pub async fn apply_model_rows_from_db(
 /// Rebuild the "*" wildcard key from every enabled serve_not_match deployment
 /// in DB. Called after per-model applies so the wildcard stays in sync
 /// without a full store clear+rebuild.
-pub async fn reload_wildcard_deployments(
-    pool: &PgPool,
-    deployment_store: &Arc<DeploymentStore>,
-) {
+pub async fn reload_wildcard_deployments(pool: &DbPool, deployment_store: &Arc<DeploymentStore>) {
     let rows = match DeploymentStore::load_wildcard_rows(pool).await {
         Ok(r) => r,
         Err(e) => {
@@ -660,10 +656,7 @@ pub(crate) fn deployment_inputs_from_config(config: &Config) -> Vec<DeploymentIn
         .iter()
         .map(|m| m.as_str())
         .collect();
-    let has_explicit_wildcard = config
-        .model_list
-        .iter()
-        .any(|e| e.model_name == "*");
+    let has_explicit_wildcard = config.model_list.iter().any(|e| e.model_name == "*");
 
     let mut inputs: Vec<DeploymentInput> = Vec::new();
     for entry in &config.model_list {
@@ -743,10 +736,10 @@ pub(crate) fn deployment_inputs_from_config(config: &Config) -> Vec<DeploymentIn
 /// An absent YAML section seeds ENABLED: with rules living in DB, "no YAML
 /// section" must not silently switch blocking off.
 pub async fn adopt_blocklist_enabled_db(
-    pool: &PgPool,
+    pool: &DbPool,
     store: &BlockRuleStore,
     config: &Config,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     let yaml_default = config
         .client_blocklist
         .as_ref()
@@ -761,10 +754,10 @@ pub async fn adopt_blocklist_enabled_db(
 /// contact (fresh DB). After that the row is authoritative — the YAML value
 /// only provides the initial seed.
 pub async fn adopt_user_tag_headers_db(
-    pool: &PgPool,
+    pool: &DbPool,
     store: &boom_audit::UserTagStore,
     config: &Config,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     store
         .adopt_headers_db(pool, config.general_settings.user_tag_headers.clone())
         .await?;
@@ -777,10 +770,10 @@ pub async fn adopt_user_tag_headers_db(
 /// malformed row falls back to the seed value (the next dashboard PUT
 /// heals the row).
 pub async fn adopt_rate_limit_fallback_db(
-    pool: &PgPool,
+    pool: &DbPool,
     plan_store: &boom_limiter::PlanStore,
     config: &Config,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     let seed = fallback_from_config(&config.rate_limit);
     let seed_json = serde_json::to_value(&seed).unwrap_or(serde_json::json!({}));
     let value = boom_dashboard::config_kv::adopt_value(
@@ -789,8 +782,8 @@ pub async fn adopt_rate_limit_fallback_db(
         seed_json,
     )
     .await?;
-    let adopted = serde_json::from_value::<boom_limiter::RateLimitFallback>(value)
-        .unwrap_or_else(|e| {
+    let adopted =
+        serde_json::from_value::<boom_limiter::RateLimitFallback>(value).unwrap_or_else(|e| {
             tracing::warn!(
                 error = %e,
                 "malformed rate_limit_fallback KV row — using the YAML seed value"
@@ -844,9 +837,9 @@ impl RouterBehavior {
 /// authoritative — the YAML fields are seed-only. A malformed row falls back
 /// to the seed value wholesale (the next dashboard PUT heals the row).
 pub async fn adopt_router_behavior_db(
-    pool: &PgPool,
+    pool: &DbPool,
     config: &mut Config,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     let seed = RouterBehavior::from_settings(&config.router_settings);
     let seed_json = serde_json::to_value(&seed).unwrap_or(serde_json::json!({}));
     let value = boom_dashboard::config_kv::adopt_value(
@@ -875,9 +868,9 @@ pub async fn adopt_router_behavior_db(
 /// shared policy against its own local segment directory). A malformed row
 /// falls back to the seed value wholesale (the next dashboard PUT heals it).
 pub async fn adopt_prompt_log_retention_db(
-    pool: &PgPool,
+    pool: &DbPool,
     prompt_log: &mut boom_promptlog::PromptLogConfig,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     let seed = prompt_log.retention.clone();
     let seed_json = serde_json::to_value(&seed).unwrap_or(serde_json::json!({}));
     let value = boom_dashboard::config_kv::adopt_value(
@@ -886,13 +879,14 @@ pub async fn adopt_prompt_log_retention_db(
         seed_json,
     )
     .await?;
-    let adopted = serde_json::from_value::<boom_promptlog::RetentionConfig>(value).unwrap_or_else(|e| {
-        tracing::warn!(
-            error = %e,
-            "malformed prompt_log_retention KV row — using the YAML seed values"
-        );
-        seed
-    });
+    let adopted =
+        serde_json::from_value::<boom_promptlog::RetentionConfig>(value).unwrap_or_else(|e| {
+            tracing::warn!(
+                error = %e,
+                "malformed prompt_log_retention KV row — using the YAML seed values"
+            );
+            seed
+        });
     prompt_log.retention = adopted;
     Ok(())
 }
@@ -1087,11 +1081,13 @@ mod tests {
     use super::*;
     use boom_config::ModelVisibility;
 
-    fn entry(allowed_teams: Option<Vec<String>>, visibility: ModelVisibility) -> boom_config::ModelEntry {
-        let mut e: boom_config::ModelEntry = serde_yaml::from_str(
-            "model_name: m\nlitellm_params:\n  model: openai/gpt-4",
-        )
-        .expect("parse entry");
+    fn entry(
+        allowed_teams: Option<Vec<String>>,
+        visibility: ModelVisibility,
+    ) -> boom_config::ModelEntry {
+        let mut e: boom_config::ModelEntry =
+            serde_yaml::from_str("model_name: m\nlitellm_params:\n  model: openai/gpt-4")
+                .expect("parse entry");
         e.allowed_teams = allowed_teams;
         e.visibility = visibility;
         e
@@ -1103,7 +1099,10 @@ mod tests {
         // Empty ACL list without an explicit visibility: config residue from
         // older exports — must stay Normal, not privatize the model.
         assert_eq!(
-            effective_yaml_visibility(&entry(Some(Vec::new()), ModelVisibility::Normal), &no_legacy),
+            effective_yaml_visibility(
+                &entry(Some(Vec::new()), ModelVisibility::Normal),
+                &no_legacy
+            ),
             ModelVisibility::Normal
         );
     }
@@ -1120,7 +1119,10 @@ mod tests {
         );
         // An explicit private stays private even with an empty list.
         assert_eq!(
-            effective_yaml_visibility(&entry(Some(Vec::new()), ModelVisibility::Private), &no_legacy),
+            effective_yaml_visibility(
+                &entry(Some(Vec::new()), ModelVisibility::Private),
+                &no_legacy
+            ),
             ModelVisibility::Private
         );
         // Explicit public wins over a stale ACL.

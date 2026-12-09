@@ -14,8 +14,8 @@
 /// Usage:
 /// ```ignore
 /// gaussdb_upsert(pool,
-///     || sqlx::query("UPDATE t SET v=$2 WHERE id=$1").bind(id).bind(&val),
-///     || sqlx::query("INSERT INTO t (id,v) VALUES ($1,$2)").bind(id).bind(&val),
+///     || boom_db::q("UPDATE t SET v=$2 WHERE id=$1").bind(id).bind(&val),
+///     || boom_db::q("INSERT INTO t (id,v) VALUES ($1,$2)").bind(id).bind(&val),
 /// ).await?;
 /// ```
 #[macro_export]
@@ -28,7 +28,7 @@ macro_rules! gaussdb_upsert {
                 ($update_fn)().execute($pool).await?;
             }
         }
-        Ok::<(), sqlx::Error>(())
+        Ok::<(), $crate::DbError>(())
     }};
 }
 
@@ -46,22 +46,21 @@ macro_rules! gaussdb_upsert {
 /// Usage:
 /// ```ignore
 /// gaussdb_upsert_tx!(tx,
-///     || sqlx::query("UPDATE t SET v=v+$2 WHERE id=$1").bind(id).bind(&delta),
-///     || sqlx::query("INSERT INTO t (id,v) VALUES ($1,$2)").bind(id).bind(&delta),
+///     || boom_db::q("UPDATE t SET v=v+$2 WHERE id=$1").bind(id).bind(&delta),
+///     || boom_db::q("INSERT INTO t (id,v) VALUES ($1,$2)").bind(id).bind(&delta),
 /// )?;
 /// ```
 #[macro_export]
 macro_rules! gaussdb_upsert_tx {
     ($tx:expr, $update_fn:expr, $insert_fn:expr) => {{
-        let updated = ($update_fn)().execute(&mut *$tx).await?;
+        let updated = ($update_fn)().execute(&mut $tx).await?;
         if updated.rows_affected() == 0 {
-            sqlx::query("SAVEPOINT boom_upsert").execute(&mut *$tx).await?;
-            let outcome: Result<(), sqlx::Error> = match ($insert_fn)()
-                .execute(&mut *$tx)
-                .await
-            {
-                Ok(_) => sqlx::query("RELEASE SAVEPOINT boom_upsert")
-                    .execute(&mut *$tx)
+            $crate::q("SAVEPOINT boom_upsert")
+                .execute(&mut $tx)
+                .await?;
+            let outcome: Result<(), $crate::DbError> = match ($insert_fn)().execute(&mut $tx).await {
+                Ok(_) => $crate::q("RELEASE SAVEPOINT boom_upsert")
+                    .execute(&mut $tx)
                     .await
                     .map(|_| ()),
                 Err(insert_err) => {
@@ -69,10 +68,10 @@ macro_rules! gaussdb_upsert_tx {
                     // failure — either way restore the transaction, then let
                     // the UPDATE decide: row present ⇒ race, delta semantics
                     // land correctly; row absent ⇒ surface the INSERT error.
-                    sqlx::query("ROLLBACK TO SAVEPOINT boom_upsert")
-                        .execute(&mut *$tx)
+                    $crate::q("ROLLBACK TO SAVEPOINT boom_upsert")
+                        .execute(&mut $tx)
                         .await?;
-                    let res = ($update_fn)().execute(&mut *$tx).await?;
+                    let res = ($update_fn)().execute(&mut $tx).await?;
                     if res.rows_affected() == 0 {
                         Err(insert_err)
                     } else {
@@ -82,6 +81,6 @@ macro_rules! gaussdb_upsert_tx {
             };
             outcome?;
         }
-        Ok::<(), sqlx::Error>(())
+        Ok::<(), $crate::DbError>(())
     }};
 }

@@ -192,11 +192,9 @@ impl RequestSpan {
         max_body_bytes: usize,
         capture_tool_details: bool,
     ) {
-        if let Some(messages) = crate::genai::convert_input_messages(
-            &self.api_path,
-            body.as_ref(),
-            max_body_bytes,
-        ) {
+        if let Some(messages) =
+            crate::genai::convert_input_messages(&self.api_path, body.as_ref(), max_body_bytes)
+        {
             self.set_structured_attribute(INPUT_MESSAGES_KEY, messages.messages);
             self.stamp_truncation(
                 INPUT_MESSAGES_KEY,
@@ -223,11 +221,7 @@ impl RequestSpan {
         max_body_bytes: usize,
         capture_tool_details: bool,
     ) {
-        match crate::genai::convert_input_messages(
-            &self.api_path,
-            body.as_ref(),
-            max_body_bytes,
-        ) {
+        match crate::genai::convert_input_messages(&self.api_path, body.as_ref(), max_body_bytes) {
             Some(messages) => {
                 self.set_structured_attribute(INPUT_MESSAGES_KEY, messages.messages);
                 self.stamp_truncation(
@@ -262,7 +256,10 @@ impl RequestSpan {
             .map(UpstreamAttempt::payload_bytes)
             .sum();
         let current: usize = attempts.iter().map(UpstreamAttempt::payload_bytes).sum();
-        self.body_bytes = self.body_bytes.saturating_sub(previous).saturating_add(current);
+        self.body_bytes = self
+            .body_bytes
+            .saturating_sub(previous)
+            .saturating_add(current);
         self.upstream_attempts = attempts;
     }
 
@@ -399,7 +396,10 @@ impl RequestSpan {
             .iter()
             .map(|reason| serde_json::Value::String(reason.clone()))
             .collect();
-        self.set_structured_attribute("gen_ai.response.finish_reasons", serde_json::Value::Array(values));
+        self.set_structured_attribute(
+            "gen_ai.response.finish_reasons",
+            serde_json::Value::Array(values),
+        );
     }
 
     pub fn set_queue_wait_ms(&mut self, ms: u64) {
@@ -440,7 +440,11 @@ impl RequestSpan {
             return;
         }
         let duration = self.duration_ms.or_else(|| {
-            Some(self.end_time_unix_nano.saturating_sub(self.start_time_unix_nano) / 1_000_000)
+            Some(
+                self.end_time_unix_nano
+                    .saturating_sub(self.start_time_unix_nano)
+                    / 1_000_000,
+            )
         });
         if let Some(d) = duration {
             self.duration_ms = Some(d);
@@ -527,7 +531,7 @@ impl std::io::Write for BoundedJsonWriter {
         if self.buf.len() + buf.len() > self.cap {
             let room = self.cap - self.buf.len();
             self.buf.extend_from_slice(&buf[..room]);
-            return Err(std::io::Error::new(std::io::ErrorKind::Other, "body exceeds cap"));
+            return Err(std::io::Error::other("body exceeds cap"));
         }
         self.buf.extend_from_slice(buf);
         Ok(buf.len())
@@ -559,10 +563,8 @@ mod tests {
     use crate::context::parse_traceparent;
 
     fn make_w3c() -> W3cContext {
-        let mut ctx = parse_traceparent(
-            "00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01",
-        )
-        .unwrap();
+        let mut ctx =
+            parse_traceparent("00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01").unwrap();
         ctx.trace_state = "opencode_user_id=demo_user".to_string();
         ctx
     }
@@ -724,10 +726,7 @@ mod tests {
         let big = "x".repeat(10_000);
         let req = Arc::new(serde_json::json!({"prompt": big}));
         span.set_llm_request(req, 0, false);
-        assert!(matches!(
-            span.attributes[0].1,
-            SpanAttributeValue::Json(_)
-        ));
+        assert!(matches!(span.attributes[0].1, SpanAttributeValue::Json(_)));
     }
 
     #[test]
@@ -799,7 +798,10 @@ mod tests {
         }];
         span.record_upstream_attempts(attempts.clone());
         let stamped_once = span.estimated_bytes();
-        assert!(stamped_once > baseline, "first stamp must grow the estimate");
+        assert!(
+            stamped_once > baseline,
+            "first stamp must grow the estimate"
+        );
 
         // Re-stamping the same attempts is a replacement, not an addition.
         span.record_upstream_attempts(attempts);
@@ -811,10 +813,13 @@ mod tests {
 
         // Replacing with nothing restores the pre-attempt baseline.
         span.record_upstream_attempts(Vec::new());
-        assert_eq!(span.estimated_bytes(), baseline, "empty replacement must restore the baseline");
+        assert_eq!(
+            span.estimated_bytes(),
+            baseline,
+            "empty replacement must restore the baseline"
+        );
     }
 }
-
 
 #[cfg(test)]
 mod genai_attribute_tests {
@@ -822,10 +827,8 @@ mod genai_attribute_tests {
     use crate::context::parse_traceparent;
 
     fn make_w3c() -> W3cContext {
-        let mut ctx = parse_traceparent(
-            "00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01",
-        )
-        .unwrap();
+        let mut ctx =
+            parse_traceparent("00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01").unwrap();
         ctx.trace_state = "opencode_user_id=demo_user".to_string();
         ctx
     }
@@ -843,10 +846,14 @@ mod genai_attribute_tests {
             true,
         );
         let before = span.estimated_bytes();
-        span.set_structured_attribute("gen_ai.response.finish_reasons", serde_json::json!(["stop"]));
+        span.set_structured_attribute(
+            "gen_ai.response.finish_reasons",
+            serde_json::json!(["stop"]),
+        );
         assert!(span.estimated_bytes() > before);
         let snapshot = span.to_snapshot();
-        let value = serde_json::to_value(snapshot).expect("snapshot serializes structured attributes");
+        let value =
+            serde_json::to_value(snapshot).expect("snapshot serializes structured attributes");
         assert!(value.get("attributes").is_some());
     }
 
@@ -978,7 +985,9 @@ mod genai_attribute_tests {
 
         let mut stale = make_span("/v1/chat/completions");
         stale.set_llm_request(
-            Arc::new(serde_json::json!({"messages": [{"role": "user", "content": "x".repeat(500)}]})),
+            Arc::new(
+                serde_json::json!({"messages": [{"role": "user", "content": "x".repeat(500)}]}),
+            ),
             64,
             false,
         );

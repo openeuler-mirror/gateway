@@ -207,12 +207,24 @@ impl Default for DeploymentHealthCheckSettings {
     }
 }
 
-fn default_health_check_path() -> String { "/metric".to_string() }
-fn default_failure_threshold() -> u32 { 3 }
-fn default_recovery_threshold() -> u32 { 2 }
-fn default_offline_check_interval_secs() -> u64 { 30 }
-fn default_recovery_check_interval_secs() -> u64 { 60 }
-fn default_request_failure_threshold() -> u32 { 3 }
+fn default_health_check_path() -> String {
+    "/metric".to_string()
+}
+fn default_failure_threshold() -> u32 {
+    3
+}
+fn default_recovery_threshold() -> u32 {
+    2
+}
+fn default_offline_check_interval_secs() -> u64 {
+    30
+}
+fn default_recovery_check_interval_secs() -> u64 {
+    60
+}
+fn default_request_failure_threshold() -> u32 {
+    3
+}
 
 /// Re-export of `boom_core::types::PlanType` so config consumers don't need
 /// to depend on boom-limiter. Defined in boom-core as the single source of truth.
@@ -249,10 +261,7 @@ pub struct PlanConfig {
     pub rpm_limit: Option<u64>,
     #[serde(default)]
     pub tpm_limit: Option<u64>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_window_limit_vec"
-    )]
+    #[serde(default, deserialize_with = "deserialize_window_limit_vec")]
     pub window_limits: Vec<WindowLimit>,
     #[serde(default)]
     pub total_token_limit: Option<u64>,
@@ -289,10 +298,7 @@ pub struct ScheduleSlotConfig {
     pub rpm_limit: Option<u64>,
     #[serde(default)]
     pub tpm_limit: Option<u64>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_window_limit_vec"
-    )]
+    #[serde(default, deserialize_with = "deserialize_window_limit_vec")]
     pub window_limits: Vec<WindowLimit>,
 }
 
@@ -555,7 +561,7 @@ where
     }))
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct GeneralSettings {
     /// Master key for admin access.
     pub master_key: Option<String>,
@@ -583,7 +589,11 @@ pub struct GeneralSettings {
     /// key is shared by multiple users. None/empty disables extraction.
     /// Display-only attribution — must never participate in auth/routing
     /// decisions.
-    #[serde(default, alias = "user_tag_header", deserialize_with = "string_or_vec_opt")]
+    #[serde(
+        default,
+        alias = "user_tag_header",
+        deserialize_with = "string_or_vec_opt"
+    )]
     pub user_tag_headers: Option<Vec<String>>,
     /// DEPRECATED — superseded by per-model `visibility: public`
     /// (see [`ModelVisibility`]). Kept for YAML backward compatibility: on
@@ -621,9 +631,15 @@ pub struct ResponsesStoreSettings {
     #[serde(default)]
     pub force_persist: bool,
 }
-fn default_responses_enabled() -> bool { true }
-fn default_responses_ttl_secs() -> u64 { 2_592_000 }
-fn default_responses_max_history_items() -> usize { 1000 }
+fn default_responses_enabled() -> bool {
+    true
+}
+fn default_responses_ttl_secs() -> u64 {
+    2_592_000
+}
+fn default_responses_max_history_items() -> usize {
+    1000
+}
 impl Default for ResponsesStoreSettings {
     fn default() -> Self {
         Self {
@@ -668,14 +684,30 @@ pub struct ResponsesWsSettings {
     #[serde(default = "default_responses_ws_max_connections_per_key")]
     pub max_connections_per_key: usize,
 }
-fn default_responses_ws_enabled() -> bool { false }
-fn default_responses_ws_max_outstanding_requests() -> usize { 64 }
-fn default_responses_ws_max_outstanding_bytes() -> usize { 12 * 1024 * 1024 }
-fn default_responses_ws_max_session_lanes() -> usize { 128 }
-fn default_responses_ws_max_stream_event_bytes() -> usize { 256 * 1024 }
-fn default_responses_ws_outbound_buffer() -> usize { 64 }
-fn default_responses_ws_send_timeout_ms() -> u64 { 10_000 }
-fn default_responses_ws_max_connections_per_key() -> usize { 4 }
+fn default_responses_ws_enabled() -> bool {
+    false
+}
+fn default_responses_ws_max_outstanding_requests() -> usize {
+    64
+}
+fn default_responses_ws_max_outstanding_bytes() -> usize {
+    12 * 1024 * 1024
+}
+fn default_responses_ws_max_session_lanes() -> usize {
+    128
+}
+fn default_responses_ws_max_stream_event_bytes() -> usize {
+    256 * 1024
+}
+fn default_responses_ws_outbound_buffer() -> usize {
+    64
+}
+fn default_responses_ws_send_timeout_ms() -> u64 {
+    10_000
+}
+fn default_responses_ws_max_connections_per_key() -> usize {
+    4
+}
 impl Default for ResponsesWsSettings {
     fn default() -> Self {
         Self {
@@ -687,21 +719,6 @@ impl Default for ResponsesWsSettings {
             outbound_buffer: default_responses_ws_outbound_buffer(),
             send_timeout_ms: default_responses_ws_send_timeout_ms(),
             max_connections_per_key: default_responses_ws_max_connections_per_key(),
-        }
-    }
-}
-
-impl Default for GeneralSettings {
-    fn default() -> Self {
-        Self {
-            master_key: None,
-            database_url: None,
-            dashboard_session_secret: None,
-            _legacy_store_model_in_db: false,
-            user_tag_headers: None,
-            public_models: Vec::new(),
-            responses_store: None,
-            responses_ws: None,
         }
     }
 }
@@ -756,7 +773,7 @@ impl ModelGroupAlias {
 /// only carries the identification patterns used by the final-error 400
 /// passthrough and the stage2 context capability gate — they are NOT an
 /// on/off switch.
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct RollbackSettings {
     /// Identification patterns — new flat home (`rollback.patterns`).
     /// Each entry is matched against the upstream error `code` first
@@ -786,15 +803,6 @@ impl RollbackSettings {
             &self.patterns
         } else {
             &self.context.patterns
-        }
-    }
-}
-
-impl Default for RollbackSettings {
-    fn default() -> Self {
-        Self {
-            patterns: Vec::new(),
-            context: ContextRollbackSettings::default(),
         }
     }
 }
@@ -860,7 +868,10 @@ pub struct RouterSettings {
     /// per-request at the scoring stage. Default: 20.
     /// (serde alias keeps the old `key_affinity_rebalance_threshold` name
     /// working for existing configs.)
-    #[serde(default = "default_rebalance_threshold", alias = "key_affinity_rebalance_threshold")]
+    #[serde(
+        default = "default_rebalance_threshold",
+        alias = "key_affinity_rebalance_threshold"
+    )]
     pub rebalance_threshold: u8,
     /// KV-cache aware routing settings.
     #[serde(default)]
@@ -1193,13 +1204,13 @@ impl Config {
         // sections plug in without growing this method.
         for entry in &self.model_list {
             let params = &entry.litellm_params;
-            boom_core::request_defaults::validate_for_model(&params.model, &params.request_defaults)
-                .map_err(|err| {
-                    GatewayError::ConfigError(format!(
-                        "model_list entry '{}': {err}",
-                        entry.model_name
-                    ))
-                })?;
+            boom_core::request_defaults::validate_for_model(
+                &params.model,
+                &params.request_defaults,
+            )
+            .map_err(|err| {
+                GatewayError::ConfigError(format!("model_list entry '{}': {err}", entry.model_name))
+            })?;
         }
         self.router_settings.kvc_aware.validate()?;
         if self
@@ -1260,7 +1271,10 @@ pub fn parse_and_validate_config_str(content: &str) -> Result<Config, GatewayErr
         p.api_key = p.api_key.take().map(|v| resolve_env_value(&v));
         p.api_base = p.api_base.take().map(|v| resolve_env_value(&v));
         p.aws_access_key_id = p.aws_access_key_id.take().map(|v| resolve_env_value(&v));
-        p.aws_secret_access_key = p.aws_secret_access_key.take().map(|v| resolve_env_value(&v));
+        p.aws_secret_access_key = p
+            .aws_secret_access_key
+            .take()
+            .map(|v| resolve_env_value(&v));
         for v in p.headers.values_mut() {
             *v = resolve_env_value(v);
         }
@@ -1268,7 +1282,10 @@ pub fn parse_and_validate_config_str(content: &str) -> Result<Config, GatewayErr
 
     // Validate the shared rebalance threshold when a policy that uses it is
     // active (key_affinity applies it per-key; kvc_aware at scoring stage).
-    if matches!(config.router_settings.schedule_policy.as_str(), "key_affinity" | "kvc_aware") {
+    if matches!(
+        config.router_settings.schedule_policy.as_str(),
+        "key_affinity" | "kvc_aware"
+    ) {
         let t = config.router_settings.rebalance_threshold;
         if t == 0 || t > 100 {
             return Err(GatewayError::ConfigError(format!(
@@ -1362,8 +1379,9 @@ pub fn bootstrap_from_env() -> Result<Config, GatewayError> {
         serde_yaml::Value::Mapping(general),
     );
 
-    let config: Config = serde_yaml::from_value(serde_yaml::Value::Mapping(root))
-        .map_err(|e| GatewayError::ConfigError(format!("Failed to build bootstrap config: {}", e)))?;
+    let config: Config = serde_yaml::from_value(serde_yaml::Value::Mapping(root)).map_err(|e| {
+        GatewayError::ConfigError(format!("Failed to build bootstrap config: {}", e))
+    })?;
     config.validate()?;
 
     tracing::info!(
@@ -1387,7 +1405,7 @@ fn resolve_env_vars_in_text(text: &str) -> String {
                     result.push_str(
                         &env::var(var_name).unwrap_or_else(|_| format!("${{{}}}", var_name)),
                     );
-                    while let Some((j, _)) = chars.next() {
+                    for (j, _) in chars.by_ref() {
                         if j >= end {
                             break;
                         }
@@ -1501,7 +1519,10 @@ pub fn write_yaml_string_atomic(path: &str, yaml_str: &str) -> Result<(), Gatewa
         .truncate(true)
         .open(path)
         .map_err(|e| {
-            GatewayError::ConfigError(format!("Failed to open target for overwrite {}: {}", path, e))
+            GatewayError::ConfigError(format!(
+                "Failed to open target for overwrite {}: {}",
+                path, e
+            ))
         })?;
 
     use std::io::Write;
@@ -1550,7 +1571,10 @@ pub fn set_yaml_path(
             return Ok(());
         }
         if !mapping.contains_key(&key) {
-            mapping.insert(key.clone(), serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+            mapping.insert(
+                key.clone(),
+                serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+            );
         }
         current = mapping.get_mut(&key).unwrap();
     }
@@ -1733,7 +1757,7 @@ pub fn merge_yaml_path(
             }
             return Ok(());
         }
-        let needs_map = mapping.get(&key).map_or(true, |v| v.is_null());
+        let needs_map = mapping.get(&key).is_none_or(|v| v.is_null());
         if needs_map {
             mapping.insert(
                 key.clone(),
@@ -1820,14 +1844,23 @@ mod tests {
         assert!(bootstrap_from_env().is_err());
         env::remove_var(key);
 
-        env::set_var(db, "postgres://__YOUR_DB_USER__:__YOUR_DB_PASSWORD__@__YOUR_DB_HOST__/__YOUR_DB_NAME__");
+        env::set_var(
+            db,
+            "postgres://__YOUR_DB_USER__:__YOUR_DB_PASSWORD__@__YOUR_DB_HOST__/__YOUR_DB_NAME__",
+        );
         assert!(bootstrap_from_env().is_err());
         env::remove_var(db);
 
         env::set_var(key, "__YOUR_API_KEY__");
-        env::set_var(db, "postgres://__YOUR_DB_USER__:__YOUR_DB_PASSWORD__@__YOUR_DB_HOST__/__YOUR_DB_NAME__");
+        env::set_var(
+            db,
+            "postgres://__YOUR_DB_USER__:__YOUR_DB_PASSWORD__@__YOUR_DB_HOST__/__YOUR_DB_NAME__",
+        );
         let cfg = bootstrap_from_env().expect("both vars set");
-        assert_eq!(cfg.general_settings.master_key.as_deref(), Some("__YOUR_API_KEY__"));
+        assert_eq!(
+            cfg.general_settings.master_key.as_deref(),
+            Some("__YOUR_API_KEY__")
+        );
         assert_eq!(
             cfg.general_settings.database_url.as_deref(),
             Some("postgres://__YOUR_DB_USER__:__YOUR_DB_PASSWORD__@__YOUR_DB_HOST__/__YOUR_DB_NAME__")
@@ -1848,7 +1881,11 @@ mod tests {
         // Anthropic, empirically verified).
         let cfg: Config = serde_yaml::from_str("server:\n  port: 4000\n").unwrap();
         let pats = &cfg.router_settings.rollback.context.patterns;
-        assert!(pats.contains(&"code:InputTokenExceeded".to_string()), "{:?}", pats);
+        assert!(
+            pats.contains(&"code:InputTokenExceeded".to_string()),
+            "{:?}",
+            pats
+        );
         assert!(pats.iter().any(|p| p.contains("maximum context length")));
 
         // Custom patterns round-trip.
@@ -1858,9 +1895,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             cfg.router_settings.rollback.context.patterns,
-            vec!["code:SomeCode".to_string(), "prompt is too long".to_string()]
+            vec![
+                "code:SomeCode".to_string(),
+                "prompt is too long".to_string()
+            ]
         );
-
     }
 
     #[test]
@@ -2013,18 +2052,30 @@ mod tests {
 
         // router_ttl_secs: 0 = valid (disables TTL prune); negative / NaN / ±∞ → reject.
         config.router_settings.kvc_aware.router_ttl_secs = 0.0;
-        assert!(config.validate().is_ok(), "router_ttl_secs=0 should be valid (disables TTL)");
+        assert!(
+            config.validate().is_ok(),
+            "router_ttl_secs=0 should be valid (disables TTL)"
+        );
         config.router_settings.kvc_aware.router_ttl_secs = -1.0;
-        assert!(config.validate().is_err(), "negative ttl should be rejected");
+        assert!(
+            config.validate().is_err(),
+            "negative ttl should be rejected"
+        );
         config.router_settings.kvc_aware.router_ttl_secs = f64::NAN;
         assert!(config.validate().is_err(), "NaN ttl should be rejected");
         config.router_settings.kvc_aware.router_ttl_secs = f64::INFINITY;
-        assert!(config.validate().is_err(), "infinite ttl should be rejected");
+        assert!(
+            config.validate().is_err(),
+            "infinite ttl should be rejected"
+        );
         config.router_settings.kvc_aware.router_ttl_secs = 120.0;
 
         // max_blocks = 0 → reject (silent 500_000 fallback otherwise).
         config.router_settings.kvc_aware.max_blocks = 0;
-        assert!(config.validate().is_err(), "max_blocks=0 should be rejected");
+        assert!(
+            config.validate().is_err(),
+            "max_blocks=0 should be rejected"
+        );
         config.router_settings.kvc_aware.max_blocks = 500_000;
     }
 
@@ -2228,7 +2279,9 @@ general_settings:
         // File should exist with expected content; no .tmp leftover.
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("127.0.0.1"));
-        assert!(!std::path::Path::exists(path.with_extension("yaml.tmp").as_ref()));
+        assert!(!std::path::Path::exists(
+            path.with_extension("yaml.tmp").as_ref()
+        ));
 
         let _ = std::fs::remove_file(&path);
     }
@@ -2399,7 +2452,10 @@ report_filter:
         assert!(!cfg.propagate_only);
         assert!(!cfg.capture_body);
         assert_eq!(cfg.max_body_bytes, 4096);
-        assert_eq!(cfg.report_filter.tracestate_keys, vec!["opencode_user_id".to_string()]);
+        assert_eq!(
+            cfg.report_filter.tracestate_keys,
+            vec!["opencode_user_id".to_string()]
+        );
         assert_eq!(cfg.report_filter.trace_id_regex.as_deref(), Some("^abc"));
         assert!(!cfg.metrics.enabled);
     }
@@ -2413,10 +2469,8 @@ report_filter:
 
     #[test]
     fn trace_config_parses_export_without_traceparent() {
-        let cfg: Config = serde_yaml::from_str(
-            "trace:\n  export_without_traceparent: true\n",
-        )
-        .unwrap();
+        let cfg: Config =
+            serde_yaml::from_str("trace:\n  export_without_traceparent: true\n").unwrap();
         assert!(cfg.trace.expect("trace section").export_without_traceparent);
 
         let cfg: TraceConfig = serde_yaml::from_str("enabled: true\n").unwrap();
@@ -2425,10 +2479,7 @@ report_filter:
 
     #[test]
     fn trace_config_parses_capture_tool_details() {
-        let cfg: Config = serde_yaml::from_str(
-            "trace:\n  capture_tool_details: true\n",
-        )
-        .unwrap();
+        let cfg: Config = serde_yaml::from_str("trace:\n  capture_tool_details: true\n").unwrap();
         assert!(cfg.trace.expect("trace section").capture_tool_details);
 
         let cfg: Config = serde_yaml::from_str("trace:\n  enabled: true\n").unwrap();
@@ -2514,7 +2565,11 @@ mod write_yaml_tests {
         write_yaml_atomic(path.to_str().unwrap(), &value).expect("write should succeed");
 
         let written = fs::read_to_string(&path).unwrap();
-        assert_eq!(written.len(), 10 + 1, "must truncate to new length (+ newline)");
+        assert_eq!(
+            written.len(),
+            10 + 1,
+            "must truncate to new length (+ newline)"
+        );
         assert!(written.chars().all(|c| c == 'y' || c == '\n'));
     }
 
@@ -2766,13 +2821,11 @@ client_blocklist:
         assert_eq!(cfg.quota_sync.effective_interval_secs(), 60);
         // In-band value passes through; out-of-band values clamp to the
         // 30–600s boundaries (never a hot loop, never silently disabled).
-        let cfg: Config =
-            serde_yaml::from_str("quota_sync: { interval_secs: 45 }\n").unwrap();
+        let cfg: Config = serde_yaml::from_str("quota_sync: { interval_secs: 45 }\n").unwrap();
         assert_eq!(cfg.quota_sync.effective_interval_secs(), 45);
         let cfg: Config = serde_yaml::from_str("quota_sync: { interval_secs: 1 }\n").unwrap();
         assert_eq!(cfg.quota_sync.effective_interval_secs(), 30);
-        let cfg: Config =
-            serde_yaml::from_str("quota_sync: { interval_secs: 99999 }\n").unwrap();
+        let cfg: Config = serde_yaml::from_str("quota_sync: { interval_secs: 99999 }\n").unwrap();
         assert_eq!(cfg.quota_sync.effective_interval_secs(), 600);
     }
 }
@@ -2995,9 +3048,7 @@ prompt_log:
         merge_yaml_path(
             &mut root,
             &["prompt_log"],
-            yaml(
-                "dir: /mnt/logs/node1\notlp:\n  endpoint: http://collector.internal:4318\n",
-            ),
+            yaml("dir: /mnt/logs/node1\notlp:\n  endpoint: http://collector.internal:4318\n"),
         )
         .unwrap();
         assert_eq!(
@@ -3016,7 +3067,10 @@ prompt_log:
             serde_yaml::Value::String("/mnt/logs/override".to_owned()),
         )
         .unwrap();
-        assert_eq!(root["prompt_log"]["dir"].as_str(), Some("/mnt/logs/override"));
+        assert_eq!(
+            root["prompt_log"]["dir"].as_str(),
+            Some("/mnt/logs/override")
+        );
 
         env::remove_var(var_a);
         env::remove_var(var_b);
@@ -3098,7 +3152,6 @@ prompt_log:
             .to_string();
         assert!(err.contains("max_blocks"), "{err}");
     }
-
 }
 /// YAML compatibility: `rollback_targets` accepts both a single string and
 /// a list of strings per model — a single value is wrapped into a Vec.

@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 boom-core = { path = "../boom-core" }
+boom-db = { path = "../boom-db" }
 boom-state = { path = "../boom-state" }
 async-trait = { workspace = true }
 tokio = { workspace = true }
@@ -15,6 +16,7 @@ thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 futures = { workspace = true }
+# FromRow derive 生成代码引用 ::sqlx 绝对路径——仅链接用途，源码零 sqlx 引用
 sqlx = { workspace = true }
 rust_decimal = { workspace = true }
 
@@ -22,3 +24,5 @@ rust_decimal = { workspace = true }
 # dev-only: manifest cross-check test (plan SQL columns vs field registry).
 # boom-config is a leaf crate, so this adds no cycle.
 boom-config = { path = "../boom-config" }
+[lints]
+workspace = true

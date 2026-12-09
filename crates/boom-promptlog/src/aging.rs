@@ -45,8 +45,7 @@ pub fn enforce_once(store: &SegmentStore, cfg: &RetentionConfig) -> io::Result<A
     }
 
     if cfg.max_age_days > 0 {
-        let cutoff =
-            chrono::Utc::now().timestamp_millis() - cfg.max_age_days as i64 * 86_400_000;
+        let cutoff = chrono::Utc::now().timestamp_millis() - cfg.max_age_days as i64 * 86_400_000;
         for meta in store.sealed_metas() {
             if meta.last_ts_ms < cutoff {
                 delete_one(store, &meta, &mut report, "aged out");
@@ -93,12 +92,7 @@ pub fn enforce_once(store: &SegmentStore, cfg: &RetentionConfig) -> io::Result<A
     Ok(report)
 }
 
-fn delete_one(
-    store: &SegmentStore,
-    meta: &SealedMeta,
-    report: &mut AgingReport,
-    reason: &str,
-) {
+fn delete_one(store: &SegmentStore, meta: &SealedMeta, report: &mut AgingReport, reason: &str) {
     if let Err(why) = validate_candidate(store, meta) {
         tracing::warn!(
             path = ?meta.path,
@@ -222,7 +216,6 @@ mod tests {
             max_age_days: 7,
             max_total_gb: 1,
             disk_pct_watermark: 90,
-            ..Default::default()
         };
         let report = enforce_once(&store, &cfg).unwrap();
         assert_eq!(report.deleted_segments, 0);

@@ -359,7 +359,7 @@ async fn run(cmd: RunArgs) -> anyhow::Result<()> {
             // drop 会杀子进程（kill_on_drop）+ 停 PG（PostgresInstance::Drop）——现场必须泄漏
             std::mem::forget(env);
         } else {
-            env.teardown();
+            env.teardown().await;
         }
         }
     }

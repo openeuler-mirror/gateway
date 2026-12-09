@@ -14,9 +14,7 @@ use crate::otlp_export::TraceExporter;
 use crate::span::{RequestSpan, UpstreamAttempt};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use boom_core::trace::{
-    ExporterStatusSnapshot, ProbeResult, TraceApi, TraceSnapshot,
-};
+use boom_core::trace::{ExporterStatusSnapshot, ProbeResult, TraceApi, TraceSnapshot};
 use dashmap::DashMap;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -150,8 +148,7 @@ impl TraceRegistry {
             }
             let g = self.otlp.load();
             if let Some(old) = g.as_ref() {
-                let bound =
-                    std::time::Duration::from_secs(config.timeout_secs.max(1) + 2);
+                let bound = std::time::Duration::from_secs(config.timeout_secs.max(1) + 2);
                 let _ = tokio::time::timeout(bound, old.flush()).await;
             }
             self.otlp.store(Arc::new(None));
@@ -204,11 +201,7 @@ impl TraceRegistry {
     /// `GET /metrics`. `None` when the channel is disabled — the handler
     /// answers 404 so a stale scrape config surfaces as target-down.
     pub fn prometheus_text(&self) -> Option<String> {
-        if let Some(m) = self.metrics.load().as_ref() {
-            Some(m.render())
-        } else {
-            None
-        }
+        self.metrics.load().as_ref().as_ref().map(|m| m.render())
     }
 
     /// Whether the trace channel is enabled. Read at every request ingress
@@ -435,7 +428,12 @@ impl TraceApi for TraceRegistry {
             recent: self
                 .recent_ring
                 .lock()
-                .map(|ring| ring.snapshot().into_iter().map(|s| s.to_snapshot()).collect())
+                .map(|ring| {
+                    ring.snapshot()
+                        .into_iter()
+                        .map(|s| s.to_snapshot())
+                        .collect()
+                })
                 .unwrap_or_default(),
             total_spans_started: self.total_started.load(Ordering::Relaxed),
             total_spans_finalized: self.total_finalized.load(Ordering::Relaxed),
@@ -491,10 +489,8 @@ mod tests {
     use boom_core::trace::SpanStatus;
 
     fn make_w3c() -> W3cContext {
-        let mut ctx = parse_traceparent(
-            "00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01",
-        )
-        .unwrap();
+        let mut ctx =
+            parse_traceparent("00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01").unwrap();
         ctx.trace_state = "opencode_user_id=demo_user".to_string();
         ctx
     }

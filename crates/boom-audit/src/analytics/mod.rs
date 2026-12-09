@@ -24,13 +24,20 @@ use std::{
 };
 
 use arc_swap::ArcSwapOption;
+use boom_db::DbError;
 use chrono::Utc;
 
+mod admin_stats;
 mod consumption;
 mod instance;
 mod model;
 mod schedule;
 
+pub use admin_stats::{
+    query_agent_buckets, query_anomaly_scan, query_deployment_summary_24h,
+    query_kvc_calibration, query_request_rate_buckets, AgentBucketRow, AnomalyDim, CenterRow,
+    DeploymentSummaryRow, GroupRow, KvcCalibAgg, KvcCalibCell, KvcCalibration, RateBucketRow,
+};
 pub use consumption::{
     query_consumption, query_key_consumption_detail, ConsumptionSeriesPoint, ConsumptionSnapshot,
     IpAgg, KeyAgg, KeyConsumptionDetail, KeySeriesPoint, TagAgg, TeamAgg,
@@ -94,10 +101,10 @@ impl<T> TtlCache<T> {
         ttl_secs: i64,
         force: bool,
         query_fn: F,
-    ) -> Result<Arc<T>, sqlx::Error>
+    ) -> Result<Arc<T>, DbError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<T, sqlx::Error>>,
+        Fut: Future<Output = Result<T, DbError>>,
     {
         let now = Utc::now().timestamp();
         let slot = {
@@ -202,7 +209,7 @@ mod tests {
         force: bool,
         value: i64,
         calls: &std::sync::atomic::AtomicUsize,
-    ) -> Result<Arc<i64>, sqlx::Error> {
+    ) -> Result<Arc<i64>, DbError> {
         cache
             .get_or_refresh(key, ttl, force, move || {
                 calls.fetch_add(1, Ordering::Relaxed);

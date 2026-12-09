@@ -1,20 +1,23 @@
 use arc_swap::ArcSwap;
 use boom_auth::DbAuthenticator;
 use boom_config::Config;
+use boom_core::kv_event::KvIndexBackend;
 use boom_core::provider::{Authenticator, KeyAliasLookup};
 use boom_core::DebugErrorStore;
-use boom_kvindex::{TokenPrefixIndex};
-use boom_core::kv_event::KvIndexBackend;
-use boom_limiter::{PlanStore, RateLimitPlan, ScheduleSlot, SlidingWindowLimiter};
-use boom_flowcontrol::{FlowControlConfig, FlowController};
-use boom_routing::{AliasStore, CostTemplateStore, DeploymentStore, InFlightTracker, KeyAffinityPolicy, KvcSchedulerStats, RebalanceMoveTracker, RequestRateTracker, Router, RoundRobinPolicy, SchedulePolicy, ShufflePolicy, VisibilityState, parse_allowed_teams};
 use boom_ctxaware::AgentStatsTracker;
+use boom_db::{qs, DbError, DbPool};
+use boom_flowcontrol::{FlowControlConfig, FlowController};
+use boom_kvindex::TokenPrefixIndex;
+use boom_limiter::{PlanStore, RateLimitPlan, ScheduleSlot, SlidingWindowLimiter};
 use boom_promptlog::PromptLogWriter;
-use boom_provider;
-use sqlx::PgPool;
+use boom_routing::{
+    parse_allowed_teams, AliasStore, CostTemplateStore, DeploymentStore, InFlightTracker,
+    KeyAffinityPolicy, KvcSchedulerStats, RebalanceMoveTracker, RequestRateTracker,
+    RoundRobinPolicy, Router, SchedulePolicy, ShufflePolicy, VisibilityState,
+};
 use dashmap::DashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::Arc;
 
 use crate::health_monitor::DeploymentHealthStore;
 
@@ -44,14 +47,14 @@ pub struct AppState {
     /// Hot-swappable inner state (config + auth + health only).
     pub inner: Arc<ArcSwap<AppStateInner>>,
     /// DB pool survives reloads (avoids reconnection).
-    pub db_pool: Option<PgPool>,
+    pub db_pool: Option<DbPool>,
     /// Dashboard-only DB pool with bounded max_connections so heavy stats
     /// aggregations can never starve the forwarding path. max=4, acquire_timeout=10s.
-    pub dashboard_db_pool: Option<PgPool>,
+    pub dashboard_db_pool: Option<DbPool>,
     /// Dedicated DB pool for interactive request-log queries (`GET /admin/logs`,
     /// `/user/logs`), isolated from slow 60s analytics aggregations on
     /// `dashboard_db_pool`. max=4, acquire_timeout=5s, statement_timeout=10s.
-    pub logs_db_pool: Option<PgPool>,
+    pub logs_db_pool: Option<DbPool>,
     /// Audit log writer — single-task, batch INSERT, dedicated pool.
     /// Cross-reload (DB pool itself survives). None only when no DB configured.
     pub log_writer: Option<Arc<crate::request_log::LogWriter>>,
@@ -221,18 +224,7 @@ impl AppState {
         let db_pool = match &config.general_settings.database_url {
             Some(url) => {
                 tracing::info!("Connecting to database...");
-                let pool = pool_with_timeout_guards(
-                    sqlx::postgres::PgPoolOptions::new()
-                        .max_connections(30)
-                        .acquire_timeout(std::time::Duration::from_secs(10))
-                        .idle_timeout(std::time::Duration::from_secs(600))
-                        .max_lifetime(std::time::Duration::from_secs(1800)),
-                    "15s",   // statement_timeout
-                    "5s",    // lock_timeout
-                    Some(60), // idle_in_transaction_session_timeout (secs)
-                )
-                .connect(url)
-                .await?;
+                let pool = boom_db::connect_main_pool(url).await?;
                 tracing::info!("Database connected");
                 Some(pool)
             }
@@ -246,40 +238,14 @@ impl AppState {
         // forwarding (which uses `db_pool` above with max=30). Same DSN, separate
         // connection set; the forwarding path never touches this pool.
         let dashboard_db_pool = match &config.general_settings.database_url {
-            Some(url) => Some(
-                pool_with_timeout_guards(
-                    sqlx::postgres::PgPoolOptions::new()
-                        .max_connections(4)
-                        .acquire_timeout(std::time::Duration::from_secs(10))
-                        .idle_timeout(std::time::Duration::from_secs(600))
-                        .max_lifetime(std::time::Duration::from_secs(1800)),
-                    "60s", // statement_timeout — analytics aggregations are legitimately slow
-                    "5s",  // lock_timeout
-                    None,
-                )
-                .connect(url)
-                .await?,
-            ),
+            Some(url) => Some(boom_db::connect_dashboard_pool(url).await?),
             None => None,
         };
 
         // Interactive request-log query pool: isolated from 60s analytics
         // aggregations on `dashboard_db_pool` and from forwarding (`db_pool`).
         let logs_db_pool = match &config.general_settings.database_url {
-            Some(url) => Some(
-                pool_with_timeout_guards(
-                    sqlx::postgres::PgPoolOptions::new()
-                        .max_connections(4)
-                        .acquire_timeout(std::time::Duration::from_secs(5))
-                        .idle_timeout(std::time::Duration::from_secs(600))
-                        .max_lifetime(std::time::Duration::from_secs(1800)),
-                    "10s", // statement_timeout — interactive log queries
-                    "5s",  // lock_timeout
-                    None,
-                )
-                .connect(url)
-                .await?,
-            ),
+            Some(url) => Some(boom_db::connect_logs_query_pool(url).await?),
             None => None,
         };
 
@@ -301,10 +267,7 @@ impl AppState {
         // UI and bloat hot-path writes. The default host:port form fits well
         // under 32; bind to a long IPv6 literal? set a short explicit id.
         if instance_id.len() > 32 {
-            anyhow::bail!(
-                "server.instance_id is {} bytes — max 32",
-                instance_id.len()
-            );
+            anyhow::bail!("server.instance_id is {} bytes — max 32", instance_id.len());
         }
         tracing::info!(instance_id = %instance_id, "instance identity resolved");
 
@@ -315,18 +278,7 @@ impl AppState {
         // dropped logs at high QPS (5s timeout fired more than warn! revealed).
         let log_writer = match &config.general_settings.database_url {
             Some(url) => {
-                let log_pool = pool_with_timeout_guards(
-                    sqlx::postgres::PgPoolOptions::new()
-                        .max_connections(8)
-                        .acquire_timeout(std::time::Duration::from_secs(10))
-                        .idle_timeout(std::time::Duration::from_secs(600))
-                        .max_lifetime(std::time::Duration::from_secs(1800)),
-                    "10s", // statement_timeout — batch INSERTs only
-                    "5s",  // lock_timeout
-                    None,
-                )
-                .connect(url)
-                .await?;
+                let log_pool = boom_db::connect_log_pool(url).await?;
                 Some(crate::request_log::start_log_writer(
                     log_pool,
                     instance_id.clone(),
@@ -377,7 +329,11 @@ impl AppState {
         let rollback_stats = Arc::new(boom_rollback::RollbackStats::new());
         let rb_perm_dedup = Arc::new(dashmap::DashMap::new());
         let rollback_patterns = Arc::new(std::sync::RwLock::new(
-            config.router_settings.rollback.effective_patterns().to_vec(),
+            config
+                .router_settings
+                .rollback
+                .effective_patterns()
+                .to_vec(),
         ));
         let request_rate = Arc::new(RequestRateTracker::new());
         let agent_stats = Arc::new(AgentStatsTracker::new());
@@ -403,30 +359,17 @@ impl AppState {
         // None = no-DB mode, fall back to the YAML value below.
         let mut metrics_switch: Option<bool> = None;
         if let Some(ref pool) = db_pool {
-            // Run migrations. boom_dashboard::run_migrations calls
-            // boom_audit::run_request_log_migration internally (with
-            // lock_timeout set on its connection).
+            // Run all migrations (boom-main's migrations.rs orchestrates
+            // every crate's DDL providers on a single lock-timeout-guarded
+            // connection; boom-db supplies the execution primitives).
             //
             // Failures are fatal: with the DB as the runtime authority,
             // seed/reconcile below hard-depends on every table existing.
             // Swallowing the error here would only resurface it later as an
             // unrelated "relation does not exist" from the seed. Optional
             // DDL (lock_timeout, DISTRIBUTE BY on GaussDB) already degrades
-            // to warn inside run_migrations.
-            boom_dashboard::migrations::run_migrations(pool).await?;
-            // Response store DDL (boom-responses owns boom_response* tables).
-            if let Err(e) = boom_responses::migrations::run(pool).await {
-                tracing::error!("Failed to run responses-store migration: {}", e);
-            }
-            // Cross-instance mechanism tables (boom-state owns
-            // boom_instance_state / boom_config_revision). Fatal like the
-            // dashboard migrations: the revision watcher and heartbeat
-            // depend on them existing.
-            boom_state::migrations::run(pool).await?;
-            // System-pressure point store (boom-stressmon owns
-            // boom_stress_sample). Fatal too: the sampler would otherwise
-            // warn on every 10s persist for the process's whole lifetime.
-            boom_stressmon::migrations::run(pool).await?;
+            // to warn inside the migration sequence.
+            crate::migrations::run_all_migrations(pool).await?;
 
             // Register the stable instance id BEFORE any heartbeat or
             // traffic: a duplicate id (copy-paste YAML, loopback + same
@@ -459,35 +402,27 @@ impl AppState {
             // push sequence after the last committed row (MAX(seq)).
             limiter.hydrate_push_seq(pool).await?;
 
-            crate::migrations::ensure_config_meta_table(pool).await?;
-
             let seed = crate::config_reconcile::seed_if_empty(pool, &config).await?;
             if !seed.imported {
                 crate::config_reconcile::warn_inert_yaml_runtime_sections(&config);
             }
 
-            crate::config_reconcile::reconcile_db_config(
-                &crate::config_reconcile::ReconcileDeps {
-                    pool,
-                    deployment_store: &deployment_store,
-                    alias_store: &alias_store,
-                    plan_store: &plan_store,
-                    block_rule_store: &block_rule_store,
-                    flow_controller: &flow_controller,
-                    request_rate: &request_rate,
-                    cost_template_store: &cost_template_store,
-                    rb_perm_dedup: &rb_perm_dedup,
-                },
-            )
+            crate::config_reconcile::reconcile_db_config(&crate::config_reconcile::ReconcileDeps {
+                pool,
+                deployment_store: &deployment_store,
+                alias_store: &alias_store,
+                plan_store: &plan_store,
+                block_rule_store: &block_rule_store,
+                flow_controller: &flow_controller,
+                request_rate: &request_rate,
+                cost_template_store: &cost_template_store,
+                rb_perm_dedup: &rb_perm_dedup,
+            })
             .await?;
             crate::config_reconcile::adopt_blocklist_enabled_db(pool, &block_rule_store, &config)
                 .await?;
-            crate::config_reconcile::adopt_user_tag_headers_db(
-                pool,
-                &user_tag_store,
-                &config,
-            )
-            .await?;
+            crate::config_reconcile::adopt_user_tag_headers_db(pool, &user_tag_store, &config)
+                .await?;
             // Rate-limit fallback: DB-authoritative (boom_config KV,
             // CATEGORY_PLAN) — cluster-shared counters require cluster-shared
             // thresholds. Seeded from the YAML section on first boot only.
@@ -575,7 +510,14 @@ impl AppState {
         let kv_index_val = Self::build_kvc_subsystems(&config);
 
         // Create scheduling policy from config (may reference inflight, rebalance_move_tracker, kv_index).
-        let policy = create_policy(&config, &inflight, &flow_controller, &rebalance_move_tracker, &kvc_stats, &kv_index_val);
+        let policy = create_policy(
+            &config,
+            &inflight,
+            &flow_controller,
+            &rebalance_move_tracker,
+            &kvc_stats,
+            &kv_index_val,
+        );
 
         // Router wraps stores + policy for routing decisions.
         let router = Arc::new(Router::new(
@@ -585,7 +527,9 @@ impl AppState {
         ));
 
         // 6. Build inner state (config + auth + health).
-        let mut prompt_log_config = config.prompt_log.as_ref()
+        let mut prompt_log_config = config
+            .prompt_log
+            .as_ref()
             .and_then(|v| serde_json::from_value::<boom_promptlog::PromptLogConfig>(v.clone()).ok())
             .unwrap_or_default();
         // Retention policy: DB-authoritative global domain (boom_config KV
@@ -608,46 +552,44 @@ impl AppState {
         // A store-open failure (bad `dir`, full disk) degrades instead of
         // failing the boot: prompt logging is auxiliary, the gateway keeps
         // routing. Capture is hard-off until a restart re-opens the store.
-        let prompt_log_writer = match PromptLogWriter::spawn(
-            prompt_log_config.clone(),
-            &instance_id,
-        ) {
-            Ok(w) => w,
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    dir = %prompt_log_config.dir,
-                    "prompt log store failed to open — prompt logging disabled until restart"
-                );
-                PromptLogWriter::degraded(prompt_log_config.clone())
-            }
-        };
+        let prompt_log_writer =
+            match PromptLogWriter::spawn(prompt_log_config.clone(), &instance_id) {
+                Ok(w) => w,
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        dir = %prompt_log_config.dir,
+                        "prompt log store failed to open — prompt logging disabled until restart"
+                    );
+                    PromptLogWriter::degraded(prompt_log_config.clone())
+                }
+            };
 
         // Read-only query handle: the segment store (present) or the
         // disabled impl (degraded boot). Both share the writer's
         // `Arc<ArcSwap<config>>`, so dashboard sees hot-reloads; both carry
         // the exporter slot for the 5s OTLP status poll (off the
         // AdminCommand channel by design — a serialized write lane).
-        let prompt_log_query: Arc<dyn boom_promptlog::PromptLogQueryApi> =
-            match prompt_log_writer.store() {
-                Some(store) => {
-                    let q = boom_promptlog::SegmentPromptLogQuery::new(
-                        store,
-                        prompt_log_writer.config_handle(),
-                    );
-                    #[cfg(feature = "otlp")]
-                    let q = q.with_otlp(prompt_log_writer.otlp_handle());
-                    Arc::new(q)
-                }
-                None => {
-                    let q = boom_promptlog::DisabledPromptLogQuery::new(
-                        prompt_log_writer.config_handle(),
-                    );
-                    #[cfg(feature = "otlp")]
-                    let q = q.with_otlp(prompt_log_writer.otlp_handle());
-                    Arc::new(q)
-                }
-            };
+        let prompt_log_query: Arc<dyn boom_promptlog::PromptLogQueryApi> = match prompt_log_writer
+            .store()
+        {
+            Some(store) => {
+                let q = boom_promptlog::SegmentPromptLogQuery::new(
+                    store,
+                    prompt_log_writer.config_handle(),
+                );
+                #[cfg(feature = "otlp")]
+                let q = q.with_otlp(prompt_log_writer.otlp_handle());
+                Arc::new(q)
+            }
+            None => {
+                let q =
+                    boom_promptlog::DisabledPromptLogQuery::new(prompt_log_writer.config_handle());
+                #[cfg(feature = "otlp")]
+                let q = q.with_otlp(prompt_log_writer.otlp_handle());
+                Arc::new(q)
+            }
+        };
 
         // Trace registry — top-level Arc, survives reloads (CLAUDE.md §4).
         // Active span table + slow ring live here; the OTLP traces exporter
@@ -667,9 +609,7 @@ impl AppState {
         // Prometheus pull channel — independent of the OTLP traces exporter.
         // Switch value: DB (adopted above) in DB mode, YAML seed in no-DB
         // mode. The trace master switch AND is applied inside the registry.
-        trace_registry.set_metrics_enabled(
-            metrics_switch.unwrap_or(trace_config.metrics.enabled),
-        );
+        trace_registry.set_metrics_enabled(metrics_switch.unwrap_or(trace_config.metrics.enabled));
 
         // Process start time — single origin shared by `/health`'s uptime_secs
         // and the stressmon snapshot, so both tick in lockstep. The reload
@@ -687,10 +627,7 @@ impl AppState {
         // empty trie into this ArcSwap; both holders get an Arc clone of the
         // SAME ArcSwap so the orchestrator sees the swap.
         let kv_index = Arc::new(ArcSwap::from_pointee(kv_index_val));
-        let kvc_orchestrator = crate::kvc::KvcOrchestrator::new(
-            kv_index.clone(),
-            router.clone(),
-        );
+        let kvc_orchestrator = crate::kvc::KvcOrchestrator::new(kv_index.clone(), router.clone());
 
         // Stressmon collector — worker count is read off the live tokio
         // runtime (we're already inside `runtime.block_on`), then cached on
@@ -705,8 +642,7 @@ impl AppState {
         let stressmon =
             boom_stressmon::StressmonCollector::new(num_workers, started_at, db_pool.clone());
 
-        let response_store =
-            Arc::new(boom_responses::ResponseStore::new(db_pool.clone()));
+        let response_store = Arc::new(boom_responses::ResponseStore::new(db_pool.clone()));
         let state = Self {
             response_store,
             config_path,
@@ -735,7 +671,7 @@ impl AppState {
             rebalance_move_tracker,
             kvc_stats,
             rollback_stats,
-        rb_perm_dedup,
+            rb_perm_dedup,
             rollback_patterns,
             request_rate,
             agent_stats,
@@ -794,7 +730,10 @@ impl AppState {
                 .clone();
             if let Ok(mut guard) = self.rollback_patterns.write() {
                 if *guard != pats {
-                    tracing::info!("rollback patterns refreshed on reload ({} entries)", pats.len());
+                    tracing::info!(
+                        "rollback patterns refreshed on reload ({} entries)",
+                        pats.len()
+                    );
                     *guard = pats;
                 }
             }
@@ -816,8 +755,12 @@ impl AppState {
             Ok(Err(panic_payload)) => {
                 let msg = panic_payload
                     .downcast_ref::<String>()
-                    .map(|s| s.clone())
-                    .or_else(|| panic_payload.downcast_ref::<&'static str>().map(|s| s.to_string()))
+                    .cloned()
+                    .or_else(|| {
+                        panic_payload
+                            .downcast_ref::<&'static str>()
+                            .map(|s| s.to_string())
+                    })
                     .unwrap_or_else(|| "(non-string panic payload)".to_string());
                 tracing::error!(
                     elapsed_ms = started.elapsed().as_millis() as u64,
@@ -890,20 +833,7 @@ impl AppState {
         let db_pool = if old_db_url != new_config.general_settings.database_url {
             tracing::info!("Database URL changed, reconnecting...");
             match &new_config.general_settings.database_url {
-                Some(url) => Some(
-                    pool_with_timeout_guards(
-                        sqlx::postgres::PgPoolOptions::new()
-                            .max_connections(30)
-                            .acquire_timeout(std::time::Duration::from_secs(10))
-                            .idle_timeout(std::time::Duration::from_secs(600))
-                            .max_lifetime(std::time::Duration::from_secs(1800)),
-                        "15s",   // statement_timeout
-                        "5s",    // lock_timeout
-                        Some(60), // idle_in_transaction_session_timeout (secs)
-                    )
-                    .connect(url)
-                    .await?,
-                ),
+                Some(url) => Some(boom_db::connect_main_pool(url).await?),
                 None => None,
             }
         } else {
@@ -918,7 +848,11 @@ impl AppState {
         // runtime authority; a diff, not a clear+rebuild).
         if db_pool.is_none() {
             self.deployment_store.clear();
-            build_deployments_from_config(&new_config, &self.deployment_store, &self.cost_template_store);
+            build_deployments_from_config(
+                &new_config,
+                &self.deployment_store,
+                &self.cost_template_store,
+            );
 
             self.alias_store.clear();
             build_aliases_from_config(&new_config, &self.alias_store, &self.deployment_store);
@@ -930,9 +864,10 @@ impl AppState {
 
             self.plan_store.clear_plans();
             load_plans_from_config(&self.plan_store, &new_config);
-            self.plan_store.set_fallback(
-                crate::config_reconcile::fallback_from_config(&new_config.rate_limit),
-            );
+            self.plan_store
+                .set_fallback(crate::config_reconcile::fallback_from_config(
+                    &new_config.rate_limit,
+                ));
             seed_flow_controller_from_config(&new_config, &self.flow_controller);
 
             self.cost_template_store.clear();
@@ -1013,7 +948,7 @@ impl AppState {
             &self.flow_controller,
             &self.rebalance_move_tracker,
             &self.kvc_stats,
-            &**self.kv_index.load(),
+            &self.kv_index.load(),
         );
         self.router.set_policy(new_policy);
 
@@ -1108,7 +1043,8 @@ impl AppState {
         //    YAML edit can never clobber the cluster-wide aging policy. In
         //    no-DB mode the YAML value IS the authority.
         if let Some(ref v) = new_config.prompt_log {
-            if let Ok(mut pc) = serde_json::from_value::<boom_promptlog::PromptLogConfig>(v.clone()) {
+            if let Ok(mut pc) = serde_json::from_value::<boom_promptlog::PromptLogConfig>(v.clone())
+            {
                 crate::config_reconcile::warn_inert_prompt_log_retention(&pc);
                 if let Some(ref pool) = self.db_pool {
                     crate::config_reconcile::adopt_prompt_log_retention_db(pool, &mut pc).await?;
@@ -1141,9 +1077,8 @@ impl AppState {
         // `trace.enabled` YAML flip turns /metrics on/off alongside the
         // traces exporter swap above. Re-enabling restarts histogram series
         // from zero (Prometheus reset semantics).
-        self.trace.set_metrics_enabled(
-            metrics_switch.unwrap_or(new_trace_config.metrics.enabled),
-        );
+        self.trace
+            .set_metrics_enabled(metrics_switch.unwrap_or(new_trace_config.metrics.enabled));
 
         // 6. Build new inner state. Hooks go through the equality gate: an
         // unchanged hooks section reuses the live registry instead of
@@ -1154,8 +1089,13 @@ impl AppState {
         let (hooks, hooks_degraded) =
             Self::hooks_for_reload(&old_inner.config, &old_inner.hooks, &mut new_config);
         drop(old_inner);
-        let new_inner =
-            Self::build_inner(new_config, hooks, &db_pool, old_started_at, new_reload_count)?;
+        let new_inner = Self::build_inner(
+            new_config,
+            hooks,
+            &db_pool,
+            old_started_at,
+            new_reload_count,
+        )?;
 
         // 7. Atomic swap.
         self.inner.store(Arc::new(new_inner));
@@ -1184,10 +1124,8 @@ impl AppState {
             return None;
         }
         let kv_settings = &config.router_settings.kvc_aware;
-        let index: Arc<dyn KvIndexBackend> = Arc::new(TokenPrefixIndex::new(
-            KV_BLOCK_SIZE,
-            kv_settings.max_blocks,
-        ));
+        let index: Arc<dyn KvIndexBackend> =
+            Arc::new(TokenPrefixIndex::new(KV_BLOCK_SIZE, kv_settings.max_blocks));
         tracing::info!(
             block_size = KV_BLOCK_SIZE,
             max_blocks = kv_settings.max_blocks,
@@ -1212,8 +1150,10 @@ impl AppState {
         // still spawned so stale-shell sweeping (sweep_stale) keeps running —
         // LRU eviction also leaves shells behind. It throttles internally, so
         // a fixed interval is fine.
-        if !(ttl_secs > 0.0) {
-            tracing::info!("KV TTL prune disabled (router_ttl_secs=0), using LRU + stale sweep only");
+        if ttl_secs.is_nan() || ttl_secs <= 0.0 {
+            tracing::info!(
+                "KV TTL prune disabled (router_ttl_secs=0), using LRU + stale sweep only"
+            );
             let kv_index = self.kv_index.clone();
             let handle = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -1248,7 +1188,7 @@ impl AppState {
         // is an O(1) peek, so the extra wakeups are free. The tighter tick
         // also makes TTL expiry more precise (ttl + 60s instead of
         // ttl + ttl/2) — accepted as within the configured window.
-        let interval = std::time::Duration::from_secs_f64((ttl_secs / 2.0).min(60.0).max(5.0));
+        let interval = std::time::Duration::from_secs_f64((ttl_secs / 2.0).clamp(5.0, 60.0));
         let kv_index = self.kv_index.clone();
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
@@ -1271,14 +1211,16 @@ impl AppState {
                     }
                 }));
                 if r.is_err() {
-                    tracing::error!(
-                        "KV prune/sweep tick panicked — task continues on next tick"
-                    );
+                    tracing::error!("KV prune/sweep tick panicked — task continues on next tick");
                 }
             }
         });
         *self.kv_prune_handle.lock().unwrap() = Some(handle);
-        tracing::info!(ttl_secs, sweep_secs = interval.as_secs_f64(), "KV TTL prune task spawned");
+        tracing::info!(
+            ttl_secs,
+            sweep_secs = interval.as_secs_f64(),
+            "KV TTL prune task spawned"
+        );
     }
 
     /// Abort the running TTL prune task (if any). Called before respawning on reload.
@@ -1359,7 +1301,7 @@ impl AppState {
             &self.flow_controller,
             &self.rebalance_move_tracker,
             &self.kvc_stats,
-            &**self.kv_index.load(),
+            &self.kv_index.load(),
         );
         self.router.set_policy(new_policy);
         self.swap_inner_config(new_config);
@@ -1444,7 +1386,9 @@ impl AppState {
         new_config: &mut Config,
     ) -> (Arc<crate::hooks::HookRegistry>, Option<String>) {
         if new_config.hooks == old_config.hooks {
-            tracing::info!("Hooks config unchanged — reusing live plugin registry (no hook_init re-run)");
+            tracing::info!(
+                "Hooks config unchanged — reusing live plugin registry (no hook_init re-run)"
+            );
             return (old_hooks.clone(), None);
         }
         match crate::hooks::HookRegistry::from_config(&new_config.hooks) {
@@ -1472,7 +1416,7 @@ impl AppState {
     fn build_inner(
         config: Config,
         hooks: Arc<crate::hooks::HookRegistry>,
-        db_pool: &Option<PgPool>,
+        db_pool: &Option<DbPool>,
         started_at: chrono::DateTime<chrono::Utc>,
         reload_count: u64,
     ) -> Result<AppStateInner, anyhow::Error> {
@@ -1679,10 +1623,7 @@ impl AppState {
         boom_config::write_yaml_string_atomic(config_path, &rendered)
             .map_err(|e| format!("Failed to write config: {}", e))?;
 
-        let updated_paths: Vec<&str> = parsed_patches
-            .iter()
-            .map(|(p, _, _)| p.as_str())
-            .collect();
+        let updated_paths: Vec<&str> = parsed_patches.iter().map(|(p, _, _)| p.as_str()).collect();
         tracing::info!(paths = ?updated_paths, "Config paths updated");
 
         self.reload()
@@ -1719,7 +1660,10 @@ fn merge_runtime_sections(
             .map_err(|e| format!("set model_list: {}", e))?;
     }
 
-    if let Some(aliases) = obj.get("router_settings").and_then(|r| r.get("model_group_alias")) {
+    if let Some(aliases) = obj
+        .get("router_settings")
+        .and_then(|r| r.get("model_group_alias"))
+    {
         let yaml_val = json_to_yaml(aliases)?;
         boom_config::set_yaml_path(root, &["router_settings", "model_group_alias"], yaml_val)
             .map_err(|e| format!("set model_group_alias: {}", e))?;
@@ -1753,9 +1697,10 @@ fn merge_runtime_sections(
             boom_config::set_yaml_path(root, &["client_blocklist", "rules"], yaml_val)
                 .map_err(|e| format!("set client_blocklist.rules: {}", e))?;
         }
-        let enabled_value = bl.get("enabled").cloned().unwrap_or_else(|| {
-            serde_json::Value::Bool(blocklist_enabled)
-        });
+        let enabled_value = bl
+            .get("enabled")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Bool(blocklist_enabled));
         if !enabled_value.is_null() {
             let yaml_enabled = json_to_yaml(&enabled_value)?;
             boom_config::set_yaml_path(root, &["client_blocklist", "enabled"], yaml_enabled)
@@ -1849,18 +1794,20 @@ fn merge_runtime_sections(
     // null (e.g. key_affinity_ttl_secs=None) is written as YAML null —
     // the loader reads that back as None.
     if let serde_json::Value::Object(rp) = router_policy {
-        let set_rp = |root: &mut serde_yaml::Value,
-                      src: &str,
-                      path: &[&str]|
-         -> Result<(), String> {
-            if let Some(v) = rp.get(src) {
-                let yaml_val = json_to_yaml(v)?;
-                boom_config::set_yaml_path(root, path, yaml_val)
-                    .map_err(|e| format!("set {path:?}: {}", e))?;
-            }
-            Ok(())
-        };
-        set_rp(root, "schedule_policy", &["router_settings", "schedule_policy"])?;
+        let set_rp =
+            |root: &mut serde_yaml::Value, src: &str, path: &[&str]| -> Result<(), String> {
+                if let Some(v) = rp.get(src) {
+                    let yaml_val = json_to_yaml(v)?;
+                    boom_config::set_yaml_path(root, path, yaml_val)
+                        .map_err(|e| format!("set {path:?}: {}", e))?;
+                }
+                Ok(())
+            };
+        set_rp(
+            root,
+            "schedule_policy",
+            &["router_settings", "schedule_policy"],
+        )?;
         set_rp(
             root,
             "key_affinity_context_threshold",
@@ -1895,17 +1842,15 @@ fn merge_runtime_sections(
     // DB-homed sub-keys are touched; everything else in router_settings
     // keeps its YAML value.
     if let serde_json::Value::Object(rb) = router_behavior {
-        let set_rb = |root: &mut serde_yaml::Value,
-                      src: &str,
-                      path: &[&str]|
-         -> Result<(), String> {
-            if let Some(v) = rb.get(src) {
-                let yaml_val = json_to_yaml(v)?;
-                boom_config::set_yaml_path(root, path, yaml_val)
-                    .map_err(|e| format!("set {path:?}: {}", e))?;
-            }
-            Ok(())
-        };
+        let set_rb =
+            |root: &mut serde_yaml::Value, src: &str, path: &[&str]| -> Result<(), String> {
+                if let Some(v) = rb.get(src) {
+                    let yaml_val = json_to_yaml(v)?;
+                    boom_config::set_yaml_path(root, path, yaml_val)
+                        .map_err(|e| format!("set {path:?}: {}", e))?;
+                }
+                Ok(())
+            };
         set_rb(
             root,
             "enable_priority_header",
@@ -1997,8 +1942,7 @@ fn compose_export_yaml(
 /// start, giving a clean round-trip). Null top-level sections and the legacy
 /// serde alias field are dropped to keep the generated document clean.
 fn synthesize_bootstrap_root(config: &Config) -> Result<serde_yaml::Value, String> {
-    let mut root =
-        serde_yaml::to_value(config).map_err(|e| format!("serialize config: {}", e))?;
+    let mut root = serde_yaml::to_value(config).map_err(|e| format!("serialize config: {}", e))?;
 
     if let Some(gs) = root
         .get_mut("general_settings")
@@ -2021,9 +1965,7 @@ fn synthesize_bootstrap_root(config: &Config) -> Result<serde_yaml::Value, Strin
     if let Some(map) = root.as_mapping_mut() {
         let noise: Vec<serde_yaml::Value> = map
             .iter()
-            .filter(|(k, v)| {
-                v.is_null() || k.as_str() == Some("_legacy_store_model_in_db")
-            })
+            .filter(|(k, v)| v.is_null() || k.as_str() == Some("_legacy_store_model_in_db"))
             .map(|(k, _)| k.clone())
             .collect();
         for key in noise {
@@ -2040,9 +1982,7 @@ fn synthesize_bootstrap_root(config: &Config) -> Result<serde_yaml::Value, Strin
     {
         let noise: Vec<serde_yaml::Value> = gs
             .iter()
-            .filter(|(k, v)| {
-                v.is_null() || k.as_str() == Some("_legacy_store_model_in_db")
-            })
+            .filter(|(k, v)| v.is_null() || k.as_str() == Some("_legacy_store_model_in_db"))
             .map(|(k, _)| k.clone())
             .collect();
         for key in noise {
@@ -2096,7 +2036,6 @@ where
         Err(_) => Err(anyhow::anyhow!("{} timed out after 15s", op_name)),
     }
 }
-
 
 // ═══════════════════════════════════════════════════════════
 // YAML → Memory (no-DB fallback)
@@ -2209,7 +2148,9 @@ fn build_deployments_from_config(
         let deployment_id = entry.model_info.as_ref().and_then(|mi| mi.id.clone());
 
         // Extract quota_count_ratio from model_info (default 1).
-        let ratio = entry.model_info.as_ref()
+        let ratio = entry
+            .model_info
+            .as_ref()
             .and_then(|mi| mi.quota_count_ratio)
             .unwrap_or(1);
 
@@ -2289,15 +2230,15 @@ fn build_deployments_from_config(
 
 /// Load cost templates from YAML into the CostTemplateStore (no-DB mode
 /// build path; DB mode seeds the table from the same list once).
-fn load_cost_templates_from_config(
-    config: &Config,
-    cost_template_store: &Arc<CostTemplateStore>,
-) {
+fn load_cost_templates_from_config(config: &Config, cost_template_store: &Arc<CostTemplateStore>) {
     for template in &config.cost_templates {
         cost_template_store.upsert(template.clone());
     }
     if !config.cost_templates.is_empty() {
-        tracing::info!("Loaded {} cost template(s) from YAML", config.cost_templates.len());
+        tracing::info!(
+            "Loaded {} cost template(s) from YAML",
+            config.cost_templates.len()
+        );
     }
 }
 
@@ -2333,10 +2274,7 @@ fn build_aliases_from_config(
 /// Build client blocklist rules from YAML config into BlockRuleStore.
 /// An absent section disables blocking entirely (enabled=false, no rules).
 /// Broken rules are skipped with a warn — they must not block config load.
-fn build_block_rules_from_config(
-    config: &Config,
-    store: &Arc<boom_gatekeeper::BlockRuleStore>,
-) {
+fn build_block_rules_from_config(config: &Config, store: &Arc<boom_gatekeeper::BlockRuleStore>) {
     store.clear();
     let bl = match &config.client_blocklist {
         Some(bl) => bl,
@@ -2380,10 +2318,13 @@ fn seed_flow_controller_from_config(config: &Config, flow_controller: &Arc<FlowC
         let max_context = fc.model_context_limit.unwrap_or(0);
 
         if max_inflight > 0 || max_context > 0 {
-            flow_controller.ensure_slot(&deployment_id, &FlowControlConfig {
-                max_inflight,
-                max_context,
-            });
+            flow_controller.ensure_slot(
+                &deployment_id,
+                &FlowControlConfig {
+                    max_inflight,
+                    max_context,
+                },
+            );
             active_ids.push(deployment_id.clone());
             tracing::info!(
                 deployment_id = %deployment_id,
@@ -2464,7 +2405,9 @@ pub(crate) fn load_plans_from_config(plan_store: &Arc<PlanStore>, config: &Confi
         }
         None => {
             plan_store.set_default_team_plan(None);
-            tracing::info!("没有默认 team 套餐配置，未显式分配 plan 的 team 将不受 team 维度限制。");
+            tracing::info!(
+                "没有默认 team 套餐配置，未显式分配 plan 的 team 将不受 team 维度限制。"
+            );
         }
     }
 }
@@ -2526,9 +2469,7 @@ fn create_policy(
             policy.set_queue_info(flow_controller.clone());
             // Pure-affinity scoring (hit_ratio); the router-level
             // rebalance_threshold is the only load-based intervention.
-            policy.set_rebalance_threshold(
-                config.router_settings.rebalance_threshold as u64,
-            );
+            policy.set_rebalance_threshold(config.router_settings.rebalance_threshold as u64);
             Arc::new(policy)
         }
         other => {
@@ -2582,7 +2523,8 @@ fn normalize_window_limits(raw: &serde_json::Value) -> Vec<serde_json::Value> {
         inner: Vec<boom_core::types::WindowLimit>,
     }
 
-    let wrapper = serde_json::from_value::<WindowLimitsWrapper>(serde_json::json!({ "inner": raw }));
+    let wrapper =
+        serde_json::from_value::<WindowLimitsWrapper>(serde_json::json!({ "inner": raw }));
     match wrapper {
         Ok(w) => w
             .inner
@@ -2593,94 +2535,10 @@ fn normalize_window_limits(raw: &serde_json::Value) -> Vec<serde_json::Value> {
     }
 }
 
-/// Apply per-connection timeout guards to a pool builder (every pool this
-/// process opens goes through here).
-///
-/// Root-cause fix for the "config page loading forever" class: pools had
-/// `acquire_timeout` (bounded checkout) but NO statement/lock timeout, so a
-/// GaussDB row-lock wait or a wedged statement held its caller forever —
-/// and with the (formerly) all-commands AdminCommand lane, one such command
-/// froze the whole control plane.
-///
-/// - `statement_timeout` bounds any single query AFTER a connection is
-///   acquired; the error surfaces to the caller instead of hanging.
-/// - `lock_timeout` turns "wait forever for another transaction's row lock"
-///   (multi-instance hotspot rows: `boom_router_policy`, `boom_config` KV)
-///   into a fast failure the dashboard can show.
-/// - `idle_in_transaction_session_timeout` (main pool only) releases locks
-///   held by an in-process zombie transaction.
-///
-/// Lenient on unsupported parameters: GaussDB compat mode may reject the
-/// newer GUCs; the SET failure warns once (first connection) and the
-/// connection still comes up — same downgrade posture as the seed advisory
-/// lock. Without the guard, that deployment simply keeps the old
-/// hang-unbounded behavior.
-fn pool_with_timeout_guards(
-    opts: sqlx::postgres::PgPoolOptions,
-    statement_timeout: &str,
-    lock_timeout: &str,
-    idle_in_transaction_secs: Option<u64>,
-) -> sqlx::postgres::PgPoolOptions {
-    let statement_timeout = statement_timeout.to_string();
-    let lock_timeout = lock_timeout.to_string();
-    opts.after_connect(move |conn, _meta| {
-        let statement_timeout = statement_timeout.clone();
-        let lock_timeout = lock_timeout.clone();
-        let idle_in_transaction_secs = idle_in_transaction_secs;
-        Box::pin(async move {
-            if let Err(e) = sqlx::query("SELECT set_config('statement_timeout', $1, false)")
-                .bind(&statement_timeout)
-                .execute(&mut *conn)
-                .await
-            {
-                warn_timeout_guard_rejected("statement_timeout", &statement_timeout, &e);
-            }
-            if let Err(e) = sqlx::query("SELECT set_config('lock_timeout', $1, false)")
-                .bind(&lock_timeout)
-                .execute(&mut *conn)
-                .await
-            {
-                warn_timeout_guard_rejected("lock_timeout", &lock_timeout, &e);
-            }
-            if let Some(secs) = idle_in_transaction_secs {
-                let v = format!("{secs}s");
-                if let Err(e) = sqlx::query(
-                    "SELECT set_config('idle_in_transaction_session_timeout', $1, false)",
-                )
-                .bind(&v)
-                .execute(&mut *conn)
-                .await
-                {
-                    warn_timeout_guard_rejected(
-                        "idle_in_transaction_session_timeout",
-                        &v,
-                        &e,
-                    );
-                }
-            }
-            Ok(())
-        })
-    })
-}
-
-/// Warn once per process when the DB rejects a timeout guard — per-connection
-/// spam would hide the first, actionable occurrence.
-fn warn_timeout_guard_rejected(name: &str, value: &str, e: &sqlx::Error) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static ANY_WARNED: AtomicBool = AtomicBool::new(false);
-    if !ANY_WARNED.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            param = name,
-            value = value,
-            error = %e,
-            "database rejected a pool timeout guard — statements on this \
-             deployment can hang unbounded (GaussDB compat mode?)"
-        );
-    }
-}
-
 /// (model_list, router_settings.model_group_alias, plan_settings).
-pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_json::Value, sqlx::Error> {
+pub(crate) async fn build_config_snapshot_value(
+    pool: &DbPool,
+) -> Result<serde_json::Value, DbError> {
     // ── Model list (delegated to DeploymentStore) ──
     let model_rows = DeploymentStore::snapshot_db(pool).await?;
 
@@ -2713,7 +2571,10 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
             if let Some(tpm) = r.tpm {
                 litellm_params.insert("tpm".into(), serde_json::Value::Number(tpm.into()));
             }
-            litellm_params.insert("timeout".into(), serde_json::Value::Number(r.timeout.into()));
+            litellm_params.insert(
+                "timeout".into(),
+                serde_json::Value::Number(r.timeout.into()),
+            );
             if let Some(t) = r.temperature {
                 litellm_params.insert(
                     "temperature".into(),
@@ -2731,7 +2592,10 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
                     serde_json::Value::Number(m.into()),
                 );
             }
-            if r.request_defaults.as_object().is_some_and(|o| !o.is_empty()) {
+            if r.request_defaults
+                .as_object()
+                .is_some_and(|o| !o.is_empty())
+            {
                 litellm_params.insert("request_defaults".into(), r.request_defaults.clone());
             }
             // NOTE: max_inflight_queue_len / max_context_len are deliberately
@@ -2758,15 +2622,21 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
             if r.max_inflight_queue_len.is_some() || r.max_context_len.is_some() {
                 let mut fc = serde_json::Map::new();
                 if let Some(v) = r.max_inflight_queue_len {
-                    fc.insert("model_queue_limit".into(), serde_json::Value::Number(v.into()));
+                    fc.insert(
+                        "model_queue_limit".into(),
+                        serde_json::Value::Number(v.into()),
+                    );
                 }
                 if let Some(v) = r.max_context_len {
-                    fc.insert("model_context_limit".into(), serde_json::Value::Number(v.into()));
+                    fc.insert(
+                        "model_context_limit".into(),
+                        serde_json::Value::Number(v.into()),
+                    );
                 }
-                entry.as_object_mut().unwrap().insert(
-                    "flow_control".into(),
-                    serde_json::Value::Object(fc),
-                );
+                entry
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("flow_control".into(), serde_json::Value::Object(fc));
             }
 
             // ── model_info: deserialize DB JSONB through the ModelInfo schema
@@ -2803,25 +2673,25 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
                 }
             }
             if !mi.is_empty() {
-                entry.as_object_mut().unwrap().insert(
-                    "model_info".into(),
-                    serde_json::Value::Object(mi),
-                );
+                entry
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("model_info".into(), serde_json::Value::Object(mi));
             }
 
             // ── Behavior toggles. serde defaults are false, so emit only
             // when true to keep YAML noise-free.
             if r.serve_not_match {
-                entry.as_object_mut().unwrap().insert(
-                    "serve_not_match".into(),
-                    serde_json::Value::Bool(true),
-                );
+                entry
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("serve_not_match".into(), serde_json::Value::Bool(true));
             }
             if r.client_type_header.unwrap_or(false) {
-                entry.as_object_mut().unwrap().insert(
-                    "client_type_header".into(),
-                    serde_json::Value::Bool(true),
-                );
+                entry
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("client_type_header".into(), serde_json::Value::Bool(true));
             }
 
             // ── Visibility + team ACL. Emit `visibility` only when non-normal
@@ -2842,10 +2712,10 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
             }
             if vis_str == Some("private") {
                 if let Some(acl) = parse_allowed_teams(&r.allowed_teams) {
-                    entry.as_object_mut().unwrap().insert(
-                        "allowed_teams".into(),
-                        serde_json::json!(acl),
-                    );
+                    entry
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("allowed_teams".into(), serde_json::json!(acl));
                 }
             }
 
@@ -2854,10 +2724,10 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
             // would make reload fall back to the default and silently lose
             // the disabled state (the very bug we're fixing).
             if !r.enabled.unwrap_or(true) {
-                entry.as_object_mut().unwrap().insert(
-                    "enabled".into(),
-                    serde_json::Value::Bool(false),
-                );
+                entry
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("enabled".into(), serde_json::Value::Bool(false));
             }
 
             entry
@@ -2901,7 +2771,10 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
                             slot.insert("hours".into(), serde_json::Value::String(h.to_string()));
                         }
                         if let Some(v) = obj.get("concurrency_limit").and_then(|v| v.as_u64()) {
-                            slot.insert("concurrency_limit".into(), serde_json::Value::Number(v.into()));
+                            slot.insert(
+                                "concurrency_limit".into(),
+                                serde_json::Value::Number(v.into()),
+                            );
                         }
                         if let Some(v) = obj.get("rpm_limit").and_then(|v| v.as_u64()) {
                             slot.insert("rpm_limit".into(), serde_json::Value::Number(v.into()));
@@ -2909,7 +2782,10 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
                         if let Some(raw_wl) = obj.get("window_limits") {
                             let normalized = normalize_window_limits(raw_wl);
                             if !normalized.is_empty() {
-                                slot.insert("window_limits".into(), serde_json::Value::Array(normalized));
+                                slot.insert(
+                                    "window_limits".into(),
+                                    serde_json::Value::Array(normalized),
+                                );
                             }
                         }
                         Some(serde_json::Value::Object(slot))
@@ -2920,12 +2796,18 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
 
         let mut plan_obj = serde_json::Map::new();
         let type_str = r.r#type.as_deref().unwrap_or("key");
-        plan_obj.insert("type".into(), serde_json::Value::String(type_str.to_string()));
+        plan_obj.insert(
+            "type".into(),
+            serde_json::Value::String(type_str.to_string()),
+        );
         if let Some(mp) = &r.member_plan {
             plan_obj.insert("member_plan".into(), serde_json::Value::String(mp.clone()));
         }
         if let Some(cl) = r.concurrency_limit {
-            plan_obj.insert("concurrency_limit".into(), serde_json::Value::Number(cl.into()));
+            plan_obj.insert(
+                "concurrency_limit".into(),
+                serde_json::Value::Number(cl.into()),
+            );
         }
         if let Some(rpm) = r.rpm_limit {
             plan_obj.insert("rpm_limit".into(), serde_json::Value::Number(rpm.into()));
@@ -2934,10 +2816,16 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
             plan_obj.insert("tpm_limit".into(), serde_json::Value::Number(tpm.into()));
         }
         if !window_limits.is_empty() {
-            plan_obj.insert("window_limits".into(), serde_json::Value::Array(window_limits));
+            plan_obj.insert(
+                "window_limits".into(),
+                serde_json::Value::Array(window_limits),
+            );
         }
         if let Some(tok) = r.total_token_limit {
-            plan_obj.insert("total_token_limit".into(), serde_json::Value::Number(tok.into()));
+            plan_obj.insert(
+                "total_token_limit".into(),
+                serde_json::Value::Number(tok.into()),
+            );
         }
         if let Some(cost_micros) = r.total_cost_limit_micros {
             let cost = rust_decimal::Decimal::from(cost_micros.max(0))
@@ -2969,35 +2857,28 @@ pub(crate) async fn build_config_snapshot_value(pool: &PgPool) -> Result<serde_j
             }
         })
         .collect();
-    let blocklist_enabled: Option<bool> = sqlx::query_scalar::<_, bool>(
+    let blocklist_enabled: Option<bool> = qs::<bool>(
         r#"SELECT enabled FROM boom_client_blocklist_state WHERE id = 1"#,
     )
     .fetch_optional(pool)
     .await?;
 
     // ── User tag headers (boom-audit, single-row config) ──
-    let user_tag_headers: Option<serde_json::Value> =
-        sqlx::query_scalar::<_, serde_json::Value>(
-            r#"SELECT headers FROM boom_user_tag_config WHERE id = 1"#,
-        )
-        .fetch_optional(pool)
-        .await?;
+    let user_tag_headers: Option<serde_json::Value> = qs::<serde_json::Value>(
+        r#"SELECT headers FROM boom_user_tag_config WHERE id = 1"#,
+    )
+    .fetch_optional(pool)
+    .await?;
 
     // ── Trace metrics switch (boom-dashboard boom_config KV row) ──
     let trace_metrics_enabled: Option<bool> =
-        boom_dashboard::config_kv::get_bool(
-            pool,
-            boom_dashboard::config_kv::TRACE_METRICS_ENABLED,
-        )
-        .await?;
+        boom_dashboard::config_kv::get_bool(pool, boom_dashboard::config_kv::TRACE_METRICS_ENABLED)
+            .await?;
 
     // ── Rate-limit fallback (boom-dashboard boom_config KV row) ──
     let rate_limit_fallback: Option<serde_json::Value> =
-        boom_dashboard::config_kv::get_value(
-            pool,
-            boom_dashboard::config_kv::RATE_LIMIT_FALLBACK,
-        )
-        .await?;
+        boom_dashboard::config_kv::get_value(pool, boom_dashboard::config_kv::RATE_LIMIT_FALLBACK)
+            .await?;
 
     // ── Cost templates (delegated to CostTemplateStore table) ──
     let cost_template_rows = boom_routing::CostTemplateStore::list_all_db(pool).await?;
@@ -3111,8 +2992,17 @@ mod merge_runtime_sections_tests {
         // otherwise parse the section with the serde default (true) and
         // silently activate rules the operator never turned on.
         let mut root = parse("model_list: []\n");
-        merge_runtime_sections(&mut root, &snapshot_with_rules(), false, &[], false, &serde_json::json!({}), &serde_json::json!({}), &serde_json::json!({}))
-            .expect("merge");
+        merge_runtime_sections(
+            &mut root,
+            &snapshot_with_rules(),
+            false,
+            &[],
+            false,
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+        )
+        .expect("merge");
         let bl = root.get("client_blocklist").expect("section created");
         assert_eq!(bl.get("enabled"), Some(&serde_yaml::Value::Bool(false)));
         assert!(bl.get("rules").is_some());
@@ -3123,18 +3013,41 @@ mod merge_runtime_sections_tests {
         // Snapshot (KV row) wins over a stale YAML value…
         let mut root = parse("trace:\n  enabled: true\n  metrics:\n    enabled: true\n");
         let snapshot = serde_json::json!({"trace": {"metrics": {"enabled": false}}});
-        merge_runtime_sections(&mut root, &snapshot, false, &[], true, &serde_json::json!({}), &serde_json::json!({}), &serde_json::json!({})).expect("merge");
+        merge_runtime_sections(
+            &mut root,
+            &snapshot,
+            false,
+            &[],
+            true,
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+        )
+        .expect("merge");
         assert_eq!(
-            root.get("trace").and_then(|t| t.get("metrics")).and_then(|m| m.get("enabled")),
+            root.get("trace")
+                .and_then(|t| t.get("metrics"))
+                .and_then(|m| m.get("enabled")),
             Some(&serde_yaml::Value::Bool(false))
         );
         // …and the running registry value materializes the path when the KV
         // row is missing (fresh install transient / no-DB restore).
         let mut root = parse("model_list: []\n");
-        merge_runtime_sections(&mut root, &serde_json::json!({}), false, &[], true, &serde_json::json!({}), &serde_json::json!({}), &serde_json::json!({}))
-            .expect("merge");
+        merge_runtime_sections(
+            &mut root,
+            &serde_json::json!({}),
+            false,
+            &[],
+            true,
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+        )
+        .expect("merge");
         assert_eq!(
-            root.get("trace").and_then(|t| t.get("metrics")).and_then(|m| m.get("enabled")),
+            root.get("trace")
+                .and_then(|t| t.get("metrics"))
+                .and_then(|m| m.get("enabled")),
             Some(&serde_yaml::Value::Bool(true))
         );
     }
@@ -3158,7 +3071,9 @@ mod merge_runtime_sections_tests {
         assert_eq!(rl.get("enabled").and_then(|v| v.as_bool()), Some(false));
         assert_eq!(rl.get("default_rpm").and_then(|v| v.as_u64()), Some(120));
         assert_eq!(
-            rl.get("window_limits").and_then(|v| v.as_sequence()).map(|s| s.len()),
+            rl.get("window_limits")
+                .and_then(|v| v.as_sequence())
+                .map(|s| s.len()),
             Some(1)
         );
         // …and the running store value materializes the section when the KV
@@ -3190,7 +3105,9 @@ mod merge_runtime_sections_tests {
         merge_runtime_sections(
             &mut root,
             &serde_json::json!({}),
-            false, &[], false,
+            false,
+            &[],
+            false,
             &serde_json::json!({}),
             &serde_json::json!({
                 "schedule_policy": "kvc_aware",
@@ -3209,25 +3126,34 @@ mod merge_runtime_sections_tests {
             Some("kvc_aware")
         );
         assert_eq!(
-            rs.get("key_affinity_context_threshold").and_then(|v| v.as_u64()),
+            rs.get("key_affinity_context_threshold")
+                .and_then(|v| v.as_u64()),
             Some(800)
         );
-        assert_eq!(rs.get("key_affinity_ttl_secs"), Some(&serde_yaml::Value::Null));
+        assert_eq!(
+            rs.get("key_affinity_ttl_secs"),
+            Some(&serde_yaml::Value::Null)
+        );
         assert_eq!(
             rs.get("rebalance_threshold").and_then(|v| v.as_u64()),
             Some(35)
         );
         assert_eq!(
-            rs.get("kvc_aware").and_then(|k| k.get("router_ttl_secs")).and_then(|v| v.as_f64()),
+            rs.get("kvc_aware")
+                .and_then(|k| k.get("router_ttl_secs"))
+                .and_then(|v| v.as_f64()),
             Some(600.0)
         );
         assert_eq!(
-            rs.get("kvc_aware").and_then(|k| k.get("max_blocks")).and_then(|v| v.as_u64()),
+            rs.get("kvc_aware")
+                .and_then(|k| k.get("max_blocks"))
+                .and_then(|v| v.as_u64()),
             Some(200000)
         );
         // YAML-homed neighbors untouched.
         assert_eq!(
-            rs.get("flow_control_queue_timeout_secs").and_then(|v| v.as_u64()),
+            rs.get("flow_control_queue_timeout_secs")
+                .and_then(|v| v.as_u64()),
             Some(60)
         );
     }
@@ -3243,7 +3169,9 @@ mod merge_runtime_sections_tests {
         merge_runtime_sections(
             &mut root,
             &serde_json::json!({}),
-            false, &[], false,
+            false,
+            &[],
+            false,
             &serde_json::json!({}),
             &serde_json::json!({}),
             &serde_json::json!({
@@ -3259,11 +3187,14 @@ mod merge_runtime_sections_tests {
             Some(true)
         );
         assert_eq!(
-            rs.get("strip_claude_code_attribution").and_then(|v| v.as_bool()),
+            rs.get("strip_claude_code_attribution")
+                .and_then(|v| v.as_bool()),
             Some(true)
         );
         assert_eq!(
-            rs.get("forward_client_headers").and_then(|v| v.as_sequence()).map(|s| s.len()),
+            rs.get("forward_client_headers")
+                .and_then(|v| v.as_sequence())
+                .map(|s| s.len()),
             Some(2)
         );
         // YAML-homed neighbors untouched.
@@ -3272,7 +3203,8 @@ mod merge_runtime_sections_tests {
             Some("round_robin")
         );
         assert_eq!(
-            rs.get("flow_control_queue_timeout_secs").and_then(|v| v.as_u64()),
+            rs.get("flow_control_queue_timeout_secs")
+                .and_then(|v| v.as_u64()),
             Some(60)
         );
     }
@@ -3284,7 +3216,17 @@ mod merge_runtime_sections_tests {
         let mut root = parse("client_blocklist:\n  enabled: true\n");
         let mut snapshot = snapshot_with_rules();
         snapshot["client_blocklist"]["enabled"] = serde_json::Value::Bool(false);
-        merge_runtime_sections(&mut root, &snapshot, true, &[], false, &serde_json::json!({}), &serde_json::json!({}), &serde_json::json!({})).expect("merge");
+        merge_runtime_sections(
+            &mut root,
+            &snapshot,
+            true,
+            &[],
+            false,
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+        )
+        .expect("merge");
         let bl = root.get("client_blocklist").expect("section kept");
         assert_eq!(bl.get("enabled"), Some(&serde_yaml::Value::Bool(false)));
     }
@@ -3295,7 +3237,8 @@ mod merge_runtime_sections_tests {
         // carries both the merged runtime sections and the untouched
         // singleton sections (with ${VAR} references intact).
         use super::compose_export_yaml;
-        let mut root = parse("server:\n  host: 0.0.0.0\n\ngeneral_settings:\n  master_key: ${MASTER}\n");
+        let mut root =
+            parse("server:\n  host: 0.0.0.0\n\ngeneral_settings:\n  master_key: ${MASTER}\n");
         let snapshot = serde_json::json!({
             "model_list": [
                 {"model_name": "m1", "litellm_params": {"model": "gpt", "timeout": 30}}
@@ -3303,9 +3246,22 @@ mod merge_runtime_sections_tests {
             "client_blocklist": {"rules": []},
             "rollback_targets": {"m1": "m2"},
         });
-        let yaml = compose_export_yaml(&mut root, &snapshot, true, &[], false, &serde_json::json!({}), &serde_json::json!({}), &serde_json::json!({})).expect("compose");
+        let yaml = compose_export_yaml(
+            &mut root,
+            &snapshot,
+            true,
+            &[],
+            false,
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+        )
+        .expect("compose");
         let reparsed = parse(&yaml);
-        assert!(reparsed.get("server").is_some(), "singleton section preserved");
+        assert!(
+            reparsed.get("server").is_some(),
+            "singleton section preserved"
+        );
         assert_eq!(
             reparsed
                 .get("general_settings")
@@ -3349,7 +3305,17 @@ mod merge_runtime_sections_tests {
         let snapshot = serde_json::json!({
             "general_settings": {"user_tag_headers": ["x-user-id"]}
         });
-        merge_runtime_sections(&mut root, &snapshot, true, &[], false, &serde_json::json!({}), &serde_json::json!({}), &serde_json::json!({})).expect("merge");
+        merge_runtime_sections(
+            &mut root,
+            &snapshot,
+            true,
+            &[],
+            false,
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+        )
+        .expect("merge");
         let got = root
             .get("general_settings")
             .and_then(|g| g.get("user_tag_headers"))
@@ -3362,17 +3328,27 @@ mod merge_runtime_sections_tests {
         let snapshot = serde_json::json!({
             "general_settings": {"user_tag_headers": []}
         });
-        merge_runtime_sections(&mut root, &snapshot, true, &[], false, &serde_json::json!({}), &serde_json::json!({}), &serde_json::json!({})).expect("merge");
+        merge_runtime_sections(
+            &mut root,
+            &snapshot,
+            true,
+            &[],
+            false,
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+        )
+        .expect("merge");
         let gs = root
             .get("general_settings")
             .and_then(|g| g.as_mapping())
             .expect("general_settings mapping");
         assert!(
-            !gs.contains_key(&serde_yaml::Value::String("user_tag_headers".into())),
+            !gs.contains_key(serde_yaml::Value::String("user_tag_headers".into())),
             "empty DB list must drop the stale YAML key"
         );
         assert!(
-            !gs.contains_key(&serde_yaml::Value::String("user_tag_header".into())),
+            !gs.contains_key(serde_yaml::Value::String("user_tag_header".into())),
             "the legacy singular alias must be stripped too — it would re-seed \
              the old value on a fresh-DB restore"
         );
@@ -3380,20 +3356,29 @@ mod merge_runtime_sections_tests {
         // Legacy singular alias present alongside the plural key, with an
         // empty DB list: BOTH must be stripped — a surviving singular key
         // would re-seed the old value on a fresh-DB restore.
-        let mut root = parse(
-            "general_settings:\n  user_tag_header: x-old\n  user_tag_headers: [x-old]\n",
-        );
-        merge_runtime_sections(&mut root, &snapshot, true, &[], false, &serde_json::json!({}), &serde_json::json!({}), &serde_json::json!({})).expect("merge");
+        let mut root =
+            parse("general_settings:\n  user_tag_header: x-old\n  user_tag_headers: [x-old]\n");
+        merge_runtime_sections(
+            &mut root,
+            &snapshot,
+            true,
+            &[],
+            false,
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+        )
+        .expect("merge");
         let gs = root
             .get("general_settings")
             .and_then(|g| g.as_mapping())
             .expect("general_settings mapping");
         assert!(
-            !gs.contains_key(&serde_yaml::Value::String("user_tag_header".into())),
+            !gs.contains_key(serde_yaml::Value::String("user_tag_header".into())),
             "legacy singular key must not survive the merge"
         );
         assert!(
-            !gs.contains_key(&serde_yaml::Value::String("user_tag_headers".into())),
+            !gs.contains_key(serde_yaml::Value::String("user_tag_headers".into())),
             "empty DB list must drop the plural key as well"
         );
     }
@@ -3404,8 +3389,17 @@ mod merge_runtime_sections_tests {
         // fallback (no-DB transient).
         let mut root = parse("general_settings:\n  master_key: ${MASTER}\n");
         let snapshot = serde_json::json!({"general_settings": {}});
-        merge_runtime_sections(&mut root, &snapshot, true, &["x-user-tag".to_string()], false, &serde_json::json!({}), &serde_json::json!({}), &serde_json::json!({}))
-            .expect("merge");
+        merge_runtime_sections(
+            &mut root,
+            &snapshot,
+            true,
+            &["x-user-tag".to_string()],
+            false,
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+        )
+        .expect("merge");
         assert_eq!(
             root.get("general_settings")
                 .and_then(|g| g.get("user_tag_headers"))
@@ -3435,33 +3429,35 @@ mod merge_runtime_sections_tests {
         let gs = root.get("general_settings").and_then(|g| g.as_mapping());
         let gs = gs.expect("general_settings mapping");
         assert_eq!(
-            gs.get(&Value::String("master_key".into())),
+            gs.get(Value::String("master_key".into())),
             Some(&Value::String("${BOOM_MASTER_KEY}".into()))
         );
         assert_eq!(
-            gs.get(&Value::String("database_url".into())),
+            gs.get(Value::String("database_url".into())),
             Some(&Value::String("${BOOM_DATABASE_URL}".into()))
         );
         assert_eq!(
-            gs.get(&Value::String("dashboard_session_secret".into())),
+            gs.get(Value::String("dashboard_session_secret".into())),
             Some(&Value::String("${BOOM_DASHBOARD_SESSION_SECRET}".into()))
         );
         assert!(
             !root
                 .as_mapping()
                 .unwrap()
-                .contains_key(&Value::String("_legacy_store_model_in_db".into())),
+                .contains_key(Value::String("_legacy_store_model_in_db".into())),
             "legacy alias field must not be exported"
         );
         assert!(
             !root
                 .as_mapping()
                 .unwrap()
-                .contains_key(&Value::String("prompt_log".into())),
+                .contains_key(Value::String("prompt_log".into())),
             "null section must be dropped"
         );
         assert!(
-            root.as_mapping().unwrap().contains_key(&Value::String("server".into())),
+            root.as_mapping()
+                .unwrap()
+                .contains_key(Value::String("server".into())),
             "non-null sections survive"
         );
         // Nested cleanup inside general_settings.
@@ -3470,11 +3466,11 @@ mod merge_runtime_sections_tests {
             .and_then(|g| g.as_mapping())
             .expect("general_settings mapping");
         assert!(
-            !gs.contains_key(&Value::String("_legacy_store_model_in_db".into())),
+            !gs.contains_key(Value::String("_legacy_store_model_in_db".into())),
             "legacy alias field must not leak into general_settings"
         );
         assert!(
-            !gs.contains_key(&Value::String("user_tag_headers".into())),
+            !gs.contains_key(Value::String("user_tag_headers".into())),
             "null field must not leak into general_settings"
         );
     }
@@ -3514,7 +3510,8 @@ mod hooks_reload_gate_tests {
         // Both sides disabled (an empty registry builds without touching the
         // filesystem); the path difference is what triggers the rebuild.
         let old_cfg = config_with_hooks(false, "/old/libhook.so");
-        let old_hooks = Arc::new(HookRegistry::from_config(&old_cfg.hooks).expect("empty registry"));
+        let old_hooks =
+            Arc::new(HookRegistry::from_config(&old_cfg.hooks).expect("empty registry"));
         let mut new_cfg = config_with_hooks(false, "/new/libhook.so");
 
         let (rebuilt, degraded) = AppState::hooks_for_reload(&old_cfg, &old_hooks, &mut new_cfg);
@@ -3528,7 +3525,8 @@ mod hooks_reload_gate_tests {
     #[test]
     fn failed_rebuild_degrades_loudly_and_reverts_config() {
         let old_cfg = config_with_hooks(false, "/old/libhook.so");
-        let old_hooks = Arc::new(HookRegistry::from_config(&old_cfg.hooks).expect("empty registry"));
+        let old_hooks =
+            Arc::new(HookRegistry::from_config(&old_cfg.hooks).expect("empty registry"));
         let mut new_cfg = config_with_hooks(true, "/nonexistent/libhook.so");
 
         let (kept, degraded) = AppState::hooks_for_reload(&old_cfg, &old_hooks, &mut new_cfg);

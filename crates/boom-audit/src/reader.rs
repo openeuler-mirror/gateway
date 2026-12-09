@@ -2,7 +2,7 @@
 //! boom_request_log 的全部 SQL。Dashboard 的日志/DFX 页通过本模块查询,
 //! 不再手写他人表的 SQL。
 
-use sqlx::PgPool;
+use boom_db::{q, qa, qs, DbError, DbPool, DbTransaction, FromRow};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -53,7 +53,7 @@ pub struct LogsPage {
 }
 
 /// 全量行(日志/DFX 展示所需的全部列)。公开字段,消费方直接读。
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, FromRow)]
 pub struct LogRow {
     pub request_id: Option<String>,
     pub key_hash: String,
@@ -297,7 +297,7 @@ fn match_models_against_filter(
 /// Loose Index Scan（每次迭代仅做一次 Index Only Scan），以毫秒级取出全表（含已下线模型）的
 /// 去重 `model` 列表，避免遗漏历史模型，也无需新增任何索引。
 async fn resolve_models_via_loose_index_scan(
-    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    tx: &mut DbTransaction<'static>,
     raw_model: &str,
 ) -> ModelIndexResolution {
     let trimmed = raw_model.trim();
@@ -305,7 +305,7 @@ async fn resolve_models_via_loose_index_scan(
         return ModelIndexResolution::Fallback;
     }
     let fetch_limit = (MAX_LOOSE_SCAN_MODELS + 1) as i64;
-    let res: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+    let res: Result<Vec<String>, DbError> = qs::<String>(
         r#"WITH RECURSIVE dm AS (
                (SELECT model FROM boom_request_log ORDER BY model ASC LIMIT 1)
                UNION ALL
@@ -322,7 +322,7 @@ async fn resolve_models_via_loose_index_scan(
            SELECT model FROM dm WHERE model IS NOT NULL LIMIT $1"#,
     )
     .bind(fetch_limit)
-    .fetch_all(&mut **tx)
+    .fetch_all(&mut *tx)
     .await;
 
     match res {
@@ -534,14 +534,18 @@ macro_rules! bind_filters {
 
 /// 当客户端中止 HTTP 请求（如前端 AbortController.abort()）导致 handler Future 被 drop 时，
 /// 尽力向 PostgreSQL 发送 `pg_cancel_backend(pid)` 中断正在执行的慢 SQL，避免后端继续占用 I/O 和连接。
+///
+/// pid 仅在 PG 池上非零（[`boom_db::begin_with_budget`] 的 MySql 臂无跨连接取消原语，
+/// 返回 0），因此 MySql 模式下本守卫不武装——慢查询由会话级
+/// `max_execution_time` 在服务端限时兜底。
 struct PgCancelGuard {
-    pool: PgPool,
+    pool: DbPool,
     pid: i32,
     armed: bool,
 }
 
 impl PgCancelGuard {
-    fn new(pool: PgPool, pid: i32) -> Self {
+    fn new(pool: DbPool, pid: i32) -> Self {
         Self {
             pool,
             pid,
@@ -556,7 +560,7 @@ impl PgCancelGuard {
 
 impl Drop for PgCancelGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        if !self.armed || self.pid == 0 {
             return;
         }
         let pool = self.pool.clone();
@@ -565,7 +569,7 @@ impl Drop for PgCancelGuard {
             handle.spawn(async move {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
-                    sqlx::query("SELECT pg_cancel_backend($1)")
+                    q("SELECT pg_cancel_backend($1)")
                         .bind(pid)
                         .execute(&pool),
                 )
@@ -575,33 +579,15 @@ impl Drop for PgCancelGuard {
     }
 }
 
-async fn begin_with_timeout(
-    pool: &PgPool,
-    timeout: Duration,
-) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, i32), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let timeout_ms = format!("{}ms", timeout.as_millis().max(1));
-    let (pid, _): (i32, Option<String>) =
-        sqlx::query_as("SELECT pg_backend_pid(), set_config('statement_timeout', $1, true)")
-            .bind(&timeout_ms)
-            .fetch_one(&mut *tx)
-            .await?;
-    Ok((tx, pid))
+/// 开启读事务并武装取消守卫。事务终结纪律：每条退出路径都必须显式
+/// commit/rollback——MySql 臂的会话级语句超时靠 commit/rollback 恢复
+/// 池默认值，直接 drop 会把收紧值泄漏给下一个连接使用者。
+async fn begin_log_tx(pool: &DbPool) -> Result<(DbTransaction<'static>, PgCancelGuard), DbError> {
+    let (tx, pid) = boom_db::begin_with_budget(pool, LOGS_TOTAL_BUDGET).await?;
+    Ok((tx, PgCancelGuard::new(pool.clone(), pid)))
 }
 
-async fn set_local_statement_timeout(
-    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
-    timeout: Duration,
-) -> Result<(), sqlx::Error> {
-    let timeout_ms = format!("{}ms", timeout.as_millis().max(1));
-    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-        .bind(&timeout_ms)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
-}
-
-fn is_statement_timeout(err: &sqlx::Error) -> bool {
+fn is_statement_timeout(err: &DbError) -> bool {
     let msg = err.to_string();
     msg.contains("statement timeout") || msg.contains("canceling statement")
 }
@@ -645,13 +631,12 @@ fn lower_bound_page(logs: Vec<LogRow>, page: i64, per_page: i64, offset: i64) ->
 /// - 主查询已无下一页或 `skip_count=true` 时跳过第二条 `COUNT(*)`
 /// - 主/计数查询共享 10s 总预算，计数查询上限 3s，超时则降级返回下界总数而非整请求失败
 /// - 客户端中止请求时通过 `PgCancelGuard` 异步发送 `pg_cancel_backend`
-pub async fn list_logs(pool: &PgPool, query: LogsQuery) -> Result<LogsPage, sqlx::Error> {
+pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, DbError> {
     let (page, per_page) = normalize_pagination(query.page, query.per_page);
     let offset = (page - 1) * per_page;
 
     let started = Instant::now();
-    let (mut tx, pid) = begin_with_timeout(pool, LOGS_TOTAL_BUDGET).await?;
-    let mut cancel_guard = PgCancelGuard::new(pool.clone(), pid);
+    let (mut tx, mut cancel_guard) = begin_log_tx(pool).await?;
 
     let resolved_models = if let Some(ref raw_model) = query.model {
         match resolve_models_via_loose_index_scan(&mut tx, raw_model).await {
@@ -677,14 +662,16 @@ pub async fn list_logs(pool: &PgPool, query: LogsQuery) -> Result<LogsPage, sqlx
     let list_sql = plan.build_list_sql();
     let count_sql = plan.build_count_sql();
 
-    let q = bind_filters!(sqlx::query_as::<_, LogRow>(&list_sql), &plan.binds)
+    let q = bind_filters!(qa::<LogRow>(&list_sql), &plan.binds)
         .bind(per_page + 1)
         .bind(offset);
-    let rows = q.fetch_all(&mut *tx).await;
+    let rows = q.fetch_all(&mut tx).await;
     let rows = match rows {
         Ok(r) => r,
         Err(e) => {
             cancel_guard.disarm();
+            // MySql 会话超时恢复纪律：错误退出前显式终结事务。
+            let _ = tx.rollback().await;
             return Err(e);
         }
     };
@@ -718,14 +705,14 @@ pub async fn list_logs(pool: &PgPool, query: LogsQuery) -> Result<LogsPage, sqlx
     }
 
     let count_timeout = remaining.min(LOGS_COUNT_MAX_TIMEOUT);
-    if let Err(e) = set_local_statement_timeout(&mut tx, count_timeout).await {
+    if let Err(e) = boom_db::set_tx_statement_timeout(&mut tx, count_timeout).await {
         cancel_guard.disarm();
+        let _ = tx.rollback().await;
         return Err(e);
     }
 
-    let cq = bind_filters!(sqlx::query_scalar::<_, i64>(&count_sql), &plan.binds)
-        .bind(LOGS_COUNT_CAP);
-    let count_res = cq.fetch_one(&mut *tx).await;
+    let cq = bind_filters!(qs::<i64>(&count_sql), &plan.binds).bind(LOGS_COUNT_CAP);
+    let count_res = cq.fetch_one(&mut tx).await;
     cancel_guard.disarm();
 
     let (total, total_capped) = match count_res {
@@ -742,7 +729,10 @@ pub async fn list_logs(pool: &PgPool, query: LogsQuery) -> Result<LogsPage, sqlx
             let _ = tx.rollback().await;
             return Ok(lower_bound_page(rows, page, per_page, offset));
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
     };
 
     Ok(LogsPage {
@@ -758,25 +748,24 @@ pub async fn list_logs(pool: &PgPool, query: LogsQuery) -> Result<LogsPage, sqlx
 /// total >= offset+per_page+1 同样视为有下一页。
 pub fn has_next(page: &LogsPage) -> bool {
     let offset = (page.page - 1) * page.per_page;
-    page.logs.len() > page.per_page as usize || page.total >= offset + page.per_page + 1
+    page.logs.len() > page.per_page as usize || page.total > offset + page.per_page
 }
 
 /// 用户密钥日志(用户面板"我的请求"页):单 key 分页 + 有界计数。
 /// 返回统一的 `LogsPage`；计数超时或预算不足时返回基于已探测行数的下界总数
 /// (`offset + rows.len()`, `total_capped = true`)，避免虚高显示 `1000+ 页`。
 pub async fn list_logs_for_key(
-    pool: &PgPool,
+    pool: &DbPool,
     key_hash: &str,
     page: i64,
     per_page: i64,
-) -> Result<LogsPage, sqlx::Error> {
+) -> Result<LogsPage, DbError> {
     let (page, per_page) = normalize_pagination(page, per_page);
     let offset = (page - 1) * per_page;
     let started = Instant::now();
-    let (mut tx, pid) = begin_with_timeout(pool, LOGS_TOTAL_BUDGET).await?;
-    let mut cancel_guard = PgCancelGuard::new(pool.clone(), pid);
+    let (mut tx, mut cancel_guard) = begin_log_tx(pool).await?;
 
-    let rows: Vec<LogRow> = match sqlx::query_as(
+    let rows: Vec<LogRow> = match qa::<LogRow>(
         r#"SELECT request_id, key_hash, key_name, model, api_path,
                   is_stream, status_code, error_type, error_message,
                   input_tokens, output_tokens, duration_ms, created_at,
@@ -796,12 +785,14 @@ pub async fn list_logs_for_key(
     .bind(key_hash)
     .bind(per_page + 1)
     .bind(offset)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut tx)
     .await
     {
         Ok(r) => r,
         Err(e) => {
             cancel_guard.disarm();
+            // MySql 会话超时恢复纪律：错误退出前显式终结事务。
+            let _ = tx.rollback().await;
             return Err(e);
         }
     };
@@ -825,19 +816,20 @@ pub async fn list_logs_for_key(
         return Ok(lower_bound_page(rows, page, per_page, offset));
     }
     let count_timeout = remaining.min(LOGS_COUNT_MAX_TIMEOUT);
-    if let Err(e) = set_local_statement_timeout(&mut tx, count_timeout).await {
+    if let Err(e) = boom_db::set_tx_statement_timeout(&mut tx, count_timeout).await {
         cancel_guard.disarm();
+        let _ = tx.rollback().await;
         return Err(e);
     }
 
-    let count_res: Result<i64, sqlx::Error> = sqlx::query_scalar(
+    let count_res: Result<i64, DbError> = qs::<i64>(
         r#"SELECT COUNT(*) FROM (
                SELECT 1 FROM boom_request_log WHERE key_hash = $1 LIMIT $2
            ) t"#,
     )
     .bind(key_hash)
     .bind(LOGS_COUNT_CAP)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut tx)
     .await;
     cancel_guard.disarm();
 
@@ -860,7 +852,10 @@ pub async fn list_logs_for_key(
             let _ = tx.rollback().await;
             Ok(lower_bound_page(rows, page, per_page, offset))
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
     }
 }
 
