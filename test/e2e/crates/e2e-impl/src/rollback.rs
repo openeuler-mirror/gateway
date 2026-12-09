@@ -401,7 +401,7 @@ fn rb008<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<Str
             let out = c.chat("rb-model", &format!("rb008-normal-{i}")).await?;
             anyhow::ensure!(out.status == 200, "normal request {i} must be 200, got {}", out.status);
             if let Some(u) = &out.usage {
-                total_tokens += i64::from(u.total_tokens);
+                total_tokens += u.total_tokens;
             }
         }
 
@@ -411,7 +411,7 @@ fn rb008<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<Str
             let out = c.chat("rb-model", &format!("rb008-rollback-{i}")).await?;
             anyhow::ensure!(out.status == 200, "rollback request {i} must be 200, got {}", out.status);
             if let Some(u) = &out.usage {
-                total_tokens += i64::from(u.total_tokens);
+                total_tokens += u.total_tokens;
             }
         }
 

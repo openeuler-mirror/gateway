@@ -38,7 +38,8 @@ pub fn find_pg_bin_dir() -> anyhow::Result<PathBuf> {
                 .to_path_buf());
         }
     }
-    let candidates: [(&str, fn(Vec<PathBuf>) -> Option<PathBuf>); 3] = [
+    type Globber = fn(Vec<PathBuf>) -> Option<PathBuf>;
+    let candidates: [(&str, Globber); 3] = [
         ("/usr/lib/postgresql", vec_glob_max),
         ("/opt/homebrew/opt", brew_glob),
         ("/usr/local/opt", brew_glob),

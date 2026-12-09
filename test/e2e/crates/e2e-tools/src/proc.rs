@@ -91,9 +91,9 @@ impl ManagedChild {
 
 pub fn killpg(pid: i32) -> anyhow::Result<()> {
     // process_group(0) 使子 pid == pgid
-    let r = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    let r = unsafe { libc::kill(-pid, libc::SIGKILL) };
     if r != 0 {
-        let r2 = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        let r2 = unsafe { libc::kill(pid, libc::SIGKILL) };
         if r2 != 0 {
             anyhow::bail!("kill9 {pid}: errno={}", std::io::Error::last_os_error());
         }
@@ -102,7 +102,7 @@ pub fn killpg(pid: i32) -> anyhow::Result<()> {
 }
 
 pub fn signal_group(pid: i32, sig: i32) -> anyhow::Result<()> {
-    let r = unsafe { libc::kill(pid as i32, sig) };
+    let r = unsafe { libc::kill(pid, sig) };
     if r != 0 {
         anyhow::bail!(
             "signal({pid}, {sig}): {}",
