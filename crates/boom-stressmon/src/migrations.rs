@@ -1,4 +1,4 @@
-use boom_db::{index_missing, q, DbConnection, DbError, DbPool, Dialect};
+use boom_db::{existing_columns, index_missing, q, DbConnection, DbError, DbPool, Dialect};
 
 /// One row per (instance, 10s bucket). PK gives idempotent placement for
 /// re-finalized buckets; the secondary index serves the incremental
@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS boom_stress_sample (
     worker_queue_depth    INT    NOT NULL DEFAULT 0,
     blocking_tasks_queued INT    NOT NULL DEFAULT 0,
     inflight              INT    NOT NULL DEFAULT 0,
+    fc_queue              INT    NOT NULL DEFAULT 0,
     PRIMARY KEY (instance_id, ts_secs)
 )"#,
         Dialect::MySql => r#"
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS boom_stress_sample (
     worker_queue_depth    INT    NOT NULL DEFAULT 0,
     blocking_tasks_queued INT    NOT NULL DEFAULT 0,
     inflight              INT    NOT NULL DEFAULT 0,
+    fc_queue              INT    NOT NULL DEFAULT 0,
     PRIMARY KEY (instance_id, ts_secs)
 )"#,
     }
@@ -46,9 +48,21 @@ pub async fn run(pool: &DbPool) -> Result<(), DbError> {
         // PG：单语句 q() + 串内 IF NOT EXISTS 自含幂等（原路径）。
         Dialect::Pg => {
             q(stress_sample_ts_index_ddl()).execute(pool).await?;
+            // fc_queue 是后加列：存量表靠 ALTER 补，新表由 CREATE 自含。
+            q("ALTER TABLE boom_stress_sample ADD COLUMN IF NOT EXISTS fc_queue INT NOT NULL DEFAULT 0")
+                .execute(pool)
+                .await?;
         }
         Dialect::MySql => {
             let mut conn: DbConnection = pool.acquire().await?;
+            // MySQL 8 无 ADD COLUMN IF NOT EXISTS（MariaDB 才有）——
+            // information_schema 探针先行，同 index_missing 模式。
+            let existing = existing_columns(&mut conn, "boom_stress_sample").await;
+            if !existing.iter().any(|c| c == "fc_queue") {
+                q("ALTER TABLE boom_stress_sample ADD COLUMN fc_queue INT NOT NULL DEFAULT 0")
+                    .execute(&mut conn)
+                    .await?;
+            }
             if index_missing(&mut conn, "boom_stress_sample", "idx_boom_stress_sample_ts").await {
                 q("CREATE INDEX idx_boom_stress_sample_ts ON boom_stress_sample (ts_secs)")
                     .execute(&mut conn)
@@ -76,6 +90,7 @@ mod tests {
             assert!(!lower.contains("uuid"), "TEXT/BIGINT keys only");
             assert!(!lower.contains(";"), "one statement per query() call");
         }
+        assert!(stress_sample_ddl(Dialect::Pg).contains("fc_queue"));
     }
 
     #[test]
@@ -83,5 +98,6 @@ mod tests {
         let lower = stress_sample_ddl(Dialect::MySql).to_lowercase();
         assert!(!lower.contains("create index if not exists"));
         assert!(lower.contains("instance_id           varchar(255) not null"));
+        assert!(lower.contains("fc_queue"));
     }
 }

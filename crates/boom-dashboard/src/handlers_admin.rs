@@ -7445,6 +7445,7 @@ pub async fn get_stress_history(
                 "worker_queue_depth": r.worker_queue_depth,
                 "blocking_tasks_queued": r.blocking_tasks_queued,
                 "inflight": r.inflight,
+                "fc_queue": r.fc_queue,
             }));
         }
         let instances: Vec<serde_json::Value> = order
