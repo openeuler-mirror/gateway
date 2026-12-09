@@ -9,6 +9,7 @@ boom-core = { path = "../boom-core" }
 boom-db = { path = "../boom-db" }
 boom-state = { path = "../boom-state" }
 # FromRow derive 生成代码引用 ::sqlx 绝对路径——仅链接用途，源码零 sqlx 引用
+# （cargo-machete 看不见宏展开，须在 metadata 里忽略）
 sqlx = { workspace = true }
 tokio = { workspace = true }
 chrono = { workspace = true }
@@ -17,3 +18,6 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 [lints]
 workspace = true
+
+[package.metadata.cargo-machete]
+ignored = ["sqlx"]

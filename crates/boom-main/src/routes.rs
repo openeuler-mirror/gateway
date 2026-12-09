@@ -7423,16 +7423,10 @@ struct SseItem {
 /// for consumption by `Sse::new()`.
 fn sse_item_to_event<S>(stream: S) -> impl futures::Stream<Item = Result<Event, Infallible>>
 where
-    S: futures::Stream<Item = Result<SseItem, Infallible>> + Unpin,
+    S: futures::Stream<Item = Result<SseItem, Infallible>>,
 {
-    futures::stream::unfold(stream, |mut s| async move {
-        use futures::StreamExt;
-        match s.next().await {
-            Some(Ok(item)) => Some((Ok(item.event), s)),
-            Some(Err(e)) => Some((Err(e), s)),
-            None => None,
-        }
-    })
+    use futures::StreamExt;
+    stream.map(|item| item.map(|sse_item| sse_item.event))
 }
 
 /// Shared slot carrying the streamed response's real id from the extractor

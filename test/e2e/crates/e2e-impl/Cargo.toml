@@ -4,7 +4,6 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
-tokio = { workspace = true }
 anyhow = { workspace = true }
 e2e-tools = { workspace = true }
 e2e-envs = { workspace = true }

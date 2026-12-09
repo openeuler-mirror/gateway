@@ -21,11 +21,9 @@ boom-provider = { path = "../crates/boom-provider" }
 boom-limiter = { path = "../crates/boom-limiter" }
 boom-routing = { path = "../crates/boom-routing" }
 boom-rollback = { path = "../crates/boom-rollback" }
-boom-audit = { path = "../crates/boom-audit" }
 boom-ctxaware = { path = "../crates/boom-ctxaware" }
 boom-flowcontrol = { path = "../crates/boom-flowcontrol" }
 boom-kvindex = { path = "../crates/boom-kvindex" }
-boom-promptlog = { path = "../crates/boom-promptlog" }
 boom-trace = { path = "../crates/boom-trace" }
 # 共享 OTLP 传输层（ping_endpoint / SignalPath 直接驱动）
 boom-otlp = { path = "../crates/boom-otlp" }
@@ -38,13 +36,10 @@ boom-alert = { path = "../crates/boom-alert" }
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 tempfile = "3"
 wiremock = "0.6"
-# 与 boom-promptlog / boom-trace 同款 ArcSwap（FilePromptLogQuery 构造用）
-arc-swap = { workspace = true }
 # 与 boom-kvindex 同款的 xxhash3-64（测试构造 parent_hash 用）
 twox-hash = "2"
 # 与 boom-core 同款 Decimal（ProviderCost / WindowLimit.costs 构造用）
