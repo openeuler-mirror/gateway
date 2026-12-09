@@ -1,4 +1,4 @@
-use boom_db::{q, run_ddl, DbConnection, DbError, Dialect};
+use boom_db::{q, qs, run_ddl, DbConnection, DbError, Dialect};
 
 /// DDL for boom_request_log table + indexes.
 ///
@@ -163,60 +163,92 @@ async fn run_request_log_migration_pg(conn: &mut DbConnection) -> Result<(), DbE
     // the gateway instance that recorded the row — per-instance attribution
     // on the analytics board. NULL on rows written by older binaries.
     execute_alter(conn, r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS instance_id TEXT"#).await;
-    // Composite index for per-key log pagination (user dashboard logs page):
-    // WHERE key_hash = $1 ORDER BY created_at DESC LIMIT/OFFSET. Without it
-    // the planner fetches ALL of a busy key's rows and sorts them on every
-    // page view. CONCURRENTLY avoids blocking the batch INSERT writer while
-    // the index builds on a large table; fall back to a plain CREATE INDEX
-    // for PG-compatible backends that don't support it (some GaussDB builds).
-    // A failed CONCURRENTLY build can leave an INVALID index behind, so the
-    // fallback drops it first instead of relying on IF NOT EXISTS.
-    let concurrent = q(
-        r#"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_request_log_key_created
-           ON boom_request_log(key_hash, created_at DESC)"#,
-    )
-    .execute(&mut *conn)
-    .await;
-    if let Err(e) = concurrent {
-        tracing::warn!(
-            "CREATE INDEX CONCURRENTLY failed ({}), falling back to plain CREATE INDEX",
-            e
-        );
-        let _ = q(r#"DROP INDEX IF EXISTS idx_request_log_key_created"#)
-            .execute(&mut *conn)
-            .await;
-        let _ = q(
-            r#"CREATE INDEX IF NOT EXISTS idx_request_log_key_created
-               ON boom_request_log(key_hash, created_at DESC)"#,
-        )
-        .execute(&mut *conn)
-        .await;
-    }
-    // Composite index for the analytics model detail page: windows filter
-    // on one model over a time range (WHERE model = $1 AND created_at >=
-    // $2). Same CONCURRENTLY-with-fallback shape as above.
-    let concurrent = q(
-        r#"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_request_log_model_created
-           ON boom_request_log(model, created_at DESC)"#,
-    )
-    .execute(&mut *conn)
-    .await;
-    if let Err(e) = concurrent {
-        tracing::warn!(
-            "CREATE INDEX CONCURRENTLY failed ({}), falling back to plain CREATE INDEX",
-            e
-        );
-        let _ = q(r#"DROP INDEX IF EXISTS idx_request_log_model_created"#)
-            .execute(&mut *conn)
-            .await;
-        let _ = q(
-            r#"CREATE INDEX IF NOT EXISTS idx_request_log_model_created
-               ON boom_request_log(model, created_at DESC)"#,
-        )
-        .execute(&mut *conn)
-        .await;
+    for &(index_name, index_def) in REQUEST_LOG_INDEXES {
+        create_index_concurrently(conn, index_name, index_def).await;
     }
     Ok(())
+}
+
+/// 既有复合索引（仅保留存量索引，不向千万级大表追加新索引；统一走 CONCURRENTLY + 暖重启探测）。
+const REQUEST_LOG_INDEXES: &[(&str, &str)] = &[
+    // Per-key log pagination & key_alias -> key_hash pushdown:
+    // WHERE key_hash = $1 / ANY($1) ORDER BY created_at DESC LIMIT/OFFSET.
+    (
+        "idx_request_log_key_created",
+        "ON boom_request_log(key_hash, created_at DESC)",
+    ),
+    // Analytics model detail page & model -> exact model pushdown:
+    // WHERE model = $1 / ANY($1) AND created_at >= $2 ORDER BY created_at DESC.
+    (
+        "idx_request_log_model_created",
+        "ON boom_request_log(model, created_at DESC)",
+    ),
+];
+
+/// 以 `CREATE INDEX CONCURRENTLY` 创建索引（不阻塞 LogWriter 批量写入）。
+///
+/// PG-arm 专用（`pg_class`/`pg_index` 目录探测）。
+/// - 暖重启先查 `pg_class`/`pg_index`（纯只读 SELECT），索引已有效则直接跳过零 DDL；
+/// - 若在大表上因 `statement_timeout` 超时失败，仅清理无效索引并告警，**不降级为锁表建索引**；
+/// - 仅在底层兼容库不支持 `CONCURRENTLY`（如部分 GaussDB 版本）时回退普通 `CREATE INDEX`。
+async fn create_index_concurrently(
+    conn: &mut DbConnection,
+    index_name: &str,
+    index_def: &str,
+) {
+    let valid_exists: bool = qs::<bool>(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM pg_class c
+             JOIN pg_index i ON i.indexrelid = c.oid
+             WHERE c.relname = $1 AND i.indisvalid AND pg_table_is_visible(c.oid)
+         )",
+    )
+    .bind(index_name)
+    .fetch_optional(&mut *conn)
+    .await
+    .unwrap_or(None)
+    .unwrap_or(false);
+    if valid_exists {
+        return;
+    }
+
+    let concurrent_sql = format!("CREATE INDEX CONCURRENTLY IF NOT EXISTS {index_name} {index_def}");
+    let Err(e) = q(&concurrent_sql).execute(&mut *conn).await else {
+        return;
+    };
+
+    let msg = e.to_string();
+    if msg.contains("statement timeout") || msg.contains("canceling statement") {
+        tracing::warn!(
+            index = index_name,
+            error = %msg,
+            "CREATE INDEX CONCURRENTLY timed out on large table; skipping blocking fallback. \
+             Run manually off-peak: {}",
+            concurrent_sql
+        );
+        let _ = q(format!("DROP INDEX CONCURRENTLY IF EXISTS {index_name}"))
+            .execute(&mut *conn)
+            .await;
+        return;
+    }
+
+    tracing::warn!(
+        index = index_name,
+        error = %msg,
+        "CREATE INDEX CONCURRENTLY failed, falling back to plain CREATE INDEX"
+    );
+    let _ = q(format!("DROP INDEX IF EXISTS {index_name}"))
+        .execute(&mut *conn)
+        .await;
+    let plain_sql = format!("CREATE INDEX IF NOT EXISTS {index_name} {index_def}");
+    if let Err(plain_err) = q(&plain_sql).execute(&mut *conn).await {
+        tracing::warn!(
+            index = index_name,
+            error = %plain_err,
+            "Plain CREATE INDEX fallback also failed (continuing startup)"
+        );
+    }
 }
 
 /// MySql arm：CREATE（原生幂等）→ `existing_columns` 批量探针 → 缺失列
@@ -331,6 +363,29 @@ async fn execute_alter(conn: &mut DbConnection, sql: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn request_log_indexes_have_unique_names_and_valid_target() {
+        let mut names = HashSet::new();
+        for &(name, def) in REQUEST_LOG_INDEXES {
+            assert!(
+                names.insert(name),
+                "duplicate index name in REQUEST_LOG_INDEXES: {name}"
+            );
+            assert!(
+                name.starts_with("idx_request_log_"),
+                "unexpected index prefix: {name}"
+            );
+            assert!(
+                def.starts_with("ON boom_request_log("),
+                "index definition must target boom_request_log: {name} -> {def}"
+            );
+        }
+        assert_eq!(names.len(), 2, "must not add new indexes to boom_request_log");
+        assert!(names.contains("idx_request_log_key_created"));
+        assert!(names.contains("idx_request_log_model_created"));
+    }
 
     #[test]
     fn mysql_ddl_avoids_pg_only_syntax() {

@@ -36,8 +36,10 @@ pub use migrate::{
     column_not_nullable, columns_missing, ensure_db_meta, existing_columns, index_missing,
     pgxc_class_state, prepare_migration_conn, run_ddl, table_missing, PgxcClass, SCHEMA_VERSION,
 };
-pub use pool::{connect_dashboard_pool, connect_log_pool, connect_main_pool};
-pub use tx::begin_with_timeout;
+pub use pool::{
+    connect_dashboard_pool, connect_log_pool, connect_logs_query_pool, connect_main_pool,
+};
+pub use tx::{begin_with_budget, begin_with_timeout, set_tx_statement_timeout};
 
 /// 池句柄门面（业务侧统一写 `DbPool`）。
 pub type DbPool = Db;

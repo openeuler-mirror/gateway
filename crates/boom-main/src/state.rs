@@ -48,9 +48,13 @@ pub struct AppState {
     pub inner: Arc<ArcSwap<AppStateInner>>,
     /// DB pool survives reloads (avoids reconnection).
     pub db_pool: Option<DbPool>,
-    /// Dashboard-only DB pool with tiny max_connections so heavy stats
-    /// aggregations can never starve the forwarding path. max=3, acquire_timeout=10s.
+    /// Dashboard-only DB pool with bounded max_connections so heavy stats
+    /// aggregations can never starve the forwarding path. max=4, acquire_timeout=10s.
     pub dashboard_db_pool: Option<DbPool>,
+    /// Dedicated DB pool for interactive request-log queries (`GET /admin/logs`,
+    /// `/user/logs`), isolated from slow 60s analytics aggregations on
+    /// `dashboard_db_pool`. max=4, acquire_timeout=5s, statement_timeout=10s.
+    pub logs_db_pool: Option<DbPool>,
     /// Audit log writer — single-task, batch INSERT, dedicated pool.
     /// Cross-reload (DB pool itself survives). None only when no DB configured.
     pub log_writer: Option<Arc<crate::request_log::LogWriter>>,
@@ -230,11 +234,18 @@ impl AppState {
             }
         };
 
-        // Dashboard-only pool: max=3 so dashboard aggregations cannot starve
+        // Dashboard-only pool: max=4 so dashboard aggregations cannot starve
         // forwarding (which uses `db_pool` above with max=30). Same DSN, separate
         // connection set; the forwarding path never touches this pool.
         let dashboard_db_pool = match &config.general_settings.database_url {
             Some(url) => Some(boom_db::connect_dashboard_pool(url).await?),
+            None => None,
+        };
+
+        // Interactive request-log query pool: isolated from 60s analytics
+        // aggregations on `dashboard_db_pool` and from forwarding (`db_pool`).
+        let logs_db_pool = match &config.general_settings.database_url {
+            Some(url) => Some(boom_db::connect_logs_query_pool(url).await?),
             None => None,
         };
 
@@ -639,6 +650,7 @@ impl AppState {
             inner: Arc::new(ArcSwap::from_pointee(inner)),
             db_pool,
             dashboard_db_pool,
+            logs_db_pool,
             log_writer,
             limiter,
             plan_store,

@@ -4554,4 +4554,54 @@ details.cfg-advanced > .form-card-subtitle { margin-top: 10px; }
 }
 .modal.modal--drawer .form-grid { grid-template-columns: 1fr; }
 
+/* — Logs key_alias active-key autocomplete (select to query by indexed key_hash) — */
+.logs-key-filter-wrap { position: relative; }
+.col-filter.key-hash-pinned {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 1px var(--primary);
+}
+.logs-key-suggestions {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  min-width: 220px;
+  max-width: 340px;
+  max-height: 240px;
+  overflow-y: auto;
+  z-index: 40;
+  margin-top: 2px;
+  background: var(--surface);
+  border: 1px solid var(--border2);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-md, 0 6px 18px rgba(0, 0, 0, 0.16));
+}
+.logs-key-suggestions.hidden { display: none; }
+.logs-key-suggestion-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.logs-key-suggestion-item:hover { background: var(--surface2); }
+.logs-key-suggestion-alias {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.logs-key-suggestion-prefix {
+  flex: none;
+  color: var(--text3);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
 

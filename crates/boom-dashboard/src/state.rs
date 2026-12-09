@@ -196,9 +196,13 @@ pub type AdminTx = mpsc::Sender<AdminCommand>;
 /// Independent from boom-gateway's AppState to avoid type coupling.
 #[derive(Clone)]
 pub struct DashboardState {
-    /// Dashboard-only DB pool (max=3), isolated from the forwarding path's
+    /// Dashboard-only DB pool (max=4), isolated from the forwarding path's
     /// pool (max=30). Heavy stats aggregations cannot starve request forwarding.
     pub db_pool: Option<DbPool>,
+    /// Dedicated DB pool for interactive request-log queries (`GET /admin/logs`
+    /// and `/user/logs`), isolated from slow 60s analytics aggregations on
+    /// `db_pool`. Falls back to `db_pool` when unset (e.g. unit tests).
+    pub logs_db_pool: Option<DbPool>,
     pub plan_store: Arc<PlanStore>,
     pub limiter: Arc<SlidingWindowLimiter>,
     /// Deployment store for model reads.
@@ -327,6 +331,7 @@ impl DashboardState {
         let jwt_secret = resolve_jwt_secret(session_secret, master_key.as_deref());
         Self {
             db_pool,
+            logs_db_pool: None,
             plan_store,
             limiter,
             deployment_store,
@@ -358,6 +363,19 @@ impl DashboardState {
             config_view,
             analytics: Arc::new(boom_audit::AnalyticsHub::new()),
         }
+    }
+
+    /// Attach a dedicated DB pool for interactive log queries, isolating them
+    /// from slow analytics aggregations on `db_pool`.
+    pub fn with_logs_db_pool(mut self, pool: Option<DbPool>) -> Self {
+        self.logs_db_pool = pool;
+        self
+    }
+
+    /// Pool used by request-log listing endpoints: prefers the dedicated
+    /// `logs_db_pool` and falls back to `db_pool` when absent.
+    pub fn logs_pool(&self) -> Option<&DbPool> {
+        self.logs_db_pool.as_ref().or(self.db_pool.as_ref())
     }
 }
 

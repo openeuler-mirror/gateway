@@ -34,23 +34,36 @@ use sqlx::postgres::PgPoolOptions;
 /// - [`PoolProfile::Main`]：主池（转发/auth/routing），max=30，
 ///   statement_timeout=15s，带 idle-in-tx 守卫。
 /// - [`PoolProfile::Dashboard`]：看板专用池（聚合查询合法地更慢），
-///   max=3，statement_timeout=60s，与主池同 DSN、独立连接组——
+///   max=4，statement_timeout=60s，与主池同 DSN、独立连接组——
 ///   转发路径永不触碰此池，看板聚合也无法饿死转发。
 /// - [`PoolProfile::LogWriter`]：审计日志批量写专用池，max=8，
 ///   statement_timeout=10s——批量 INSERT 是唯一负载。
+/// - [`PoolProfile::LogsQuery`]：交互式请求日志查询专用池
+///   （`GET /admin/logs`、`/user/logs`），max=4、acquire=5s、
+///   statement_timeout=10s——与 Dashboard 池的 60s 聚合隔离，
+///   慢聚合不能饿死日志页（PR #202 的池隔离思路）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolProfile {
     Main,
     Dashboard,
     LogWriter,
+    LogsQuery,
 }
 
 impl PoolProfile {
     fn max_connections(&self) -> u32 {
         match self {
             PoolProfile::Main => 30,
-            PoolProfile::Dashboard => 3,
+            PoolProfile::Dashboard => 4,
             PoolProfile::LogWriter => 8,
+            PoolProfile::LogsQuery => 4,
+        }
+    }
+
+    fn acquire_timeout_secs(&self) -> u64 {
+        match self {
+            PoolProfile::LogsQuery => 5,
+            _ => 10,
         }
     }
 
@@ -58,7 +71,7 @@ impl PoolProfile {
         match self {
             PoolProfile::Main => "15s",
             PoolProfile::Dashboard => "60s",
-            PoolProfile::LogWriter => "10s",
+            PoolProfile::LogWriter | PoolProfile::LogsQuery => "10s",
         }
     }
 
@@ -66,14 +79,14 @@ impl PoolProfile {
         match self {
             PoolProfile::Main => 15_000,
             PoolProfile::Dashboard => 60_000,
-            PoolProfile::LogWriter => 10_000,
+            PoolProfile::LogWriter | PoolProfile::LogsQuery => 10_000,
         }
     }
 
     fn idle_in_transaction_secs(&self) -> Option<u64> {
         match self {
             PoolProfile::Main => Some(60),
-            PoolProfile::Dashboard | PoolProfile::LogWriter => None,
+            _ => None,
         }
     }
 }
@@ -93,6 +106,11 @@ pub async fn connect_log_pool(url: &str) -> Result<Db, sqlx::Error> {
     connect_profiled(url, PoolProfile::LogWriter).await
 }
 
+/// 交互式请求日志查询专用池（`/admin/logs`、`/user/logs`）。
+pub async fn connect_logs_query_pool(url: &str) -> Result<Db, sqlx::Error> {
+    connect_profiled(url, PoolProfile::LogsQuery).await
+}
+
 /// URL scheme 分派（bootstrap 方言的唯一判定点）。
 async fn connect_profiled(url: &str, profile: PoolProfile) -> Result<Db, sqlx::Error> {
     match dialect_of_url(url) {
@@ -106,7 +124,7 @@ async fn connect_profiled(url: &str, profile: PoolProfile) -> Result<Db, sqlx::E
 pub async fn connect_pg_pool(url: &str, profile: PoolProfile) -> Result<PgPool, sqlx::Error> {
     let opts = PgPoolOptions::new()
         .max_connections(profile.max_connections())
-        .acquire_timeout(std::time::Duration::from_secs(10))
+        .acquire_timeout(std::time::Duration::from_secs(profile.acquire_timeout_secs()))
         .idle_timeout(std::time::Duration::from_secs(600))
         .max_lifetime(std::time::Duration::from_secs(1800));
     pool_with_timeout_guards(
@@ -125,7 +143,7 @@ async fn connect_mysql_pool(url: &str, profile: PoolProfile) -> Result<Db, sqlx:
     let stmt_timeout_ms = profile.statement_timeout_ms();
     let opts = MySqlPoolOptions::new()
         .max_connections(profile.max_connections())
-        .acquire_timeout(std::time::Duration::from_secs(10))
+        .acquire_timeout(std::time::Duration::from_secs(profile.acquire_timeout_secs()))
         .idle_timeout(std::time::Duration::from_secs(600))
         .max_lifetime(std::time::Duration::from_secs(1800));
     let opts = mysql_pool_with_guards(opts, stmt_timeout_ms);
