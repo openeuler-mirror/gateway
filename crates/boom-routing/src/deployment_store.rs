@@ -1,9 +1,9 @@
 use boom_core::provider::Provider;
+use boom_db::DbPool;
 use dashmap::DashMap;
 use rust_decimal::Decimal;
 use serde::Serialize;
 use sqlx::Row;
-use boom_db::DbPool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -67,9 +67,14 @@ impl ModelCostRate {
     /// Compute total cost for a request given token counts.
     /// When `cached_input_cost_per_token` is zero, cache hits are billed
     /// at the regular input rate (legacy behavior).
-    pub fn compute_cost(&self, input_tokens: u64, cached_tokens: u64, output_tokens: u64) -> Decimal {
-        let (regular_input, cached_input, output) = self
-            .compute_cost_breakdown(input_tokens, cached_tokens, output_tokens);
+    pub fn compute_cost(
+        &self,
+        input_tokens: u64,
+        cached_tokens: u64,
+        output_tokens: u64,
+    ) -> Decimal {
+        let (regular_input, cached_input, output) =
+            self.compute_cost_breakdown(input_tokens, cached_tokens, output_tokens);
         regular_input + cached_input + output
     }
 
@@ -484,7 +489,8 @@ impl DeploymentStore {
         if targets.is_empty() {
             self.rollback_targets.remove(model);
         } else {
-            self.rollback_targets.insert(model.to_string(), targets.to_vec());
+            self.rollback_targets
+                .insert(model.to_string(), targets.to_vec());
         }
     }
 
@@ -495,9 +501,7 @@ impl DeploymentStore {
 
     /// All targets from DB (config export / write-back snapshot — the
     /// disaster-recovery artifact must carry them, design §3.2).
-    pub async fn rollback_targets_db(
-        pool: &DbPool,
-    ) -> Result<Vec<(String, String)>, sqlx::Error> {
+    pub async fn rollback_targets_db(pool: &DbPool) -> Result<Vec<(String, String)>, sqlx::Error> {
         sqlx::query_as(
             r#"SELECT model_name, target_model FROM boom_model_rollback_target
                ORDER BY model_name, priority, target_model"#,
@@ -553,12 +557,11 @@ impl DeploymentStore {
         pool: &DbPool,
         model_name: &str,
     ) -> Result<bool, sqlx::Error> {
-        let row: Option<(i64,)> = sqlx::query_as(
-            r#"SELECT 1 FROM boom_model_deployment WHERE model_name = $1 LIMIT 1"#,
-        )
-        .bind(model_name)
-        .fetch_optional(pool)
-        .await?;
+        let row: Option<(i64,)> =
+            sqlx::query_as(r#"SELECT 1 FROM boom_model_deployment WHERE model_name = $1 LIMIT 1"#)
+                .bind(model_name)
+                .fetch_optional(pool)
+                .await?;
         Ok(row.is_some())
     }
 
@@ -652,8 +655,7 @@ impl DeploymentStore {
             self.rollback_targets
                 .insert(model_name.to_string(), targets.to_vec());
         }
-        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING)
-            .await;
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
         Ok(())
     }
 
@@ -687,22 +689,16 @@ impl DeploymentStore {
         if res.rows_affected() > 0 {
             // Memory: drop the gone model's own entry + every referrer entry.
             self.rollback_targets.remove(gone_model);
-            self.rollback_targets.retain(|_k, v| !v.iter().any(|t| t.as_str() == gone_model));
-            boom_state::revision::bump_best_effort(
-                pool,
-                boom_state::revision::CATEGORY_ROUTING,
-            )
-            .await;
+            self.rollback_targets
+                .retain(|_k, v| !v.iter().any(|t| t.as_str() == gone_model));
+            boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING)
+                .await;
         }
         Ok(referrers)
     }
 
     /// Replace all deployments for a model name.
-    pub fn set_deployments(
-        &self,
-        model_name: String,
-        providers: Vec<Arc<dyn Provider>>,
-    ) -> bool {
+    pub fn set_deployments(&self, model_name: String, providers: Vec<Arc<dyn Provider>>) -> bool {
         self.rr_counters.remove(&model_name);
         self.deployments.insert(model_name, providers);
         true
@@ -857,12 +853,14 @@ impl DeploymentStore {
         self.deployments.len()
     }
 
+    /// Whether no models are configured.
+    pub fn is_empty(&self) -> bool {
+        self.deployments.is_empty()
+    }
+
     /// Total deployment count across all models.
     pub fn total_deployments(&self) -> usize {
-        self.deployments
-            .iter()
-            .map(|r| r.value().len())
-            .sum()
+        self.deployments.iter().map(|r| r.value().len()).sum()
     }
 
     /// Reverse lookup: find the model_name that owns a deployment with the given deployment_id.
@@ -888,7 +886,9 @@ impl DeploymentStore {
     /// "never configured" — the empty list suppresses wildcard fallthrough.
     pub fn remove_deployment_by_deployment_id(&self, deployment_id: &str) {
         for mut entry in self.deployments.iter_mut() {
-            entry.value_mut().retain(|p| p.deployment_id() != Some(deployment_id));
+            entry
+                .value_mut()
+                .retain(|p| p.deployment_id() != Some(deployment_id));
         }
     }
 
@@ -945,13 +945,18 @@ impl DeploymentStore {
                 .await?;
         }
 
-        tracing::info!("Seeded {} deployment(s) from YAML into DB", deployments.len());
+        tracing::info!(
+            "Seeded {} deployment(s) from YAML into DB",
+            deployments.len()
+        );
         Ok(deployments.len())
     }
 
     /// Load every enabled deployment row (provider creation happens in
     /// caller). The DB is the runtime authority — no source filter.
-    pub async fn load_all_enabled_rows(pool: &boom_db::DbPool) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
+    pub async fn load_all_enabled_rows(
+        pool: &boom_db::DbPool,
+    ) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
         sqlx::query_as::<_, DeploymentProviderRow>(&format!(
             r#"SELECT {PROVIDER_ROW_COLUMNS}
                FROM boom_model_deployment
@@ -975,7 +980,9 @@ impl DeploymentStore {
     }
 
     /// Load all deployment rows that can be probed by the health monitor.
-    pub async fn list_health_check_targets(pool: &boom_db::DbPool) -> Result<Vec<DeploymentHealthTarget>, sqlx::Error> {
+    pub async fn list_health_check_targets(
+        pool: &boom_db::DbPool,
+    ) -> Result<Vec<DeploymentHealthTarget>, sqlx::Error> {
         sqlx::query_as::<_, DeploymentHealthTarget>(
             r#"SELECT model_name, deployment_id, api_base, enabled, auto_disabled
                FROM boom_model_deployment
@@ -990,7 +997,9 @@ impl DeploymentStore {
     /// (`enabled=false AND auto_disabled=true`). This is the alert
     /// reconciler's source of truth: manual disables have
     /// `auto_disabled=false` and are excluded.
-    pub async fn list_auto_disabled(pool: &boom_db::DbPool) -> Result<Vec<DeploymentHealthTarget>, sqlx::Error> {
+    pub async fn list_auto_disabled(
+        pool: &boom_db::DbPool,
+    ) -> Result<Vec<DeploymentHealthTarget>, sqlx::Error> {
         sqlx::query_as::<_, DeploymentHealthTarget>(
             r#"SELECT model_name, deployment_id, api_base, enabled, auto_disabled
                FROM boom_model_deployment
@@ -1002,7 +1011,10 @@ impl DeploymentStore {
     }
 
     /// Load enabled deployment rows for a specific model (for reload after update/delete).
-    pub async fn load_model_rows(pool: &boom_db::DbPool, model_name: &str) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
+    pub async fn load_model_rows(
+        pool: &boom_db::DbPool,
+        model_name: &str,
+    ) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
         sqlx::query_as::<_, DeploymentProviderRow>(&format!(
             r#"SELECT {PROVIDER_ROW_COLUMNS}
                FROM boom_model_deployment
@@ -1019,7 +1031,9 @@ impl DeploymentStore {
     /// wildcard reload after a per-model CRUD rebuilds "*" from this set
     /// instead of leaving stale Arc<dyn Provider> entries pointing at removed
     /// deployments.
-    pub async fn load_wildcard_rows(pool: &boom_db::DbPool) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
+    pub async fn load_wildcard_rows(
+        pool: &boom_db::DbPool,
+    ) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
         sqlx::query_as::<_, DeploymentProviderRow>(&format!(
             r#"SELECT {PROVIDER_ROW_COLUMNS}
                FROM boom_model_deployment
@@ -1053,7 +1067,10 @@ impl DeploymentStore {
     /// requires a non-empty deployment_id to register a slot, so without this
     /// auto-generation, web-configured `max_inflight` / `max_context` would
     /// silently no-op (the root cause of stats page showing no inflight data).
-    pub async fn create_db(pool: &boom_db::DbPool, input: &DeploymentInput) -> Result<uuid::Uuid, sqlx::Error> {
+    pub async fn create_db(
+        pool: &boom_db::DbPool,
+        input: &DeploymentInput,
+    ) -> Result<uuid::Uuid, sqlx::Error> {
         let deployment_id: String = match &input.deployment_id {
             Some(d) if !d.is_empty() => d.clone(),
             _ => uuid::Uuid::new_v4().to_string(),
@@ -1081,7 +1098,12 @@ impl DeploymentStore {
             .bind(input.max_context_len)
             .bind(input.client_type_header)
             .bind(input.serve_not_match)
-            .bind(input.model_info.as_ref().unwrap_or(&serde_json::Value::Null))
+            .bind(
+                input
+                    .model_info
+                    .as_ref()
+                    .unwrap_or(&serde_json::Value::Null),
+            )
             .bind(allowed_teams_json(&input.allowed_teams))
             .bind(visibility_str(input.visibility))
             .bind(input.max_context_tokens)
@@ -1089,8 +1111,7 @@ impl DeploymentStore {
             .fetch_one(pool)
             .await?;
 
-        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING)
-            .await;
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
         Ok(row.get("id"))
     }
 
@@ -1120,16 +1141,21 @@ impl DeploymentStore {
             .bind(input.tpm)
             .bind(input.timeout)
             .bind(&input.headers)
-            .bind(&input.temperature)
-            .bind(&input.max_tokens)
-            .bind(&input.enabled)
+            .bind(input.temperature)
+            .bind(input.max_tokens)
+            .bind(input.enabled)
             .bind(&deployment_id)
             .bind(input.quota_count_ratio)
             .bind(input.max_inflight_queue_len)
             .bind(input.max_context_len)
             .bind(input.client_type_header)
             .bind(input.serve_not_match)
-            .bind(input.model_info.as_ref().unwrap_or(&serde_json::Value::Null))
+            .bind(
+                input
+                    .model_info
+                    .as_ref()
+                    .unwrap_or(&serde_json::Value::Null),
+            )
             .bind(allowed_teams_json(&input.allowed_teams))
             .bind(visibility_str(input.visibility))
             .bind(input.max_context_tokens)
@@ -1137,8 +1163,7 @@ impl DeploymentStore {
             .fetch_one(pool)
             .await?;
 
-        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING)
-            .await;
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
         Ok(row.get("id"))
     }
 
@@ -1224,18 +1249,26 @@ impl DeploymentStore {
         .bind(input.max_context_len)
         .bind(input.client_type_header)
         .bind(input.serve_not_match)
-        .bind(input.model_info.as_ref().unwrap_or(&serde_json::Value::Null))
+        .bind(
+            input
+                .model_info
+                .as_ref()
+                .unwrap_or(&serde_json::Value::Null),
+        )
         .bind(allowed_teams_json(&input.allowed_teams))
         .bind(visibility_str(input.visibility))
         .bind(input.max_context_tokens)
         .bind(&input.request_defaults)
         .fetch_optional(conn)
         .await?;
-        Ok(result.map(|row| row.get::<Option<String>, _>("old_model_name")).flatten())
+        Ok(result.and_then(|row| row.get::<Option<String>, _>("old_model_name")))
     }
 
     /// Delete a deployment from DB by ID. Returns (model_name, deployment_id) of the deleted row.
-    pub async fn delete_db(pool: &boom_db::DbPool, id: uuid::Uuid) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    pub async fn delete_db(
+        pool: &boom_db::DbPool,
+        id: uuid::Uuid,
+    ) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
         // Get info before deleting.
         let info: Option<(String, Option<String>)> = sqlx::query_as(
             r#"SELECT model_name, deployment_id FROM boom_model_deployment WHERE id = $1"#,
@@ -1254,8 +1287,7 @@ impl DeploymentStore {
             .execute(pool)
             .await?;
 
-        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING)
-            .await;
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
         Ok(Some((model_name, deployment_id)))
     }
 
@@ -1264,7 +1296,10 @@ impl DeploymentStore {
     /// Deliberately NO revision bump: this is a runtime health event from
     /// this instance's connectivity view, not a config edit — peers keep
     /// their own health judgment (only the CRUD methods broadcast).
-    pub async fn auto_disable_db(pool: &boom_db::DbPool, deployment_id: &str) -> Result<Option<String>, sqlx::Error> {
+    pub async fn auto_disable_db(
+        pool: &boom_db::DbPool,
+        deployment_id: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
         let row: Option<(String,)> = sqlx::query_as(
             r#"UPDATE boom_model_deployment
                SET enabled = false, auto_disabled = true, updated_at = NOW()
@@ -1286,7 +1321,10 @@ impl DeploymentStore {
     /// Auto-enable: set enabled=true, auto_disabled=false. Returns the
     /// model_name of the re-enabled deployment, or None if not found.
     /// Deliberately NO revision bump (health event, see auto_disable_db).
-    pub async fn auto_enable_db(pool: &boom_db::DbPool, deployment_id: &str) -> Result<Option<String>, sqlx::Error> {
+    pub async fn auto_enable_db(
+        pool: &boom_db::DbPool,
+        deployment_id: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
         let row: Option<(String,)> = sqlx::query_as(
             r#"UPDATE boom_model_deployment
                SET enabled = true, auto_disabled = false, updated_at = NOW()
@@ -1467,17 +1505,22 @@ mod tests {
     fn insert_bind_chains_match_core_column_count() {
         let src = include_str!("deployment_store.rs");
         for fname in ["fn seed_rows_db", "fn create_db"] {
-            let start = src.find(fname).unwrap_or_else(|| {
-                panic!("function `{}` not found in source", fname)
-            });
+            let start = src
+                .find(fname)
+                .unwrap_or_else(|| panic!("function `{}` not found in source", fname));
             let body = &src[start..];
             // The bind chain ends at the first terminal call — different
             // executors are used across the INSERT paths (.execute / .fetch_*).
-            let end = [".execute(", ".fetch_one(", ".fetch_all(", ".fetch_optional("]
-                .iter()
-                .filter_map(|t| body.find(t))
-                .min()
-                .unwrap_or_else(|| panic!("no executor call after `{}`", fname));
+            let end = [
+                ".execute(",
+                ".fetch_one(",
+                ".fetch_all(",
+                ".fetch_optional(",
+            ]
+            .iter()
+            .filter_map(|t| body.find(t))
+            .min()
+            .unwrap_or_else(|| panic!("no executor call after `{}`", fname));
             let chain = &body[..end];
             let binds = chain.matches(".bind(").count();
             assert_eq!(
@@ -1500,13 +1543,17 @@ mod tests {
     #[test]
     fn snapshot_db_includes_disabled_rows() {
         assert!(
-            !SNAPSHOT_DB_SQL.to_lowercase().contains("enabled is not false"),
+            !SNAPSHOT_DB_SQL
+                .to_lowercase()
+                .contains("enabled is not false"),
             "snapshot_db SQL must NOT filter by enabled. \
              Putting `WHERE enabled IS NOT FALSE` back here causes disabled \
              deployments to be lost on YAML round-trip. See CLAUDE.md §9."
         );
         assert!(
-            SNAPSHOT_DB_SQL.to_lowercase().contains("order by model_name"),
+            SNAPSHOT_DB_SQL
+                .to_lowercase()
+                .contains("order by model_name"),
             "snapshot_db SQL must ORDER BY model_name for deterministic output"
         );
     }
@@ -1516,7 +1563,11 @@ mod tests {
     fn core_columns_has_no_duplicates() {
         let mut seen = std::collections::HashSet::new();
         for col in DEPLOYMENT_CORE_COLUMNS {
-            assert!(seen.insert(*col), "duplicate column `{}` in DEPLOYMENT_CORE_COLUMNS", col);
+            assert!(
+                seen.insert(*col),
+                "duplicate column `{}` in DEPLOYMENT_CORE_COLUMNS",
+                col
+            );
         }
     }
 
@@ -1525,10 +1576,7 @@ mod tests {
     #[test]
     fn allowed_teams_json_roundtrip() {
         assert!(allowed_teams_json(&None).is_null());
-        assert_eq!(
-            parse_allowed_teams(&Some(allowed_teams_json(&None))),
-            None
-        );
+        assert_eq!(parse_allowed_teams(&Some(allowed_teams_json(&None))), None);
 
         let acl = Some(vec!["team-a".to_string(), "team-b".to_string()]);
         let encoded = allowed_teams_json(&acl);
@@ -1579,10 +1627,7 @@ mod tests {
             visibility_from_db(&Some("garbage".into()), &None),
             VisibilityState::Normal
         );
-        assert_eq!(
-            visibility_from_db(&None, &None),
-            VisibilityState::Normal
-        );
+        assert_eq!(visibility_from_db(&None, &None), VisibilityState::Normal);
         assert_eq!(visibility_str(ModelVisibility::Public), "public");
     }
 }

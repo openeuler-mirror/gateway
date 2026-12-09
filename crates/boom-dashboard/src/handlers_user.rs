@@ -79,8 +79,14 @@ pub async fn get_plan(
             let wl_json: Vec<serde_json::Value> = window_limits
                 .iter()
                 .map(|w| {
-                    let counts = w.counts.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null);
-                    let tokens = w.tokens.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null);
+                    let counts = w
+                        .counts
+                        .map(serde_json::Value::from)
+                        .unwrap_or(serde_json::Value::Null);
+                    let tokens = w
+                        .tokens
+                        .map(serde_json::Value::from)
+                        .unwrap_or(serde_json::Value::Null);
                     let costs = w
                         .costs
                         .map(|c| serde_json::Value::String(c.to_string()))
@@ -203,7 +209,9 @@ pub async fn get_usage(
         // Keep the smallest remaining (i.e. the soonest-resetting window in
         // that secs bucket — defensive in case of clock skew between models).
         if w.tokens > 0 {
-            let entry = tokens_by_secs.entry(w.window_secs).or_insert((0, remaining));
+            let entry = tokens_by_secs
+                .entry(w.window_secs)
+                .or_insert((0, remaining));
             entry.0 = entry.0.saturating_add(w.tokens);
             if remaining < entry.1 {
                 entry.1 = remaining;
@@ -240,7 +248,9 @@ pub async fn get_usage(
         .map(|&secs| {
             // Find plan config for this window_secs (if any).
             let wl = plan_window_limits.iter().find(|w| w.window_secs == secs);
-            let counts_limit = wl.and_then(|w| w.counts).or(if secs == 60 { plan_rpm } else { None });
+            let counts_limit =
+                wl.and_then(|w| w.counts)
+                    .or(if secs == 60 { plan_rpm } else { None });
             let tokens_limit = wl.and_then(|w| w.tokens);
             let costs_limit = wl.and_then(|w| w.costs);
 
@@ -373,7 +383,19 @@ pub async fn get_key_info(
     .unwrap_or(None);
 
     match row {
-        Some((key_name, key_alias, _spend, expires, blocked, rpm_limit, tpm_limit, max_budget, budget_duration, metadata, created_at)) => {
+        Some((
+            key_name,
+            key_alias,
+            _spend,
+            expires,
+            blocked,
+            rpm_limit,
+            tpm_limit,
+            max_budget,
+            budget_duration,
+            metadata,
+            created_at,
+        )) => {
             // Token totals and cost come from the shared cumulative rows in
             // the DB (cluster-wide, ≤ one quota_sync interval stale) — NOT a
             // SUM over boom_request_log, which scans every historical row of
@@ -424,8 +446,12 @@ pub struct UserLogsQuery {
     pub per_page: i64,
 }
 
-fn default_page() -> i64 { 1 }
-fn default_per_page() -> i64 { 50 }
+fn default_page() -> i64 {
+    1
+}
+fn default_per_page() -> i64 {
+    50
+}
 
 pub async fn get_user_logs(
     session: DashboardSession,
@@ -441,15 +467,20 @@ pub async fn get_user_logs(
     // §3 SQL 所有权:boom_request_log 查询在 boom-audit。
     let page = query.page.max(1);
     let per_page = query.per_page.clamp(1, 1000);
-    let (rows, total) = match boom_audit::list_logs_for_key(db_pool, key_hash, page, per_page).await {
+    let (rows, total) = match boom_audit::list_logs_for_key(db_pool, key_hash, page, per_page).await
+    {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("User get_user_logs query failed: {}", e);
-            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response();
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal error",
+            )
+                .into_response();
         }
     };
     let offset = (page - 1) * per_page;
-    let has_next = rows.len() > per_page as usize || total >= offset + per_page + 1;
+    let has_next = rows.len() > per_page as usize || total > offset + per_page;
 
     let logs: Vec<Value> = rows
         .into_iter()
@@ -510,8 +541,14 @@ pub async fn get_request_status(
                 UserRequestStage::Waiting { ahead } => {
                     map.insert("ahead".to_string(), json!(*ahead));
                 }
-                UserRequestStage::Processing { processing_secs, parallel_count } => {
-                    map.insert("processing_secs".to_string(), json!((*processing_secs * 10.0).round() / 10.0));
+                UserRequestStage::Processing {
+                    processing_secs,
+                    parallel_count,
+                } => {
+                    map.insert(
+                        "processing_secs".to_string(),
+                        json!((*processing_secs * 10.0).round() / 10.0),
+                    );
                     map.insert("parallel_count".to_string(), json!(*parallel_count));
                 }
             }
@@ -521,4 +558,3 @@ pub async fn get_request_status(
 
     Json(json!({"requests": requests}))
 }
-

@@ -44,3 +44,5 @@ opentelemetry-proto = { version = "0.32", optional = true, default-features = fa
 
 [dev-dependencies]
 tokio = { workspace = true }
+[lints]
+workspace = true

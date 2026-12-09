@@ -1,13 +1,12 @@
 use crate::models::{TeamRow, VerificationToken};
+use async_trait::async_trait;
 use boom_core::provider::{Authenticator, KeyAliasLookup};
 use boom_core::types::AuthIdentity;
 use boom_core::GatewayError;
-use async_trait::async_trait;
-use sha2::{Digest, Sha256};
 use boom_db::DbPool;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::time::Duration;
-use tracing;
 
 /// Cache entry: the token row plus its resolved team info, so a cache hit
 /// serves the whole authentication without touching the DB. Team data is
@@ -69,7 +68,7 @@ impl DbAuthenticator {
         match &self.master_key {
             Some(master) => {
                 // Constant-time comparison to prevent timing attacks.
-                let equal = raw_key.as_bytes().len() == master.as_bytes().len()
+                let equal = raw_key.len() == master.len()
                     && raw_key
                         .as_bytes()
                         .iter()
@@ -123,13 +122,10 @@ impl DbAuthenticator {
         match result {
             Some(token) => {
                 let (team_models, team_alias) = match &token.team_id {
-                    Some(team_id) => self
-                        .lookup_team(db, team_id)
-                        .await
-                        .unwrap_or_else(|e| {
-                            tracing::warn!("Failed to resolve team: {}", e);
-                            (vec![], None)
-                        }),
+                    Some(team_id) => self.lookup_team(db, team_id).await.unwrap_or_else(|e| {
+                        tracing::warn!("Failed to resolve team: {}", e);
+                        (vec![], None)
+                    }),
                     None => (vec![], None),
                 };
                 let cached = CachedToken {
@@ -190,7 +186,10 @@ impl DbAuthenticator {
     /// with `identity.models=["all-team-models"]` (literal string), and
     /// `check_model_access` would reject every real model.
     fn resolve_team_models(team_models: Vec<String>) -> Vec<String> {
-        if team_models.iter().any(|m| m == "all-team-models" || m == "all-proxy-models") {
+        if team_models
+            .iter()
+            .any(|m| m == "all-team-models" || m == "all-proxy-models")
+        {
             vec![]
         } else {
             team_models
@@ -204,7 +203,6 @@ impl DbAuthenticator {
         db: &DbPool,
         team_id: &str,
     ) -> Result<(Vec<String>, Option<String>), GatewayError> {
-
         let result = sqlx::query_as::<_, TeamRow>(
             r#"SELECT models, team_alias FROM "boom_team_table" WHERE team_id = $1"#,
         )
@@ -274,7 +272,8 @@ impl Authenticator for DbAuthenticator {
         if identity.models.contains(&"all-team-models".to_string()) {
             tracing::debug!(
                 "Key {:?}: resolving 'all-team-models' → {:?}",
-                identity.key_name, identity.team_models
+                identity.key_name,
+                identity.team_models
             );
             identity.models = identity.team_models.clone();
         }
@@ -291,7 +290,8 @@ impl Authenticator for DbAuthenticator {
         if identity.models.is_empty() && !identity.team_models.is_empty() {
             tracing::info!(
                 "Key {:?}: key.models empty, falling back to team_models → {:?}",
-                identity.key_name, identity.team_models
+                identity.key_name,
+                identity.team_models
             );
             identity.models = identity.team_models.clone();
         }
@@ -320,14 +320,20 @@ impl Authenticator for DbAuthenticator {
     fn check_model_access(&self, identity: &AuthIdentity, model: &str) -> Result<(), GatewayError> {
         tracing::debug!(
             "check_model_access: key={:?}, requested={}, key_models={:?}, team_models={:?}",
-            identity.key_name, model, identity.models, identity.team_models
+            identity.key_name,
+            model,
+            identity.models,
+            identity.team_models
         );
         if identity.can_call_model(model) {
             Ok(())
         } else {
             tracing::debug!(
                 "Model not allowed: key={:?}, requested={}, key_models={:?}, team_models={:?}",
-                identity.key_name, model, identity.models, identity.team_models
+                identity.key_name,
+                model,
+                identity.models,
+                identity.team_models
             );
             Err(GatewayError::ModelNotAllowed(model.to_string()))
         }
@@ -397,7 +403,10 @@ mod tests {
     fn prefix_participates_in_hash() {
         let a = "sk-prod-deadbeefdeadbeefdeadbeefdeadbeef";
         let b = "sk-test-deadbeefdeadbeefdeadbeefdeadbeef";
-        assert_ne!(DbAuthenticator::hash_token(a), DbAuthenticator::hash_token(b));
+        assert_ne!(
+            DbAuthenticator::hash_token(a),
+            DbAuthenticator::hash_token(b)
+        );
     }
 
     /// A litellm-issued key with an embedded `-` (e.g. token_urlsafe output)
@@ -444,7 +453,10 @@ mod tests {
     fn resolve_team_models_passes_through_real_models() {
         let input = vec!["gpt-4".to_string(), "claude-3".to_string()];
         assert_eq!(DbAuthenticator::resolve_team_models(input.clone()), input);
-        assert_eq!(DbAuthenticator::resolve_team_models(vec![]), Vec::<String>::new());
+        assert_eq!(
+            DbAuthenticator::resolve_team_models(vec![]),
+            Vec::<String>::new()
+        );
     }
 
     fn sample_cached(token: &str, team_id: Option<&str>) -> CachedToken {
@@ -475,17 +487,29 @@ mod tests {
     async fn invalidate_key_evicts_single_cached_entry() {
         let auth = DbAuthenticator::new(None, None);
         auth.cache
-            .insert("hash-a".to_string(), sample_cached("hash-a", Some("team-old")))
+            .insert(
+                "hash-a".to_string(),
+                sample_cached("hash-a", Some("team-old")),
+            )
             .await;
         auth.cache
-            .insert("hash-b".to_string(), sample_cached("hash-b", Some("team-x")))
+            .insert(
+                "hash-b".to_string(),
+                sample_cached("hash-b", Some("team-x")),
+            )
             .await;
         assert!(auth.cache.get("hash-a").await.is_some());
 
         auth.invalidate_key("hash-a").await;
 
-        assert!(auth.cache.get("hash-a").await.is_none(), "invalidated entry must be gone");
-        assert!(auth.cache.get("hash-b").await.is_some(), "other entries must survive");
+        assert!(
+            auth.cache.get("hash-a").await.is_none(),
+            "invalidated entry must be gone"
+        );
+        assert!(
+            auth.cache.get("hash-b").await.is_some(),
+            "other entries must survive"
+        );
     }
 
     #[tokio::test]

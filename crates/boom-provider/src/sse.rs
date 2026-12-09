@@ -216,7 +216,11 @@ mod tests {
     fn trailing_lone_cr_at_stream_end_is_closed_by_finish() {
         let mut p = SseParser::new();
         let events = p.push(b"data: c\r\rdata: d\n\ndata: e\r");
-        assert_eq!(datas(&events), ["c", "d"], "only the \\r-held event stays pending");
+        assert_eq!(
+            datas(&events),
+            ["c", "d"],
+            "only the \\r-held event stays pending"
+        );
         let (events, _) = p.finish();
         assert_eq!(datas(&events), ["e"]);
     }
@@ -239,7 +243,11 @@ mod tests {
     fn data_prefix_without_space_is_equivalent() {
         let mut p = SseParser::new();
         let events = p.push(b"data:a\n\ndata:  b\n\n");
-        assert_eq!(datas(&events), ["a", " b"], "only one leading space is stripped");
+        assert_eq!(
+            datas(&events),
+            ["a", " b"],
+            "only one leading space is stripped"
+        );
     }
 
     #[test]

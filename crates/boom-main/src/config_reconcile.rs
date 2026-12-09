@@ -21,13 +21,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use boom_config::Config;
+use boom_db::DbPool;
 use boom_flowcontrol::FlowController;
 use boom_gatekeeper::BlockRuleStore;
 use boom_limiter::{PlanStore, RateLimitPlan};
 use boom_routing::{
-    AliasStore, CostTemplateStore, DeploymentStore, DeploymentInput, RequestRateTracker,
+    AliasStore, CostTemplateStore, DeploymentInput, DeploymentStore, RequestRateTracker,
 };
-use boom_db::DbPool;
 
 // ═══════════════════════════════════════════════════════════
 // Seed (boot-time, one-shot, marker-guarded)
@@ -182,10 +182,8 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
         let scratch = Arc::new(PlanStore::new());
         crate::state::load_plans_from_config(&scratch, config);
         let plan_list = scratch.list_plans();
-        let plans: Vec<(String, &RateLimitPlan)> = plan_list
-            .iter()
-            .map(|p| (p.name.clone(), p))
-            .collect();
+        let plans: Vec<(String, &RateLimitPlan)> =
+            plan_list.iter().map(|p| (p.name.clone(), p)).collect();
         let n = PlanStore::seed_plans_db(
             &mut tx,
             &plans,
@@ -438,7 +436,11 @@ pub async fn apply_model_rows_from_db(
     }
 
     // Per-model quota ratio (newest row wins; reset to 1 when no rows remain).
-    let ratio = rows.last().and_then(|r| r.quota_count_ratio).unwrap_or(1).max(0) as u64;
+    let ratio = rows
+        .last()
+        .and_then(|r| r.quota_count_ratio)
+        .unwrap_or(1)
+        .max(0) as u64;
     deployment_store.set_quota_ratio(model_name, ratio);
 
     // Per-model cost rate from model_info.cost_template — same shared
@@ -446,9 +448,14 @@ pub async fn apply_model_rows_from_db(
     // yields one (set_cost_rate removes the entry on a zero rate).
     let mut applied_cost = false;
     for row in &rows {
-        let Some(info_value) = row.model_info.as_ref() else { continue };
+        let Some(info_value) = row.model_info.as_ref() else {
+            continue;
+        };
         let Ok(info) = serde_json::from_value::<boom_config::ModelInfo>(info_value.clone()) else {
-            tracing::warn!(model = model_name, "failed to parse model_info JSON on deployment row");
+            tracing::warn!(
+                model = model_name,
+                "failed to parse model_info JSON on deployment row"
+            );
             continue;
         };
         if let Some(rate) =
@@ -466,10 +473,7 @@ pub async fn apply_model_rows_from_db(
 /// Rebuild the "*" wildcard key from every enabled serve_not_match deployment
 /// in DB. Called after per-model applies so the wildcard stays in sync
 /// without a full store clear+rebuild.
-pub async fn reload_wildcard_deployments(
-    pool: &DbPool,
-    deployment_store: &Arc<DeploymentStore>,
-) {
+pub async fn reload_wildcard_deployments(pool: &DbPool, deployment_store: &Arc<DeploymentStore>) {
     let rows = match DeploymentStore::load_wildcard_rows(pool).await {
         Ok(r) => r,
         Err(e) => {
@@ -652,10 +656,7 @@ pub(crate) fn deployment_inputs_from_config(config: &Config) -> Vec<DeploymentIn
         .iter()
         .map(|m| m.as_str())
         .collect();
-    let has_explicit_wildcard = config
-        .model_list
-        .iter()
-        .any(|e| e.model_name == "*");
+    let has_explicit_wildcard = config.model_list.iter().any(|e| e.model_name == "*");
 
     let mut inputs: Vec<DeploymentInput> = Vec::new();
     for entry in &config.model_list {
@@ -781,8 +782,8 @@ pub async fn adopt_rate_limit_fallback_db(
         seed_json,
     )
     .await?;
-    let adopted = serde_json::from_value::<boom_limiter::RateLimitFallback>(value)
-        .unwrap_or_else(|e| {
+    let adopted =
+        serde_json::from_value::<boom_limiter::RateLimitFallback>(value).unwrap_or_else(|e| {
             tracing::warn!(
                 error = %e,
                 "malformed rate_limit_fallback KV row — using the YAML seed value"
@@ -878,13 +879,14 @@ pub async fn adopt_prompt_log_retention_db(
         seed_json,
     )
     .await?;
-    let adopted = serde_json::from_value::<boom_promptlog::RetentionConfig>(value).unwrap_or_else(|e| {
-        tracing::warn!(
-            error = %e,
-            "malformed prompt_log_retention KV row — using the YAML seed values"
-        );
-        seed
-    });
+    let adopted =
+        serde_json::from_value::<boom_promptlog::RetentionConfig>(value).unwrap_or_else(|e| {
+            tracing::warn!(
+                error = %e,
+                "malformed prompt_log_retention KV row — using the YAML seed values"
+            );
+            seed
+        });
     prompt_log.retention = adopted;
     Ok(())
 }
@@ -1079,11 +1081,13 @@ mod tests {
     use super::*;
     use boom_config::ModelVisibility;
 
-    fn entry(allowed_teams: Option<Vec<String>>, visibility: ModelVisibility) -> boom_config::ModelEntry {
-        let mut e: boom_config::ModelEntry = serde_yaml::from_str(
-            "model_name: m\nlitellm_params:\n  model: openai/gpt-4",
-        )
-        .expect("parse entry");
+    fn entry(
+        allowed_teams: Option<Vec<String>>,
+        visibility: ModelVisibility,
+    ) -> boom_config::ModelEntry {
+        let mut e: boom_config::ModelEntry =
+            serde_yaml::from_str("model_name: m\nlitellm_params:\n  model: openai/gpt-4")
+                .expect("parse entry");
         e.allowed_teams = allowed_teams;
         e.visibility = visibility;
         e
@@ -1095,7 +1099,10 @@ mod tests {
         // Empty ACL list without an explicit visibility: config residue from
         // older exports — must stay Normal, not privatize the model.
         assert_eq!(
-            effective_yaml_visibility(&entry(Some(Vec::new()), ModelVisibility::Normal), &no_legacy),
+            effective_yaml_visibility(
+                &entry(Some(Vec::new()), ModelVisibility::Normal),
+                &no_legacy
+            ),
             ModelVisibility::Normal
         );
     }
@@ -1112,7 +1119,10 @@ mod tests {
         );
         // An explicit private stays private even with an empty list.
         assert_eq!(
-            effective_yaml_visibility(&entry(Some(Vec::new()), ModelVisibility::Private), &no_legacy),
+            effective_yaml_visibility(
+                &entry(Some(Vec::new()), ModelVisibility::Private),
+                &no_legacy
+            ),
             ModelVisibility::Private
         );
         // Explicit public wins over a stale ACL.

@@ -8,3 +8,5 @@ boom-core = { path = "../boom-core" }
 boom-routing = { path = "../boom-routing" }
 boom-flowcontrol = { path = "../boom-flowcontrol" }
 async-trait = { workspace = true }
+[lints]
+workspace = true

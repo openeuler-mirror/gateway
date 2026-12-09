@@ -194,14 +194,12 @@ async fn flush_batch(
 ) {
     // Drain into an owned Vec — leaves `buffer` empty (capacity preserved)
     // so the next batch doesn't reallocate.
-    let batch: Vec<RequestLog> = buffer.drain(..).collect();
+    let batch: Vec<RequestLog> = std::mem::take(buffer);
     let batch_len = batch.len();
 
     for attempt in 0..=1 {
-        let result = tokio::time::timeout(
-            LOG_INSERT_TIMEOUT,
-            batch_insert(pool, &batch, instance_id),
-        ).await;
+        let result =
+            tokio::time::timeout(LOG_INSERT_TIMEOUT, batch_insert(pool, &batch, instance_id)).await;
 
         match result {
             Ok(Ok(rows_affected)) => {
@@ -273,7 +271,7 @@ async fn batch_insert(
           input_tokens, output_tokens, duration_ms, deployment_id, client_ip, ttft_ms, \
           cached_tokens, schedule_policy, kv_hit_blocks, kv_input_blocks, \
           trie_blocks, trie_max_blocks, request_tokens, queue_wait_ms, \
-          user_tag1, user_tag2, user_tag3, instance_id) "
+          user_tag1, user_tag2, user_tag3, instance_id) ",
     );
     qb.push_values(batch.iter(), |mut b, log| {
         b.push_bind(log.request_id.clone())

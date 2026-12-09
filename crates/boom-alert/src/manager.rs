@@ -127,9 +127,8 @@ impl AlertManager {
 #[async_trait::async_trait]
 impl AlertApi for AlertManager {
     async fn snapshot(&self) -> AlertSnapshot {
-        let mut active: Vec<Alert> =
-            self.active.iter().map(|e| e.value().clone()).collect();
-        active.sort_by(|a, b| b.raised_at.cmp(&a.raised_at));
+        let mut active: Vec<Alert> = self.active.iter().map(|e| e.value().clone()).collect();
+        active.sort_by_key(|a| std::cmp::Reverse(a.raised_at));
 
         let history: Vec<Alert> = {
             let history = self.history.read().expect("alert history lock poisoned");
@@ -232,7 +231,10 @@ mod tests {
         m.raise_alert(AlertKind::OtelExporterOffline, "otel:exporter", "ep", "x");
         let mut keys = m.active_keys();
         keys.sort();
-        assert_eq!(keys, vec!["deployment:d1".to_string(), "otel:exporter".to_string()]);
+        assert_eq!(
+            keys,
+            vec!["deployment:d1".to_string(), "otel:exporter".to_string()]
+        );
     }
 
     #[test]

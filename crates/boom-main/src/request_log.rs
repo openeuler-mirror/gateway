@@ -8,10 +8,10 @@ pub use boom_audit::{log_request, start_log_writer, LogWriter, RequestLog};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use crate::state::AppState;
 use boom_core::types::AuthIdentity;
 use boom_core::types::Usage;
 use boom_core::{DebugErrorEntry, GatewayError};
-use crate::state::AppState;
 
 /// Dedup cache for log suppression (expected rejections, model/key access
 /// errors, upstream failures, auth failures).
@@ -186,23 +186,9 @@ pub fn log_auth_error(
     };
 
     log_error_with_usage(
-        state,
-        &identity,
-        "<auth>",
-        api_path,
-        false,
-        start,
-        error,
-        request_id,
-        None,
-        None,
-        client_ip,
-        user_tags,
-        None,
-        None,
-        None,
+        state, &identity, "<auth>", api_path, false, start, error, request_id, None, None,
+        client_ip, user_tags, None, None, None,
     );
-
 }
 
 /// Error logging variant for composite providers that may have completed
@@ -239,7 +225,11 @@ pub fn log_error_with_usage(
         tracing::warn!(
             status_code = error.status_code(),
             error_type = error.error_type(),
-            key = identity.key_alias.as_deref().or(identity.key_name.as_deref()).unwrap_or("-"),
+            key = identity
+                .key_alias
+                .as_deref()
+                .or(identity.key_name.as_deref())
+                .unwrap_or("-"),
             model = model,
             "{:.80}",
             error.to_string()
@@ -273,12 +263,8 @@ pub fn log_error_with_usage(
             status_code: error.status_code(),
             error_type: Some(error.error_type().to_string()),
             error_message: Some(error.to_string()),
-            input_tokens: usage.map(|usage| {
-                usage.prompt_tokens.min(i32::MAX as u32) as i32
-            }),
-            output_tokens: usage.map(|usage| {
-                usage.completion_tokens.min(i32::MAX as u32) as i32
-            }),
+            input_tokens: usage.map(|usage| usage.prompt_tokens.min(i32::MAX as u32) as i32),
+            output_tokens: usage.map(|usage| usage.completion_tokens.min(i32::MAX as u32) as i32),
             duration_ms: Some(start.elapsed().as_millis() as i32),
             ttft_ms: None,
             deployment_id,
@@ -315,9 +301,7 @@ pub fn log_error_with_usage(
                 }
                 // Rollback 502→400 passthrough: the variant carries the raw
                 // upstream message (the original status was 400).
-                GatewayError::ContextLengthExceeded(message) => {
-                    (Some(400), Some(message.clone()))
-                }
+                GatewayError::ContextLengthExceeded(message) => (Some(400), Some(message.clone())),
                 _ => (None, None),
             };
 

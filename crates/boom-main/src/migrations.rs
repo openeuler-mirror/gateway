@@ -65,11 +65,9 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), sqlx::Error> {
     .execute(&mut *conn)
     .await;
     // Add auto_disabled column (no-op if already present).
-    let _ = sqlx::query(
-        boom_routing::migrations::migration_add_auto_disabled(),
-    )
-    .execute(&mut *conn)
-    .await;
+    let _ = sqlx::query(boom_routing::migrations::migration_add_auto_disabled())
+        .execute(&mut *conn)
+        .await;
     // Add flow control columns (no-op if already present).
     let _ = sqlx::query(
         r#"ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS max_inflight_queue_len INTEGER"#,
@@ -101,11 +99,9 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), sqlx::Error> {
     .await;
     // Add allowed_teams column as JSONB team ACL (no-op if already present).
     // NULL = public; JSONB array of team_ids = private; [] = locked.
-    let _ = sqlx::query(
-        boom_routing::migrations::migration_add_allowed_teams(),
-    )
-    .execute(&mut *conn)
-    .await;
+    let _ = sqlx::query(boom_routing::migrations::migration_add_allowed_teams())
+        .execute(&mut *conn)
+        .await;
     // Add the unified visibility column (no legacy-row UPDATE — see the
     // migration fn doc for why a boot-time flip was removed).
     // MUST go through run_ddl (raw_sql simple-query protocol).
@@ -114,7 +110,11 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), sqlx::Error> {
     // left the column uncreated while every DeploymentRow SELECT referenced
     // it ("visibility" does not exist). Propagates with `?` — startup
     // should fail loudly when a hard-required column can't be added.
-    boom_db::run_ddl(&mut conn, boom_routing::migrations::migration_add_visibility()).await?;
+    boom_db::run_ddl(
+        &mut conn,
+        boom_routing::migrations::migration_add_visibility(),
+    )
+    .await?;
     // Add max_context_tokens (rollback tiering capability, tokens). Same
     // run_ddl + `?` discipline as visibility: DeploymentRow SELECTs
     // reference the column, so a failed add must fail startup loudly.
@@ -129,8 +129,11 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), sqlx::Error> {
     boom_routing::migrations::migration_drop_rollback_enabled(&mut conn).await?;
     // Model-level rollback target table (rollback-design.md §3.2): PK on
     // model_name structurally guarantees one target per model.
-    boom_db::run_ddl(&mut conn, boom_routing::migrations::migration_create_rollback_target())
-        .await?;
+    boom_db::run_ddl(
+        &mut conn,
+        boom_routing::migrations::migration_create_rollback_target(),
+    )
+    .await?;
     // Upgrade existing single-target table to multi-target (add priority,
     // swap PK). No-op on fresh DBs (CREATE TABLE already has the new shape).
     if let Err(e) =
@@ -273,7 +276,11 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), sqlx::Error> {
 
     // 8. Client blocklist global switch (boom-gatekeeper, single row).
     tracing::info!("Migration 11: client_blocklist_state...");
-    boom_db::run_ddl(&mut conn, boom_gatekeeper::migrations::blocklist_state_ddl()).await?;
+    boom_db::run_ddl(
+        &mut conn,
+        boom_gatekeeper::migrations::blocklist_state_ddl(),
+    )
+    .await?;
     tracing::info!("Migration 11: done");
 
     // 10. Cost templates (boom-routing).

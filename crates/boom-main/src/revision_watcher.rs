@@ -202,18 +202,15 @@ fn build_instance_telemetry(
             )
         })
         .collect::<std::collections::HashMap<_, _>>();
-    let inflight = tracker_stats
-        .into_iter()
-        .fold(inflight, |mut acc, d| {
-            acc.entry(d.deployment_id).or_insert_with(|| {
-                boom_core::InflightStat {
-                    in_reqs: d.inflight_requests,
-                    in_context: d.inflight_input_chars,
-                    ..Default::default()
-                }
+    let inflight = tracker_stats.into_iter().fold(inflight, |mut acc, d| {
+        acc.entry(d.deployment_id)
+            .or_insert_with(|| boom_core::InflightStat {
+                in_reqs: d.inflight_requests,
+                in_context: d.inflight_input_chars,
+                ..Default::default()
             });
-            acc
-        });
+        acc
+    });
     // `_total` is skipped (readers recompute the grand total); all-zero
     // series (traffic aged out of the window) stay out of the blob.
     let series = rate_stats
@@ -221,12 +218,8 @@ fn build_instance_telemetry(
         .filter(|(dep_id, _, _)| dep_id != "_total")
         .filter_map(|(dep_id, model, data)| {
             let counts: Vec<u64> = data.into_iter().map(|(_, c)| c).collect();
-            (!counts.iter().all(|&c| c == 0)).then(|| {
-                (
-                    dep_id,
-                    boom_core::RateSeries { model, counts },
-                )
-            })
+            (!counts.iter().all(|&c| c == 0))
+                .then_some((dep_id, boom_core::RateSeries { model, counts }))
         })
         .collect::<std::collections::HashMap<_, _>>();
     boom_core::InstanceTelemetry {
@@ -235,78 +228,6 @@ fn build_instance_telemetry(
             base_min: rate_base_min,
             series,
         },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn telemetry_merges_fc_and_tracker_views() {
-        let fc = vec![boom_flowcontrol::FlowControlStat {
-            deployment_id: "dep-fc".into(),
-            current_inflight: 3,
-            current_context: 3000,
-            waiters: 1,
-            vip_waiters: 2,
-            max_inflight: 10,
-            max_context: 100_000,
-        }];
-        let tracker = vec![
-            // FC-covered deployment: tracker must NOT override FC values.
-            boom_routing::DeploymentInFlightStat {
-                model: "m".into(),
-                deployment_id: "dep-fc".into(),
-                inflight_requests: 999,
-                inflight_input_chars: 999,
-            },
-            // Tracker-only deployment: no FC slot → caps 0.
-            boom_routing::DeploymentInFlightStat {
-                model: "m2".into(),
-                deployment_id: "dep-raw".into(),
-                inflight_requests: 2,
-                inflight_input_chars: 500,
-            },
-        ];
-        let rate = vec![
-            (
-                "_total".into(),
-                "_total".into(),
-                vec![("now".into(), 7)],
-            ),
-            (
-                "dep-fc".into(),
-                "m".into(),
-                vec![("-59m".into(), 0), ("-1m".into(), 3), ("now".into(), 4)],
-            ),
-            // All-zero series (traffic aged out) stays out of the snapshot.
-            (
-                "dep-old".into(),
-                "m2".into(),
-                vec![("now".into(), 0)],
-            ),
-        ];
-
-        let t = build_instance_telemetry(fc, tracker, rate, 29_000_059);
-
-        let fc = &t.inflight["dep-fc"];
-        assert_eq!(fc.fc_queue, 3); // waiters + vip_waiters
-        assert_eq!(fc.in_reqs, 3); // FC wins over tracker's 999
-        assert_eq!(fc.in_reqs_max, 10);
-        assert_eq!(fc.in_context_max, 100_000);
-        let raw = &t.inflight["dep-raw"];
-        assert_eq!(raw.in_reqs, 2);
-        assert_eq!(raw.in_context, 500);
-        assert_eq!(raw.fc_queue, 0);
-        assert_eq!(raw.in_reqs_max, 0);
-        assert_eq!(t.inflight.len(), 2);
-
-        assert_eq!(t.rate_1h.base_min, 29_000_059);
-        assert_eq!(t.rate_1h.series.len(), 1); // _total + all-zero dropped
-        let s = &t.rate_1h.series["dep-fc"];
-        assert_eq!(s.model, "m");
-        assert_eq!(s.counts, vec![0, 3, 4]);
     }
 }
 
@@ -371,7 +292,7 @@ pub fn spawn_revision_watcher(state: AppState, mut shutdown: Receiver<()>) {
             // reconciled regardless of the counters, bounding the staleness
             // of any lost signal (failed bump, failed dispatch, a deleted
             // revision row) to one full-reconcile interval.
-            let full = polls % boom_state::FULL_RECONCILE_EVERY_POLLS == 0;
+            let full = polls.is_multiple_of(boom_state::FULL_RECONCILE_EVERY_POLLS);
             for (category, rev) in &current {
                 let changed = last.get(category) != Some(rev);
                 let force = full && category != boom_state::CATEGORY_AUTH;
@@ -497,25 +418,22 @@ async fn dispatch(category: &str, state: &AppState, pool: &DbPool) -> anyhow::Re
             )
             .await?;
             match value {
-                Some(v) => match serde_json::from_value::<
-                    crate::config_reconcile::RouterBehavior,
-                >(v)
-                {
-                    Ok(behavior) => {
-                        state.apply_router_behavior(behavior)?;
-                        tracing::info!("router behavior trio re-adopted (revision bump)");
+                Some(v) => {
+                    match serde_json::from_value::<crate::config_reconcile::RouterBehavior>(v) {
+                        Ok(behavior) => {
+                            state.apply_router_behavior(behavior)?;
+                            tracing::info!("router behavior trio re-adopted (revision bump)");
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "malformed router_behavior KV row — keeping current values"
+                            );
+                        }
                     }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "malformed router_behavior KV row — keeping current values"
-                        );
-                    }
-                },
+                }
                 None => {
-                    tracing::warn!(
-                        "router_behavior KV row vanished — keeping current values"
-                    );
+                    tracing::warn!("router_behavior KV row vanished — keeping current values");
                 }
             }
         }
@@ -541,27 +459,23 @@ async fn dispatch(category: &str, state: &AppState, pool: &DbPool) -> anyhow::Re
             )
             .await?;
             match value {
-                Some(v) => {
-                    match serde_json::from_value::<boom_promptlog::RetentionConfig>(v) {
-                        Ok(retention) => {
-                            tracing::info!(
-                                max_age_days = retention.max_age_days,
-                                "prompt-log retention policy re-adopted (revision bump)"
-                            );
-                            state.prompt_log_writer.set_retention(retention);
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                error = %e,
-                                "malformed prompt_log_retention KV row — keeping current policy"
-                            );
-                        }
+                Some(v) => match serde_json::from_value::<boom_promptlog::RetentionConfig>(v) {
+                    Ok(retention) => {
+                        tracing::info!(
+                            max_age_days = retention.max_age_days,
+                            "prompt-log retention policy re-adopted (revision bump)"
+                        );
+                        state.prompt_log_writer.set_retention(retention);
                     }
-                }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "malformed prompt_log_retention KV row — keeping current policy"
+                        );
+                    }
+                },
                 None => {
-                    tracing::warn!(
-                        "prompt_log_retention KV row vanished — keeping current policy"
-                    );
+                    tracing::warn!("prompt_log_retention KV row vanished — keeping current policy");
                 }
             }
         }
@@ -571,8 +485,75 @@ async fn dispatch(category: &str, state: &AppState, pool: &DbPool) -> anyhow::Re
             // propagation is silently broken and must be discoverable.
             // Ok, not Err: there is no reconcile action that could succeed
             // later, so withholding the baseline would only spam the warn.
-            tracing::warn!(category = other, "revision bump for unknown category — no reconcile arm, propagation skipped");
+            tracing::warn!(
+                category = other,
+                "revision bump for unknown category — no reconcile arm, propagation skipped"
+            );
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_merges_fc_and_tracker_views() {
+        let fc = vec![boom_flowcontrol::FlowControlStat {
+            deployment_id: "dep-fc".into(),
+            current_inflight: 3,
+            current_context: 3000,
+            waiters: 1,
+            vip_waiters: 2,
+            max_inflight: 10,
+            max_context: 100_000,
+        }];
+        let tracker = vec![
+            // FC-covered deployment: tracker must NOT override FC values.
+            boom_routing::DeploymentInFlightStat {
+                model: "m".into(),
+                deployment_id: "dep-fc".into(),
+                inflight_requests: 999,
+                inflight_input_chars: 999,
+            },
+            // Tracker-only deployment: no FC slot → caps 0.
+            boom_routing::DeploymentInFlightStat {
+                model: "m2".into(),
+                deployment_id: "dep-raw".into(),
+                inflight_requests: 2,
+                inflight_input_chars: 500,
+            },
+        ];
+        let rate = vec![
+            ("_total".into(), "_total".into(), vec![("now".into(), 7)]),
+            (
+                "dep-fc".into(),
+                "m".into(),
+                vec![("-59m".into(), 0), ("-1m".into(), 3), ("now".into(), 4)],
+            ),
+            // All-zero series (traffic aged out) stays out of the snapshot.
+            ("dep-old".into(), "m2".into(), vec![("now".into(), 0)]),
+        ];
+
+        let t = build_instance_telemetry(fc, tracker, rate, 29_000_059);
+
+        let fc = &t.inflight["dep-fc"];
+        assert_eq!(fc.fc_queue, 3); // waiters + vip_waiters
+        assert_eq!(fc.in_reqs, 3); // FC wins over tracker's 999
+        assert_eq!(fc.in_reqs_max, 10);
+        assert_eq!(fc.in_context_max, 100_000);
+        let raw = &t.inflight["dep-raw"];
+        assert_eq!(raw.in_reqs, 2);
+        assert_eq!(raw.in_context, 500);
+        assert_eq!(raw.fc_queue, 0);
+        assert_eq!(raw.in_reqs_max, 0);
+        assert_eq!(t.inflight.len(), 2);
+
+        assert_eq!(t.rate_1h.base_min, 29_000_059);
+        assert_eq!(t.rate_1h.series.len(), 1); // _total + all-zero dropped
+        let s = &t.rate_1h.series["dep-fc"];
+        assert_eq!(s.model, "m");
+        assert_eq!(s.counts, vec![0, 3, 4]);
+    }
 }

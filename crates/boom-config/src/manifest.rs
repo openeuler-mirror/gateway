@@ -59,99 +59,239 @@ pub struct FieldMeta {
 pub fn model_deployment_fields() -> &'static [FieldMeta] {
     &[
         // ── basic ──
-        FieldMeta { field: "model_name", section: "basic", input_type: "text",
-                    label_key: "form.model.name", tip_key: "tip.model.name",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "provider", section: "basic", input_type: "select",
-                    label_key: "form.model.provider", tip_key: "tip.model.provider",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "model", section: "basic", input_type: "text",
-                    label_key: "form.model.id", tip_key: "tip.model.id",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "deployment_id", section: "basic", input_type: "text",
-                    label_key: "form.model.deployment_id", tip_key: "tip.model.deployment_id",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "enabled", section: "basic", input_type: "bool",
-                    label_key: "form.model.enabled", tip_key: "tip.model.enabled",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "model_name",
+            section: "basic",
+            input_type: "text",
+            label_key: "form.model.name",
+            tip_key: "tip.model.name",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "provider",
+            section: "basic",
+            input_type: "select",
+            label_key: "form.model.provider",
+            tip_key: "tip.model.provider",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "model",
+            section: "basic",
+            input_type: "text",
+            label_key: "form.model.id",
+            tip_key: "tip.model.id",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "deployment_id",
+            section: "basic",
+            input_type: "text",
+            label_key: "form.model.deployment_id",
+            tip_key: "tip.model.deployment_id",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "enabled",
+            section: "basic",
+            input_type: "bool",
+            label_key: "form.model.enabled",
+            tip_key: "tip.model.enabled",
+            home: ConfigHome::Db,
+        },
         // ── auth ──
-        FieldMeta { field: "api_key", section: "auth", input_type: "password",
-                    label_key: "form.model.api_key", tip_key: "tip.model.api_key",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "api_key_env", section: "auth", input_type: "bool",
-                    label_key: "form.model.api_key_env", tip_key: "tip.model.api_key_env",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "headers", section: "auth", input_type: "json",
-                    label_key: "form.model.headers", tip_key: "tip.model.headers",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "api_key",
+            section: "auth",
+            input_type: "password",
+            label_key: "form.model.api_key",
+            tip_key: "tip.model.api_key",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "api_key_env",
+            section: "auth",
+            input_type: "bool",
+            label_key: "form.model.api_key_env",
+            tip_key: "tip.model.api_key_env",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "headers",
+            section: "auth",
+            input_type: "json",
+            label_key: "form.model.headers",
+            tip_key: "tip.model.headers",
+            home: ConfigHome::Db,
+        },
         // ── aws (bedrock only) ──
-        FieldMeta { field: "aws_region_name", section: "aws", input_type: "text",
-                    label_key: "form.model.aws_region", tip_key: "tip.model.aws_region",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "aws_access_key_id", section: "aws", input_type: "text",
-                    label_key: "form.model.aws_key_id", tip_key: "tip.model.aws_key_id",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "aws_secret_access_key", section: "aws", input_type: "password",
-                    label_key: "form.model.aws_secret", tip_key: "tip.model.aws_secret",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "aws_region_name",
+            section: "aws",
+            input_type: "text",
+            label_key: "form.model.aws_region",
+            tip_key: "tip.model.aws_region",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "aws_access_key_id",
+            section: "aws",
+            input_type: "text",
+            label_key: "form.model.aws_key_id",
+            tip_key: "tip.model.aws_key_id",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "aws_secret_access_key",
+            section: "aws",
+            input_type: "password",
+            label_key: "form.model.aws_secret",
+            tip_key: "tip.model.aws_secret",
+            home: ConfigHome::Db,
+        },
         // ── rate_limit ──
-        FieldMeta { field: "rpm", section: "rate_limit", input_type: "number",
-                    label_key: "form.model.rpm", tip_key: "tip.model.rpm",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "tpm", section: "rate_limit", input_type: "number",
-                    label_key: "form.model.tpm", tip_key: "tip.model.tpm",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "quota_count_ratio", section: "rate_limit", input_type: "number",
-                    label_key: "form.model.ratio", tip_key: "tip.model.ratio",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "rpm",
+            section: "rate_limit",
+            input_type: "number",
+            label_key: "form.model.rpm",
+            tip_key: "tip.model.rpm",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "tpm",
+            section: "rate_limit",
+            input_type: "number",
+            label_key: "form.model.tpm",
+            tip_key: "tip.model.tpm",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "quota_count_ratio",
+            section: "rate_limit",
+            input_type: "number",
+            label_key: "form.model.ratio",
+            tip_key: "tip.model.ratio",
+            home: ConfigHome::Db,
+        },
         // ── flow_control ──
-        FieldMeta { field: "max_inflight_queue_len", section: "flow_control", input_type: "number",
-                    label_key: "form.model.maxinflight", tip_key: "tip.model.maxinflight",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "max_context_len", section: "flow_control", input_type: "number",
-                    label_key: "form.model.maxctx", tip_key: "tip.model.maxctx",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "max_inflight_queue_len",
+            section: "flow_control",
+            input_type: "number",
+            label_key: "form.model.maxinflight",
+            tip_key: "tip.model.maxinflight",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "max_context_len",
+            section: "flow_control",
+            input_type: "number",
+            label_key: "form.model.maxctx",
+            tip_key: "tip.model.maxctx",
+            home: ConfigHome::Db,
+        },
         // ── tuning ──
-        FieldMeta { field: "api_base", section: "tuning", input_type: "text",
-                    label_key: "form.model.base", tip_key: "tip.model.base",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "api_version", section: "tuning", input_type: "text",
-                    label_key: "form.model.version", tip_key: "tip.model.version",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "timeout", section: "tuning", input_type: "number",
-                    label_key: "form.model.timeout", tip_key: "tip.model.timeout",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "temperature", section: "tuning", input_type: "number",
-                    label_key: "form.model.temp", tip_key: "tip.model.temp",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "max_tokens", section: "tuning", input_type: "number",
-                    label_key: "form.model.maxtok", tip_key: "tip.model.maxtok",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "api_base",
+            section: "tuning",
+            input_type: "text",
+            label_key: "form.model.base",
+            tip_key: "tip.model.base",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "api_version",
+            section: "tuning",
+            input_type: "text",
+            label_key: "form.model.version",
+            tip_key: "tip.model.version",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "timeout",
+            section: "tuning",
+            input_type: "number",
+            label_key: "form.model.timeout",
+            tip_key: "tip.model.timeout",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "temperature",
+            section: "tuning",
+            input_type: "number",
+            label_key: "form.model.temp",
+            tip_key: "tip.model.temp",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "max_tokens",
+            section: "tuning",
+            input_type: "number",
+            label_key: "form.model.maxtok",
+            tip_key: "tip.model.maxtok",
+            home: ConfigHome::Db,
+        },
         // ── behavior ──
-        FieldMeta { field: "request_defaults", section: "tuning", input_type: "json",
-                    label_key: "form.model.request_defaults", tip_key: "tip.model.request_defaults",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "serve_not_match", section: "behavior", input_type: "bool",
-                    label_key: "form.model.serve_not_match", tip_key: "tip.model.serve_not_match",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "client_type_header", section: "behavior", input_type: "bool",
-                    label_key: "form.model.client_type_header", tip_key: "tip.model.client_type_header",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "request_defaults",
+            section: "tuning",
+            input_type: "json",
+            label_key: "form.model.request_defaults",
+            tip_key: "tip.model.request_defaults",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "serve_not_match",
+            section: "behavior",
+            input_type: "bool",
+            label_key: "form.model.serve_not_match",
+            tip_key: "tip.model.serve_not_match",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "client_type_header",
+            section: "behavior",
+            input_type: "bool",
+            label_key: "form.model.client_type_header",
+            tip_key: "tip.model.client_type_header",
+            home: ConfigHome::Db,
+        },
         // ── access control ──
-        FieldMeta { field: "visibility", section: "access", input_type: "select",
-                    label_key: "form.model.visibility", tip_key: "tip.model.visibility",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "allowed_teams", section: "access", input_type: "team_list",
-                    label_key: "form.model.allowed_teams", tip_key: "tip.model.allowed_teams",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "visibility",
+            section: "access",
+            input_type: "select",
+            label_key: "form.model.visibility",
+            tip_key: "tip.model.visibility",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "allowed_teams",
+            section: "access",
+            input_type: "team_list",
+            label_key: "form.model.allowed_teams",
+            tip_key: "tip.model.allowed_teams",
+            home: ConfigHome::Db,
+        },
         // ── cost ──
-        FieldMeta { field: "model_info.cost_template", section: "cost", input_type: "select",
-                    label_key: "form.model.cost_template", tip_key: "tip.model.cost_template",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "model_info.cost_template",
+            section: "cost",
+            input_type: "select",
+            label_key: "form.model.cost_template",
+            tip_key: "tip.model.cost_template",
+            home: ConfigHome::Db,
+        },
         // ── rollback ──
-        FieldMeta { field: "max_context_tokens", section: "rollback", input_type: "number",
-                    label_key: "form.model.max_context_tokens", tip_key: "tip.model.max_context_tokens",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "max_context_tokens",
+            section: "rollback",
+            input_type: "number",
+            label_key: "form.model.max_context_tokens",
+            tip_key: "tip.model.max_context_tokens",
+            home: ConfigHome::Db,
+        },
     ]
 }
 
@@ -169,15 +309,30 @@ pub fn general_settings_fields() -> &'static [FieldMeta] {
         // broadcast; see config_reconcile::adopt_user_tag_headers_db): the
         // YAML value only seeds the first boot. The config page saves it via
         // the dedicated `PUT /admin/user-tag-headers`, not the section editor.
-        FieldMeta { field: "master_key", section: "general", input_type: "password",
-                    label_key: "config.field.master_key", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "database_url", section: "general", input_type: "password",
-                    label_key: "config.field.database_url", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "user_tag_headers", section: "general", input_type: "list",
-                    label_key: "config.field.user_tag_headers", tip_key: "tip.config.user_tag_headers",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "master_key",
+            section: "general",
+            input_type: "password",
+            label_key: "config.field.master_key",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "database_url",
+            section: "general",
+            input_type: "password",
+            label_key: "config.field.database_url",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "user_tag_headers",
+            section: "general",
+            input_type: "list",
+            label_key: "config.field.user_tag_headers",
+            tip_key: "tip.config.user_tag_headers",
+            home: ConfigHome::Db,
+        },
     ]
 }
 
@@ -193,45 +348,95 @@ pub fn router_settings_fields() -> &'static [FieldMeta] {
         // max_blocks, boom_router_policy single row + CATEGORY_ROUTER_POLICY):
         // cluster scheduling behavior; heterogeneous values across instances
         // dilute KVC hit rates. The YAML values are first-boot seeds only.
-        FieldMeta { field: "schedule_policy", section: "router", input_type: "select",
-                    label_key: "config.field.schedule_policy", tip_key: "tip.config.schedule_policy",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "key_affinity_context_threshold", section: "router", input_type: "number",
-                    label_key: "config.field.key_affinity_context_threshold", tip_key: "tip.config.key_affinity_context_threshold",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "key_affinity_ttl_secs", section: "router", input_type: "number",
-                    label_key: "config.field.key_affinity_ttl_secs", tip_key: "tip.config.key_affinity_ttl_secs",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "rebalance_threshold", section: "router", input_type: "number",
-                    label_key: "config.field.rebalance_threshold", tip_key: "tip.config.rebalance_threshold",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "schedule_policy",
+            section: "router",
+            input_type: "select",
+            label_key: "config.field.schedule_policy",
+            tip_key: "tip.config.schedule_policy",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "key_affinity_context_threshold",
+            section: "router",
+            input_type: "number",
+            label_key: "config.field.key_affinity_context_threshold",
+            tip_key: "tip.config.key_affinity_context_threshold",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "key_affinity_ttl_secs",
+            section: "router",
+            input_type: "number",
+            label_key: "config.field.key_affinity_ttl_secs",
+            tip_key: "tip.config.key_affinity_ttl_secs",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "rebalance_threshold",
+            section: "router",
+            input_type: "number",
+            label_key: "config.field.rebalance_threshold",
+            tip_key: "tip.config.rebalance_threshold",
+            home: ConfigHome::Db,
+        },
         // The behavior trio (rendered on the General card) is
         // DB-authoritative (boom_config KV router_behavior,
         // CATEGORY_ROUTER_BEHAVIOR) — cluster forwarding semantics.
-        FieldMeta { field: "enable_priority_header", section: "general", input_type: "bool",
-                    label_key: "config.field.enable_priority_header", tip_key: "tip.config.enable_priority_header",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "flow_control_queue_timeout_secs", section: "router", input_type: "number",
-                    label_key: "config.field.flow_control_queue_timeout_secs", tip_key: "tip.config.flow_control_queue_timeout_secs",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "strip_claude_code_attribution", section: "general", input_type: "bool",
-                    label_key: "config.field.strip_claude_code_attribution", tip_key: "tip.config.strip_claude_code_attribution",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "forward_client_headers", section: "general", input_type: "list",
-                    label_key: "config.field.forward_client_headers", tip_key: "tip.config.forward_client_headers",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "enable_priority_header",
+            section: "general",
+            input_type: "bool",
+            label_key: "config.field.enable_priority_header",
+            tip_key: "tip.config.enable_priority_header",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "flow_control_queue_timeout_secs",
+            section: "router",
+            input_type: "number",
+            label_key: "config.field.flow_control_queue_timeout_secs",
+            tip_key: "tip.config.flow_control_queue_timeout_secs",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "strip_claude_code_attribution",
+            section: "general",
+            input_type: "bool",
+            label_key: "config.field.strip_claude_code_attribution",
+            tip_key: "tip.config.strip_claude_code_attribution",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "forward_client_headers",
+            section: "general",
+            input_type: "list",
+            label_key: "config.field.forward_client_headers",
+            tip_key: "tip.config.forward_client_headers",
+            home: ConfigHome::Db,
+        },
         // The kvc_aware sub-tree renders inside the router card's collapsible
         // section (not a separate page). Both fields ride the DB-homed policy
         // group: max_blocks is the trie's LRU eviction watermark (a trie block
         // is a hash + counter, not real memory — the old "per-instance memory
         // budget" rationale was retired), router_ttl_secs is the upstream
         // prefix-cache survival window (a fleet property).
-        FieldMeta { field: "kvc_aware.max_blocks", section: "kvc", input_type: "number",
-                    label_key: "config.field.max_blocks", tip_key: "",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "kvc_aware.router_ttl_secs", section: "kvc", input_type: "number",
-                    label_key: "config.field.router_ttl_secs", tip_key: "",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "kvc_aware.max_blocks",
+            section: "kvc",
+            input_type: "number",
+            label_key: "config.field.max_blocks",
+            tip_key: "",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "kvc_aware.router_ttl_secs",
+            section: "kvc",
+            input_type: "number",
+            label_key: "config.field.router_ttl_secs",
+            tip_key: "",
+            home: ConfigHome::Db,
+        },
     ]
 }
 
@@ -250,230 +455,580 @@ pub fn router_settings_fields() -> &'static [FieldMeta] {
 pub fn process_section_fields() -> &'static [FieldMeta] {
     &[
         // ── server card ──
-        FieldMeta { field: "server.host", section: "server", input_type: "text",
-                    label_key: "config.field.host", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "server.port", section: "server", input_type: "number",
-                    label_key: "config.field.port", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "server.workers", section: "server", input_type: "number",
-                    label_key: "config.field.workers", tip_key: "",
-                    home: ConfigHome::Yaml },
+        FieldMeta {
+            field: "server.host",
+            section: "server",
+            input_type: "text",
+            label_key: "config.field.host",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "server.port",
+            section: "server",
+            input_type: "number",
+            label_key: "config.field.port",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "server.workers",
+            section: "server",
+            input_type: "number",
+            label_key: "config.field.workers",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
         // ── rate_limit fallback card ──
-        FieldMeta { field: "rate_limit.enabled", section: "rate_limit", input_type: "bool",
-                    label_key: "config.field.rate_limit_enabled", tip_key: "",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "rate_limit.default_rpm", section: "rate_limit", input_type: "number",
-                    label_key: "config.field.default_rpm", tip_key: "",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "rate_limit.default_tpm", section: "rate_limit", input_type: "number",
-                    label_key: "config.field.default_tpm", tip_key: "",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "rate_limit.window_limits", section: "rate_limit", input_type: "window_limits",
-                    label_key: "config.field.window_limits", tip_key: "",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "rate_limit.enabled",
+            section: "rate_limit",
+            input_type: "bool",
+            label_key: "config.field.rate_limit_enabled",
+            tip_key: "",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "rate_limit.default_rpm",
+            section: "rate_limit",
+            input_type: "number",
+            label_key: "config.field.default_rpm",
+            tip_key: "",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "rate_limit.default_tpm",
+            section: "rate_limit",
+            input_type: "number",
+            label_key: "config.field.default_tpm",
+            tip_key: "",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "rate_limit.window_limits",
+            section: "rate_limit",
+            input_type: "window_limits",
+            label_key: "config.field.window_limits",
+            tip_key: "",
+            home: ConfigHome::Db,
+        },
         // ── deployment_health_check card ──
-        FieldMeta { field: "deployment_health_check.auto_offline_enabled", section: "health_check", input_type: "bool",
-                    label_key: "config.field.auto_offline_enabled", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "deployment_health_check.auto_recovery_enabled", section: "health_check", input_type: "bool",
-                    label_key: "config.field.auto_recovery_enabled", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "deployment_health_check.path", section: "health_check", input_type: "text",
-                    label_key: "config.field.path", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "deployment_health_check.failure_threshold", section: "health_check", input_type: "number",
-                    label_key: "config.field.failure_threshold", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "deployment_health_check.recovery_threshold", section: "health_check", input_type: "number",
-                    label_key: "config.field.recovery_threshold", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "deployment_health_check.offline_check_interval_secs", section: "health_check", input_type: "number",
-                    label_key: "config.field.offline_check_interval_secs", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "deployment_health_check.recovery_check_interval_secs", section: "health_check", input_type: "number",
-                    label_key: "config.field.recovery_check_interval_secs", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "deployment_health_check.request_failure_auto_offline_enabled", section: "health_check", input_type: "bool",
-                    label_key: "config.field.request_failure_auto_offline_enabled", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "deployment_health_check.request_failure_threshold", section: "health_check", input_type: "number",
-                    label_key: "config.field.request_failure_threshold", tip_key: "",
-                    home: ConfigHome::Yaml },
+        FieldMeta {
+            field: "deployment_health_check.auto_offline_enabled",
+            section: "health_check",
+            input_type: "bool",
+            label_key: "config.field.auto_offline_enabled",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "deployment_health_check.auto_recovery_enabled",
+            section: "health_check",
+            input_type: "bool",
+            label_key: "config.field.auto_recovery_enabled",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "deployment_health_check.path",
+            section: "health_check",
+            input_type: "text",
+            label_key: "config.field.path",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "deployment_health_check.failure_threshold",
+            section: "health_check",
+            input_type: "number",
+            label_key: "config.field.failure_threshold",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "deployment_health_check.recovery_threshold",
+            section: "health_check",
+            input_type: "number",
+            label_key: "config.field.recovery_threshold",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "deployment_health_check.offline_check_interval_secs",
+            section: "health_check",
+            input_type: "number",
+            label_key: "config.field.offline_check_interval_secs",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "deployment_health_check.recovery_check_interval_secs",
+            section: "health_check",
+            input_type: "number",
+            label_key: "config.field.recovery_check_interval_secs",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "deployment_health_check.request_failure_auto_offline_enabled",
+            section: "health_check",
+            input_type: "bool",
+            label_key: "config.field.request_failure_auto_offline_enabled",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "deployment_health_check.request_failure_threshold",
+            section: "health_check",
+            input_type: "number",
+            label_key: "config.field.request_failure_threshold",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
         // ── responses_store card (general_settings.responses_store) ──
-        FieldMeta { field: "responses_store.enabled", section: "responses", input_type: "bool",
-                    label_key: "responses.enabled", tip_key: "tip.responses.enabled",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "responses_store.ttl_secs", section: "responses", input_type: "number",
-                    label_key: "responses.ttl", tip_key: "tip.responses.ttl",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "responses_store.max_history_items", section: "responses", input_type: "number",
-                    label_key: "responses.max_items", tip_key: "tip.responses.max_items",
-                    home: ConfigHome::Yaml },
+        FieldMeta {
+            field: "responses_store.enabled",
+            section: "responses",
+            input_type: "bool",
+            label_key: "responses.enabled",
+            tip_key: "tip.responses.enabled",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "responses_store.ttl_secs",
+            section: "responses",
+            input_type: "number",
+            label_key: "responses.ttl",
+            tip_key: "tip.responses.ttl",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "responses_store.max_history_items",
+            section: "responses",
+            input_type: "number",
+            label_key: "responses.max_items",
+            tip_key: "tip.responses.max_items",
+            home: ConfigHome::Yaml,
+        },
         // ── responses_ws card (general_settings.responses_ws — process-level
         //    YAML per §7; the rollout switch plus connection-limit knobs) ──
-        FieldMeta { field: "responses_ws.enabled", section: "responses_ws", input_type: "bool",
-                    label_key: "responses_ws.enabled", tip_key: "tip.responses_ws.enabled",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "responses_ws.max_outstanding_requests", section: "responses_ws", input_type: "number",
-                    label_key: "responses_ws.max_outstanding_requests", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "responses_ws.max_outstanding_bytes", section: "responses_ws", input_type: "number",
-                    label_key: "responses_ws.max_outstanding_bytes", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "responses_ws.max_session_lanes", section: "responses_ws", input_type: "number",
-                    label_key: "responses_ws.max_session_lanes", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "responses_ws.max_stream_event_bytes", section: "responses_ws", input_type: "number",
-                    label_key: "responses_ws.max_stream_event_bytes", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "responses_ws.outbound_buffer", section: "responses_ws", input_type: "number",
-                    label_key: "responses_ws.outbound_buffer", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "responses_ws.send_timeout_ms", section: "responses_ws", input_type: "number",
-                    label_key: "responses_ws.send_timeout_ms", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "responses_ws.max_connections_per_key", section: "responses_ws", input_type: "number",
-                    label_key: "responses_ws.max_connections_per_key", tip_key: "",
-                    home: ConfigHome::Yaml },
+        FieldMeta {
+            field: "responses_ws.enabled",
+            section: "responses_ws",
+            input_type: "bool",
+            label_key: "responses_ws.enabled",
+            tip_key: "tip.responses_ws.enabled",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "responses_ws.max_outstanding_requests",
+            section: "responses_ws",
+            input_type: "number",
+            label_key: "responses_ws.max_outstanding_requests",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "responses_ws.max_outstanding_bytes",
+            section: "responses_ws",
+            input_type: "number",
+            label_key: "responses_ws.max_outstanding_bytes",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "responses_ws.max_session_lanes",
+            section: "responses_ws",
+            input_type: "number",
+            label_key: "responses_ws.max_session_lanes",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "responses_ws.max_stream_event_bytes",
+            section: "responses_ws",
+            input_type: "number",
+            label_key: "responses_ws.max_stream_event_bytes",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "responses_ws.outbound_buffer",
+            section: "responses_ws",
+            input_type: "number",
+            label_key: "responses_ws.outbound_buffer",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "responses_ws.send_timeout_ms",
+            section: "responses_ws",
+            input_type: "number",
+            label_key: "responses_ws.send_timeout_ms",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "responses_ws.max_connections_per_key",
+            section: "responses_ws",
+            input_type: "number",
+            label_key: "responses_ws.max_connections_per_key",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
         // ── prompt_log card (transparent pass-through section) ──
-        FieldMeta { field: "prompt_log.enabled", section: "prompt_log", input_type: "bool",
-                    label_key: "config.field.enabled", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.dir", section: "prompt_log", input_type: "text",
-                    label_key: "config.field.dir", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.capture_raw_upstream", section: "prompt_log", input_type: "bool",
-                    label_key: "config.field.capture_raw_upstream", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.excluded_keys", section: "prompt_log", input_type: "list",
-                    label_key: "config.field.excluded_keys", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.excluded_teams", section: "prompt_log", input_type: "list",
-                    label_key: "config.field.excluded_teams", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.record_headers", section: "prompt_log", input_type: "list",
-                    label_key: "config.field.record_headers", tip_key: "",
-                    home: ConfigHome::Yaml },
+        FieldMeta {
+            field: "prompt_log.enabled",
+            section: "prompt_log",
+            input_type: "bool",
+            label_key: "config.field.enabled",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.dir",
+            section: "prompt_log",
+            input_type: "text",
+            label_key: "config.field.dir",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.capture_raw_upstream",
+            section: "prompt_log",
+            input_type: "bool",
+            label_key: "config.field.capture_raw_upstream",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.excluded_keys",
+            section: "prompt_log",
+            input_type: "list",
+            label_key: "config.field.excluded_keys",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.excluded_teams",
+            section: "prompt_log",
+            input_type: "list",
+            label_key: "config.field.excluded_teams",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.record_headers",
+            section: "prompt_log",
+            input_type: "list",
+            label_key: "config.field.record_headers",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
         // ── prompt_log storage knobs (segment store, process-local) ──
-        FieldMeta { field: "prompt_log.segment.max_segment_mb", section: "prompt_log", input_type: "number",
-                    label_key: "config.field.seg_max_mb", tip_key: "config.tip.seg_max_mb",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.segment.max_segment_age_secs", section: "prompt_log", input_type: "number",
-                    label_key: "config.field.seg_max_age", tip_key: "config.tip.seg_max_age",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.segment.block_bytes", section: "prompt_log", input_type: "number",
-                    label_key: "config.field.seg_block_bytes", tip_key: "config.tip.seg_block_bytes",
-                    home: ConfigHome::Yaml },
+        FieldMeta {
+            field: "prompt_log.segment.max_segment_mb",
+            section: "prompt_log",
+            input_type: "number",
+            label_key: "config.field.seg_max_mb",
+            tip_key: "config.tip.seg_max_mb",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.segment.max_segment_age_secs",
+            section: "prompt_log",
+            input_type: "number",
+            label_key: "config.field.seg_max_age",
+            tip_key: "config.tip.seg_max_age",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.segment.block_bytes",
+            section: "prompt_log",
+            input_type: "number",
+            label_key: "config.field.seg_block_bytes",
+            tip_key: "config.tip.seg_block_bytes",
+            home: ConfigHome::Yaml,
+        },
         // ── prompt_log.retention (the §7 global exception — boom_config KV
         //    prompt_log_retention, CATEGORY_PROMPTLOG broadcast; YAML is
         //    first-boot seed only) ──
-        FieldMeta { field: "prompt_log.retention.enabled", section: "prompt_log", input_type: "bool",
-                    label_key: "config.field.ret_enabled", tip_key: "config.tip.ret_enabled",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "prompt_log.retention.max_age_days", section: "prompt_log", input_type: "number",
-                    label_key: "config.field.ret_max_age", tip_key: "config.tip.ret_max_age",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "prompt_log.retention.max_total_gb", section: "prompt_log", input_type: "number",
-                    label_key: "config.field.ret_max_total_gb", tip_key: "config.tip.ret_max_total_gb",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "prompt_log.retention.disk_pct_watermark", section: "prompt_log", input_type: "number",
-                    label_key: "config.field.ret_disk_pct", tip_key: "config.tip.ret_disk_pct",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "prompt_log.retention.enabled",
+            section: "prompt_log",
+            input_type: "bool",
+            label_key: "config.field.ret_enabled",
+            tip_key: "config.tip.ret_enabled",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "prompt_log.retention.max_age_days",
+            section: "prompt_log",
+            input_type: "number",
+            label_key: "config.field.ret_max_age",
+            tip_key: "config.tip.ret_max_age",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "prompt_log.retention.max_total_gb",
+            section: "prompt_log",
+            input_type: "number",
+            label_key: "config.field.ret_max_total_gb",
+            tip_key: "config.tip.ret_max_total_gb",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "prompt_log.retention.disk_pct_watermark",
+            section: "prompt_log",
+            input_type: "number",
+            label_key: "config.field.ret_disk_pct",
+            tip_key: "config.tip.ret_disk_pct",
+            home: ConfigHome::Db,
+        },
         // ── prompt_log.otlp sub-card ──
-        FieldMeta { field: "prompt_log.otlp.enabled", section: "prompt_log", input_type: "bool",
-                    label_key: "config.field.otlp_enabled", tip_key: "config.tip.prompt_log_otlp",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.otlp.endpoint", section: "prompt_log", input_type: "text",
-                    label_key: "config.field.otlp_endpoint", tip_key: "config.tip.otlp_endpoint",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.otlp.service_name", section: "prompt_log", input_type: "text",
-                    label_key: "config.field.otlp_service_name", tip_key: "config.tip.otlp_service_name",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.otlp.service_version", section: "prompt_log", input_type: "text",
-                    label_key: "config.field.otlp_service_version", tip_key: "config.tip.otlp_service_version_default",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.otlp.timeout_secs", section: "prompt_log", input_type: "number",
-                    label_key: "config.field.otlp_timeout_secs", tip_key: "config.tip.otlp_timeout_secs",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.otlp.batch_size", section: "prompt_log", input_type: "number",
-                    label_key: "config.field.otlp_batch_size", tip_key: "config.tip.otlp_batch_size",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.otlp.flush_interval_secs", section: "prompt_log", input_type: "number",
-                    label_key: "config.field.otlp_flush_interval_secs", tip_key: "config.tip.otlp_flush_interval_secs",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.otlp.max_attribute_bytes", section: "prompt_log", input_type: "number",
-                    label_key: "config.field.otlp_max_attribute_bytes", tip_key: "config.tip.otlp_max_attribute_bytes",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.otlp.max_queue_size", section: "prompt_log", input_type: "number",
-                    label_key: "config.field.otlp_max_queue_size", tip_key: "config.tip.otlp_max_queue_size",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.otlp.max_queue_bytes", section: "prompt_log", input_type: "number",
-                    label_key: "config.field.otlp_max_queue_bytes", tip_key: "config.tip.otlp_max_queue_bytes",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "prompt_log.otlp.headers", section: "prompt_log", input_type: "json",
-                    label_key: "config.field.otlp_headers", tip_key: "config.tip.otlp_headers",
-                    home: ConfigHome::Yaml },
+        FieldMeta {
+            field: "prompt_log.otlp.enabled",
+            section: "prompt_log",
+            input_type: "bool",
+            label_key: "config.field.otlp_enabled",
+            tip_key: "config.tip.prompt_log_otlp",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.otlp.endpoint",
+            section: "prompt_log",
+            input_type: "text",
+            label_key: "config.field.otlp_endpoint",
+            tip_key: "config.tip.otlp_endpoint",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.otlp.service_name",
+            section: "prompt_log",
+            input_type: "text",
+            label_key: "config.field.otlp_service_name",
+            tip_key: "config.tip.otlp_service_name",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.otlp.service_version",
+            section: "prompt_log",
+            input_type: "text",
+            label_key: "config.field.otlp_service_version",
+            tip_key: "config.tip.otlp_service_version_default",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.otlp.timeout_secs",
+            section: "prompt_log",
+            input_type: "number",
+            label_key: "config.field.otlp_timeout_secs",
+            tip_key: "config.tip.otlp_timeout_secs",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.otlp.batch_size",
+            section: "prompt_log",
+            input_type: "number",
+            label_key: "config.field.otlp_batch_size",
+            tip_key: "config.tip.otlp_batch_size",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.otlp.flush_interval_secs",
+            section: "prompt_log",
+            input_type: "number",
+            label_key: "config.field.otlp_flush_interval_secs",
+            tip_key: "config.tip.otlp_flush_interval_secs",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.otlp.max_attribute_bytes",
+            section: "prompt_log",
+            input_type: "number",
+            label_key: "config.field.otlp_max_attribute_bytes",
+            tip_key: "config.tip.otlp_max_attribute_bytes",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.otlp.max_queue_size",
+            section: "prompt_log",
+            input_type: "number",
+            label_key: "config.field.otlp_max_queue_size",
+            tip_key: "config.tip.otlp_max_queue_size",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.otlp.max_queue_bytes",
+            section: "prompt_log",
+            input_type: "number",
+            label_key: "config.field.otlp_max_queue_bytes",
+            tip_key: "config.tip.otlp_max_queue_bytes",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "prompt_log.otlp.headers",
+            section: "prompt_log",
+            input_type: "json",
+            label_key: "config.field.otlp_headers",
+            tip_key: "config.tip.otlp_headers",
+            home: ConfigHome::Yaml,
+        },
         // ── trace card (metrics.enabled is the DB-adopted exception) ──
-        FieldMeta { field: "trace.enabled", section: "trace", input_type: "bool",
-                    label_key: "config.field.trace_enabled", tip_key: "config.tip.trace_enabled",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.capture_body", section: "trace", input_type: "bool",
-                    label_key: "config.field.trace_capture_body", tip_key: "config.tip.trace_capture_body",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.max_body_bytes", section: "trace", input_type: "number",
-                    label_key: "config.field.trace_max_body_bytes", tip_key: "config.tip.trace_max_body_bytes",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.propagate_only", section: "trace", input_type: "bool",
-                    label_key: "config.field.trace_propagate_only", tip_key: "config.tip.trace_propagate_only",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.export_without_traceparent", section: "trace", input_type: "bool",
-                    label_key: "config.field.trace_export_without_traceparent", tip_key: "config.tip.trace_export_without_traceparent",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.metrics.enabled", section: "trace", input_type: "bool",
-                    label_key: "config.field.trace_metrics_enabled", tip_key: "config.tip.trace_metrics_enabled",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "trace.report_filter.tracestate_keys", section: "trace", input_type: "list",
-                    label_key: "config.field.trace_tracestate_keys", tip_key: "",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.report_filter.trace_id_regex", section: "trace", input_type: "text",
-                    label_key: "config.field.trace_trace_id_regex", tip_key: "config.tip.trace_trace_id_regex",
-                    home: ConfigHome::Yaml },
+        FieldMeta {
+            field: "trace.enabled",
+            section: "trace",
+            input_type: "bool",
+            label_key: "config.field.trace_enabled",
+            tip_key: "config.tip.trace_enabled",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.capture_body",
+            section: "trace",
+            input_type: "bool",
+            label_key: "config.field.trace_capture_body",
+            tip_key: "config.tip.trace_capture_body",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.max_body_bytes",
+            section: "trace",
+            input_type: "number",
+            label_key: "config.field.trace_max_body_bytes",
+            tip_key: "config.tip.trace_max_body_bytes",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.propagate_only",
+            section: "trace",
+            input_type: "bool",
+            label_key: "config.field.trace_propagate_only",
+            tip_key: "config.tip.trace_propagate_only",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.export_without_traceparent",
+            section: "trace",
+            input_type: "bool",
+            label_key: "config.field.trace_export_without_traceparent",
+            tip_key: "config.tip.trace_export_without_traceparent",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.metrics.enabled",
+            section: "trace",
+            input_type: "bool",
+            label_key: "config.field.trace_metrics_enabled",
+            tip_key: "config.tip.trace_metrics_enabled",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "trace.report_filter.tracestate_keys",
+            section: "trace",
+            input_type: "list",
+            label_key: "config.field.trace_tracestate_keys",
+            tip_key: "",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.report_filter.trace_id_regex",
+            section: "trace",
+            input_type: "text",
+            label_key: "config.field.trace_trace_id_regex",
+            tip_key: "config.tip.trace_trace_id_regex",
+            home: ConfigHome::Yaml,
+        },
         // ── trace.otlp sub-card (same shape as prompt_log.otlp; targets
         // /v1/traces, independent batch queue) ──
-        FieldMeta { field: "trace.otlp.enabled", section: "trace", input_type: "bool",
-                    label_key: "config.field.otlp_enabled", tip_key: "config.tip.trace_otlp",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.otlp.endpoint", section: "trace", input_type: "text",
-                    label_key: "config.field.otlp_endpoint", tip_key: "config.tip.otlp_endpoint",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.otlp.service_name", section: "trace", input_type: "text",
-                    label_key: "config.field.otlp_service_name", tip_key: "config.tip.otlp_service_name",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.otlp.service_version", section: "trace", input_type: "text",
-                    label_key: "config.field.otlp_service_version", tip_key: "config.tip.otlp_service_version_default",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.otlp.timeout_secs", section: "trace", input_type: "number",
-                    label_key: "config.field.otlp_timeout_secs", tip_key: "config.tip.otlp_timeout_secs",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.otlp.batch_size", section: "trace", input_type: "number",
-                    label_key: "config.field.otlp_batch_size", tip_key: "config.tip.otlp_batch_size",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.otlp.flush_interval_secs", section: "trace", input_type: "number",
-                    label_key: "config.field.otlp_flush_interval_secs", tip_key: "config.tip.otlp_flush_interval_secs",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.otlp.max_attribute_bytes", section: "trace", input_type: "number",
-                    label_key: "config.field.otlp_max_attribute_bytes", tip_key: "config.tip.otlp_max_attribute_bytes",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.otlp.max_queue_size", section: "trace", input_type: "number",
-                    label_key: "config.field.otlp_max_queue_size", tip_key: "config.tip.otlp_max_queue_size",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.otlp.max_queue_bytes", section: "trace", input_type: "number",
-                    label_key: "config.field.otlp_max_queue_bytes", tip_key: "config.tip.otlp_max_queue_bytes",
-                    home: ConfigHome::Yaml },
-        FieldMeta { field: "trace.otlp.headers", section: "trace", input_type: "json",
-                    label_key: "config.field.otlp_headers", tip_key: "config.tip.otlp_headers",
-                    home: ConfigHome::Yaml },
+        FieldMeta {
+            field: "trace.otlp.enabled",
+            section: "trace",
+            input_type: "bool",
+            label_key: "config.field.otlp_enabled",
+            tip_key: "config.tip.trace_otlp",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.otlp.endpoint",
+            section: "trace",
+            input_type: "text",
+            label_key: "config.field.otlp_endpoint",
+            tip_key: "config.tip.otlp_endpoint",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.otlp.service_name",
+            section: "trace",
+            input_type: "text",
+            label_key: "config.field.otlp_service_name",
+            tip_key: "config.tip.otlp_service_name",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.otlp.service_version",
+            section: "trace",
+            input_type: "text",
+            label_key: "config.field.otlp_service_version",
+            tip_key: "config.tip.otlp_service_version_default",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.otlp.timeout_secs",
+            section: "trace",
+            input_type: "number",
+            label_key: "config.field.otlp_timeout_secs",
+            tip_key: "config.tip.otlp_timeout_secs",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.otlp.batch_size",
+            section: "trace",
+            input_type: "number",
+            label_key: "config.field.otlp_batch_size",
+            tip_key: "config.tip.otlp_batch_size",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.otlp.flush_interval_secs",
+            section: "trace",
+            input_type: "number",
+            label_key: "config.field.otlp_flush_interval_secs",
+            tip_key: "config.tip.otlp_flush_interval_secs",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.otlp.max_attribute_bytes",
+            section: "trace",
+            input_type: "number",
+            label_key: "config.field.otlp_max_attribute_bytes",
+            tip_key: "config.tip.otlp_max_attribute_bytes",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.otlp.max_queue_size",
+            section: "trace",
+            input_type: "number",
+            label_key: "config.field.otlp_max_queue_size",
+            tip_key: "config.tip.otlp_max_queue_size",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.otlp.max_queue_bytes",
+            section: "trace",
+            input_type: "number",
+            label_key: "config.field.otlp_max_queue_bytes",
+            tip_key: "config.tip.otlp_max_queue_bytes",
+            home: ConfigHome::Yaml,
+        },
+        FieldMeta {
+            field: "trace.otlp.headers",
+            section: "trace",
+            input_type: "json",
+            label_key: "config.field.otlp_headers",
+            tip_key: "config.tip.otlp_headers",
+            home: ConfigHome::Yaml,
+        },
     ]
 }
 
@@ -486,12 +1041,22 @@ pub fn process_section_fields() -> &'static [FieldMeta] {
 /// projection covers the config-page card.
 pub fn plan_pointer_fields() -> &'static [FieldMeta] {
     &[
-        FieldMeta { field: "plan_settings.default_plan", section: "plan", input_type: "select",
-                    label_key: "config.field.default_plan", tip_key: "",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "plan_settings.default_team_plan", section: "plan", input_type: "select",
-                    label_key: "config.field.default_team_plan", tip_key: "",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "plan_settings.default_plan",
+            section: "plan",
+            input_type: "select",
+            label_key: "config.field.default_plan",
+            tip_key: "",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "plan_settings.default_team_plan",
+            section: "plan",
+            input_type: "select",
+            label_key: "config.field.default_team_plan",
+            tip_key: "",
+            home: ConfigHome::Db,
+        },
     ]
 }
 
@@ -500,18 +1065,38 @@ pub fn plan_pointer_fields() -> &'static [FieldMeta] {
 /// edits re-rate the models referencing them).
 pub fn cost_template_fields() -> &'static [FieldMeta] {
     &[
-        FieldMeta { field: "name", section: "cost_template", input_type: "text",
-                    label_key: "config.field.name", tip_key: "tip.model.cost_template",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "input_cost_per_million_tokens", section: "cost_template", input_type: "number",
-                    label_key: "config.field.input_cost_per_million_tokens", tip_key: "",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "cached_input_cost_per_million_tokens", section: "cost_template", input_type: "number",
-                    label_key: "config.field.cached_input_cost_per_million_tokens", tip_key: "",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "output_cost_per_million_tokens", section: "cost_template", input_type: "number",
-                    label_key: "config.field.output_cost_per_million_tokens", tip_key: "",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "name",
+            section: "cost_template",
+            input_type: "text",
+            label_key: "config.field.name",
+            tip_key: "tip.model.cost_template",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "input_cost_per_million_tokens",
+            section: "cost_template",
+            input_type: "number",
+            label_key: "config.field.input_cost_per_million_tokens",
+            tip_key: "",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "cached_input_cost_per_million_tokens",
+            section: "cost_template",
+            input_type: "number",
+            label_key: "config.field.cached_input_cost_per_million_tokens",
+            tip_key: "",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "output_cost_per_million_tokens",
+            section: "cost_template",
+            input_type: "number",
+            label_key: "config.field.output_cost_per_million_tokens",
+            tip_key: "",
+            home: ConfigHome::Db,
+        },
     ]
 }
 
@@ -521,15 +1106,30 @@ pub fn cost_template_fields() -> &'static [FieldMeta] {
 /// deployment manifest.
 pub fn alias_fields() -> &'static [FieldMeta] {
     &[
-        FieldMeta { field: "alias_name", section: "alias", input_type: "text",
-                    label_key: "form.alias.name", tip_key: "tip.alias.name",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "target_model", section: "alias", input_type: "text",
-                    label_key: "form.alias.target", tip_key: "tip.alias.target",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "hidden", section: "alias", input_type: "bool",
-                    label_key: "form.alias.hidden", tip_key: "tip.alias.hidden",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "alias_name",
+            section: "alias",
+            input_type: "text",
+            label_key: "form.alias.name",
+            tip_key: "tip.alias.name",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "target_model",
+            section: "alias",
+            input_type: "text",
+            label_key: "form.alias.target",
+            tip_key: "tip.alias.target",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "hidden",
+            section: "alias",
+            input_type: "bool",
+            label_key: "form.alias.hidden",
+            tip_key: "tip.alias.hidden",
+            home: ConfigHome::Db,
+        },
     ]
 }
 
@@ -541,36 +1141,86 @@ pub fn alias_fields() -> &'static [FieldMeta] {
 /// provenance columns.
 pub fn rate_limit_plan_fields() -> &'static [FieldMeta] {
     &[
-        FieldMeta { field: "name", section: "plan", input_type: "text",
-                    label_key: "form.plan.name", tip_key: "tip.plan.name",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "type", section: "plan", input_type: "select",
-                    label_key: "form.plan.type", tip_key: "tip.plan.type",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "member_plan", section: "plan", input_type: "text",
-                    label_key: "form.plan.member_plan", tip_key: "tip.plan.member_plan",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "concurrency_limit", section: "plan", input_type: "number",
-                    label_key: "form.plan.concurrency", tip_key: "tip.plan.concurrency",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "rpm_limit", section: "plan", input_type: "number",
-                    label_key: "form.plan.rpm", tip_key: "tip.plan.rpm",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "tpm_limit", section: "plan", input_type: "number",
-                    label_key: "form.plan.tpm", tip_key: "tip.plan.tpm",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "window_limits", section: "plan", input_type: "window_limits",
-                    label_key: "form.plan.windows", tip_key: "tip.plan.windows",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "total_token_limit", section: "plan", input_type: "number",
-                    label_key: "form.plan.total_token", tip_key: "tip.plan.total_token",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "total_cost_limit", section: "plan", input_type: "number",
-                    label_key: "form.plan.total_cost", tip_key: "tip.plan.total_cost",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "schedule", section: "plan", input_type: "schedule",
-                    label_key: "form.plan.schedule", tip_key: "tip.plan.schedule",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "name",
+            section: "plan",
+            input_type: "text",
+            label_key: "form.plan.name",
+            tip_key: "tip.plan.name",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "type",
+            section: "plan",
+            input_type: "select",
+            label_key: "form.plan.type",
+            tip_key: "tip.plan.type",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "member_plan",
+            section: "plan",
+            input_type: "text",
+            label_key: "form.plan.member_plan",
+            tip_key: "tip.plan.member_plan",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "concurrency_limit",
+            section: "plan",
+            input_type: "number",
+            label_key: "form.plan.concurrency",
+            tip_key: "tip.plan.concurrency",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "rpm_limit",
+            section: "plan",
+            input_type: "number",
+            label_key: "form.plan.rpm",
+            tip_key: "tip.plan.rpm",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "tpm_limit",
+            section: "plan",
+            input_type: "number",
+            label_key: "form.plan.tpm",
+            tip_key: "tip.plan.tpm",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "window_limits",
+            section: "plan",
+            input_type: "window_limits",
+            label_key: "form.plan.windows",
+            tip_key: "tip.plan.windows",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "total_token_limit",
+            section: "plan",
+            input_type: "number",
+            label_key: "form.plan.total_token",
+            tip_key: "tip.plan.total_token",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "total_cost_limit",
+            section: "plan",
+            input_type: "number",
+            label_key: "form.plan.total_cost",
+            tip_key: "tip.plan.total_cost",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "schedule",
+            section: "plan",
+            input_type: "schedule",
+            label_key: "form.plan.schedule",
+            tip_key: "tip.plan.schedule",
+            home: ConfigHome::Db,
+        },
     ]
 }
 
@@ -581,18 +1231,38 @@ pub fn rate_limit_plan_fields() -> &'static [FieldMeta] {
 /// NOT a rule field — see `blocklist_switch_fields()` below.
 pub fn block_rule_fields() -> &'static [FieldMeta] {
     &[
-        FieldMeta { field: "name", section: "block_rule", input_type: "text",
-                    label_key: "blockrules.form.name", tip_key: "",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "enabled", section: "block_rule", input_type: "bool",
-                    label_key: "blockrules.form.enabled", tip_key: "",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "conditions", section: "block_rule", input_type: "conditions",
-                    label_key: "blockrules.form.conditions", tip_key: "blockrules.form.conditions_hint",
-                    home: ConfigHome::Db },
-        FieldMeta { field: "action", section: "block_rule", input_type: "block_action",
-                    label_key: "blockrules.form.action_title", tip_key: "",
-                    home: ConfigHome::Db },
+        FieldMeta {
+            field: "name",
+            section: "block_rule",
+            input_type: "text",
+            label_key: "blockrules.form.name",
+            tip_key: "",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "enabled",
+            section: "block_rule",
+            input_type: "bool",
+            label_key: "blockrules.form.enabled",
+            tip_key: "",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "conditions",
+            section: "block_rule",
+            input_type: "conditions",
+            label_key: "blockrules.form.conditions",
+            tip_key: "blockrules.form.conditions_hint",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "action",
+            section: "block_rule",
+            input_type: "block_action",
+            label_key: "blockrules.form.action_title",
+            tip_key: "",
+            home: ConfigHome::Db,
+        },
     ]
 }
 
@@ -602,11 +1272,14 @@ pub fn block_rule_fields() -> &'static [FieldMeta] {
 /// (CATEGORY_BLOCKLIST broadcast). Kept separate from `block_rule_fields()`
 /// so the rule-form registry stays a pure map of one `BlockRule` row.
 pub fn blocklist_switch_fields() -> &'static [FieldMeta] {
-    &[
-        FieldMeta { field: "client_blocklist.enabled", section: "blocklist", input_type: "bool",
-                    label_key: "config.field.blocklist_enabled", tip_key: "",
-                    home: ConfigHome::Db },
-    ]
+    &[FieldMeta {
+        field: "client_blocklist.enabled",
+        section: "blocklist",
+        input_type: "bool",
+        label_key: "config.field.blocklist_enabled",
+        tip_key: "",
+        home: ConfigHome::Db,
+    }]
 }
 
 #[cfg(test)]
@@ -625,10 +1298,8 @@ mod tests {
     /// exactly what's missing.
     #[test]
     fn manifest_covers_all_struct_fields() {
-        let manifest_fields: Vec<&str> = model_deployment_fields()
-            .iter()
-            .map(|m| m.field)
-            .collect();
+        let manifest_fields: Vec<&str> =
+            model_deployment_fields().iter().map(|m| m.field).collect();
 
         // Note: `provider` is a UI virtual field — the modal splits
         // `litellm_params.model` into a provider prefix dropdown + a model-id
@@ -637,18 +1308,36 @@ mod tests {
         // (auto-generated UUID if blank on create).
         let required_fields = [
             // ProviderParams (litellm_params.*)
-            "model", "api_key", "api_base", "api_version",
-            "aws_region_name", "aws_access_key_id", "aws_secret_access_key",
-            "rpm", "tpm", "timeout", "headers", "temperature", "max_tokens",
-            "max_context_tokens", "request_defaults",
+            "model",
+            "api_key",
+            "api_base",
+            "api_version",
+            "aws_region_name",
+            "aws_access_key_id",
+            "aws_secret_access_key",
+            "rpm",
+            "tpm",
+            "timeout",
+            "headers",
+            "temperature",
+            "max_tokens",
+            "max_context_tokens",
+            "request_defaults",
             // ModelEntry (top-level)
-            "model_name", "enabled", "serve_not_match", "client_type_header",
-            "allowed_teams", "visibility",
+            "model_name",
+            "enabled",
+            "serve_not_match",
+            "client_type_header",
+            "allowed_teams",
+            "visibility",
             // DB-derived
-            "deployment_id", "api_key_env",
+            "deployment_id",
+            "api_key_env",
             // ModelInfo / FlowControlEntry (sub-fields exposed in UI)
-            "model_info.cost_template", "quota_count_ratio",
-            "max_inflight_queue_len", "max_context_len",
+            "model_info.cost_template",
+            "quota_count_ratio",
+            "max_inflight_queue_len",
+            "max_context_len",
             // UI virtual
             "provider",
         ];
@@ -668,10 +1357,7 @@ mod tests {
     /// field exactly once.
     #[test]
     fn manifest_has_no_duplicates() {
-        let fields: Vec<&str> = model_deployment_fields()
-            .iter()
-            .map(|m| m.field)
-            .collect();
+        let fields: Vec<&str> = model_deployment_fields().iter().map(|m| m.field).collect();
         let mut seen = std::collections::HashSet::new();
         for f in &fields {
             assert!(seen.insert(*f), "duplicate field `{}` in manifest", f);
@@ -701,9 +1387,21 @@ mod tests {
             for m in *manifest {
                 total += 1;
                 assert!(!m.field.is_empty(), "FieldMeta has empty field");
-                assert!(!m.section.is_empty(), "field `{}` has empty section", m.field);
-                assert!(!m.input_type.is_empty(), "field `{}` has empty input_type", m.field);
-                assert!(!m.label_key.is_empty(), "field `{}` has empty label_key", m.field);
+                assert!(
+                    !m.section.is_empty(),
+                    "field `{}` has empty section",
+                    m.field
+                );
+                assert!(
+                    !m.input_type.is_empty(),
+                    "field `{}` has empty input_type",
+                    m.field
+                );
+                assert!(
+                    !m.label_key.is_empty(),
+                    "field `{}` has empty label_key",
+                    m.field
+                );
                 let home = serde_json::to_string(&m.home).unwrap_or_default();
                 assert!(
                     home == "\"yaml\"" || home == "\"db\"",
@@ -713,7 +1411,11 @@ mod tests {
                 );
             }
         }
-        assert!(total >= 40, "expected the full manifest registry, got {} fields", total);
+        assert!(
+            total >= 40,
+            "expected the full manifest registry, got {} fields",
+            total
+        );
     }
 
     /// Business config (models, cost templates) must declare
@@ -832,7 +1534,9 @@ mod tests {
         let export_without = process_section_fields()
             .iter()
             .find(|m| m.field == "trace.export_without_traceparent")
-            .expect("trace.export_without_traceparent must stay registered in process_section_fields");
+            .expect(
+                "trace.export_without_traceparent must stay registered in process_section_fields",
+            );
         assert_eq!(export_without.home, ConfigHome::Yaml);
         for m in process_section_fields()
             .iter()
@@ -875,10 +1579,7 @@ mod tests {
     /// locks the contract.
     #[test]
     fn router_settings_manifest_covers_editable_fields() {
-        let manifest_fields: Vec<&str> = router_settings_fields()
-            .iter()
-            .map(|m| m.field)
-            .collect();
+        let manifest_fields: Vec<&str> = router_settings_fields().iter().map(|m| m.field).collect();
 
         // Every field rendered on the dashboard config cards must be
         // registered here (router card + the three router_settings fields
@@ -913,10 +1614,7 @@ mod tests {
     /// docs).
     #[test]
     fn block_rule_manifest_covers_struct_fields() {
-        let manifest_fields: Vec<&str> = block_rule_fields()
-            .iter()
-            .map(|m| m.field)
-            .collect();
+        let manifest_fields: Vec<&str> = block_rule_fields().iter().map(|m| m.field).collect();
         let required_fields = ["name", "enabled", "conditions", "action"];
         for f in &required_fields {
             assert!(
@@ -936,10 +1634,7 @@ mod tests {
     /// other, that test fails.
     #[test]
     fn alias_manifest_covers_store_fields() {
-        let manifest_fields: Vec<&str> = alias_fields()
-            .iter()
-            .map(|m| m.field)
-            .collect();
+        let manifest_fields: Vec<&str> = alias_fields().iter().map(|m| m.field).collect();
         let required_fields = ["alias_name", "target_model", "hidden"];
         for f in &required_fields {
             assert!(
@@ -958,10 +1653,7 @@ mod tests {
     /// plan SQL covers this manifest.
     #[test]
     fn rate_limit_plan_manifest_covers_struct_fields() {
-        let manifest_fields: Vec<&str> = rate_limit_plan_fields()
-            .iter()
-            .map(|m| m.field)
-            .collect();
+        let manifest_fields: Vec<&str> = rate_limit_plan_fields().iter().map(|m| m.field).collect();
         let required_fields = [
             "name",
             "type",

@@ -56,3 +56,5 @@ futures = { workspace = true }
 async-trait = { workspace = true }
 # 与 boom-trace 同款 opentelemetry-proto（断言 convert_span_to_resource_spans 映射用）
 opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "trace", "with-serde"] }
+[lints]
+workspace = true

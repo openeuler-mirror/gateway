@@ -6,8 +6,8 @@
 //! never through the YAML config, which is only the bootstrap seed.
 
 use boom_config::CostTemplate;
-use dashmap::DashMap;
 use boom_db::DbPool;
+use dashmap::DashMap;
 
 /// Guard-test anchors: the statements below must mention every column.
 pub const COST_TEMPLATE_UPSERT_SQL: &str = r#"
@@ -83,17 +83,17 @@ impl CostTemplateStore {
     }
 
     pub fn list(&self) -> Vec<CostTemplate> {
-        let mut out: Vec<CostTemplate> = self
-            .templates
-            .iter()
-            .map(|r| r.value().clone())
-            .collect();
+        let mut out: Vec<CostTemplate> = self.templates.iter().map(|r| r.value().clone()).collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
 
     pub fn len(&self) -> usize {
         self.templates.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.templates.is_empty()
     }
 
     pub fn clear(&self) {
@@ -118,7 +118,10 @@ impl CostTemplateStore {
                 .await?;
         }
         if !templates.is_empty() {
-            tracing::info!("Seeded {} cost template(s) from YAML into DB", templates.len());
+            tracing::info!(
+                "Seeded {} cost template(s) from YAML into DB",
+                templates.len()
+            );
         }
         Ok(templates.len())
     }
@@ -131,7 +134,11 @@ impl CostTemplateStore {
     }
 
     /// Upsert in DB and memory.
-    pub async fn upsert_db(&self, pool: &DbPool, template: &CostTemplate) -> Result<(), sqlx::Error> {
+    pub async fn upsert_db(
+        &self,
+        pool: &DbPool,
+        template: &CostTemplate,
+    ) -> Result<(), sqlx::Error> {
         boom_db::gaussdb_upsert!(
             pool,
             || {
@@ -150,8 +157,7 @@ impl CostTemplateStore {
             }
         )?;
         self.upsert(template.clone());
-        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING)
-            .await;
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
         Ok(())
     }
 

@@ -39,7 +39,7 @@ pub fn anthropic_request_to_openai(req: &AnthropicMessagesRequest) -> ChatComple
                     name: None,
                     tool_calls: None,
                     tool_call_id: None,
-                reasoning_content: None,
+                    reasoning_content: None,
                 });
             }
         }
@@ -125,16 +125,18 @@ pub fn translate_anthropic_thinking_to_reasoning_effort(
                 .get("budget_tokens")
                 .and_then(|b| b.as_u64())
                 .unwrap_or(0);
-            Some(if budget >= 10000 {
-                "high"
-            } else if budget >= 5000 {
-                "medium"
-            } else if budget >= 2000 {
-                "low"
-            } else {
-                "minimal"
-            }
-            .to_string())
+            Some(
+                if budget >= 10000 {
+                    "high"
+                } else if budget >= 5000 {
+                    "medium"
+                } else if budget >= 2000 {
+                    "low"
+                } else {
+                    "minimal"
+                }
+                .to_string(),
+            )
         }
         "disabled" => Some("none".to_string()),
         _ => None,
@@ -170,11 +172,9 @@ pub fn openai_response_to_anthropic(resp: &ChatCompletionResponse) -> AnthropicM
             MessageContent::Parts(parts) => {
                 for p in parts {
                     match p {
-                        ContentPart::Text { text } => {
-                            if !text.is_empty() {
-                                content_blocks
-                                    .push(AnthropicResponseContentBlock::Text { text: text.clone() });
-                            }
+                        ContentPart::Text { text } if !text.is_empty() => {
+                            content_blocks
+                                .push(AnthropicResponseContentBlock::Text { text: text.clone() });
                         }
                         ContentPart::Reasoning { reasoning } => {
                             content_blocks.push(AnthropicResponseContentBlock::Thinking {
@@ -303,8 +303,7 @@ impl AnthropicStreamTranscoder {
             self.content_block_index += 1;
             events.push(AnthropicSseEvent {
                 event: "content_block_stop".to_string(),
-                data: serde_json::json!({ "type": "content_block_stop", "index": idx })
-                    .to_string(),
+                data: serde_json::json!({ "type": "content_block_stop", "index": idx }).to_string(),
             });
         } else if self.text_block_open {
             self.text_block_open = false;
@@ -312,8 +311,7 @@ impl AnthropicStreamTranscoder {
             self.content_block_index += 1;
             events.push(AnthropicSseEvent {
                 event: "content_block_stop".to_string(),
-                data: serde_json::json!({ "type": "content_block_stop", "index": idx })
-                    .to_string(),
+                data: serde_json::json!({ "type": "content_block_stop", "index": idx }).to_string(),
             });
         }
     }
@@ -672,11 +670,7 @@ fn convert_user_message(content: &AnthropicContent, messages: &mut Vec<Message>)
                         }
                         tool_results.push((tool_use_id.clone(), text));
                     }
-                    AnthropicContentBlock::Document {
-                        source,
-                        title,
-                        ..
-                    } => {
+                    AnthropicContentBlock::Document { source, title, .. } => {
                         // Extract text from document source if possible.
                         let mut doc_text = String::new();
                         if let Some(t) = title {
@@ -704,7 +698,7 @@ fn convert_user_message(content: &AnthropicContent, messages: &mut Vec<Message>)
                     name: None,
                     tool_calls: None,
                     tool_call_id: None,
-                reasoning_content: None,
+                    reasoning_content: None,
                 });
             }
 
@@ -745,7 +739,9 @@ fn convert_assistant_message(content: &AnthropicContent, messages: &mut Vec<Mess
                     AnthropicContentBlock::Text { text, .. } => {
                         text_parts.push(text.clone());
                     }
-                    AnthropicContentBlock::ToolUse { id, name, input, .. } => {
+                    AnthropicContentBlock::ToolUse {
+                        id, name, input, ..
+                    } => {
                         tool_calls.push(ToolCall {
                             id: id.clone(),
                             call_type: "function".to_string(),
@@ -782,9 +778,9 @@ fn convert_assistant_message(content: &AnthropicContent, messages: &mut Vec<Mess
 
             // If we have thinking blocks, use Parts-based content so that
             // Reasoning parts can be preserved for Anthropic round-tripping.
-            let has_thinking = blocks.iter().any(|b| {
-                        matches!(b, AnthropicContentBlock::Thinking { .. })
-                    });
+            let has_thinking = blocks
+                .iter()
+                .any(|b| matches!(b, AnthropicContentBlock::Thinking { .. }));
             let text = text_parts.join("");
 
             if has_thinking {
@@ -792,12 +788,12 @@ fn convert_assistant_message(content: &AnthropicContent, messages: &mut Vec<Mess
                 for block in blocks {
                     match block {
                         AnthropicContentBlock::Thinking { thinking } => {
-                            parts.push(ContentPart::Reasoning { reasoning: thinking.clone() });
+                            parts.push(ContentPart::Reasoning {
+                                reasoning: thinking.clone(),
+                            });
                         }
-                        AnthropicContentBlock::Text { text: t, .. } => {
-                            if !t.is_empty() {
-                                parts.push(ContentPart::Text { text: t.clone() });
-                            }
+                        AnthropicContentBlock::Text { text: t, .. } if !t.is_empty() => {
+                            parts.push(ContentPart::Text { text: t.clone() });
                         }
                         AnthropicContentBlock::Document { source, title, .. } => {
                             let mut doc_text = String::new();
@@ -817,7 +813,9 @@ fn convert_assistant_message(content: &AnthropicContent, messages: &mut Vec<Mess
                     }
                 }
                 if parts.is_empty() {
-                    parts.push(ContentPart::Text { text: String::new() });
+                    parts.push(ContentPart::Text {
+                        text: String::new(),
+                    });
                 }
                 messages.push(Message {
                     role: MessageRole::Assistant,
@@ -829,7 +827,7 @@ fn convert_assistant_message(content: &AnthropicContent, messages: &mut Vec<Mess
                         Some(tool_calls)
                     },
                     tool_call_id: None,
-                reasoning_content: None,
+                    reasoning_content: None,
                 });
             } else {
                 messages.push(Message {
@@ -842,7 +840,7 @@ fn convert_assistant_message(content: &AnthropicContent, messages: &mut Vec<Mess
                         Some(tool_calls)
                     },
                     tool_call_id: None,
-                reasoning_content: None,
+                    reasoning_content: None,
                 });
             }
         }
@@ -851,12 +849,15 @@ fn convert_assistant_message(content: &AnthropicContent, messages: &mut Vec<Mess
 
 /// Map OpenAI finish_reason to Anthropic stop_reason.
 fn finish_reason_to_stop_reason(reason: &Option<String>) -> Option<String> {
-    reason.as_ref().map(|r| match r.as_str() {
-        "stop" => "end_turn",
-        "tool_calls" => "tool_use",
-        "length" => "max_tokens",
-        other => other,
-    }.to_string())
+    reason.as_ref().map(|r| {
+        match r.as_str() {
+            "stop" => "end_turn",
+            "tool_calls" => "tool_use",
+            "length" => "max_tokens",
+            other => other,
+        }
+        .to_string()
+    })
 }
 
 /// Generate a `msg_` prefixed random ID.
@@ -957,13 +958,24 @@ mod tests {
 
     #[test]
     fn thinking_unknown_shapes_do_not_translate() {
-        assert_eq!(translate_anthropic_thinking_to_reasoning_effort(&serde_json::json!("enabled")), None);
-        assert_eq!(translate_anthropic_thinking_to_reasoning_effort(&serde_json::json!(null)), None);
         assert_eq!(
-            translate_anthropic_thinking_to_reasoning_effort(&serde_json::json!({"type": "adaptive"})),
+            translate_anthropic_thinking_to_reasoning_effort(&serde_json::json!("enabled")),
             None
         );
-        assert_eq!(translate_anthropic_thinking_to_reasoning_effort(&serde_json::json!({})), None);
+        assert_eq!(
+            translate_anthropic_thinking_to_reasoning_effort(&serde_json::json!(null)),
+            None
+        );
+        assert_eq!(
+            translate_anthropic_thinking_to_reasoning_effort(
+                &serde_json::json!({"type": "adaptive"})
+            ),
+            None
+        );
+        assert_eq!(
+            translate_anthropic_thinking_to_reasoning_effort(&serde_json::json!({})),
+            None
+        );
     }
 
     #[test]
@@ -1037,12 +1049,14 @@ mod tests {
         let url = format!("{}é-tail.png", "a".repeat(79));
         let content = AnthropicContent::Blocks(vec![AnthropicContentBlock::ToolResult {
             tool_use_id: "tool_123".to_string(),
-            content: Some(AnthropicContent::Blocks(vec![AnthropicContentBlock::Image {
-                source: serde_json::json!({
-                    "type": "url",
-                    "url": url
-                }),
-            }])),
+            content: Some(AnthropicContent::Blocks(vec![
+                AnthropicContentBlock::Image {
+                    source: serde_json::json!({
+                        "type": "url",
+                        "url": url
+                    }),
+                },
+            ])),
             is_error: None,
         }]);
         let mut messages = Vec::new();
@@ -1075,7 +1089,9 @@ mod tests {
         match &messages[0].content {
             MessageContent::Parts(parts) => {
                 // Should have Reasoning + Text
-                assert!(parts.iter().any(|p| matches!(p, ContentPart::Reasoning { .. })));
+                assert!(parts
+                    .iter()
+                    .any(|p| matches!(p, ContentPart::Reasoning { .. })));
                 assert!(parts.iter().any(|p| matches!(p, ContentPart::Text { .. })));
             }
             _ => panic!("Expected Parts for thinking content"),
@@ -1104,7 +1120,7 @@ mod tests {
                     name: None,
                     tool_calls: None,
                     tool_call_id: None,
-                reasoning_content: None,
+                    reasoning_content: None,
                 },
                 finish_reason: Some("stop".to_string()),
                 logprobs: None,
@@ -1281,7 +1297,10 @@ mod tests {
 
     fn partial_json_of(event: &AnthropicSseEvent) -> String {
         let v: serde_json::Value = serde_json::from_str(&event.data).unwrap();
-        v["delta"]["partial_json"].as_str().unwrap_or("").to_string()
+        v["delta"]["partial_json"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
     }
 
     #[test]
@@ -1330,7 +1349,12 @@ mod tests {
 
         // vLLM provider shape: terminal args fragment combined with finish_reason.
         // Pass-through emits the fragment before closing the block.
-        let events = t.transcode(&tool_stream_chunk(None, None, Some("\"BJ\"}"), Some("tool_calls")));
+        let events = t.transcode(&tool_stream_chunk(
+            None,
+            None,
+            Some("\"BJ\"}"),
+            Some("tool_calls"),
+        ));
         let kinds: Vec<&str> = events.iter().map(|e| e.event.as_str()).collect();
         assert_eq!(kinds, vec!["content_block_delta", "content_block_stop"]);
         assert_eq!(partial_json_of(&events[0]), "\"BJ\"}");
@@ -1425,7 +1449,6 @@ mod tests {
         assert_eq!(anthro.usage.cache_read_input_tokens, None);
     }
 }
-
 
 #[cfg(test)]
 mod message_id_tests {

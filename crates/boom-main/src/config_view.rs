@@ -77,8 +77,12 @@ impl ConfigViewApi for ConfigView {
 /// process-level sections (server, router policy, prompt log, ...) are kept
 /// from the live config.
 fn overlay_db_owned_sections(config: &mut Value, snapshot: &Value) {
-    let Some(cfg_obj) = config.as_object_mut() else { return };
-    let Some(snap_obj) = snapshot.as_object() else { return };
+    let Some(cfg_obj) = config.as_object_mut() else {
+        return;
+    };
+    let Some(snap_obj) = snapshot.as_object() else {
+        return;
+    };
 
     for key in [
         "model_list",

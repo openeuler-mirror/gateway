@@ -131,3 +131,11 @@ fs2 = "0.4"
 # metrics degrade to global-queue-only depth). Tell check-cfg this
 # condition is legit so Rust 1.80+ doesn't warn "unexpected cfg".
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
+
+[workspace.lints.clippy]
+# 设计形态类 lint 全仓豁免：参数数量/类型形状是既有接口的既成事实
+# （SQL 写路径、遥遥领先的 handler 签名），整改收益低、面大易碎。
+too_many_arguments = "allow"
+type_complexity = "allow"
+result_large_err = "allow"
+large_enum_variant = "allow"

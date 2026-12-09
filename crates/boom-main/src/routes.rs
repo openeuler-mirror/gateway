@@ -1,5 +1,7 @@
 use crate::extractor::{CachedJson, RequiredAuth};
-use crate::request_log::{log_error, log_error_with_queue_wait, log_error_with_usage, log_request, RequestLog};
+use crate::request_log::{
+    log_error, log_error_with_queue_wait, log_error_with_usage, log_request, RequestLog,
+};
 use crate::state::AppState;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -9,22 +11,22 @@ use boom_core::anthropic::{
     anthropic_request_to_openai, openai_response_to_anthropic, AnthropicStreamTranscoder,
 };
 use boom_core::provider::{ProviderBilling, ProviderCallContext, ProviderCost};
-use boom_core::types::*;
 use boom_core::responses::{
     normalize_input_items, openai_chat_to_responses_with_custom_tools,
-    previous_response_id_without_store, responses_request_to_openai_with_history,
-    ResponsesRequest, ResponsesStreamTranscoder,
+    previous_response_id_without_store, responses_request_to_openai_with_history, ResponsesRequest,
+    ResponsesStreamTranscoder,
 };
+use boom_core::types::*;
 use boom_core::GatewayError;
 use boom_ctxaware::AgentStatsTracker;
 use boom_flowcontrol::{FlowControlError, FlowControlledStream};
 use boom_limiter::{
-    decimal_to_micros, micros_to_decimal, ConcurrencyGuard, CumulativeKind,
-    GuardedStream, PlanStore, QuotaScope, RateLimitPlan,
+    decimal_to_micros, micros_to_decimal, ConcurrencyGuard, CumulativeKind, GuardedStream,
+    PlanStore, QuotaScope, RateLimitPlan,
 };
 use boom_promptlog::{PromptLogEntry, PromptLogStream};
 use boom_routing::{InFlightGuard, ModelCostRate, Router};
-use boom_trace::{TraceGuard, W3cContext, parse_traceparent};
+use boom_trace::{parse_traceparent, TraceGuard, W3cContext};
 use futures::StreamExt;
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -114,7 +116,10 @@ fn write_prompt_log_error(
         }
     }
     response_entry.set_response(Arc::new(openai_error_body(error)));
-    response_entry.set_status(error.status_code() as i32, start.elapsed().as_millis() as u64);
+    response_entry.set_status(
+        error.status_code() as i32,
+        start.elapsed().as_millis() as u64,
+    );
     let error_code = match error {
         GatewayError::ModelNotFound(_) | GatewayError::ModelNotAllowed(_) => {
             boom_promptlog::error_code::MODEL_NOT_ALLOWED
@@ -129,9 +134,7 @@ fn write_prompt_log_error(
         GatewayError::UpstreamTimeout => boom_promptlog::error_code::TIMEOUT,
         GatewayError::UpstreamError { .. }
         | GatewayError::ProviderError(_)
-        | GatewayError::UpstreamParseError { .. } => {
-            boom_promptlog::error_code::UPSTREAM_ERROR
-        }
+        | GatewayError::UpstreamParseError { .. } => boom_promptlog::error_code::UPSTREAM_ERROR,
         GatewayError::ConfigError(_) | GatewayError::InternalError(_) => {
             boom_promptlog::error_code::INTERNAL_ERROR
         }
@@ -210,7 +213,10 @@ fn join_frames_within_cap(frames: &[String], max_body_bytes: usize) -> Option<St
         }
         joined.push_str(frame);
         if max_body_bytes != 0 && joined.len() > max_body_bytes {
-            return Some(boom_trace::truncate_at_byte_boundary(joined, max_body_bytes));
+            return Some(boom_trace::truncate_at_byte_boundary(
+                joined,
+                max_body_bytes,
+            ));
         }
     }
     Some(joined)
@@ -233,10 +239,13 @@ fn stamp_upstream_exchange(
     capture_tool_details: bool,
 ) {
     let raw_attempts = cap.snapshot_attempts();
-    let bound = raw_attempts.iter().rev().find_map(|attempt| {
-        serde_json::from_str::<serde_json::Value>(&attempt.request_body).ok()
-    });
-    let had_body = raw_attempts.iter().any(|attempt| !attempt.request_body.is_empty());
+    let bound = raw_attempts
+        .iter()
+        .rev()
+        .find_map(|attempt| serde_json::from_str::<serde_json::Value>(&attempt.request_body).ok());
+    let had_body = raw_attempts
+        .iter()
+        .any(|attempt| !attempt.request_body.is_empty());
     let attempts = map_raw_attempts(raw_attempts, max_body_bytes);
     reg.record_span_upstream_attempts(request_id, attempts);
     if let Some(body) = bound {
@@ -256,7 +265,10 @@ fn stamp_upstream_exchange(
 
 /// Extract client IP from request headers with TCP fallback.
 /// Priority: X-Real-IP > X-Forwarded-For (first IP) > TCP remote addr > "unknown".
-pub(crate) fn extract_client_ip(headers: &axum::http::HeaderMap, remote_addr: Option<std::net::SocketAddr>) -> String {
+pub(crate) fn extract_client_ip(
+    headers: &axum::http::HeaderMap,
+    remote_addr: Option<std::net::SocketAddr>,
+) -> String {
     // Try X-Real-IP first (set by nginx etc.)
     if let Some(val) = headers.get("X-Real-IP").and_then(|v| v.to_str().ok()) {
         let ip = val.trim();
@@ -382,35 +394,82 @@ async fn acquire_fc_guard<E>(
     trace_guard: &mut Option<TraceGuard>,
     err_wrap: impl Fn(GatewayError, bool) -> E,
 ) -> Result<Option<boom_flowcontrol::FlowControlGuard>, E> {
-    match state.flow_controller.acquire(deployment_id, context_chars, timeout, is_vip, key_alias, fc_key_hash, fc_model).await {
+    match state
+        .flow_controller
+        .acquire(
+            deployment_id,
+            context_chars,
+            timeout,
+            is_vip,
+            key_alias,
+            fc_key_hash,
+            fc_model,
+        )
+        .await
+    {
         Ok(g) => Ok(Some(g)),
-        Err(FlowControlError::Timeout { waiters, waited, .. }) => {
+        Err(FlowControlError::Timeout {
+            waiters, waited, ..
+        }) => {
             let queue_wait_ms = Some(waited.as_millis().min(i32::MAX as u128) as i32);
             let e = GatewayError::FlowControlQueueTimeout {
                 deployment_id: deployment_id.to_string(),
                 waiters,
-                message: format!("Deployment '{}' flow control queue timeout — too many concurrent requests", deployment_id),
+                message: format!(
+                    "Deployment '{}' flow control queue timeout — too many concurrent requests",
+                    deployment_id
+                ),
             };
             mark_trace_error(trace_guard, &e);
             log_error_with_queue_wait(
-                state, identity, model, api_path, is_stream, start, &e,
-                Some(request_id.to_string()), Some(deployment_id.to_string()),
-                None, client_ip, user_tags, queue_wait_ms,
+                state,
+                identity,
+                model,
+                api_path,
+                is_stream,
+                start,
+                &e,
+                Some(request_id.to_string()),
+                Some(deployment_id.to_string()),
+                None,
+                client_ip,
+                user_tags,
+                queue_wait_ms,
             );
             Err(err_wrap(e, is_stream))
         }
         Err(FlowControlError::NoSlot) => Ok(None),
-        Err(FlowControlError::ContextExceeded { deployment_id: _, context_chars, max_context }) => {
+        Err(FlowControlError::ContextExceeded {
+            deployment_id: _,
+            context_chars,
+            max_context,
+        }) => {
             let e = GatewayError::RateLimitExceeded {
                 retry_after_secs: None,
-                message: format!("Request context ({} chars) exceeds deployment max_context limit ({} chars)", context_chars, max_context),
+                message: format!(
+                    "Request context ({} chars) exceeds deployment max_context limit ({} chars)",
+                    context_chars, max_context
+                ),
                 limit_type: "flow_control_context",
                 scope: None,
                 scope_id: None,
                 plan_name: None,
             };
             mark_trace_error(trace_guard, &e);
-            log_error(state, identity, model, api_path, is_stream, start, &e, Some(request_id.to_string()), Some(deployment_id.to_string()), None, client_ip, user_tags);
+            log_error(
+                state,
+                identity,
+                model,
+                api_path,
+                is_stream,
+                start,
+                &e,
+                Some(request_id.to_string()),
+                Some(deployment_id.to_string()),
+                None,
+                client_ip,
+                user_tags,
+            );
             Err(err_wrap(e, is_stream))
         }
     }
@@ -449,10 +508,7 @@ fn effective_key_limits(
         .rpm_limit
         .or(Some(cfg.default_rpm))
         .filter(|v| *v > 0);
-    let tpm = identity
-        .tpm_limit
-        .or(cfg.default_tpm)
-        .filter(|v| *v > 0);
+    let tpm = identity.tpm_limit.or(cfg.default_tpm).filter(|v| *v > 0);
     (rpm, tpm)
 }
 
@@ -523,7 +579,6 @@ fn fold_rpm_tpm_into_60s(
 // Prompt logging — records request/response metadata on the prompt log
 // ═══════════════════════════════════════════════════════════
 
-
 // ============================================================
 // InFlightStream — wraps a stream with an InFlightGuard so the
 // guard is released when the stream is fully consumed or dropped.
@@ -536,7 +591,10 @@ struct InFlightStream<S> {
 
 impl<S> InFlightStream<S> {
     fn new(inner: S, guard: InFlightGuard) -> Self {
-        Self { inner, _guard: guard }
+        Self {
+            inner,
+            _guard: guard,
+        }
     }
 }
 
@@ -606,7 +664,6 @@ impl UsageTrackerState {
     }
 }
 
-
 #[derive(Default, Clone)]
 struct StreamMetaState {
     response_id: Option<String>,
@@ -653,7 +710,11 @@ fn note_stream_chunk_meta(tracker: &StreamMetaTracker, chunk: &ChatStreamChunk) 
         state.response_model = Some(chunk.model.clone());
     }
     for choice in &chunk.choices {
-        if let Some(reason) = choice.finish_reason.as_ref().filter(|reason| !reason.is_empty()) {
+        if let Some(reason) = choice
+            .finish_reason
+            .as_ref()
+            .filter(|reason| !reason.is_empty())
+        {
             state
                 .finish_reasons
                 .entry(choice.index)
@@ -805,9 +866,10 @@ impl<S> Drop for LoggedStream<S> {
         // attributes before the trace guard's own Drop (fields drop after
         // this method) finalizes the span — this is where TTFT / chunk
         // stats / upstream end / final usage become known.
-        let stream_meta = self.stream_meta.as_ref().and_then(|tracker| {
-            tracker.lock().ok().map(|state| state.clone())
-        });
+        let stream_meta = self
+            .stream_meta
+            .as_ref()
+            .and_then(|tracker| tracker.lock().ok().map(|state| state.clone()));
         if let Some(g) = self.trace_guard.as_mut() {
             g.set_duration_ms(self.start.elapsed().as_millis() as u64);
             if let Some(first) = self.first_token_at {
@@ -836,7 +898,9 @@ impl<S> Drop for LoggedStream<S> {
 
         if let Some(mut log) = self.log.take() {
             log.duration_ms = Some(self.start.elapsed().as_millis() as i32);
-            log.ttft_ms = self.first_token_at.map(|t| (t - self.start).as_millis() as i32);
+            log.ttft_ms = self
+                .first_token_at
+                .map(|t| (t - self.start).as_millis() as i32);
             log.input_tokens = preferred.input_tokens;
             log.output_tokens = preferred.output_tokens;
             log.cached_tokens = preferred.cached_tokens;
@@ -903,7 +967,9 @@ impl PreferredUsage {
                 .as_ref()
                 .and_then(|d| d.cached_tokens)
                 .map(i64::from),
-            cache_read_input_tokens: u.cache_read_input_tokens.map(|v| v.min(i32::MAX as u32) as i32),
+            cache_read_input_tokens: u
+                .cache_read_input_tokens
+                .map(|v| v.min(i32::MAX as u32) as i32),
             cache_creation_input_tokens: u
                 .cache_creation_input_tokens
                 .map(|v| v.min(i32::MAX as u32) as i32),
@@ -939,9 +1005,7 @@ fn preferred_stream_usage(
             // Explicit Anthropic split first; vLLM's cached_tokens is also a
             // cache-read subset of input, so it stands in when the upstream
             // only reports the OpenAI-style field.
-            cache_read_input_tokens: observed
-                .cache_read_input_tokens
-                .or(observed.cached_tokens),
+            cache_read_input_tokens: observed.cache_read_input_tokens.or(observed.cached_tokens),
             cache_creation_input_tokens: observed.cache_creation_input_tokens,
             reasoning_tokens: observed.reasoning_tokens,
         }
@@ -963,7 +1027,10 @@ fn stamp_gen_ai_usage_attrs(g: &boom_trace::TraceGuard, u: &PreferredUsage) {
         g.set_attribute("gen_ai.usage.cache_read.input_tokens", V::Int(i64::from(v)));
     }
     if let Some(v) = u.cache_creation_input_tokens {
-        g.set_attribute("gen_ai.usage.cache_write.input_tokens", V::Int(i64::from(v)));
+        g.set_attribute(
+            "gen_ai.usage.cache_write.input_tokens",
+            V::Int(i64::from(v)),
+        );
     }
     if let Some(v) = u.reasoning_tokens {
         g.set_attribute("gen_ai.usage.reasoning.output_tokens", V::Int(i64::from(v)));
@@ -1038,7 +1105,10 @@ fn stamp_gen_ai_request_params(
         g.set_attribute("gen_ai.request.top_p", V::Double(v));
     }
     if let Some(v) = top_k {
-        g.set_attribute("gen_ai.request.top_k", V::Int(v.min(i64::MAX as u64) as i64));
+        g.set_attribute(
+            "gen_ai.request.top_k",
+            V::Int(v.min(i64::MAX as u64) as i64),
+        );
     }
 }
 
@@ -1108,9 +1178,12 @@ fn rb_success_bookkeeping(
         // TTL sweep). rollback_serving_model == resolved_model except on the
         // stage2 hop, where attempt returns the target model — same
         // rationale as the kvc trie's serving_model distinction.
-        state
-            .router
-            .notify_outcome(Some(&identity.key_hash), rollback_serving_model, deployment_id, true);
+        state.router.notify_outcome(
+            Some(&identity.key_hash),
+            rollback_serving_model,
+            deployment_id,
+            true,
+        );
         if let Some(g) = trace_guard {
             // Per-hop rendering (design §4.1): an A1→A2→B1 chain records
             // BOTH hops — the middle hop must not be lost. One attribute
@@ -1144,7 +1217,15 @@ pub async fn chat_completions(
     ConnectInfo(remote_addr): ConnectInfo<std::net::SocketAddr>,
     CachedJson(req): CachedJson<ChatCompletionRequest>,
 ) -> Result<impl IntoResponse, GatewayErrorReply> {
-    chat_completions_inner(state, auth, &headers, Some(remote_addr), req, "/v1/chat/completions").await
+    chat_completions_inner(
+        state,
+        auth,
+        &headers,
+        Some(remote_addr),
+        req,
+        "/v1/chat/completions",
+    )
+    .await
 }
 
 /// Shared inner logic for chat completions and legacy completions.
@@ -1184,7 +1265,7 @@ async fn chat_completions_inner(
     let prep = prepare_edge_request(
         &state,
         identity,
-        &headers,
+        headers,
         &req,
         &model,
         api_path,
@@ -1241,17 +1322,33 @@ async fn chat_completions_inner(
     // off or the key excluded — the channels switch independently.
     if let (Some(g), Some(body)) = (trace_guard.as_ref(), shared_req_body.as_ref()) {
         if trace_cfg.capture_body {
-            g.set_llm_request(body.clone(), trace_cfg.max_body_bytes, trace_cfg.capture_tool_details);
+            g.set_llm_request(
+                body.clone(),
+                trace_cfg.max_body_bytes,
+                trace_cfg.capture_tool_details,
+            );
         }
     }
 
     // 1. Model access check (deployment-aware, alias-aware).
-    check_model_access(identity, &req.model, &state.router)
-        .map_err(|e| {
-            mark_trace_error(&mut trace_guard, &e);
-            log_error(&state, &identity, &model, api_path, is_stream, start, &e, Some(request_id.clone()), None, None, Some(client_ip.clone()), user_tags.clone());
-            GatewayErrorReply(e, false)
-        })?;
+    check_model_access(identity, &req.model, &state.router).map_err(|e| {
+        mark_trace_error(&mut trace_guard, &e);
+        log_error(
+            &state,
+            identity,
+            &model,
+            api_path,
+            is_stream,
+            start,
+            &e,
+            Some(request_id.clone()),
+            None,
+            None,
+            Some(client_ip.clone()),
+            user_tags.clone(),
+        );
+        GatewayErrorReply(e, false)
+    })?;
 
     // 1b. Resolve the request model through alias mapping.
     let resolved_model = state.router.resolve_model_name(&req.model);
@@ -1287,22 +1384,47 @@ async fn chat_completions_inner(
     )
     .await
     .map_err(|e| {
-            mark_trace_error(&mut trace_guard, &e);
-        log_error(&state, &identity, &model, api_path, is_stream, start, &e, Some(request_id.clone()), None, None, Some(client_ip.clone()), user_tags.clone());
+        mark_trace_error(&mut trace_guard, &e);
+        log_error(
+            &state,
+            identity,
+            &model,
+            api_path,
+            is_stream,
+            start,
+            &e,
+            Some(request_id.clone()),
+            None,
+            None,
+            Some(client_ip.clone()),
+            user_tags.clone(),
+        );
         GatewayErrorReply(e, false)
     })?;
 
-    let input_chars: usize = req.messages.iter().map(|m| match &m.content {
-        boom_core::types::MessageContent::Text(t) => t.len(),
-        boom_core::types::MessageContent::Parts(parts) => parts.iter().map(|p| match p {
-            boom_core::types::ContentPart::Text { text } => text.len(),
-            _ => 0,
-        }).sum(),
-        boom_core::types::MessageContent::Null => 0,
-    }).sum();
+    let input_chars: usize = req
+        .messages
+        .iter()
+        .map(|m| match &m.content {
+            boom_core::types::MessageContent::Text(t) => t.len(),
+            boom_core::types::MessageContent::Parts(parts) => parts
+                .iter()
+                .map(|p| match p {
+                    boom_core::types::ContentPart::Text { text } => text.len(),
+                    _ => 0,
+                })
+                .sum(),
+            boom_core::types::MessageContent::Null => 0,
+        })
+        .sum();
     log_request_summary(
-        &request_id, identity, &model, input_chars, is_stream,
-        api_path, &plan_charge,
+        &request_id,
+        identity,
+        &model,
+        input_chars,
+        is_stream,
+        api_path,
+        &plan_charge,
     );
 
     // 3. Route (kvc-aware or default). All kvc business logic (tokenize +
@@ -1311,37 +1433,89 @@ async fn chat_completions_inner(
     //    it stays in the handler scope, preserving the two-phase commit.
     let candidates = state.router.candidates_for(&resolved_model);
     let route_start = Instant::now();
-    let kvc_route = state.kvc_orchestrator.route(
-        &inner.config, &resolved_model, &identity.key_hash, input_chars as u64,
-        &req, candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
-    )
-    .await;
+    let kvc_route = state
+        .kvc_orchestrator
+        .route(
+            &inner.config,
+            &resolved_model,
+            &identity.key_hash,
+            input_chars as u64,
+            &req,
+            candidates.as_deref().unwrap_or(&[]),
+        )
+        .await;
 
-    let (provider, deployment_id, inflight_model,
-        schedule_policy, kv_hit_blocks, kv_input_blocks,
-        trie_blocks, trie_max_blocks, request_bytes, prefix_bytes) = match kvc_route {
-        Some(r) => {
-            (r.provider, r.deployment_id, r.inflight_model.unwrap_or_default(),
-             r.schedule_policy, r.kv_hit_blocks, r.kv_input_blocks,
-             r.trie_blocks, r.trie_max_blocks, r.request_bytes, r.prefix_bytes)
-        }
+    let (
+        provider,
+        deployment_id,
+        inflight_model,
+        schedule_policy,
+        kv_hit_blocks,
+        kv_input_blocks,
+        trie_blocks,
+        trie_max_blocks,
+        request_bytes,
+        prefix_bytes,
+    ) = match kvc_route {
+        Some(r) => (
+            r.provider,
+            r.deployment_id,
+            r.inflight_model.unwrap_or_default(),
+            r.schedule_policy,
+            r.kv_hit_blocks,
+            r.kv_input_blocks,
+            r.trie_blocks,
+            r.trie_max_blocks,
+            r.request_bytes,
+            r.prefix_bytes,
+        ),
         None => {
             // kvc disabled / no match — fallback to default routing
-            let selection = state.router.select_provider_with_prefix(
-                &resolved_model, Some(&identity.key_hash), input_chars as u64, &[],
-            ).ok_or_else(|| {
-                let e = GatewayError::ModelNotFound(resolved_model.clone());
-                mark_trace_error(&mut trace_guard, &e);
-                log_error(&state, &identity, &model, api_path, is_stream, start, &e, Some(request_id.clone()), None, None, Some(client_ip.clone()), user_tags.clone());
-                GatewayErrorReply(e, false)
-            })?;
+            let selection = state
+                .router
+                .select_provider_with_prefix(
+                    &resolved_model,
+                    Some(&identity.key_hash),
+                    input_chars as u64,
+                    &[],
+                )
+                .ok_or_else(|| {
+                    let e = GatewayError::ModelNotFound(resolved_model.clone());
+                    mark_trace_error(&mut trace_guard, &e);
+                    log_error(
+                        &state,
+                        identity,
+                        &model,
+                        api_path,
+                        is_stream,
+                        start,
+                        &e,
+                        Some(request_id.clone()),
+                        None,
+                        None,
+                        Some(client_ip.clone()),
+                        user_tags.clone(),
+                    );
+                    GatewayErrorReply(e, false)
+                })?;
             let did = selection.provider.deployment_id().map(|s| s.to_string());
             let im = state.router.resolve_model_name(&resolved_model);
             // Policy label via the shared helper (HEAD's c0db6e55 and the
             // upstream PR131 inline mapping are the same fix — keep the
             // helper; kvc_aware normalizes to "kvc"). Empty prefix_bytes:
             // the kvc orchestrator fills it when it computes a prefix.
-            (selection.provider, did, im, Some(routing_policy_label(&state.router)), None, None, None, None, None, Vec::new())
+            (
+                selection.provider,
+                did,
+                im,
+                Some(routing_policy_label(&state.router)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+            )
         }
     };
     let routing_ms = route_start.elapsed().as_millis() as u64;
@@ -1350,26 +1524,40 @@ async fn chat_completions_inner(
     let is_vip = is_vip_key(&identity.metadata);
     let fc_guard = if let Some(ref did) = deployment_id {
         acquire_fc_guard(
-            &state, did, input_chars as u64,
+            &state,
+            did,
+            input_chars as u64,
             std::time::Duration::from_secs(
-                inner.config.router_settings.flow_control_queue_timeout_secs()
+                inner
+                    .config
+                    .router_settings
+                    .flow_control_queue_timeout_secs(),
             ),
             is_vip,
-            identity.key_alias.clone(), Some(identity.key_hash.clone()),
+            identity.key_alias.clone(),
+            Some(identity.key_hash.clone()),
             Some(inflight_model.clone()),
-            api_path, &identity, &model,
-            is_stream, start, &request_id, Some(client_ip.clone()), user_tags.clone(),
-            &mut trace_guard, GatewayErrorReply,
-        ).await?
+            api_path,
+            identity,
+            &model,
+            is_stream,
+            start,
+            &request_id,
+            Some(client_ip.clone()),
+            user_tags.clone(),
+            &mut trace_guard,
+            GatewayErrorReply,
+        )
+        .await?
     } else {
         None
     };
     // Snapshot queue wait by reference before the guard moves into a
     // stream wrapper (or gets dropped at handler return on the non-stream
     // path). `None` = deployment had no flow control slot (pass-through).
-    let queue_wait_ms: Option<i32> = fc_guard.as_ref().map(|g| {
-        g.wait_duration().as_millis().min(i32::MAX as u128) as i32
-    });
+    let queue_wait_ms: Option<i32> = fc_guard
+        .as_ref()
+        .map(|g| g.wait_duration().as_millis().min(i32::MAX as u128) as i32);
 
     // Stamp trace attributes that the issue requires: request.id (always),
     // time_in_queue (from fc_guard), user.id (extracted from tracestate
@@ -1378,11 +1566,22 @@ async fn chat_completions_inner(
     // tracestate filter). No-op when trace channel is off.
     if let Some(g) = trace_guard.as_ref() {
         use boom_core::trace::SpanAttributeValue;
-        g.set_attribute("boom-gateway.request.id", SpanAttributeValue::String(request_id.clone()));
-        stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), &inflight_model);
+        g.set_attribute(
+            "boom-gateway.request.id",
+            SpanAttributeValue::String(request_id.clone()),
+        );
+        stamp_provider_attribution(
+            g,
+            provider.provider_type(),
+            deployment_id.as_deref(),
+            &inflight_model,
+        );
         g.set_routing_duration_ms(routing_ms);
         if let Some(qw) = queue_wait_ms {
-            g.set_attribute("boom-gateway.time_in_queue", SpanAttributeValue::Int(qw as i64));
+            g.set_attribute(
+                "boom-gateway.time_in_queue",
+                SpanAttributeValue::Int(qw as i64),
+            );
             g.set_queue_wait_ms(qw as u64);
         }
         if let Some(w3c) = w3c_ctx.as_ref() {
@@ -1424,8 +1623,7 @@ async fn chat_completions_inner(
     // in which case it hangs under the synthetic root span.
     if let Some(w3c) = w3c_ctx.as_ref() {
         if let Some(g) = trace_guard.as_ref() {
-            let (child_tp, child_ts) =
-                upstream_child_trace_context(w3c, g.child_parent_span_id());
+            let (child_tp, child_ts) = upstream_child_trace_context(w3c, g.child_parent_span_id());
             insert_header_ci(&mut req.gateway_headers, "traceparent", child_tp);
             if let Some(ts) = child_ts {
                 insert_header_ci(&mut req.gateway_headers, "tracestate", ts);
@@ -1485,7 +1683,7 @@ async fn chat_completions_inner(
         key_hash: Some(&identity.key_hash),
         input_chars: input_chars as u64,
         prefix_bytes: &prefix_bytes,
-        candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
+        candidates: candidates.as_deref().unwrap_or(&[]),
     };
     let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
     let rb_capable =
@@ -1498,85 +1696,145 @@ async fn chat_completions_inner(
     let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
     let mut rollback_hops: Vec<boom_rollback::RollbackHop> = Vec::new();
     let mut rollback_serving_model: String = resolved_model.clone();
-    let rb_perm_gate = rb_permission_gate(&state, &identity, &resolved_model);
+    let rb_perm_gate = rb_permission_gate(&state, identity, &resolved_model);
     let rb_ctx = boom_rollback::RollbackCtx {
         router: &state.router,
         flow_controller: &state.flow_controller,
         stats: &state.rollback_stats,
         patterns: rb_patterns,
-        fc_queue_timeout_secs: inner.config.router_settings.flow_control_queue_timeout_secs(),
+        fc_queue_timeout_secs: inner
+            .config
+            .router_settings
+            .flow_control_queue_timeout_secs(),
         perm_gate: Some(&rb_perm_gate),
     };
-    macro_rules! rb_fail { ($err:expr, $stream:expr, $inert:expr) => {{
-        // Finalize FIRST so the audit row records the client-visible status
-        // (400 passthrough for context errors), not the masked 502.
-        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref(), $inert);
-        let partial_usage = provider_billing.actual_usage();
-        settle_partial_provider_accounting(&mut plan_charge, &provider_billing);
-        log_error_with_usage(&state, &identity, &model, api_path, $stream, start, &rb_final, Some(request_id.clone()), deployment_id.clone(), debug_req_body.clone(), Some(client_ip.clone()), user_tags.clone(), partial_usage.as_ref(), None, schedule_policy.clone());
-        write_prompt_log_error(
-            &state,
-            prompt_log_should,
-            prompt_log_req_body.as_ref(),
-            prompt_log_trace_id.clone(),
-            &request_id,
-            &identity,
-            &model,
-            api_path,
-            $stream,
-            &client_ip,
-            prompt_log_headers.as_ref(),
-            &rb_final,
-            prompt_log_raw_capture.as_ref(),
-            start,
-            trace_guard.as_mut(),
-        );
-        crate::health_monitor::record_request_failure(&state, &deployment_id, &rb_final);
-        return Err(GatewayErrorReply(rb_final, $stream));
-    }} }
+    macro_rules! rb_fail {
+        ($err:expr, $stream:expr, $inert:expr) => {{
+            // Finalize FIRST so the audit row records the client-visible status
+            // (400 passthrough for context errors), not the masked 502.
+            let rb_final = boom_rollback::finalize_error(
+                $err,
+                rb_patterns,
+                Some(&state.rollback_stats),
+                Some(&resolved_model),
+                deployment_id.as_deref(),
+                $inert,
+            );
+            let partial_usage = provider_billing.actual_usage();
+            settle_partial_provider_accounting(&mut plan_charge, &provider_billing);
+            log_error_with_usage(
+                &state,
+                &identity,
+                &model,
+                api_path,
+                $stream,
+                start,
+                &rb_final,
+                Some(request_id.clone()),
+                deployment_id.clone(),
+                debug_req_body.clone(),
+                Some(client_ip.clone()),
+                user_tags.clone(),
+                partial_usage.as_ref(),
+                None,
+                schedule_policy.clone(),
+            );
+            write_prompt_log_error(
+                &state,
+                prompt_log_should,
+                prompt_log_req_body.as_ref(),
+                prompt_log_trace_id.clone(),
+                &request_id,
+                &identity,
+                &model,
+                api_path,
+                $stream,
+                &client_ip,
+                prompt_log_headers.as_ref(),
+                &rb_final,
+                prompt_log_raw_capture.as_ref(),
+                start,
+                trace_guard.as_mut(),
+            );
+            crate::health_monitor::record_request_failure(&state, &deployment_id, &rb_final);
+            return Err(GatewayErrorReply(rb_final, $stream));
+        }};
+    }
     // Retried/NoRetry 重绑定(流/非流两路共用):回退成功 → 身份重绑到
     // 实际服务的部署;任何失败走 rb_fail!(宏卫生:定义于 handler 内,
     // 引用的都是此时已声明的局部)。
-    macro_rules! rb_rebind { ($outcome:expr, $orig:expr, $stream:expr) => {{
-        match ($outcome) {
-            boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream, false),
-            boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id, stage: rb_hop_stage, hops: rb_hop_list, serving_model: rb_serving_model } => {
-                provider = p2;
-                deployment_id = d2;
-                fc_guard = g2;
-                rollback_from = from_deployment_id;
-                rollback_stage = Some(rb_hop_stage);
-                rollback_hops = rb_hop_list;
-                rollback_serving_model = rb_serving_model;
-                match result {
-                    Ok(s) => s,
-                    Err(e2) => rb_fail!(e2, $stream, false),
+    macro_rules! rb_rebind {
+        ($outcome:expr, $orig:expr, $stream:expr) => {{
+            match ($outcome) {
+                boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream, false),
+                boom_rollback::RollbackOutcome::Retried {
+                    result,
+                    provider: p2,
+                    deployment_id: d2,
+                    fc_guard: g2,
+                    from_deployment_id,
+                    stage: rb_hop_stage,
+                    hops: rb_hop_list,
+                    serving_model: rb_serving_model,
+                } => {
+                    provider = p2;
+                    deployment_id = d2;
+                    fc_guard = g2;
+                    rollback_from = from_deployment_id;
+                    rollback_stage = Some(rb_hop_stage);
+                    rollback_hops = rb_hop_list;
+                    rollback_serving_model = rb_serving_model;
+                    match result {
+                        Ok(s) => s,
+                        Err(e2) => rb_fail!(e2, $stream, false),
+                    }
                 }
             }
-        }
-    }} }
-
+        }};
+    }
 
     if is_stream {
-        if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
+        if let Some(g) = trace_guard.as_ref() {
+            g.note_upstream_start();
+        }
         let stream = if rb_capable {
             // Capable pool: first call rides a clone; the original request is
             // reserved verbatim for the potential retry (the feature's only
             // steady-state cost — paid per request on rollback-capable
             // pools, never on inert pools).
-            match provider.chat_stream_with_context(&req, provider_context.clone()).await {
+            match provider
+                .chat_stream_with_context(&req, provider_context.clone())
+                .await
+            {
                 Ok(s) => s,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_stream(&rb_ctx, &e, &req, Some(provider_context), provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
-                    e, true
-                )
+                    boom_rollback::attempt_rollback_stream(
+                        &rb_ctx,
+                        &e,
+                        &req,
+                        Some(provider_context),
+                        provider.clone(),
+                        deployment_id.clone(),
+                        fc_guard.take(),
+                        is_vip,
+                        identity.key_alias.clone(),
+                        &rb_route,
+                        &rb_targets_all
+                    )
+                    .await,
+                    e,
+                    true
+                ),
             }
         } else {
             // Inert pool (single instance, no target): zero rollback cost,
             // zero counters — the chain never runs (design §3.3).
-            match provider.chat_stream_with_context(&req, provider_context).await {
+            match provider
+                .chat_stream_with_context(&req, provider_context)
+                .await
+            {
                 Ok(s) => s,
-                Err(e) => rb_fail!(e, true, true)
+                Err(e) => rb_fail!(e, true, true),
             }
         };
         // Provider accepted the request — commit the plan charge now.
@@ -1584,17 +1842,47 @@ async fn chat_completions_inner(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(
+            &rollback_serving_model,
+            provider.kv_worker_id(),
+            &prefix_bytes,
+        );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
+        rb_success_bookkeeping(
+            &state,
+            identity,
+            &resolved_model,
+            deployment_id.as_deref(),
+            &mut schedule_policy,
+            &rollback_from,
+            rollback_stage.as_ref(),
+            &rollback_hops,
+            rb_capable,
+            kv_hit_blocks,
+            trace_guard.as_ref(),
+            &rollback_serving_model,
+        );
         if let Some(g) = trace_guard.as_ref() {
-            stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
+            stamp_provider_attribution(
+                g,
+                provider.provider_type(),
+                deployment_id.as_deref(),
+                provider
+                    .models()
+                    .first()
+                    .map_or(inflight_model.as_str(), String::as_str),
+            );
         }
         let usage = UsageTracker::default();
         let stream_meta = StreamMetaTracker::default();
         let sse_stream = sse_stream_from_chat_stream(stream, usage.clone(), stream_meta.clone());
         let inflight_guard = if let Some(ref did) = deployment_id {
-            InFlightGuard::new_for_deployment(state.inflight.clone(), &inflight_model, did, input_chars as u64)
+            InFlightGuard::new_for_deployment(
+                state.inflight.clone(),
+                &inflight_model,
+                did,
+                input_chars as u64,
+            )
         } else {
             InFlightGuard::new(state.inflight.clone(), &inflight_model, input_chars as u64)
         };
@@ -1617,35 +1905,42 @@ async fn chat_completions_inner(
         // assembled response) after both move into RequestLog.
         let trace_sink_rid = request_id.clone();
         let trace_sink_model = model.clone();
-        let logged = LoggedStream::new(guarded, state.log_writer.clone(), RequestLog {
-            request_id: Some(request_id),
-            key_hash: identity.key_hash.clone(),
-            key_name: identity.key_name.clone(),
-            key_alias: identity.key_alias.clone(),
-            team_id: identity.team_id.clone(),
-            model,
-            model_name: Some(inflight_model.clone()),
-            api_path: api_path_owned,
-            is_stream: true,
-            status_code: 200,
-            error_type: None,
-            error_message: None,
-            input_tokens: None,
-            output_tokens: None,
-            duration_ms: None,
-            ttft_ms: None,
-            deployment_id,
-            client_ip: Some(client_ip.clone()),
-            cached_tokens: None,
-            schedule_policy: schedule_policy.clone(),
-            kv_hit_blocks,
-            kv_input_blocks,
-            trie_blocks,
-            trie_max_blocks,
-            request_tokens: request_bytes,
-            queue_wait_ms,
-            user_tags: user_tags.clone(),
-        }, start, usage, Some(state.agent_stats.clone()))
+        let logged = LoggedStream::new(
+            guarded,
+            state.log_writer.clone(),
+            RequestLog {
+                request_id: Some(request_id),
+                key_hash: identity.key_hash.clone(),
+                key_name: identity.key_name.clone(),
+                key_alias: identity.key_alias.clone(),
+                team_id: identity.team_id.clone(),
+                model,
+                model_name: Some(inflight_model.clone()),
+                api_path: api_path_owned,
+                is_stream: true,
+                status_code: 200,
+                error_type: None,
+                error_message: None,
+                input_tokens: None,
+                output_tokens: None,
+                duration_ms: None,
+                ttft_ms: None,
+                deployment_id,
+                client_ip: Some(client_ip.clone()),
+                cached_tokens: None,
+                schedule_policy: schedule_policy.clone(),
+                kv_hit_blocks,
+                kv_input_blocks,
+                trie_blocks,
+                trie_max_blocks,
+                request_tokens: request_bytes,
+                queue_wait_ms,
+                user_tags: user_tags.clone(),
+            },
+            start,
+            usage,
+            Some(state.agent_stats.clone()),
+        )
         .with_plan_charge(plan_charge)
         .with_provider_billing(provider_billing);
         // Move the trace guard into the stream wrapper so its Drop runs at
@@ -1687,7 +1982,8 @@ async fn chat_completions_inner(
                     prompt_entry,
                     sse_raw_data_extractor(response_id_slot.clone()),
                 );
-                prompt_logged = prompt_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
+                prompt_logged =
+                    prompt_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
                 // Trace llm_response for streams: the sink stamps the
                 // assembled response on the still-active span BEFORE the
                 // inner LoggedStream's Drop finalizes it.
@@ -1745,7 +2041,8 @@ async fn chat_completions_inner(
                     stamp_upstream_exchange(&reg, &trace_sink_rid, cap, maxb, tool_details);
                 }
             }));
-            let trace_logged = trace_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
+            let trace_logged =
+                trace_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
             let response =
                 Sse::new(sse_item_to_event(trace_logged)).keep_alive(KeepAlive::default());
             return Ok(response.into_response());
@@ -1754,28 +2051,54 @@ async fn chat_completions_inner(
         Ok(response.into_response())
     } else {
         let _inflight = if let Some(ref did) = deployment_id {
-            InFlightGuard::new_for_deployment(state.inflight.clone(), &inflight_model, did, input_chars as u64)
+            InFlightGuard::new_for_deployment(
+                state.inflight.clone(),
+                &inflight_model,
+                did,
+                input_chars as u64,
+            )
         } else {
             InFlightGuard::new(state.inflight.clone(), &inflight_model, input_chars as u64)
         };
-        if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
+        if let Some(g) = trace_guard.as_ref() {
+            g.note_upstream_start();
+        }
         let response = if rb_capable {
-            match provider.chat_with_context(&req, provider_context.clone()).await {
+            match provider
+                .chat_with_context(&req, provider_context.clone())
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_call(&rb_ctx, &e, &req, Some(provider_context), provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
-                    e, false
-                )
+                    boom_rollback::attempt_rollback_call(
+                        &rb_ctx,
+                        &e,
+                        &req,
+                        Some(provider_context),
+                        provider.clone(),
+                        deployment_id.clone(),
+                        fc_guard.take(),
+                        is_vip,
+                        identity.key_alias.clone(),
+                        &rb_route,
+                        &rb_targets_all
+                    )
+                    .await,
+                    e,
+                    false
+                ),
             }
         } else {
             // Inert pool (single instance, no target): zero rollback cost,
             // zero counters — the chain never runs (design §3.3).
             match provider.chat_with_context(&req, provider_context).await {
                 Ok(r) => r,
-                Err(e) => rb_fail!(e, false, true)
+                Err(e) => rb_fail!(e, false, true),
             }
         };
-        if let Some(g) = trace_guard.as_ref() { g.note_upstream_end(); }
+        if let Some(g) = trace_guard.as_ref() {
+            g.note_upstream_end();
+        }
         // Provider accepted the request — commit the plan charge now.
         let _decision = plan_charge.commit();
         // Release concurrency guard now (non-streaming: response is already complete,
@@ -1784,11 +2107,36 @@ async fn chat_completions_inner(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(
+            &rollback_serving_model,
+            provider.kv_worker_id(),
+            &prefix_bytes,
+        );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
+        rb_success_bookkeeping(
+            &state,
+            identity,
+            &resolved_model,
+            deployment_id.as_deref(),
+            &mut schedule_policy,
+            &rollback_from,
+            rollback_stage.as_ref(),
+            &rollback_hops,
+            rb_capable,
+            kv_hit_blocks,
+            trace_guard.as_ref(),
+            &rollback_serving_model,
+        );
         if let Some(g) = trace_guard.as_ref() {
-            stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
+            stamp_provider_attribution(
+                g,
+                provider.provider_type(),
+                deployment_id.as_deref(),
+                provider
+                    .models()
+                    .first()
+                    .map_or(inflight_model.as_str(), String::as_str),
+            );
         }
 
         let duration_ms = start.elapsed().as_millis() as i32;
@@ -1797,7 +2145,11 @@ async fn chat_completions_inner(
         let input_tokens = usage.map(|u| u.prompt_tokens as i32);
         let output_tokens = usage.map(|u| u.completion_tokens as i32);
         if let Some(g) = trace_guard.as_ref() {
-            let finish_reasons = response.choices.iter().filter_map(|choice| choice.finish_reason.clone()).collect::<Vec<_>>();
+            let finish_reasons = response
+                .choices
+                .iter()
+                .filter_map(|choice| choice.finish_reason.clone())
+                .collect::<Vec<_>>();
             stamp_response_metadata(g, &response.id, &response.model, &finish_reasons);
             stamp_gen_ai_usage_attrs(g, &PreferredUsage::from_response_usage(usage));
         }
@@ -1809,7 +2161,7 @@ async fn chat_completions_inner(
             .and_then(|d| d.cached_tokens);
         plan_charge.settle(
             input_tokens.unwrap_or(0) as u64,
-            provider_cached.unwrap_or(0).max(0) as u64,
+            provider_cached.unwrap_or(0) as u64,
             output_tokens.unwrap_or(0) as u64,
             provider_billing.actual_cost(),
         );
@@ -1878,7 +2230,9 @@ async fn chat_completions_inner(
         // body capture works with the prompt log off or the key excluded.
         let resp_arc: Option<Arc<serde_json::Value>> =
             if prompt_log_sender.is_some() || (trace_cfg.enabled && trace_cfg.capture_body) {
-                Some(Arc::new(serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null)))
+                Some(Arc::new(
+                    serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null),
+                ))
             } else {
                 None
             };
@@ -1920,7 +2274,8 @@ async fn chat_completions_inner(
                     response_entry.set_response(ra);
                 }
                 if let Some(cap) = prompt_log_raw_capture.as_ref() {
-                    response_entry.set_raw_exchange(cap.take_request_body(), cap.take_response_body());
+                    response_entry
+                        .set_raw_exchange(cap.take_request_body(), cap.take_response_body());
                 }
                 response_entry.set_status(200, duration_ms as u64);
                 let _ = sender.try_send(response_entry);
@@ -1949,7 +2304,15 @@ pub async fn completions(
     CachedJson(req): CachedJson<CompletionRequest>,
 ) -> Result<impl IntoResponse, GatewayErrorReply> {
     let chat_req = req.into_chat_request();
-    chat_completions_inner(state, auth, &headers, Some(remote_addr), chat_req, "/v1/completions").await
+    chat_completions_inner(
+        state,
+        auth,
+        &headers,
+        Some(remote_addr),
+        chat_req,
+        "/v1/completions",
+    )
+    .await
 }
 
 // ============================================================
@@ -1971,10 +2334,17 @@ pub async fn list_models(
         all_names
             .iter()
             .filter(|name| {
-                let resolved = state.router.resolve_model(name).unwrap_or_else(|| name.to_string());
+                let resolved = state
+                    .router
+                    .resolve_model(name)
+                    .unwrap_or_else(|| name.to_string());
                 !state.router.is_private_model(name) && !state.router.is_private_model(&resolved)
-                    || state.router.team_can_access(name, identity.team_id.as_deref())
-                    || state.router.team_can_access(&resolved, identity.team_id.as_deref())
+                    || state
+                        .router
+                        .team_can_access(name, identity.team_id.as_deref())
+                    || state
+                        .router
+                        .team_can_access(&resolved, identity.team_id.as_deref())
             })
             .map(|name| ModelInfo {
                 id: name.clone(),
@@ -1987,7 +2357,7 @@ pub async fn list_models(
         // Restricted key — show models the key has access to + public models.
         all_names
             .iter()
-            .filter(|name| is_model_visible(name, &identity, &state.router))
+            .filter(|name| is_model_visible(name, identity, &state.router))
             .map(|name| ModelInfo {
                 id: name.clone(),
                 object: "model".to_string(),
@@ -2020,19 +2390,30 @@ pub async fn get_model(
     let is_accessible = if identity.models.is_empty() {
         // Unrestricted key — everything except private models the key's team
         // isn't authorized for.
-        let resolved = state.router.resolve_model(&model_id).unwrap_or_else(|| model_id.to_string());
+        let resolved = state
+            .router
+            .resolve_model(&model_id)
+            .unwrap_or_else(|| model_id.to_string());
         !state.router.is_private_model(&model_id) && !state.router.is_private_model(&resolved)
-            || state.router.team_can_access(&model_id, identity.team_id.as_deref())
-            || state.router.team_can_access(&resolved, identity.team_id.as_deref())
+            || state
+                .router
+                .team_can_access(&model_id, identity.team_id.as_deref())
+            || state
+                .router
+                .team_can_access(&resolved, identity.team_id.as_deref())
     } else {
         // Restricted key — check if model_id is in the accessible set (including public models).
-        all_names.iter()
-            .filter(|name| is_model_visible(name, &identity, &state.router))
+        all_names
+            .iter()
+            .filter(|name| is_model_visible(name, identity, &state.router))
             .any(|name| name == &model_id)
     };
 
     if !is_accessible || !all_names.iter().any(|n| n == &model_id) {
-        return Err(GatewayErrorReply(GatewayError::ModelNotFound(model_id), false));
+        return Err(GatewayErrorReply(
+            GatewayError::ModelNotFound(model_id),
+            false,
+        ));
     }
 
     Ok(Json(serde_json::json!({
@@ -2053,15 +2434,30 @@ macro_rules! unsupported_handler {
             State(_state): State<AppState>,
             _auth: RequiredAuth,
         ) -> Result<axum::http::StatusCode, GatewayErrorReply> {
-            Err(GatewayErrorReply(GatewayError::NotSupported($label.to_string()), false))
+            Err(GatewayErrorReply(
+                GatewayError::NotSupported($label.to_string()),
+                false,
+            ))
         }
     };
 }
 
-unsupported_handler!(embeddings, "The /v1/embeddings endpoint is not supported by BooMGateway");
-unsupported_handler!(audio_speech, "The /v1/audio/speech endpoint is not supported by BooMGateway");
-unsupported_handler!(audio_transcriptions, "The /v1/audio/transcriptions endpoint is not supported by BooMGateway");
-unsupported_handler!(moderations, "The /v1/moderations endpoint is not supported by BooMGateway");
+unsupported_handler!(
+    embeddings,
+    "The /v1/embeddings endpoint is not supported by BooMGateway"
+);
+unsupported_handler!(
+    audio_speech,
+    "The /v1/audio/speech endpoint is not supported by BooMGateway"
+);
+unsupported_handler!(
+    audio_transcriptions,
+    "The /v1/audio/transcriptions endpoint is not supported by BooMGateway"
+);
+unsupported_handler!(
+    moderations,
+    "The /v1/moderations endpoint is not supported by BooMGateway"
+);
 
 // ============================================================
 // Health Check
@@ -2152,9 +2548,10 @@ pub async fn admin_reload_config(
     // Only master key can trigger reload.
     let identity = auth.identity();
     if identity.key_hash != "master" {
-        return Err(GatewayErrorReply(GatewayError::AuthError(
-            "Only master key can trigger config reload".to_string(),
-        ), false));
+        return Err(GatewayErrorReply(
+            GatewayError::AuthError("Only master key can trigger config reload".to_string()),
+            false,
+        ));
     }
 
     match state.reload().await {
@@ -2162,7 +2559,10 @@ pub async fn admin_reload_config(
             status: "ok".to_string(),
             message: summary,
         })),
-        Err(e) => Err(GatewayErrorReply(GatewayError::ConfigError(format!("Reload failed: {}", e)), false)),
+        Err(e) => Err(GatewayErrorReply(
+            GatewayError::ConfigError(format!("Reload failed: {}", e)),
+            false,
+        )),
     }
 }
 
@@ -2212,9 +2612,10 @@ pub async fn admin_delete_plan(
             "message": format!("Plan '{}' deleted", name),
         })))
     } else {
-        Err(GatewayErrorReply(GatewayError::ConfigError(format!("Plan '{}' not found",
-            name
-        )), false))
+        Err(GatewayErrorReply(
+            GatewayError::ConfigError(format!("Plan '{}' not found", name)),
+            false,
+        ))
     }
 }
 
@@ -2272,9 +2673,10 @@ pub async fn admin_unassign_key(
             "message": format!("Key '{}' unassigned", key_hash),
         })))
     } else {
-        Err(GatewayErrorReply(GatewayError::ConfigError(format!("Key '{}' not assigned to any plan",
-            key_hash
-        )), false))
+        Err(GatewayErrorReply(
+            GatewayError::ConfigError(format!("Key '{}' not assigned to any plan", key_hash)),
+            false,
+        ))
     }
 }
 
@@ -2299,9 +2701,10 @@ pub async fn admin_list_assignments(
 
 fn require_master(identity: &AuthIdentity) -> Result<(), GatewayErrorReply> {
     if identity.key_hash != "master" {
-        return Err(GatewayErrorReply(GatewayError::AuthError(
-            "Only master key can manage plans".to_string(),
-        ), false));
+        return Err(GatewayErrorReply(
+            GatewayError::AuthError("Only master key can manage plans".to_string()),
+            false,
+        ));
     }
     Ok(())
 }
@@ -2341,7 +2744,10 @@ pub async fn admin_set_deployment_enabled(
     let models = boom_routing::DeploymentStore::set_enabled_db(pool, &deployment_id, body.enabled)
         .await
         .map_err(|e| {
-            GatewayErrorReply(GatewayError::ConfigError(format!("DB update failed: {e}")), false)
+            GatewayErrorReply(
+                GatewayError::ConfigError(format!("DB update failed: {e}")),
+                false,
+            )
         })?;
     if models.is_empty() {
         return Err(GatewayErrorReply(
@@ -2502,7 +2908,9 @@ fn is_model_visible(name: &str, identity: &AuthIdentity, router: &Router) -> boo
     if router.is_public_model(name) {
         return true;
     }
-    let resolved = router.resolve_model(name).unwrap_or_else(|| name.to_string());
+    let resolved = router
+        .resolve_model(name)
+        .unwrap_or_else(|| name.to_string());
     if router.is_public_model(&resolved) {
         return true;
     }
@@ -2695,7 +3103,11 @@ fn snapshot_prompt_log_headers(
             }
         }
     }
-    if map.is_empty() { None } else { Some(map) }
+    if map.is_empty() {
+        None
+    } else {
+        Some(map)
+    }
 }
 
 /// Cross-model permission gate for stage2 (PR #184 review, S2): returns a
@@ -2734,7 +3146,6 @@ fn rb_permission_gate<'a>(
                 target = %target,
                 "stage2 target filtered: key lacks access to rollback target model"
             );
-            ()
         });
         false
     }
@@ -2752,7 +3163,9 @@ fn check_model_access(
     if router.is_public_model(model) {
         return Ok(());
     }
-    let resolved = router.resolve_model(model).unwrap_or_else(|| model.to_string());
+    let resolved = router
+        .resolve_model(model)
+        .unwrap_or_else(|| model.to_string());
     if router.is_public_model(&resolved) {
         return Ok(());
     }
@@ -2770,7 +3183,8 @@ fn check_model_access(
         {
             tracing::debug!(
                 "check_model_access: key={:?}, model={}, result=allow (private model, team ACL)",
-                identity.key_name, model
+                identity.key_name,
+                model
             );
             return Ok(());
         }
@@ -2785,7 +3199,8 @@ fn check_model_access(
     if identity.models.is_empty() {
         tracing::debug!(
             "check_model_access: key={:?}, model={}, result=allow (unrestricted)",
-            identity.key_name, model
+            identity.key_name,
+            model
         );
         return Ok(());
     }
@@ -2794,7 +3209,8 @@ fn check_model_access(
     if identity.models.iter().any(|m| m == model) {
         tracing::debug!(
             "check_model_access: key={:?}, model={}, result=allow (direct match)",
-            identity.key_name, model
+            identity.key_name,
+            model
         );
         return Ok(());
     }
@@ -2804,7 +3220,9 @@ fn check_model_access(
         if identity.models.iter().any(|m| m == &target) {
             tracing::debug!(
                 "check_model_access: key={:?}, model={}, result=allow (alias -> target={})",
-                identity.key_name, model, target
+                identity.key_name,
+                model,
+                target
             );
             return Ok(());
         }
@@ -2838,7 +3256,8 @@ fn check_model_access(
     if has_wildcard {
         tracing::debug!(
             "check_model_access: key={:?}, model={}, result=allow (wildcard fallback)",
-            identity.key_name, model
+            identity.key_name,
+            model
         );
         return Ok(());
     }
@@ -2967,17 +3386,13 @@ impl PlanCharge {
         }
         self.settled = true;
 
-        let (regular_input_cost, cached_input_cost, output_cost) =
-            actual_cost.map_or_else(
-                || {
-                    self.cost_rate.compute_cost_breakdown(
-                        input_tokens,
-                        cached_tokens,
-                        output_tokens,
-                    )
-                },
-                |cost| (cost.regular_input, cost.cached_input, cost.output),
-            );
+        let (regular_input_cost, cached_input_cost, output_cost) = actual_cost.map_or_else(
+            || {
+                self.cost_rate
+                    .compute_cost_breakdown(input_tokens, cached_tokens, output_tokens)
+            },
+            |cost| (cost.regular_input, cost.cached_input, cost.output),
+        );
         let regular_input_micros = decimal_to_micros(regular_input_cost);
         let cached_input_micros = decimal_to_micros(cached_input_cost);
         let output_micros = decimal_to_micros(output_cost);
@@ -2995,11 +3410,9 @@ impl PlanCharge {
         );
 
         // Team dimension.
-        if let (Some(tk), Some(tw), Some(ts)) = (
-            &self.team_key,
-            &self.team_window_limits,
-            &self.team_scope,
-        ) {
+        if let (Some(tk), Some(tw), Some(ts)) =
+            (&self.team_key, &self.team_window_limits, &self.team_scope)
+        {
             self.limiter.settle_usage(
                 tk,
                 ts,
@@ -3065,7 +3478,9 @@ impl Drop for PlanCharge {
 /// If the model is an alias, resolves to the target model first.
 /// Returns the `quota_count_ratio` for the resolved model, defaulting to 1.
 fn resolve_quota_weight(model: &str, state: &AppState) -> u64 {
-    let resolved = state.router.resolve_model(model)
+    let resolved = state
+        .router
+        .resolve_model(model)
         .unwrap_or_else(|| model.to_string());
     state.deployment_store.get_quota_ratio(&resolved)
 }
@@ -3073,7 +3488,9 @@ fn resolve_quota_weight(model: &str, state: &AppState) -> u64 {
 /// Resolve the model name for cost-rate / quota attribution. Alias-resolved
 /// so the cost rate matches the actual upstream deployment.
 fn resolve_model_name(model: &str, state: &AppState) -> String {
-    state.router.resolve_model(model)
+    state
+        .router
+        .resolve_model(model)
         .unwrap_or_else(|| model.to_string())
 }
 
@@ -3160,7 +3577,11 @@ fn forward_client_headers(
 /// the same logical (case-insensitive) header name. Map keys keep their
 /// original spelling, so a plain `HashMap::insert` would silently miss a
 /// differently-cased twin and the provider layer would send both values.
-fn insert_header_ci(map: &mut std::collections::HashMap<String, String>, name: &str, value: String) {
+fn insert_header_ci(
+    map: &mut std::collections::HashMap<String, String>,
+    name: &str,
+    value: String,
+) {
     let lower = name.to_lowercase();
     map.retain(|k, _| k.to_lowercase() != lower);
     map.insert(name.to_string(), value);
@@ -3356,7 +3777,8 @@ fn map_decision_to_err(
                     "team_cost_limit",
                     format!(
                         "Team '{}' cost limit exceeded. Plan: {}, Limit: ${}/min",
-                        scope_id, pn,
+                        scope_id,
+                        pn,
                         boom_limiter::micros_to_decimal(decision.limit)
                     ),
                 ),
@@ -3521,7 +3943,8 @@ async fn check_plan_limits(
     let key_plan: Option<RateLimitPlan> = plan_store.resolve_effective_key_plan(key_hash);
 
     // ── Resolve team plan (if team_id is set) ──
-    let team_plan: Option<RateLimitPlan> = team_id.and_then(|tid| plan_store.resolve_team_plan(tid));
+    let team_plan: Option<RateLimitPlan> =
+        team_id.and_then(|tid| plan_store.resolve_team_plan(tid));
 
     // If neither key nor team has a plan → fall back to legacy per-model RPM/TPM limits.
     // window_limits came from the global rate_limit config; rpm_limit/tpm_limit
@@ -3732,10 +4155,7 @@ async fn check_plan_limits(
     let key_concurrency_guard = if let Some(limit) = plan_concurrency_limit {
         Some(plan_store.try_acquire(key_hash, limit).ok_or_else(|| {
             let msg = match &plan_name {
-                Some(pn) => format!(
-                    "Concurrency limit exceeded. Plan: {}, Limit: {}",
-                    pn, limit
-                ),
+                Some(pn) => format!("Concurrency limit exceeded. Plan: {}, Limit: {}", pn, limit),
                 None => format!("Concurrency limit exceeded. Limit: {}", limit),
             };
             GatewayError::ConcurrencyExceeded {
@@ -3772,7 +4192,9 @@ async fn check_plan_limits(
     // path), use the legacy per-model fallback so the key still has its own
     // counts dimension guarding RPM.
     let key_decision = if let Some(kp) = key_plan_ref {
-        let d = limiter.peek_only(&key_rl_key, &plan_window_limits, weight).await;
+        let d = limiter
+            .peek_only(&key_rl_key, &plan_window_limits, weight)
+            .await;
         if !d.allowed {
             fail_key!(map_decision_to_err(
                 &d,
@@ -3819,7 +4241,9 @@ async fn check_plan_limits(
             key_hash: key_hash.to_string(),
             model: requested_model.to_string(),
         };
-        let d = limiter.peek_only(&fallback_key, &legacy_windows, weight).await;
+        let d = limiter
+            .peek_only(&fallback_key, &legacy_windows, weight)
+            .await;
         if !d.allowed {
             fail_key!(map_decision_to_err(
                 &d,
@@ -3927,8 +4351,16 @@ pub async fn responses_rate_preflight(
     identity: &AuthIdentity,
     requested_model: &str,
 ) -> Result<(), GatewayError> {
-    let (window_limits, weight, resolved_model_for_quota, rpm, tpm, budget, budget_period, max_parallel) =
-        ws_rate_limit_inputs(state, identity, requested_model);
+    let (
+        window_limits,
+        weight,
+        resolved_model_for_quota,
+        rpm,
+        tpm,
+        budget,
+        budget_period,
+        max_parallel,
+    ) = ws_rate_limit_inputs(state, identity, requested_model);
     let charge = check_plan_limits(
         state,
         &state.plan_store,
@@ -3964,8 +4396,16 @@ pub async fn responses_charge_local(
     identity: &AuthIdentity,
     requested_model: &str,
 ) -> Result<(), GatewayError> {
-    let (window_limits, weight, resolved_model_for_quota, rpm, tpm, budget, budget_period, max_parallel) =
-        ws_rate_limit_inputs(state, identity, requested_model);
+    let (
+        window_limits,
+        weight,
+        resolved_model_for_quota,
+        rpm,
+        tpm,
+        budget,
+        budget_period,
+        max_parallel,
+    ) = ws_rate_limit_inputs(state, identity, requested_model);
     let mut charge = check_plan_limits(
         state,
         &state.plan_store,
@@ -4001,7 +4441,9 @@ fn log_request_summary(
     api_path: &str,
     plan_charge: &PlanCharge,
 ) {
-    let key_display = identity.key_alias.as_deref()
+    let key_display = identity
+        .key_alias
+        .as_deref()
         .or(identity.key_name.as_deref())
         .or(identity.user_id.as_deref())
         .unwrap_or("-");
@@ -4064,16 +4506,28 @@ fn sse_stream_from_chat_stream(
                     }
 
                     let data = serde_json::to_string(&chunk).unwrap_or_default();
-                    if tx.send(SseItem { event: Event::default().data(&data), json_data: data }).await.is_err() {
+                    if tx
+                        .send(SseItem {
+                            event: Event::default().data(&data),
+                            json_data: data,
+                        })
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                 }
                 Err(e) => {
                     note_stream_error(&stream_meta, e.error_type(), e.to_string());
                     tracing::error!("SSE stream error (OpenAI): {}", e);
-                    let error_data = serde_json::to_string(&openai_error_body(&e))
-                        .unwrap_or_default();
-                    let _ = tx.send(SseItem { event: Event::default().data(&error_data), json_data: error_data }).await;
+                    let error_data =
+                        serde_json::to_string(&openai_error_body(&e)).unwrap_or_default();
+                    let _ = tx
+                        .send(SseItem {
+                            event: Event::default().data(&error_data),
+                            json_data: error_data,
+                        })
+                        .await;
                     let _ = tx.send(done_sse_item()).await;
                     return;
                 }
@@ -4185,17 +4639,33 @@ pub async fn messages(
     // log being enabled for this key.
     if let (Some(g), Some(body)) = (trace_guard.as_ref(), shared_req_body.as_ref()) {
         if trace_cfg.capture_body {
-            g.set_llm_request(body.clone(), trace_cfg.max_body_bytes, trace_cfg.capture_tool_details);
+            g.set_llm_request(
+                body.clone(),
+                trace_cfg.max_body_bytes,
+                trace_cfg.capture_tool_details,
+            );
         }
     }
 
     // 1. Model access check (deployment-aware, alias-aware).
-    check_model_access(identity, &openai_req.model, &state.router)
-        .map_err(|e| {
-            mark_trace_error(&mut trace_guard, &e);
-            log_error(&state, &identity, &model, "/v1/messages", is_stream, start, &e, Some(request_id.clone()), None, None, Some(client_ip.clone()), user_tags.clone());
-            AnthropicErrorReply(e, is_stream)
-        })?;
+    check_model_access(identity, &openai_req.model, &state.router).map_err(|e| {
+        mark_trace_error(&mut trace_guard, &e);
+        log_error(
+            &state,
+            identity,
+            &model,
+            "/v1/messages",
+            is_stream,
+            start,
+            &e,
+            Some(request_id.clone()),
+            None,
+            None,
+            Some(client_ip.clone()),
+            user_tags.clone(),
+        );
+        AnthropicErrorReply(e, is_stream)
+    })?;
 
     // 1b. Resolve the request model through alias mapping.
     let resolved_model = state.router.resolve_model_name(&openai_req.model);
@@ -4226,21 +4696,46 @@ pub async fn messages(
     )
     .await
     .map_err(|e| {
-            mark_trace_error(&mut trace_guard, &e);
-        log_error(&state, &identity, &model, "/v1/messages", is_stream, start, &e, Some(request_id.clone()), None, None, Some(client_ip.clone()), user_tags.clone());
+        mark_trace_error(&mut trace_guard, &e);
+        log_error(
+            &state,
+            identity,
+            &model,
+            "/v1/messages",
+            is_stream,
+            start,
+            &e,
+            Some(request_id.clone()),
+            None,
+            None,
+            Some(client_ip.clone()),
+            user_tags.clone(),
+        );
         AnthropicErrorReply(e, is_stream)
     })?;
 
-    let input_chars: usize = req.messages.iter().map(|m| match &m.content {
-        boom_core::types::AnthropicContent::Text(t) => t.len(),
-        boom_core::types::AnthropicContent::Blocks(blocks) => blocks.iter().map(|b| match b {
-            boom_core::types::AnthropicContentBlock::Text { text, .. } => text.len(),
-            _ => 0,
-        }).sum(),
-    }).sum();
+    let input_chars: usize = req
+        .messages
+        .iter()
+        .map(|m| match &m.content {
+            boom_core::types::AnthropicContent::Text(t) => t.len(),
+            boom_core::types::AnthropicContent::Blocks(blocks) => blocks
+                .iter()
+                .map(|b| match b {
+                    boom_core::types::AnthropicContentBlock::Text { text, .. } => text.len(),
+                    _ => 0,
+                })
+                .sum(),
+        })
+        .sum();
     log_request_summary(
-        &request_id, identity, &model, input_chars, is_stream,
-        "/v1/messages", &plan_charge,
+        &request_id,
+        identity,
+        &model,
+        input_chars,
+        is_stream,
+        "/v1/messages",
+        &plan_charge,
     );
 
     // 3. Route (kvc-aware or default). All kvc business logic is inside
@@ -4251,37 +4746,89 @@ pub async fn messages(
     //    to key_affinity and never request a full KV report.
     let candidates = state.router.candidates_for(&resolved_model);
     let route_start = Instant::now();
-    let kvc_route = state.kvc_orchestrator.route(
-        &inner.config, &resolved_model, &identity.key_hash, input_chars as u64,
-        &openai_req, candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
-    )
-    .await;
+    let kvc_route = state
+        .kvc_orchestrator
+        .route(
+            &inner.config,
+            &resolved_model,
+            &identity.key_hash,
+            input_chars as u64,
+            &openai_req,
+            candidates.as_deref().unwrap_or(&[]),
+        )
+        .await;
 
-    let (provider, deployment_id, inflight_model,
-        schedule_policy, kv_hit_blocks, kv_input_blocks,
-        trie_blocks, trie_max_blocks, request_bytes, prefix_bytes) = match kvc_route {
-        Some(r) => {
-            (r.provider, r.deployment_id, r.inflight_model.unwrap_or_default(),
-             r.schedule_policy, r.kv_hit_blocks, r.kv_input_blocks,
-             r.trie_blocks, r.trie_max_blocks, r.request_bytes, r.prefix_bytes)
-        }
+    let (
+        provider,
+        deployment_id,
+        inflight_model,
+        schedule_policy,
+        kv_hit_blocks,
+        kv_input_blocks,
+        trie_blocks,
+        trie_max_blocks,
+        request_bytes,
+        prefix_bytes,
+    ) = match kvc_route {
+        Some(r) => (
+            r.provider,
+            r.deployment_id,
+            r.inflight_model.unwrap_or_default(),
+            r.schedule_policy,
+            r.kv_hit_blocks,
+            r.kv_input_blocks,
+            r.trie_blocks,
+            r.trie_max_blocks,
+            r.request_bytes,
+            r.prefix_bytes,
+        ),
         None => {
             // kvc disabled / no match — fallback to default routing
-            let selection = state.router.select_provider_with_prefix(
-                &resolved_model, Some(&identity.key_hash), input_chars as u64, &[],
-            ).ok_or_else(|| {
-                let e = GatewayError::ModelNotFound(resolved_model.clone());
-                mark_trace_error(&mut trace_guard, &e);
-                log_error(&state, &identity, &model, "/v1/messages", is_stream, start, &e, Some(request_id.clone()), None, None, Some(client_ip.clone()), user_tags.clone());
-                AnthropicErrorReply(e, is_stream)
-            })?;
+            let selection = state
+                .router
+                .select_provider_with_prefix(
+                    &resolved_model,
+                    Some(&identity.key_hash),
+                    input_chars as u64,
+                    &[],
+                )
+                .ok_or_else(|| {
+                    let e = GatewayError::ModelNotFound(resolved_model.clone());
+                    mark_trace_error(&mut trace_guard, &e);
+                    log_error(
+                        &state,
+                        identity,
+                        &model,
+                        "/v1/messages",
+                        is_stream,
+                        start,
+                        &e,
+                        Some(request_id.clone()),
+                        None,
+                        None,
+                        Some(client_ip.clone()),
+                        user_tags.clone(),
+                    );
+                    AnthropicErrorReply(e, is_stream)
+                })?;
             let did = selection.provider.deployment_id().map(|s| s.to_string());
             let im = state.router.resolve_model_name(&resolved_model);
             // Policy label via the shared helper (HEAD's c0db6e55 and the
             // upstream PR131 inline mapping are the same fix — keep the
             // helper; kvc_aware normalizes to "kvc"). Empty prefix_bytes:
             // the kvc orchestrator fills it when it computes a prefix.
-            (selection.provider, did, im, Some(routing_policy_label(&state.router)), None, None, None, None, None, Vec::new())
+            (
+                selection.provider,
+                did,
+                im,
+                Some(routing_policy_label(&state.router)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+            )
         }
     };
     let routing_ms = route_start.elapsed().as_millis() as u64;
@@ -4290,35 +4837,60 @@ pub async fn messages(
     let is_vip = is_vip_key(&identity.metadata);
     let fc_guard = if let Some(ref did) = deployment_id {
         acquire_fc_guard(
-            &state, did, input_chars as u64,
+            &state,
+            did,
+            input_chars as u64,
             std::time::Duration::from_secs(
-                inner.config.router_settings.flow_control_queue_timeout_secs()
+                inner
+                    .config
+                    .router_settings
+                    .flow_control_queue_timeout_secs(),
             ),
             is_vip,
-            identity.key_alias.clone(), Some(identity.key_hash.clone()),
+            identity.key_alias.clone(),
+            Some(identity.key_hash.clone()),
             Some(inflight_model.clone()),
-            "/v1/messages", &identity, &model,
-            is_stream, start, &request_id, Some(client_ip.clone()), user_tags.clone(),
-            &mut trace_guard, AnthropicErrorReply,
-        ).await?
+            "/v1/messages",
+            identity,
+            &model,
+            is_stream,
+            start,
+            &request_id,
+            Some(client_ip.clone()),
+            user_tags.clone(),
+            &mut trace_guard,
+            AnthropicErrorReply,
+        )
+        .await?
     } else {
         None
     };
     // Snapshot queue wait before the guard moves into a stream wrapper
     // (or drops at handler return on the non-stream path).
-    let queue_wait_ms: Option<i32> = fc_guard.as_ref().map(|g| {
-        g.wait_duration().as_millis().min(i32::MAX as u128) as i32
-    });
+    let queue_wait_ms: Option<i32> = fc_guard
+        .as_ref()
+        .map(|g| g.wait_duration().as_millis().min(i32::MAX as u128) as i32);
 
     // Stamp trace attributes (request.id, time_in_queue, user.id). Mirror
     // of the chat_completions path.
     if let Some(g) = trace_guard.as_ref() {
         use boom_core::trace::SpanAttributeValue;
-        g.set_attribute("boom-gateway.request.id", SpanAttributeValue::String(request_id.clone()));
-        stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), &inflight_model);
+        g.set_attribute(
+            "boom-gateway.request.id",
+            SpanAttributeValue::String(request_id.clone()),
+        );
+        stamp_provider_attribution(
+            g,
+            provider.provider_type(),
+            deployment_id.as_deref(),
+            &inflight_model,
+        );
         g.set_routing_duration_ms(routing_ms);
         if let Some(qw) = queue_wait_ms {
-            g.set_attribute("boom-gateway.time_in_queue", SpanAttributeValue::Int(qw as i64));
+            g.set_attribute(
+                "boom-gateway.time_in_queue",
+                SpanAttributeValue::Int(qw as i64),
+            );
             g.set_queue_wait_ms(qw as u64);
         }
         if let Some(w3c) = w3c_ctx.as_ref() {
@@ -4354,18 +4926,25 @@ pub async fn messages(
     // explanation of the valid-context / propagate_only / synthetic branching.
     if let Some(w3c) = w3c_ctx.as_ref() {
         if let Some(g) = trace_guard.as_ref() {
-            let (child_tp, child_ts) =
-                upstream_child_trace_context(w3c, g.child_parent_span_id());
+            let (child_tp, child_ts) = upstream_child_trace_context(w3c, g.child_parent_span_id());
             insert_header_ci(&mut openai_req.gateway_headers, "traceparent", child_tp);
             if let Some(ts) = child_ts {
                 insert_header_ci(&mut openai_req.gateway_headers, "tracestate", ts);
             }
         } else if trace_cfg.propagate_only {
             if let Some(raw) = headers.get("traceparent").and_then(|v| v.to_str().ok()) {
-                insert_header_ci(&mut openai_req.gateway_headers, "traceparent", raw.to_string());
+                insert_header_ci(
+                    &mut openai_req.gateway_headers,
+                    "traceparent",
+                    raw.to_string(),
+                );
             }
             if let Some(raw) = headers.get("tracestate").and_then(|v| v.to_str().ok()) {
-                insert_header_ci(&mut openai_req.gateway_headers, "tracestate", raw.to_string());
+                insert_header_ci(
+                    &mut openai_req.gateway_headers,
+                    "tracestate",
+                    raw.to_string(),
+                );
             }
         }
     } else if should_trace {
@@ -4396,9 +4975,9 @@ pub async fn messages(
         key_hash: Some(&identity.key_hash),
         input_chars: input_chars as u64,
         prefix_bytes: &prefix_bytes,
-        candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
+        candidates: candidates.as_deref().unwrap_or(&[]),
     };
-        let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
+    let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
     // Permission filtering moved INTO the chain (stage2, at trigger time —
     // rb_permission_gate): the success path pays no per-target
     // check_model_access and records no counters (PR #184 review).
@@ -4412,79 +4991,131 @@ pub async fn messages(
     let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
     let mut rollback_hops: Vec<boom_rollback::RollbackHop> = Vec::new();
     let mut rollback_serving_model: String = resolved_model.clone();
-    let rb_perm_gate = rb_permission_gate(&state, &identity, &resolved_model);
+    let rb_perm_gate = rb_permission_gate(&state, identity, &resolved_model);
     let rb_ctx = boom_rollback::RollbackCtx {
         router: &state.router,
         flow_controller: &state.flow_controller,
         stats: &state.rollback_stats,
         patterns: rb_patterns,
-        fc_queue_timeout_secs: inner.config.router_settings.flow_control_queue_timeout_secs(),
+        fc_queue_timeout_secs: inner
+            .config
+            .router_settings
+            .flow_control_queue_timeout_secs(),
         perm_gate: Some(&rb_perm_gate),
     };
-    macro_rules! rb_fail { ($err:expr, $stream:expr, $inert:expr) => {{
-        // Finalize FIRST so the audit row records the client-visible status.
-        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref(), $inert);
-        crate::request_log::log_error_with_policy(&state, &identity, &model, "/v1/messages", $stream, start, &rb_final, Some(request_id.clone()), deployment_id.clone(), debug_req_body.clone(), Some(client_ip.clone()), user_tags.clone(), schedule_policy.clone());
-        write_prompt_log_error(
-            &state,
-            prompt_log_should,
-            prompt_log_req_body.as_ref(),
-            prompt_log_trace_id.clone(),
-            &request_id,
-            &identity,
-            &model,
-            "/v1/messages",
-            $stream,
-            &client_ip,
-            prompt_log_headers.as_ref(),
-            &rb_final,
-            prompt_log_raw_capture.as_ref(),
-            start,
-            trace_guard.as_mut(),
-        );
-        crate::health_monitor::record_request_failure(&state, &deployment_id, &rb_final);
-        // plan_charge drops here without commit — no quota consumed.
-        return Err(AnthropicErrorReply(rb_final, $stream));
-    }} }
+    macro_rules! rb_fail {
+        ($err:expr, $stream:expr, $inert:expr) => {{
+            // Finalize FIRST so the audit row records the client-visible status.
+            let rb_final = boom_rollback::finalize_error(
+                $err,
+                rb_patterns,
+                Some(&state.rollback_stats),
+                Some(&resolved_model),
+                deployment_id.as_deref(),
+                $inert,
+            );
+            crate::request_log::log_error_with_policy(
+                &state,
+                &identity,
+                &model,
+                "/v1/messages",
+                $stream,
+                start,
+                &rb_final,
+                Some(request_id.clone()),
+                deployment_id.clone(),
+                debug_req_body.clone(),
+                Some(client_ip.clone()),
+                user_tags.clone(),
+                schedule_policy.clone(),
+            );
+            write_prompt_log_error(
+                &state,
+                prompt_log_should,
+                prompt_log_req_body.as_ref(),
+                prompt_log_trace_id.clone(),
+                &request_id,
+                &identity,
+                &model,
+                "/v1/messages",
+                $stream,
+                &client_ip,
+                prompt_log_headers.as_ref(),
+                &rb_final,
+                prompt_log_raw_capture.as_ref(),
+                start,
+                trace_guard.as_mut(),
+            );
+            crate::health_monitor::record_request_failure(&state, &deployment_id, &rb_final);
+            // plan_charge drops here without commit — no quota consumed.
+            return Err(AnthropicErrorReply(rb_final, $stream));
+        }};
+    }
     // Retried/NoRetry 重绑定(流/非流两路共用):回退成功 → 身份重绑到
     // 实际服务的部署;任何失败走 rb_fail!(宏卫生:定义于 handler 内,
     // 引用的都是此时已声明的局部)。
-    macro_rules! rb_rebind { ($outcome:expr, $orig:expr, $stream:expr) => {{
-        match ($outcome) {
-            boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream, false),
-            boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id, stage: rb_hop_stage, hops: rb_hop_list, serving_model: rb_serving_model } => {
-                provider = p2;
-                deployment_id = d2;
-                fc_guard = g2;
-                rollback_from = from_deployment_id;
-                rollback_stage = Some(rb_hop_stage);
-                rollback_hops = rb_hop_list;
-                rollback_serving_model = rb_serving_model;
-                match result {
-                    Ok(s) => s,
-                    Err(e2) => rb_fail!(e2, $stream, false),
+    macro_rules! rb_rebind {
+        ($outcome:expr, $orig:expr, $stream:expr) => {{
+            match ($outcome) {
+                boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream, false),
+                boom_rollback::RollbackOutcome::Retried {
+                    result,
+                    provider: p2,
+                    deployment_id: d2,
+                    fc_guard: g2,
+                    from_deployment_id,
+                    stage: rb_hop_stage,
+                    hops: rb_hop_list,
+                    serving_model: rb_serving_model,
+                } => {
+                    provider = p2;
+                    deployment_id = d2;
+                    fc_guard = g2;
+                    rollback_from = from_deployment_id;
+                    rollback_stage = Some(rb_hop_stage);
+                    rollback_hops = rb_hop_list;
+                    rollback_serving_model = rb_serving_model;
+                    match result {
+                        Ok(s) => s,
+                        Err(e2) => rb_fail!(e2, $stream, false),
+                    }
                 }
             }
-        }
-    }} }
-
+        }};
+    }
 
     if is_stream {
-        if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
+        if let Some(g) = trace_guard.as_ref() {
+            g.note_upstream_start();
+        }
         let stream = if rb_capable {
             match provider.chat_stream(&openai_req).await {
                 Ok(s) => s,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_stream(&rb_ctx, &e, &openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
-                    e, true
-                )
+                    boom_rollback::attempt_rollback_stream(
+                        &rb_ctx,
+                        &e,
+                        &openai_req,
+                        None,
+                        provider.clone(),
+                        deployment_id.clone(),
+                        fc_guard.take(),
+                        is_vip,
+                        identity.key_alias.clone(),
+                        &rb_route,
+                        &rb_targets_all
+                    )
+                    .await,
+                    e,
+                    true
+                ),
             }
         } else {
             match provider.chat_stream(&openai_req).await {
                 Ok(s) => s,
                 // Inert pool (single instance, no target): zero rollback
                 // cost, zero counters — the chain never runs (design §3.3).
-                Err(e) => rb_fail!(e, true, true)
+                Err(e) => rb_fail!(e, true, true),
             }
         };
         // Provider accepted the request — commit the plan charge now.
@@ -4492,17 +5123,52 @@ pub async fn messages(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(
+            &rollback_serving_model,
+            provider.kv_worker_id(),
+            &prefix_bytes,
+        );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
+        rb_success_bookkeeping(
+            &state,
+            identity,
+            &resolved_model,
+            deployment_id.as_deref(),
+            &mut schedule_policy,
+            &rollback_from,
+            rollback_stage.as_ref(),
+            &rollback_hops,
+            rb_capable,
+            kv_hit_blocks,
+            trace_guard.as_ref(),
+            &rollback_serving_model,
+        );
         if let Some(g) = trace_guard.as_ref() {
-            stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
+            stamp_provider_attribution(
+                g,
+                provider.provider_type(),
+                deployment_id.as_deref(),
+                provider
+                    .models()
+                    .first()
+                    .map_or(inflight_model.as_str(), String::as_str),
+            );
         }
         let usage = UsageTracker::default();
         let stream_meta = StreamMetaTracker::default();
-        let sse_stream = sse_stream_from_anthropic_chat_stream(stream, model.clone(), usage.clone(), stream_meta.clone());
+        let sse_stream = sse_stream_from_anthropic_chat_stream(
+            stream,
+            model.clone(),
+            usage.clone(),
+            stream_meta.clone(),
+        );
         let inflight_guard = if let Some(ref did) = deployment_id {
-            InFlightGuard::new_for_deployment(state.inflight.clone(), &inflight_model, did, input_chars as u64)
+            InFlightGuard::new_for_deployment(
+                state.inflight.clone(),
+                &inflight_model,
+                did,
+                input_chars as u64,
+            )
         } else {
             InFlightGuard::new(state.inflight.clone(), &inflight_model, input_chars as u64)
         };
@@ -4523,35 +5189,42 @@ pub async fn messages(
         // Sink id/model kept alive past the RequestLog move (see chat path).
         let trace_sink_rid = request_id.clone();
         let trace_sink_model = model.clone();
-        let logged = LoggedStream::new(guarded, state.log_writer.clone(), RequestLog {
-            request_id: Some(request_id),
-            key_hash: identity.key_hash.clone(),
-            key_name: identity.key_name.clone(),
-            key_alias: identity.key_alias.clone(),
-            team_id: identity.team_id.clone(),
-            model,
-            model_name: Some(inflight_model.clone()),
-            api_path: "/v1/messages".to_string(),
-            is_stream: true,
-            status_code: 200,
-            error_type: None,
-            error_message: None,
-            input_tokens: None,
-            output_tokens: None,
-            duration_ms: None, // filled by LoggedStream::drop
-            ttft_ms: None,
-            deployment_id,
-            client_ip: Some(client_ip.clone()),
-            cached_tokens: None,
-            schedule_policy: schedule_policy.clone(),
-            kv_hit_blocks,
-            kv_input_blocks,
-            trie_blocks,
-            trie_max_blocks,
-            request_tokens: request_bytes,
-            queue_wait_ms,
-            user_tags: user_tags.clone(),
-        }, start, usage, Some(state.agent_stats.clone()))
+        let logged = LoggedStream::new(
+            guarded,
+            state.log_writer.clone(),
+            RequestLog {
+                request_id: Some(request_id),
+                key_hash: identity.key_hash.clone(),
+                key_name: identity.key_name.clone(),
+                key_alias: identity.key_alias.clone(),
+                team_id: identity.team_id.clone(),
+                model,
+                model_name: Some(inflight_model.clone()),
+                api_path: "/v1/messages".to_string(),
+                is_stream: true,
+                status_code: 200,
+                error_type: None,
+                error_message: None,
+                input_tokens: None,
+                output_tokens: None,
+                duration_ms: None, // filled by LoggedStream::drop
+                ttft_ms: None,
+                deployment_id,
+                client_ip: Some(client_ip.clone()),
+                cached_tokens: None,
+                schedule_policy: schedule_policy.clone(),
+                kv_hit_blocks,
+                kv_input_blocks,
+                trie_blocks,
+                trie_max_blocks,
+                request_tokens: request_bytes,
+                queue_wait_ms,
+                user_tags: user_tags.clone(),
+            },
+            start,
+            usage,
+            Some(state.agent_stats.clone()),
+        )
         .with_plan_charge(plan_charge);
         // Move the trace guard into the stream wrapper (mirror of the
         // chat_completions path — see comment there for the rationale).
@@ -4574,7 +5247,7 @@ pub async fn messages(
                     "/v1/messages",
                     true,
                     req_body,
-                    Some(&client_ip.as_str()),
+                    Some(client_ip.as_str()),
                     prompt_log_headers.clone(),
                 );
                 // Request-phase fires immediately. Stream wrapper's Drop
@@ -4587,7 +5260,8 @@ pub async fn messages(
                     prompt_entry,
                     sse_anthropic_extractor(response_id_slot.clone()),
                 );
-                prompt_logged = prompt_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
+                prompt_logged =
+                    prompt_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
                 // Trace llm_response for streams — see chat path comment.
                 if trace_cfg.enabled && trace_cfg.capture_body {
                     let reg = state.trace.clone();
@@ -4608,7 +5282,8 @@ pub async fn messages(
                         entry.set_raw_exchange(cap.take_request_body(), cap.take_response_body());
                     }
                 }));
-                let response = Sse::new(sse_item_to_event(prompt_logged)).keep_alive(KeepAlive::default());
+                let response =
+                    Sse::new(sse_item_to_event(prompt_logged)).keep_alive(KeepAlive::default());
                 return Ok(response.into_response());
             }
         } else if trace_cfg.enabled && trace_cfg.capture_body {
@@ -4625,7 +5300,8 @@ pub async fn messages(
             .with_response_sink(Arc::new(move |resp| {
                 reg.set_span_response_body(&trace_sink_rid, Arc::clone(resp), maxb);
             }));
-            let trace_logged = trace_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
+            let trace_logged =
+                trace_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
             let response =
                 Sse::new(sse_item_to_event(trace_logged)).keep_alive(KeepAlive::default());
             return Ok(response.into_response());
@@ -4634,28 +5310,51 @@ pub async fn messages(
         Ok(response.into_response())
     } else {
         let _inflight = if let Some(ref did) = deployment_id {
-            InFlightGuard::new_for_deployment(state.inflight.clone(), &inflight_model, did, input_chars as u64)
+            InFlightGuard::new_for_deployment(
+                state.inflight.clone(),
+                &inflight_model,
+                did,
+                input_chars as u64,
+            )
         } else {
             InFlightGuard::new(state.inflight.clone(), &inflight_model, input_chars as u64)
         };
-        if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
+        if let Some(g) = trace_guard.as_ref() {
+            g.note_upstream_start();
+        }
         let response = if rb_capable {
             match provider.chat(&openai_req).await {
                 Ok(r) => r,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_call(&rb_ctx, &e, &openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
-                    e, false
-                )
+                    boom_rollback::attempt_rollback_call(
+                        &rb_ctx,
+                        &e,
+                        &openai_req,
+                        None,
+                        provider.clone(),
+                        deployment_id.clone(),
+                        fc_guard.take(),
+                        is_vip,
+                        identity.key_alias.clone(),
+                        &rb_route,
+                        &rb_targets_all
+                    )
+                    .await,
+                    e,
+                    false
+                ),
             }
         } else {
             match provider.chat(&openai_req).await {
                 Ok(r) => r,
                 // Inert pool (single instance, no target): zero rollback
                 // cost, zero counters — the chain never runs (design §3.3).
-                Err(e) => rb_fail!(e, false, true)
+                Err(e) => rb_fail!(e, false, true),
             }
         };
-        if let Some(g) = trace_guard.as_ref() { g.note_upstream_end(); }
+        if let Some(g) = trace_guard.as_ref() {
+            g.note_upstream_end();
+        }
         // Provider accepted the request — commit the plan charge now.
         let _decision = plan_charge.commit();
         // Release concurrency guard now (non-streaming: response is already complete).
@@ -4663,11 +5362,36 @@ pub async fn messages(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(
+            &rollback_serving_model,
+            provider.kv_worker_id(),
+            &prefix_bytes,
+        );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
+        rb_success_bookkeeping(
+            &state,
+            identity,
+            &resolved_model,
+            deployment_id.as_deref(),
+            &mut schedule_policy,
+            &rollback_from,
+            rollback_stage.as_ref(),
+            &rollback_hops,
+            rb_capable,
+            kv_hit_blocks,
+            trace_guard.as_ref(),
+            &rollback_serving_model,
+        );
         if let Some(g) = trace_guard.as_ref() {
-            stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
+            stamp_provider_attribution(
+                g,
+                provider.provider_type(),
+                deployment_id.as_deref(),
+                provider
+                    .models()
+                    .first()
+                    .map_or(inflight_model.as_str(), String::as_str),
+            );
         }
 
         let duration_ms = start.elapsed().as_millis() as i32;
@@ -4686,7 +5410,7 @@ pub async fn messages(
             .and_then(|d| d.cached_tokens);
         plan_charge.settle(
             input_tokens.unwrap_or(0) as u64,
-            provider_cached.unwrap_or(0).max(0) as u64,
+            provider_cached.unwrap_or(0) as u64,
             output_tokens.unwrap_or(0) as u64,
             None,
         );
@@ -4741,8 +5465,17 @@ pub async fn messages(
 
         let anthropic_resp = openai_response_to_anthropic(&response);
         if let Some(g) = trace_guard.as_ref() {
-            let finish_reasons = anthropic_resp.stop_reason.iter().cloned().collect::<Vec<_>>();
-            stamp_response_metadata(g, &anthropic_resp.id, &anthropic_resp.model, &finish_reasons);
+            let finish_reasons = anthropic_resp
+                .stop_reason
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            stamp_response_metadata(
+                g,
+                &anthropic_resp.id,
+                &anthropic_resp.model,
+                &finish_reasons,
+            );
         }
 
         // Assembled response body — ONE Arc shared by the prompt log entry
@@ -4750,7 +5483,9 @@ pub async fn messages(
         // body capture works with the prompt log off or the key excluded.
         let resp_arc: Option<Arc<serde_json::Value>> =
             if prompt_log_sender.is_some() || (trace_cfg.enabled && trace_cfg.capture_body) {
-                Some(Arc::new(serde_json::to_value(&anthropic_resp).unwrap_or(serde_json::Value::Null)))
+                Some(Arc::new(
+                    serde_json::to_value(&anthropic_resp).unwrap_or(serde_json::Value::Null),
+                ))
             } else {
                 None
             };
@@ -4775,7 +5510,8 @@ pub async fn messages(
                 let _ = sender.try_send(request_entry.clone());
                 let mut response_entry = PromptLogEntry::new_response_from(&request_entry);
                 if let Some(cap) = prompt_log_raw_capture.as_ref() {
-                    response_entry.set_raw_exchange(cap.take_request_body(), cap.take_response_body());
+                    response_entry
+                        .set_raw_exchange(cap.take_request_body(), cap.take_response_body());
                 }
                 if let Some(ra) = resp_arc.clone() {
                     response_entry.set_response(ra);
@@ -5000,12 +5736,10 @@ fn prepare_edge_request<T: serde::Serialize>(
     user_tags: UserTags,
     start: std::time::Instant,
 ) -> Result<EdgeRequestPrep, GatewayError> {
-    let prompt_log_should = state.prompt_log_writer.should_capture(
-        &identity.key_hash,
-        identity.team_id.as_deref(),
-    );
-    let blocklist_armed =
-        state.block_rule_store.is_enabled() && !state.block_rule_store.is_empty();
+    let prompt_log_should = state
+        .prompt_log_writer
+        .should_capture(&identity.key_hash, identity.team_id.as_deref());
+    let blocklist_armed = state.block_rule_store.is_enabled() && !state.block_rule_store.is_empty();
     // Trace votes on body construction independently: enabled && capture_body
     // is channel-level (every span carries the same attribute set) and keeps
     // non-exported spans useful for metrics; raw provider-exchange capture is
@@ -5029,7 +5763,11 @@ fn prepare_edge_request<T: serde::Serialize>(
         state,
         identity,
         headers,
-        if blocklist_armed { req_body_value.clone() } else { None },
+        if blocklist_armed {
+            req_body_value.clone()
+        } else {
+            None
+        },
         model,
         api_path,
         is_stream,
@@ -5039,10 +5777,13 @@ fn prepare_edge_request<T: serde::Serialize>(
         start,
     )?;
 
-    let capture_raw =
-        (prompt_log_should && state.prompt_log_writer.config().capture_raw_upstream)
-            || trace_should_raw;
-    let pl_req_body = if prompt_log_should { req_body_value.clone() } else { None };
+    let capture_raw = (prompt_log_should && state.prompt_log_writer.config().capture_raw_upstream)
+        || trace_should_raw;
+    let pl_req_body = if prompt_log_should {
+        req_body_value.clone()
+    } else {
+        None
+    };
     Ok(EdgeRequestPrep {
         prompt_log_should,
         raw_capture: if capture_raw {
@@ -5052,16 +5793,31 @@ fn prepare_edge_request<T: serde::Serialize>(
         },
         req_body: pl_req_body,
         body: req_body_value,
-        sender: if prompt_log_should { Some(state.prompt_log_writer.sender()) } else { None },
-        rid: if prompt_log_should { Some(request_id.to_string()) } else { None },
-        model: if prompt_log_should { Some(model.to_string()) } else { None },
+        sender: if prompt_log_should {
+            Some(state.prompt_log_writer.sender())
+        } else {
+            None
+        },
+        rid: if prompt_log_should {
+            Some(request_id.to_string())
+        } else {
+            None
+        },
+        model: if prompt_log_should {
+            Some(model.to_string())
+        } else {
+            None
+        },
         headers: if prompt_log_should {
             snapshot_prompt_log_headers(state, headers)
         } else {
             None
         },
         trace_id: if prompt_log_should {
-            headers.get("traceparent").and_then(|v| v.to_str().ok()).map(String::from)
+            headers
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from)
         } else {
             None
         },
@@ -5106,13 +5862,30 @@ pub async fn responses(
     if let Some(prev_id) = req.previous_response_id.clone() {
         if !store_available {
             let e = previous_response_id_without_store();
-            log_error(&state, &identity, &req.model, "/v1/responses", req.stream.unwrap_or(false), start, &e, Some(request_id.clone()), None, None, Some(client_ip.clone()), user_tags.clone());
+            log_error(
+                &state,
+                identity,
+                &req.model,
+                "/v1/responses",
+                req.stream.unwrap_or(false),
+                start,
+                &e,
+                Some(request_id.clone()),
+                None,
+                None,
+                Some(client_ip.clone()),
+                user_tags.clone(),
+            );
             return Err(ResponsesErrorReply(e));
         }
         // Rehydrate BEFORE routing: the rebuilt full history participates in
         // KV-prefix affinity scoring, so continuations naturally stick to the
         // previous turn's worker (Response.md §6.8).
-        match state.response_store.rehydrate(&prev_id, &identity.key_hash).await {
+        match state
+            .response_store
+            .rehydrate(&prev_id, &identity.key_hash)
+            .await
+        {
             Ok(turn) => {
                 history_items = turn.items;
                 // Tools inheritance when the client omits them; instructions
@@ -5133,12 +5906,38 @@ pub async fn responses(
                     "previous_response_id not found (client should replay full history)"
                 );
                 let e = GatewayError::ResponseNotFound(prev_id.clone());
-                log_error(&state, &identity, &req.model, "/v1/responses", req.stream.unwrap_or(false), start, &e, Some(request_id.clone()), None, None, Some(client_ip.clone()), user_tags.clone());
+                log_error(
+                    &state,
+                    identity,
+                    &req.model,
+                    "/v1/responses",
+                    req.stream.unwrap_or(false),
+                    start,
+                    &e,
+                    Some(request_id.clone()),
+                    None,
+                    None,
+                    Some(client_ip.clone()),
+                    user_tags.clone(),
+                );
                 return Err(ResponsesErrorReply(e));
             }
             Err(other) => {
                 let e = GatewayError::InternalError(format!("response store: {other}"));
-                log_error(&state, &identity, &req.model, "/v1/responses", req.stream.unwrap_or(false), start, &e, Some(request_id.clone()), None, None, Some(client_ip.clone()), user_tags.clone());
+                log_error(
+                    &state,
+                    identity,
+                    &req.model,
+                    "/v1/responses",
+                    req.stream.unwrap_or(false),
+                    start,
+                    &e,
+                    Some(request_id.clone()),
+                    None,
+                    None,
+                    Some(client_ip.clone()),
+                    user_tags.clone(),
+                );
                 return Err(ResponsesErrorReply(e));
             }
         }
@@ -5146,8 +5945,22 @@ pub async fn responses(
 
     // Guards (conversation / background / built-in tools / unsupported input
     // items) + conversion into the chat kernel, rehydrated history prepended.
-    let mut openai_req = responses_request_to_openai_with_history(&effective_req, &history_items).map_err(|e| {
-        log_error(&state, &identity, &req.model, "/v1/responses", req.stream.unwrap_or(false), start, &e, Some(request_id.clone()), None, None, Some(client_ip.clone()), user_tags.clone());
+    let mut openai_req = responses_request_to_openai_with_history(&effective_req, &history_items)
+        .map_err(|e| {
+        log_error(
+            &state,
+            identity,
+            &req.model,
+            "/v1/responses",
+            req.stream.unwrap_or(false),
+            start,
+            &e,
+            Some(request_id.clone()),
+            None,
+            None,
+            Some(client_ip.clone()),
+            user_tags.clone(),
+        );
         ResponsesErrorReply(e)
     })?;
     let model = openai_req.model.clone();
@@ -5246,14 +6059,31 @@ pub async fn responses(
     // log being enabled for this key.
     if let (Some(g), Some(body)) = (trace_guard.as_ref(), shared_req_body.as_ref()) {
         if trace_cfg.capture_body {
-            g.set_llm_request(body.clone(), trace_cfg.max_body_bytes, trace_cfg.capture_tool_details);
+            g.set_llm_request(
+                body.clone(),
+                trace_cfg.max_body_bytes,
+                trace_cfg.capture_tool_details,
+            );
         }
     }
 
     // 1. Model access check (deployment-aware, alias-aware).
     check_model_access(identity, &openai_req.model, &state.router).map_err(|e| {
         mark_trace_error(&mut trace_guard, &e);
-        log_error(&state, &identity, &model, "/v1/responses", is_stream, start, &e, Some(request_id.clone()), None, None, Some(client_ip.clone()), user_tags.clone());
+        log_error(
+            &state,
+            identity,
+            &model,
+            "/v1/responses",
+            is_stream,
+            start,
+            &e,
+            Some(request_id.clone()),
+            None,
+            None,
+            Some(client_ip.clone()),
+            user_tags.clone(),
+        );
         ResponsesErrorReply(e)
     })?;
 
@@ -5286,59 +6116,133 @@ pub async fn responses(
     .await
     .map_err(|e| {
         mark_trace_error(&mut trace_guard, &e);
-        log_error(&state, &identity, &model, "/v1/responses", is_stream, start, &e, Some(request_id.clone()), None, None, Some(client_ip.clone()), user_tags.clone());
+        log_error(
+            &state,
+            identity,
+            &model,
+            "/v1/responses",
+            is_stream,
+            start,
+            &e,
+            Some(request_id.clone()),
+            None,
+            None,
+            Some(client_ip.clone()),
+            user_tags.clone(),
+        );
         ResponsesErrorReply(e)
     })?;
 
-    let input_chars: usize = openai_req.messages.iter().map(|m| match &m.content {
-        MessageContent::Text(t) => t.len(),
-        MessageContent::Parts(parts) => parts
-            .iter()
-            .map(|p| match p {
-                ContentPart::Text { text } => text.len(),
-                _ => 0,
-            })
-            .sum(),
-        MessageContent::Null => 0,
-    }).sum();
+    let input_chars: usize = openai_req
+        .messages
+        .iter()
+        .map(|m| match &m.content {
+            MessageContent::Text(t) => t.len(),
+            MessageContent::Parts(parts) => parts
+                .iter()
+                .map(|p| match p {
+                    ContentPart::Text { text } => text.len(),
+                    _ => 0,
+                })
+                .sum(),
+            MessageContent::Null => 0,
+        })
+        .sum();
     log_request_summary(
-        &request_id, identity, &model, input_chars, is_stream,
-        "/v1/responses", &plan_charge,
+        &request_id,
+        identity,
+        &model,
+        input_chars,
+        is_stream,
+        "/v1/responses",
+        &plan_charge,
     );
 
     // 3. Route (kvc-aware or default).
     let candidates = state.router.candidates_for(&resolved_model);
     let route_start = Instant::now();
-    let kvc_route = state.kvc_orchestrator.route(
-        &inner.config, &resolved_model, &identity.key_hash, input_chars as u64,
-        &openai_req, candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
-    )
-    .await;
+    let kvc_route = state
+        .kvc_orchestrator
+        .route(
+            &inner.config,
+            &resolved_model,
+            &identity.key_hash,
+            input_chars as u64,
+            &openai_req,
+            candidates.as_deref().unwrap_or(&[]),
+        )
+        .await;
 
-    let (provider, deployment_id, inflight_model,
-        schedule_policy, kv_hit_blocks, kv_input_blocks,
-        trie_blocks, trie_max_blocks, request_bytes, prefix_bytes) = match kvc_route {
-        Some(r) => {
-            (r.provider, r.deployment_id, r.inflight_model.unwrap_or_default(),
-             r.schedule_policy, r.kv_hit_blocks, r.kv_input_blocks,
-             r.trie_blocks, r.trie_max_blocks, r.request_bytes, r.prefix_bytes)
-        }
+    let (
+        provider,
+        deployment_id,
+        inflight_model,
+        schedule_policy,
+        kv_hit_blocks,
+        kv_input_blocks,
+        trie_blocks,
+        trie_max_blocks,
+        request_bytes,
+        prefix_bytes,
+    ) = match kvc_route {
+        Some(r) => (
+            r.provider,
+            r.deployment_id,
+            r.inflight_model.unwrap_or_default(),
+            r.schedule_policy,
+            r.kv_hit_blocks,
+            r.kv_input_blocks,
+            r.trie_blocks,
+            r.trie_max_blocks,
+            r.request_bytes,
+            r.prefix_bytes,
+        ),
         None => {
-            let selection = state.router.select_provider_with_prefix(
-                &resolved_model, Some(&identity.key_hash), input_chars as u64, &[],
-            ).ok_or_else(|| {
-                let e = GatewayError::ModelNotFound(resolved_model.clone());
-                mark_trace_error(&mut trace_guard, &e);
-                log_error(&state, &identity, &model, "/v1/responses", is_stream, start, &e, Some(request_id.clone()), None, None, Some(client_ip.clone()), user_tags.clone());
-                ResponsesErrorReply(e)
-            })?;
+            let selection = state
+                .router
+                .select_provider_with_prefix(
+                    &resolved_model,
+                    Some(&identity.key_hash),
+                    input_chars as u64,
+                    &[],
+                )
+                .ok_or_else(|| {
+                    let e = GatewayError::ModelNotFound(resolved_model.clone());
+                    mark_trace_error(&mut trace_guard, &e);
+                    log_error(
+                        &state,
+                        identity,
+                        &model,
+                        "/v1/responses",
+                        is_stream,
+                        start,
+                        &e,
+                        Some(request_id.clone()),
+                        None,
+                        None,
+                        Some(client_ip.clone()),
+                        user_tags.clone(),
+                    );
+                    ResponsesErrorReply(e)
+                })?;
             let did = selection.provider.deployment_id().map(|s| s.to_string());
             let im = state.router.resolve_model_name(&resolved_model);
             // Policy label via the shared helper (HEAD's c0db6e55 and the
             // upstream PR131 inline mapping are the same fix — keep the
             // helper; kvc_aware normalizes to "kvc"). Empty prefix_bytes:
             // the kvc orchestrator fills it when it computes a prefix.
-            (selection.provider, did, im, Some(routing_policy_label(&state.router)), None, None, None, None, None, Vec::new())
+            (
+                selection.provider,
+                did,
+                im,
+                Some(routing_policy_label(&state.router)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+            )
         }
     };
     let routing_ms = route_start.elapsed().as_millis() as u64;
@@ -5347,32 +6251,56 @@ pub async fn responses(
     let is_vip = is_vip_key(&identity.metadata);
     let fc_guard = if let Some(ref did) = deployment_id {
         acquire_fc_guard(
-            &state, did, input_chars as u64,
+            &state,
+            did,
+            input_chars as u64,
             std::time::Duration::from_secs(
-                inner.config.router_settings.flow_control_queue_timeout_secs()
+                inner
+                    .config
+                    .router_settings
+                    .flow_control_queue_timeout_secs(),
             ),
             is_vip,
-            identity.key_alias.clone(), Some(identity.key_hash.clone()),
+            identity.key_alias.clone(),
+            Some(identity.key_hash.clone()),
             Some(inflight_model.clone()),
-            "/v1/responses", &identity, &model,
-            is_stream, start, &request_id, Some(client_ip.clone()), user_tags.clone(),
+            "/v1/responses",
+            identity,
+            &model,
+            is_stream,
+            start,
+            &request_id,
+            Some(client_ip.clone()),
+            user_tags.clone(),
             &mut trace_guard,
             |e, _is_stream| ResponsesErrorReply(e),
-        ).await?
+        )
+        .await?
     } else {
         None
     };
-    let queue_wait_ms: Option<i32> = fc_guard.as_ref().map(|g| {
-        g.wait_duration().as_millis().min(i32::MAX as u128) as i32
-    });
+    let queue_wait_ms: Option<i32> = fc_guard
+        .as_ref()
+        .map(|g| g.wait_duration().as_millis().min(i32::MAX as u128) as i32);
 
     if let Some(g) = trace_guard.as_ref() {
         use boom_core::trace::SpanAttributeValue;
-        g.set_attribute("boom-gateway.request.id", SpanAttributeValue::String(request_id.clone()));
-        stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), &inflight_model);
+        g.set_attribute(
+            "boom-gateway.request.id",
+            SpanAttributeValue::String(request_id.clone()),
+        );
+        stamp_provider_attribution(
+            g,
+            provider.provider_type(),
+            deployment_id.as_deref(),
+            &inflight_model,
+        );
         g.set_routing_duration_ms(routing_ms);
         if let Some(qw) = queue_wait_ms {
-            g.set_attribute("boom-gateway.time_in_queue", SpanAttributeValue::Int(qw as i64));
+            g.set_attribute(
+                "boom-gateway.time_in_queue",
+                SpanAttributeValue::Int(qw as i64),
+            );
             g.set_queue_wait_ms(qw as u64);
         }
         if let Some(w3c) = w3c_ctx.as_ref() {
@@ -5404,18 +6332,25 @@ pub async fn responses(
     // Inject child traceparent — see chat_completions path for the branching.
     if let Some(w3c) = w3c_ctx.as_ref() {
         if let Some(g) = trace_guard.as_ref() {
-            let (child_tp, child_ts) =
-                upstream_child_trace_context(w3c, g.child_parent_span_id());
+            let (child_tp, child_ts) = upstream_child_trace_context(w3c, g.child_parent_span_id());
             insert_header_ci(&mut openai_req.gateway_headers, "traceparent", child_tp);
             if let Some(ts) = child_ts {
                 insert_header_ci(&mut openai_req.gateway_headers, "tracestate", ts);
             }
         } else if trace_cfg.propagate_only {
             if let Some(raw) = headers.get("traceparent").and_then(|v| v.to_str().ok()) {
-                insert_header_ci(&mut openai_req.gateway_headers, "traceparent", raw.to_string());
+                insert_header_ci(
+                    &mut openai_req.gateway_headers,
+                    "traceparent",
+                    raw.to_string(),
+                );
             }
             if let Some(raw) = headers.get("tracestate").and_then(|v| v.to_str().ok()) {
-                insert_header_ci(&mut openai_req.gateway_headers, "tracestate", raw.to_string());
+                insert_header_ci(
+                    &mut openai_req.gateway_headers,
+                    "tracestate",
+                    raw.to_string(),
+                );
             }
         }
     } else if should_trace {
@@ -5446,10 +6381,24 @@ pub async fn responses(
         // unconditionally and a 400 bricks the whole session; structural
         // errors still fail fast. Passthrough deployments skip this
         // entirely, so native-only types reach their upstream.
-        let dropped = boom_core::responses::validate_conversion_supported(&effective_req).map_err(|e| {
-            log_error(&state, &identity, &req.model, "/v1/responses", req.stream.unwrap_or(false), start, &e, Some(request_id.clone()), None, None, Some(client_ip.clone()), user_tags.clone());
-            ResponsesErrorReply(e)
-        })?;
+        let dropped =
+            boom_core::responses::validate_conversion_supported(&effective_req).map_err(|e| {
+                log_error(
+                    &state,
+                    identity,
+                    &req.model,
+                    "/v1/responses",
+                    req.stream.unwrap_or(false),
+                    start,
+                    &e,
+                    Some(request_id.clone()),
+                    None,
+                    None,
+                    Some(client_ip.clone()),
+                    user_tags.clone(),
+                );
+                ResponsesErrorReply(e)
+            })?;
         if !dropped.is_empty() {
             tracing::warn!(
                 request_id = %request_id,
@@ -5469,7 +6418,13 @@ pub async fn responses(
             let mut v: String = dropped
                 .join("; ")
                 .chars()
-                .map(|c| if (32..127).contains(&(c as u32)) { c } else { '?' })
+                .map(|c| {
+                    if (32..127).contains(&(c as u32)) {
+                        c
+                    } else {
+                        '?'
+                    }
+                })
                 .collect();
             while v.len() > 512 {
                 v.pop();
@@ -5477,7 +6432,6 @@ pub async fn responses(
             v
         });
     }
-
 
     // 4. Route to provider.
     // ── Context rollback setup (design §6; see the chat handler for the
@@ -5488,9 +6442,9 @@ pub async fn responses(
         key_hash: Some(&identity.key_hash),
         input_chars: input_chars as u64,
         prefix_bytes: &prefix_bytes,
-        candidates: candidates.as_ref().map(|c| c.as_slice()).unwrap_or(&[]),
+        candidates: candidates.as_deref().unwrap_or(&[]),
     };
-        let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
+    let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
     // Permission filtering moved INTO the chain (stage2, at trigger time —
     // rb_permission_gate): the success path pays no per-target
     // check_model_access and records no counters (PR #184 review).
@@ -5504,13 +6458,16 @@ pub async fn responses(
     let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
     let mut rollback_hops: Vec<boom_rollback::RollbackHop> = Vec::new();
     let mut rollback_serving_model: String = resolved_model.clone();
-    let rb_perm_gate = rb_permission_gate(&state, &identity, &resolved_model);
+    let rb_perm_gate = rb_permission_gate(&state, identity, &resolved_model);
     let rb_ctx = boom_rollback::RollbackCtx {
         router: &state.router,
         flow_controller: &state.flow_controller,
         stats: &state.rollback_stats,
         patterns: rb_patterns,
-        fc_queue_timeout_secs: inner.config.router_settings.flow_control_queue_timeout_secs(),
+        fc_queue_timeout_secs: inner
+            .config
+            .router_settings
+            .flow_control_queue_timeout_secs(),
         perm_gate: Some(&rb_perm_gate),
     };
     // Streaming failure is delivered IN-STREAM (responses_failed_sse);
@@ -5566,62 +6523,124 @@ pub async fn responses(
     // Retried/NoRetry 重绑定(流/非流两路共用):回退成功 → 身份重绑到
     // 实际服务的部署;任何失败走 rb_fail!(宏卫生:定义于 handler 内,
     // 引用的都是此时已声明的局部)。
-    macro_rules! rb_rebind { ($outcome:expr, $orig:expr, $stream:expr) => {{
-        match ($outcome) {
-            boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream, false),
-            boom_rollback::RollbackOutcome::Retried { result, provider: p2, deployment_id: d2, fc_guard: g2, from_deployment_id, stage: rb_hop_stage, hops: rb_hop_list, serving_model: rb_serving_model } => {
-                provider = p2;
-                deployment_id = d2;
-                fc_guard = g2;
-                rollback_from = from_deployment_id;
-                rollback_stage = Some(rb_hop_stage);
-                rollback_hops = rb_hop_list;
-                rollback_serving_model = rb_serving_model;
-                match result {
-                    Ok(s) => s,
-                    Err(e2) => rb_fail!(e2, $stream, false),
+    macro_rules! rb_rebind {
+        ($outcome:expr, $orig:expr, $stream:expr) => {{
+            match ($outcome) {
+                boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream, false),
+                boom_rollback::RollbackOutcome::Retried {
+                    result,
+                    provider: p2,
+                    deployment_id: d2,
+                    fc_guard: g2,
+                    from_deployment_id,
+                    stage: rb_hop_stage,
+                    hops: rb_hop_list,
+                    serving_model: rb_serving_model,
+                } => {
+                    provider = p2;
+                    deployment_id = d2;
+                    fc_guard = g2;
+                    rollback_from = from_deployment_id;
+                    rollback_stage = Some(rb_hop_stage);
+                    rollback_hops = rb_hop_list;
+                    rollback_serving_model = rb_serving_model;
+                    match result {
+                        Ok(s) => s,
+                        Err(e2) => rb_fail!(e2, $stream, false),
+                    }
                 }
             }
-        }
-    }} }
-
+        }};
+    }
 
     if is_stream {
-        if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
+        if let Some(g) = trace_guard.as_ref() {
+            g.note_upstream_start();
+        }
         let stream = if rb_capable {
             match provider.chat_stream(&openai_req).await {
                 Ok(s) => s,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_stream(&rb_ctx, &e, &openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
-                    e, true
-                )
+                    boom_rollback::attempt_rollback_stream(
+                        &rb_ctx,
+                        &e,
+                        &openai_req,
+                        None,
+                        provider.clone(),
+                        deployment_id.clone(),
+                        fc_guard.take(),
+                        is_vip,
+                        identity.key_alias.clone(),
+                        &rb_route,
+                        &rb_targets_all
+                    )
+                    .await,
+                    e,
+                    true
+                ),
             }
         } else {
             match provider.chat_stream(&openai_req).await {
                 Ok(s) => s,
                 // Inert pool (single instance, no target): zero rollback
                 // cost, zero counters — the chain never runs (design §3.3).
-                Err(e) => rb_fail!(e, true, true)
+                Err(e) => rb_fail!(e, true, true),
             }
         };
         let _decision = plan_charge.commit();
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(
+            &rollback_serving_model,
+            provider.kv_worker_id(),
+            &prefix_bytes,
+        );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
+        rb_success_bookkeeping(
+            &state,
+            identity,
+            &resolved_model,
+            deployment_id.as_deref(),
+            &mut schedule_policy,
+            &rollback_from,
+            rollback_stage.as_ref(),
+            &rollback_hops,
+            rb_capable,
+            kv_hit_blocks,
+            trace_guard.as_ref(),
+            &rollback_serving_model,
+        );
         if let Some(g) = trace_guard.as_ref() {
-            stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
+            stamp_provider_attribution(
+                g,
+                provider.provider_type(),
+                deployment_id.as_deref(),
+                provider
+                    .models()
+                    .first()
+                    .map_or(inflight_model.as_str(), String::as_str),
+            );
         }
         let usage = UsageTracker::default();
         let stream_meta = StreamMetaTracker::default();
         let sse_stream = sse_stream_from_responses_chat_stream(
-            stream, model.clone(), response_id.clone(), created_at, usage.clone(),
-            persist_ctx, state.response_store.clone(), stream_meta.clone(),
+            stream,
+            model.clone(),
+            response_id.clone(),
+            created_at,
+            usage.clone(),
+            persist_ctx,
+            state.response_store.clone(),
+            stream_meta.clone(),
         );
         let inflight_guard = if let Some(ref did) = deployment_id {
-            InFlightGuard::new_for_deployment(state.inflight.clone(), &inflight_model, did, input_chars as u64)
+            InFlightGuard::new_for_deployment(
+                state.inflight.clone(),
+                &inflight_model,
+                did,
+                input_chars as u64,
+            )
         } else {
             InFlightGuard::new(state.inflight.clone(), &inflight_model, input_chars as u64)
         };
@@ -5640,35 +6659,42 @@ pub async fn responses(
         // Sink id/model kept alive past the RequestLog move (see chat path).
         let trace_sink_rid = request_id.clone();
         let trace_sink_model = model.clone();
-        let logged = LoggedStream::new(guarded, state.log_writer.clone(), RequestLog {
-            request_id: Some(request_id),
-            key_hash: identity.key_hash.clone(),
-            key_name: identity.key_name.clone(),
-            key_alias: identity.key_alias.clone(),
-            team_id: identity.team_id.clone(),
-            model,
-            model_name: Some(inflight_model.clone()),
-            api_path: "/v1/responses".to_string(),
-            is_stream: true,
-            status_code: 200,
-            error_type: None,
-            error_message: None,
-            input_tokens: None,
-            output_tokens: None,
-            duration_ms: None, // filled by LoggedStream::drop
-            ttft_ms: None,
-            deployment_id,
-            client_ip: Some(client_ip.clone()),
-            cached_tokens: None,
-            schedule_policy: schedule_policy.clone(),
-            kv_hit_blocks,
-            kv_input_blocks,
-            trie_blocks,
-            trie_max_blocks,
-            request_tokens: request_bytes,
-            queue_wait_ms,
-            user_tags: user_tags.clone(),
-        }, start, usage, Some(state.agent_stats.clone()))
+        let logged = LoggedStream::new(
+            guarded,
+            state.log_writer.clone(),
+            RequestLog {
+                request_id: Some(request_id),
+                key_hash: identity.key_hash.clone(),
+                key_name: identity.key_name.clone(),
+                key_alias: identity.key_alias.clone(),
+                team_id: identity.team_id.clone(),
+                model,
+                model_name: Some(inflight_model.clone()),
+                api_path: "/v1/responses".to_string(),
+                is_stream: true,
+                status_code: 200,
+                error_type: None,
+                error_message: None,
+                input_tokens: None,
+                output_tokens: None,
+                duration_ms: None, // filled by LoggedStream::drop
+                ttft_ms: None,
+                deployment_id,
+                client_ip: Some(client_ip.clone()),
+                cached_tokens: None,
+                schedule_policy: schedule_policy.clone(),
+                kv_hit_blocks,
+                kv_input_blocks,
+                trie_blocks,
+                trie_max_blocks,
+                request_tokens: request_bytes,
+                queue_wait_ms,
+                user_tags: user_tags.clone(),
+            },
+            start,
+            usage,
+            Some(state.agent_stats.clone()),
+        )
         .with_plan_charge(plan_charge);
         let logged = match trace_guard.take() {
             Some(g) => logged.with_trace_guard(g),
@@ -5688,7 +6714,7 @@ pub async fn responses(
                     "/v1/responses",
                     true,
                     req_body,
-                    Some(&client_ip.as_str()),
+                    Some(client_ip.as_str()),
                     prompt_log_headers.clone(),
                 );
                 let _ = sender.try_send(prompt_entry.clone());
@@ -5699,7 +6725,8 @@ pub async fn responses(
                     prompt_entry,
                     sse_responses_extractor(response_id_slot.clone()),
                 );
-                prompt_logged = prompt_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
+                prompt_logged =
+                    prompt_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
                 // Trace llm_response for streams — see chat path comment.
                 if trace_cfg.enabled && trace_cfg.capture_body {
                     let reg = state.trace.clone();
@@ -5720,7 +6747,8 @@ pub async fn responses(
                         entry.set_raw_exchange(cap.take_request_body(), cap.take_response_body());
                     }
                 }));
-                let response = Sse::new(sse_item_to_event(prompt_logged)).keep_alive(KeepAlive::default());
+                let response =
+                    Sse::new(sse_item_to_event(prompt_logged)).keep_alive(KeepAlive::default());
                 let mut resp = response.into_response();
                 if let Some(v) = dropped_header.take() {
                     if let Ok(hv) = axum::http::HeaderValue::from_str(&v) {
@@ -5744,7 +6772,8 @@ pub async fn responses(
             .with_response_sink(Arc::new(move |resp| {
                 reg.set_span_response_body(&trace_sink_rid, Arc::clone(resp), maxb);
             }));
-            let trace_logged = trace_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
+            let trace_logged =
+                trace_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
             let response =
                 Sse::new(sse_item_to_event(trace_logged)).keep_alive(KeepAlive::default());
             let mut resp = response.into_response();
@@ -5765,38 +6794,86 @@ pub async fn responses(
         Ok(resp)
     } else {
         let _inflight = if let Some(ref did) = deployment_id {
-            InFlightGuard::new_for_deployment(state.inflight.clone(), &inflight_model, did, input_chars as u64)
+            InFlightGuard::new_for_deployment(
+                state.inflight.clone(),
+                &inflight_model,
+                did,
+                input_chars as u64,
+            )
         } else {
             InFlightGuard::new(state.inflight.clone(), &inflight_model, input_chars as u64)
         };
-        if let Some(g) = trace_guard.as_ref() { g.note_upstream_start(); }
+        if let Some(g) = trace_guard.as_ref() {
+            g.note_upstream_start();
+        }
         let response = if rb_capable {
             match provider.chat(&openai_req).await {
                 Ok(r) => r,
                 Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_call(&rb_ctx, &e, &openai_req, None, provider.clone(), deployment_id.clone(), fc_guard.take(), is_vip, identity.key_alias.clone(), &rb_route, &rb_targets_all).await,
-                    e, false
-                )
+                    boom_rollback::attempt_rollback_call(
+                        &rb_ctx,
+                        &e,
+                        &openai_req,
+                        None,
+                        provider.clone(),
+                        deployment_id.clone(),
+                        fc_guard.take(),
+                        is_vip,
+                        identity.key_alias.clone(),
+                        &rb_route,
+                        &rb_targets_all
+                    )
+                    .await,
+                    e,
+                    false
+                ),
             }
         } else {
             match provider.chat(&openai_req).await {
                 Ok(r) => r,
                 // Inert pool (single instance, no target): zero rollback
                 // cost, zero counters — the chain never runs (design §3.3).
-                Err(e) => rb_fail!(e, false, true)
+                Err(e) => rb_fail!(e, false, true),
             }
         };
-        if let Some(g) = trace_guard.as_ref() { g.note_upstream_end(); }
+        if let Some(g) = trace_guard.as_ref() {
+            g.note_upstream_end();
+        }
         let _decision = plan_charge.commit();
         drop(plan_charge.take_concurrency_guard());
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(&rollback_serving_model, provider.kv_worker_id(), &prefix_bytes);
+        state.kvc_orchestrator.record_success(
+            &rollback_serving_model,
+            provider.kv_worker_id(),
+            &prefix_bytes,
+        );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
-        rb_success_bookkeeping(&state, &identity, &resolved_model, deployment_id.as_deref(), &mut schedule_policy, &rollback_from, rollback_stage.as_ref(), &rollback_hops, rb_capable, kv_hit_blocks, trace_guard.as_ref(), &rollback_serving_model);
+        rb_success_bookkeeping(
+            &state,
+            identity,
+            &resolved_model,
+            deployment_id.as_deref(),
+            &mut schedule_policy,
+            &rollback_from,
+            rollback_stage.as_ref(),
+            &rollback_hops,
+            rb_capable,
+            kv_hit_blocks,
+            trace_guard.as_ref(),
+            &rollback_serving_model,
+        );
         if let Some(g) = trace_guard.as_ref() {
-            stamp_provider_attribution(g, provider.provider_type(), deployment_id.as_deref(), provider.models().first().map_or(inflight_model.as_str(), String::as_str));
+            stamp_provider_attribution(
+                g,
+                provider.provider_type(),
+                deployment_id.as_deref(),
+                provider
+                    .models()
+                    .first()
+                    .map_or(inflight_model.as_str(), String::as_str),
+            );
         }
 
         let duration_ms = start.elapsed().as_millis() as i32;
@@ -5811,7 +6888,7 @@ pub async fn responses(
             .and_then(|d| d.cached_tokens);
         plan_charge.settle(
             input_tokens.unwrap_or(0) as u64,
-            provider_cached.unwrap_or(0).max(0) as u64,
+            provider_cached.unwrap_or(0) as u64,
             output_tokens.unwrap_or(0) as u64,
             None,
         );
@@ -5862,13 +6939,17 @@ pub async fn responses(
 
         // Conversion path returns our typed ResponseObject.
         let response_object = openai_chat_to_responses_with_custom_tools(
-            &response, &model, &response_id, created_at, &custom_tool_names,
+            &response,
+            &model,
+            &response_id,
+            created_at,
+            &custom_tool_names,
         );
         if let Some(g) = trace_guard.as_ref() {
             stamp_responses_nonstream_metadata(g, &response, &response_object);
         }
-        let responses_value: serde_json::Value = serde_json::to_value(&response_object)
-            .unwrap_or(serde_json::Value::Null);
+        let responses_value: serde_json::Value =
+            serde_json::to_value(&response_object).unwrap_or(serde_json::Value::Null);
 
         // Assembled response body — ONE Arc shared by the prompt log entry
         // and the trace span; built when either channel wants it so trace
@@ -5922,11 +7003,17 @@ pub async fn responses(
         // P1 persist (non-stream): awaited on purpose — the OpenAI contract
         // makes the id retrievable/continuable as soon as POST returns.
         if let Some(ctx) = persist_ctx {
-            let status = responses_value["status"].as_str().unwrap_or_default().to_string();
+            let status = responses_value["status"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
             if status == "completed" || status == "incomplete" {
                 let turn = ctx.into_turn(
                     &status,
-                    responses_value["output"].as_array().cloned().unwrap_or_default(),
+                    responses_value["output"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default(),
                     responses_value.clone(),
                 );
                 if let Err(e) = state.response_store.persist_turn(turn).await {
@@ -6195,14 +7282,20 @@ pub async fn get_response(
     axum::extract::Path(response_id): axum::extract::Path<String>,
 ) -> Result<axum::response::Response, ResponsesErrorReply> {
     let identity = auth.identity();
-    match state.response_store.get(&response_id, &identity.key_hash).await {
+    match state
+        .response_store
+        .get(&response_id, &identity.key_hash)
+        .await
+    {
         Ok(Some(json)) => Ok(Json(json).into_response()),
-        Ok(None) => Err(ResponsesErrorReply(GatewayError::ResponseNotFound(response_id))),
+        Ok(None) => Err(ResponsesErrorReply(GatewayError::ResponseNotFound(
+            response_id,
+        ))),
         // Disabled is the documented uniform-404 case (no existence leak),
         // not a 500 — matches the doc comment on this handler.
-        Err(boom_responses::ResponseStoreError::Disabled) => {
-            Err(ResponsesErrorReply(GatewayError::ResponseNotFound(response_id)))
-        }
+        Err(boom_responses::ResponseStoreError::Disabled) => Err(ResponsesErrorReply(
+            GatewayError::ResponseNotFound(response_id),
+        )),
         Err(e) => Err(ResponsesErrorReply(GatewayError::InternalError(format!(
             "response store: {e}"
         )))),
@@ -6293,7 +7386,13 @@ fn sse_responses_extractor(
                         .pointer("/response/incomplete_details/reason")
                         .and_then(|r| r.as_str())
                         .map(String::from)
-                        .map(|r| if r == "max_output_tokens" { "length".to_string() } else { r });
+                        .map(|r| {
+                            if r == "max_output_tokens" {
+                                "length".to_string()
+                            } else {
+                                r
+                            }
+                        });
                     // incomplete IS terminal even without a reason — default
                     // to "length" so the wrapper marks Finished, not Truncated.
                     Some(ChunkDelta {
@@ -6525,7 +7624,10 @@ fn sse_anthropic_extractor(
                 // Anthropic mid-stream error event: surface as the failure
                 // sentinel (same mislabel fix as the chat/responses paths).
                 "error" => {
-                    let err = v.get("error").cloned().unwrap_or_else(|| serde_json::json!({}));
+                    let err = v
+                        .get("error")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
                     Some(ChunkDelta {
                         content: None,
                         finish_reason: None,
@@ -6547,11 +7649,21 @@ fn sse_anthropic_extractor(
                         "text_delta" => (
                             delta.and_then(|d| d.get("text")).and_then(|t| t.as_str()),
                             None,
-                            if std::mem::replace(&mut in_thinking, false) { Some(THINKING_CLOSE) } else { None },
+                            if std::mem::replace(&mut in_thinking, false) {
+                                Some(THINKING_CLOSE)
+                            } else {
+                                None
+                            },
                         ),
                         "thinking_delta" => (
-                            delta.and_then(|d| d.get("thinking")).and_then(|t| t.as_str()),
-                            if !std::mem::replace(&mut in_thinking, true) { Some(THINKING_OPEN) } else { None },
+                            delta
+                                .and_then(|d| d.get("thinking"))
+                                .and_then(|t| t.as_str()),
+                            if !std::mem::replace(&mut in_thinking, true) {
+                                Some(THINKING_OPEN)
+                            } else {
+                                None
+                            },
                             None,
                         ),
                         _ => return None,
@@ -6613,10 +7725,7 @@ fn sse_anthropic_extractor(
                     if let Some(id) = v.pointer("/message/id").and_then(|i| i.as_str()) {
                         note_streamed_response_id(&response_id_slot, id);
                     }
-                    let usage = v
-                        .get("message")
-                        .and_then(|m| m.get("usage"))
-                        .cloned();
+                    let usage = v.get("message").and_then(|m| m.get("usage")).cloned();
                     if usage.is_some() {
                         Some(ChunkDelta {
                             content: None,
@@ -6639,27 +7748,24 @@ fn sse_anthropic_extractor(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_gateway_headers, compose_gateway_headers, done_sse_item,
-        extract_user_tags, forward_client_headers, insert_header_ci, is_vip_key,
-        new_streamed_response_id_slot, parse_traceparent, preferred_stream_usage,
-        sse_anthropic_extractor, sse_raw_data_extractor, sse_stream_from_chat_stream,
-        stamp_gen_ai_request_params, stamp_gen_ai_usage_attrs, stamp_provider_attribution,
-        stamp_response_metadata, stamp_responses_nonstream_metadata, stamp_streamed_response_id, mark_trace_error,
-        PreferredUsage, UsageTracker, UsageTrackerState, UserTags,
-        note_stream_chunk_meta, note_stream_response_id,
-        LoggedStream, StreamMetaTracker, stream_failure_sink,
-        stream_finish_reasons, StreamMetaState,
-trace_export_eligible,
-upstream_child_trace_context,
+        build_gateway_headers, compose_gateway_headers, done_sse_item, extract_user_tags,
+        forward_client_headers, insert_header_ci, is_vip_key, mark_trace_error,
+        new_streamed_response_id_slot, note_stream_chunk_meta, note_stream_response_id,
+        parse_traceparent, preferred_stream_usage, sse_anthropic_extractor, sse_raw_data_extractor,
+        sse_stream_from_chat_stream, stamp_gen_ai_request_params, stamp_gen_ai_usage_attrs,
+        stamp_provider_attribution, stamp_response_metadata, stamp_responses_nonstream_metadata,
+        stamp_streamed_response_id, stream_failure_sink, stream_finish_reasons,
+        trace_export_eligible, upstream_child_trace_context, LoggedStream, PreferredUsage,
+        StreamMetaState, StreamMetaTracker, UsageTracker, UsageTrackerState, UserTags,
     };
     use axum::http::{HeaderMap, HeaderName, HeaderValue};
+    use boom_core::trace::SpanAttributeValue;
     use boom_core::types::{
         ChatStream, ChatStreamChunk, FunctionCallDelta, MessageRole, PromptTokensDetails,
         StreamChoice, StreamDelta, StreamUsage, ToolCallDelta, Usage,
     };
     use boom_core::GatewayError;
     use boom_core::TraceApi;
-    use boom_core::trace::SpanAttributeValue;
     use boom_promptlog::{LogPhase, PromptLogEntry, PromptLogStream};
     use futures::StreamExt;
     use serde_json::json;
@@ -6798,7 +7904,10 @@ trace:
             std::time::Instant::now(),
         )
         .expect("prep ok");
-        assert!(prep.body.is_some(), "trace-only mode must construct the shared body");
+        assert!(
+            prep.body.is_some(),
+            "trace-only mode must construct the shared body"
+        );
         assert!(prep.req_body.is_none(), "prompt log stays off");
         assert!(!prep.prompt_log_should);
     }
@@ -6866,7 +7975,10 @@ trace:
         .expect("prep ok");
         assert!(!prep.prompt_log_should, "key is excluded from prompt log");
         assert!(prep.req_body.is_none());
-        assert!(prep.body.is_some(), "trace body capture is key-exclusion-agnostic");
+        assert!(
+            prep.body.is_some(),
+            "trace body capture is key-exclusion-agnostic"
+        );
     }
 
     fn user_tag_settings(headers: &[&str]) -> Vec<String> {
@@ -6885,13 +7997,20 @@ trace:
     }
 
     fn tags(a: Option<&str>, b: Option<&str>, c: Option<&str>) -> UserTags {
-        [a.map(String::from), b.map(String::from), c.map(String::from)]
+        [
+            a.map(String::from),
+            b.map(String::from),
+            c.map(String::from),
+        ]
     }
 
     #[test]
     fn user_tag_unconfigured_returns_all_none() {
         let headers = headers_with(&[("x-user-tag", "demo_user")]);
-        assert_eq!(extract_user_tags(&user_tag_settings(&[]), &headers), tags(None, None, None));
+        assert_eq!(
+            extract_user_tags(&user_tag_settings(&[]), &headers),
+            tags(None, None, None)
+        );
     }
 
     #[test]
@@ -6900,38 +8019,50 @@ trace:
         // header lookup is case-insensitive. Only the value is stored.
         let settings = user_tag_settings(&["X-User-Tag"]);
         let headers = headers_with(&[("x-USER-TAG", "demo_user")]);
-        assert_eq!(extract_user_tags(&settings, &headers), tags(Some("demo_user"), None, None));
+        assert_eq!(
+            extract_user_tags(&settings, &headers),
+            tags(Some("demo_user"), None, None)
+        );
     }
 
     #[test]
     fn user_tag_missing_header_leaves_slot_null() {
         let settings = user_tag_settings(&["X-User-Tag"]);
         let headers = headers_with(&[("x-other", "demo_peer")]);
-        assert_eq!(extract_user_tags(&settings, &headers), tags(None, None, None));
+        assert_eq!(
+            extract_user_tags(&settings, &headers),
+            tags(None, None, None)
+        );
     }
 
     #[test]
     fn user_tag_blank_value_leaves_slot_null() {
         let settings = user_tag_settings(&["X-User-Tag"]);
         let headers = headers_with(&[("x-user-tag", "   ")]);
-        assert_eq!(extract_user_tags(&settings, &headers), tags(None, None, None));
+        assert_eq!(
+            extract_user_tags(&settings, &headers),
+            tags(None, None, None)
+        );
     }
 
     #[test]
     fn user_tag_empty_config_string_leaves_slots_null() {
         let settings = user_tag_settings(&["  "]);
         let headers = headers_with(&[("x-user-tag", "demo_user")]);
-        assert_eq!(extract_user_tags(&settings, &headers), tags(None, None, None));
+        assert_eq!(
+            extract_user_tags(&settings, &headers),
+            tags(None, None, None)
+        );
     }
 
     #[test]
     fn user_tag_joins_repeated_headers_with_comma() {
         let settings = user_tag_settings(&["X-User-Tag"]);
-        let headers = headers_with(&[
-            ("x-user-tag", "demo_user"),
-            ("x-user-tag", "demo_peer"),
-        ]);
-        assert_eq!(extract_user_tags(&settings, &headers), tags(Some("demo_user,demo_peer"), None, None));
+        let headers = headers_with(&[("x-user-tag", "demo_user"), ("x-user-tag", "demo_peer")]);
+        assert_eq!(
+            extract_user_tags(&settings, &headers),
+            tags(Some("demo_user,demo_peer"), None, None)
+        );
     }
 
     #[test]
@@ -6944,7 +8075,10 @@ trace:
             ("x-user-tag", "hello"),
             ("x-request-id", "321"),
         ]);
-        assert_eq!(extract_user_tags(&settings, &headers), tags(Some("hello"), Some("321"), Some("world")));
+        assert_eq!(
+            extract_user_tags(&settings, &headers),
+            tags(Some("hello"), Some("321"), Some("world"))
+        );
     }
 
     #[test]
@@ -6956,7 +8090,10 @@ trace:
             ("c-hdr", "3"),
             ("d-hdr", "4"),
         ]);
-        assert_eq!(extract_user_tags(&settings, &headers), tags(Some("1"), Some("2"), Some("3")));
+        assert_eq!(
+            extract_user_tags(&settings, &headers),
+            tags(Some("1"), Some("2"), Some("3"))
+        );
     }
 
     #[test]
@@ -6965,7 +8102,10 @@ trace:
         // so later values stay in their configured positions.
         let settings = user_tag_settings(&["A-Hdr", "B-Hdr", "C-Hdr"]);
         let headers = headers_with(&[("a-hdr", "1"), ("c-hdr", "3")]);
-        assert_eq!(extract_user_tags(&settings, &headers), tags(Some("1"), None, Some("3")));
+        assert_eq!(
+            extract_user_tags(&settings, &headers),
+            tags(Some("1"), None, Some("3"))
+        );
     }
 
     #[test]
@@ -6973,7 +8113,10 @@ trace:
         let settings = user_tag_settings(&["X-User-Tag"]);
         let long = "a".repeat(300);
         let headers = headers_with(&[("x-user-tag", long.as_str())]);
-        assert_eq!(extract_user_tags(&settings, &headers), tags(Some(&"a".repeat(256)), None, None));
+        assert_eq!(
+            extract_user_tags(&settings, &headers),
+            tags(Some(&"a".repeat(256)), None, None)
+        );
     }
 
     #[test]
@@ -6983,7 +8126,10 @@ trace:
         let settings = user_tag_settings(&["X-User-Tag"]);
         let long = "中".repeat(86);
         let headers = headers_with(&[("x-user-tag", long.as_str())]);
-        assert_eq!(extract_user_tags(&settings, &headers), tags(Some(&"中".repeat(85)), None, None));
+        assert_eq!(
+            extract_user_tags(&settings, &headers),
+            tags(Some(&"中".repeat(85)), None, None)
+        );
     }
 
     #[test]
@@ -6991,7 +8137,10 @@ trace:
         // Spaces make an invalid header name — from_bytes rejects it.
         let settings = user_tag_settings(&["Bad Header Name"]);
         let headers = headers_with(&[("x-user-tag", "demo_user")]);
-        assert_eq!(extract_user_tags(&settings, &headers), tags(None, None, None));
+        assert_eq!(
+            extract_user_tags(&settings, &headers),
+            tags(None, None, None)
+        );
     }
 
     #[test]
@@ -7027,25 +8176,37 @@ trace:
     #[test]
     fn headers_enabled_vip_gives_100() {
         let headers = build_gateway_headers(true, true, "/v1/chat/completions", false);
-        assert_eq!(headers.get("X-Gateway-Priority").map(String::as_str), Some("100"));
+        assert_eq!(
+            headers.get("X-Gateway-Priority").map(String::as_str),
+            Some("100")
+        );
     }
 
     #[test]
     fn headers_enabled_normal_gives_0() {
         let headers = build_gateway_headers(false, true, "/v1/chat/completions", false);
-        assert_eq!(headers.get("X-Gateway-Priority").map(String::as_str), Some("0"));
+        assert_eq!(
+            headers.get("X-Gateway-Priority").map(String::as_str),
+            Some("0")
+        );
     }
 
     #[test]
     fn headers_disabled_vip_is_empty() {
         let headers = build_gateway_headers(true, false, "/v1/chat/completions", false);
-        assert!(headers.is_empty(), "no header should be injected when disabled");
+        assert!(
+            headers.is_empty(),
+            "no header should be injected when disabled"
+        );
     }
 
     #[test]
     fn headers_disabled_normal_is_empty() {
         let headers = build_gateway_headers(false, false, "/v1/chat/completions", false);
-        assert!(headers.is_empty(), "no header should be injected when disabled");
+        assert!(
+            headers.is_empty(),
+            "no header should be injected when disabled"
+        );
     }
 
     #[test]
@@ -7096,8 +8257,14 @@ trace:
         let client = header_map(&[("user-agent", "my-app/1.0"), ("x-custom", "abc")]);
         let wl = vec!["user-agent".to_string()];
         let out = forward_client_headers(&client, &wl);
-        assert_eq!(out.get("user-agent").map(String::as_str), Some("my-app/1.0"));
-        assert!(!out.contains_key("x-custom"), "non-whitelisted header dropped");
+        assert_eq!(
+            out.get("user-agent").map(String::as_str),
+            Some("my-app/1.0")
+        );
+        assert!(
+            !out.contains_key("x-custom"),
+            "non-whitelisted header dropped"
+        );
     }
 
     #[test]
@@ -7119,10 +8286,7 @@ trace:
         // (pre-lowercased) incoming name, and the forwarded key keeps the
         // whitelist spelling. Regression: entries used verbatim never
         // matched, silently dropping the header.
-        let client = header_map(&[
-            ("x-request-id", "req-123"),
-            ("X-Custom-Header", "abc"),
-        ]);
+        let client = header_map(&[("x-request-id", "req-123"), ("X-Custom-Header", "abc")]);
         let wl = vec!["X-Request-Id".to_string(), "x-custom-header".to_string()];
         let out = forward_client_headers(&client, &wl);
         assert_eq!(out.get("X-Request-Id").map(String::as_str), Some("req-123"));
@@ -7137,7 +8301,10 @@ trace:
         let client = header_map(&[("x-gateway-priority", "100")]);
         let wl = vec!["x-gateway-priority".to_string()];
         let out = forward_client_headers(&client, &wl);
-        assert!(out.is_empty(), "x-gateway-* must be hard-blocked even if whitelisted");
+        assert!(
+            out.is_empty(),
+            "x-gateway-* must be hard-blocked even if whitelisted"
+        );
     }
 
     #[test]
@@ -7145,7 +8312,10 @@ trace:
         let client = header_map(&[("x-boom-client-type", "spoofed")]);
         let wl = vec!["x-boom-client-type".to_string()];
         let out = forward_client_headers(&client, &wl);
-        assert!(out.is_empty(), "x-boom-* must be hard-blocked even if whitelisted");
+        assert!(
+            out.is_empty(),
+            "x-boom-* must be hard-blocked even if whitelisted"
+        );
     }
 
     #[test]
@@ -7168,7 +8338,10 @@ trace:
             "surrogate-key".to_string(),
         ];
         let out = forward_client_headers(&client, &wl);
-        assert!(out.is_empty(), "auth/session/surrogate names must be hard-blocked");
+        assert!(
+            out.is_empty(),
+            "auth/session/surrogate names must be hard-blocked"
+        );
     }
 
     #[test]
@@ -7181,10 +8354,7 @@ trace:
             ("user-agent", "my-app/1.0"),
             ("x-gateway-priority", "100"), // client attempts to spoof VIP
         ]);
-        let wl = vec![
-            "user-agent".to_string(),
-            "X-Gateway-Priority".to_string(),
-        ];
+        let wl = vec!["user-agent".to_string(), "X-Gateway-Priority".to_string()];
         let out = compose_gateway_headers(
             &client,
             &wl,
@@ -7195,7 +8365,10 @@ trace:
             /* client_type_enabled */ false,
         );
         // Client UA forwarded under the whitelist entry's spelling.
-        assert_eq!(out.get("user-agent").map(String::as_str), Some("my-app/1.0"));
+        assert_eq!(
+            out.get("user-agent").map(String::as_str),
+            Some("my-app/1.0")
+        );
         // Gateway value wins over the client spoof attempt, under the
         // gateway-emitted spelling, with no case-variant duplicate left over.
         assert_eq!(
@@ -7218,8 +8391,15 @@ trace:
         let mut map = std::collections::HashMap::new();
         map.insert("Traceparent".to_string(), "client-value".to_string());
         insert_header_ci(&mut map, "traceparent", "gateway-value".to_string());
-        assert_eq!(map.len(), 1, "case-variant twin must be replaced, not duplicated");
-        assert_eq!(map.get("traceparent").map(String::as_str), Some("gateway-value"));
+        assert_eq!(
+            map.len(),
+            1,
+            "case-variant twin must be replaced, not duplicated"
+        );
+        assert_eq!(
+            map.get("traceparent").map(String::as_str),
+            Some("gateway-value")
+        );
     }
 
     #[test]
@@ -7246,7 +8426,10 @@ trace:
         );
         // Deployment custom beat the client pass under its own spelling.
         assert_eq!(out.get("X-Shared").map(String::as_str), Some("deployment"));
-        assert!(!out.contains_key("x-shared"), "client-spelled twin must not remain");
+        assert!(
+            !out.contains_key("x-shared"),
+            "client-spelled twin must not remain"
+        );
         // Deployment-only header passes through untouched.
         assert_eq!(out.get("X-Deploy-Only").map(String::as_str), Some("yes"));
         // Gateway-injected priority is present alongside.
@@ -7356,10 +8539,8 @@ trace:
     fn gen_ai_request_params_stamped_on_span() {
         let registry = boom_trace::TraceRegistry::new();
         registry.set_enabled_for_test(true);
-        let w3c = parse_traceparent(
-            "00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01",
-        )
-        .unwrap();
+        let w3c =
+            parse_traceparent("00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01").unwrap();
         let guard = boom_trace::TraceGuard::start(
             registry.clone(),
             "req-params".to_string(),
@@ -7386,12 +8567,7 @@ trace:
         let attrs = registry
             .with_span_mut("req-params", |s| s.attributes.clone())
             .expect("span alive");
-        let get = |key: &str| {
-            attrs
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-        };
+        let get = |key: &str| attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         use boom_core::trace::SpanAttributeValue as V;
         assert_eq!(get("gen_ai.request.max_tokens"), Some(V::Int(4096)));
         assert_eq!(get("gen_ai.request.temperature"), Some(V::Double(0.7)));
@@ -7403,7 +8579,10 @@ trace:
             get("gen_ai.usage.cache_read.input_tokens"),
             Some(V::Int(64))
         );
-        assert_eq!(get("gen_ai.usage.cache_write.input_tokens"), Some(V::Int(32)));
+        assert_eq!(
+            get("gen_ai.usage.cache_write.input_tokens"),
+            Some(V::Int(32))
+        );
         assert_eq!(get("gen_ai.usage.cache_creation.input_tokens"), None);
         assert_eq!(
             get("gen_ai.usage.reasoning.output_tokens"),
@@ -7412,13 +8591,14 @@ trace:
         drop(guard);
     }
 
-    fn traced_guard_with_stream(request_id: &str, is_stream: bool) -> (Arc<boom_trace::TraceRegistry>, boom_trace::TraceGuard) {
+    fn traced_guard_with_stream(
+        request_id: &str,
+        is_stream: bool,
+    ) -> (Arc<boom_trace::TraceRegistry>, boom_trace::TraceGuard) {
         let registry = boom_trace::TraceRegistry::new();
         registry.set_enabled_for_test(true);
-        let w3c = parse_traceparent(
-            "00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01",
-        )
-        .unwrap();
+        let w3c =
+            parse_traceparent("00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01").unwrap();
         let guard = boom_trace::TraceGuard::start(
             registry.clone(),
             request_id.to_string(),
@@ -7437,7 +8617,9 @@ trace:
         traced_guard_with_stream(request_id, false)
     }
 
-    fn traced_stream_guard(request_id: &str) -> (Arc<boom_trace::TraceRegistry>, boom_trace::TraceGuard) {
+    fn traced_stream_guard(
+        request_id: &str,
+    ) -> (Arc<boom_trace::TraceRegistry>, boom_trace::TraceGuard) {
         traced_guard_with_stream(request_id, true)
     }
 
@@ -7448,7 +8630,10 @@ trace:
         registry.with_span_mut("req-empty-response-meta", |span| {
             assert_eq!(span.response_model, None);
             assert!(!span.attributes.iter().any(|(key, _)| {
-                matches!(key.as_str(), "gen_ai.response.id" | "gen_ai.response.finish_reasons")
+                matches!(
+                    key.as_str(),
+                    "gen_ai.response.id" | "gen_ai.response.finish_reasons"
+                )
             }));
         });
     }
@@ -7579,11 +8764,20 @@ trace:
             usage: None,
             raw_data: None,
         };
-        let stream: ChatStream = Box::pin(futures::stream::iter(vec![Ok(chunk), Ok(terminal_chunk())]));
-        let sse = sse_stream_from_chat_stream(stream, UsageTracker::default(), StreamMetaTracker::default());
+        let stream: ChatStream =
+            Box::pin(futures::stream::iter(vec![Ok(chunk), Ok(terminal_chunk())]));
+        let sse = sse_stream_from_chat_stream(
+            stream,
+            UsageTracker::default(),
+            StreamMetaTracker::default(),
+        );
 
-        let items: Vec<_> = sse.collect::<Vec<Result<_, Infallible>>>().await
-            .into_iter().map(|r| r.unwrap()).collect();
+        let items: Vec<_> = sse
+            .collect::<Vec<Result<_, Infallible>>>()
+            .await
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
         assert!(!items.is_empty());
         let last = items.last().unwrap();
         assert_eq!(last.json_data, "[DONE]");
@@ -7620,18 +8814,29 @@ trace:
 
         // Incremental fragments including a self-contained trailing fragment
         // must be forwarded verbatim, in order — no buffering, no flush chunk.
-        let fragments = ["{\"na", "me\": \"get_", "weather\", \"city\": \"BJ\"}", "{}"];
-        let mut chunks: Vec<Result<ChatStreamChunk, GatewayError>> = fragments
-            .iter()
-            .map(|a| Ok(tool_chunk(a, None)))
-            .collect();
+        let fragments = [
+            "{\"na",
+            "me\": \"get_",
+            "weather\", \"city\": \"BJ\"}",
+            "{}",
+        ];
+        let mut chunks: Vec<Result<ChatStreamChunk, GatewayError>> =
+            fragments.iter().map(|a| Ok(tool_chunk(a, None))).collect();
         chunks.push(Ok(tool_chunk("", Some("tool_calls"))));
 
         let stream: ChatStream = Box::pin(futures::stream::iter(chunks));
-        let sse = sse_stream_from_chat_stream(stream, UsageTracker::default(), StreamMetaTracker::default());
+        let sse = sse_stream_from_chat_stream(
+            stream,
+            UsageTracker::default(),
+            StreamMetaTracker::default(),
+        );
 
-        let items: Vec<_> = sse.collect::<Vec<Result<_, Infallible>>>().await
-            .into_iter().map(|r| r.unwrap()).collect();
+        let items: Vec<_> = sse
+            .collect::<Vec<Result<_, Infallible>>>()
+            .await
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
         // N data chunks + [DONE]; no injected flush chunk.
         assert_eq!(items.len(), fragments.len() + 2);
 
@@ -7646,7 +8851,8 @@ trace:
                 .unwrap_or("");
             assert_eq!(args, *expected, "fragment {} reordered or altered", i);
         }
-        let finish_chunk: ChatStreamChunk = serde_json::from_str(&items[fragments.len()].json_data).unwrap();
+        let finish_chunk: ChatStreamChunk =
+            serde_json::from_str(&items[fragments.len()].json_data).unwrap();
         assert_eq!(
             finish_chunk.choices[0].finish_reason.as_deref(),
             Some("tool_calls")
@@ -7678,12 +8884,14 @@ trace:
             usage: None,
             raw_data: None,
         };
-        let chunks: Vec<Result<ChatStreamChunk, GatewayError>> = vec![
-            Ok(text_chunk("Hi", None)),
-            Ok(text_chunk("", Some("stop"))),
-        ];
+        let chunks: Vec<Result<ChatStreamChunk, GatewayError>> =
+            vec![Ok(text_chunk("Hi", None)), Ok(text_chunk("", Some("stop")))];
         let stream: ChatStream = Box::pin(futures::stream::iter(chunks));
-        let sse = sse_stream_from_chat_stream(stream, UsageTracker::default(), StreamMetaTracker::default());
+        let sse = sse_stream_from_chat_stream(
+            stream,
+            UsageTracker::default(),
+            StreamMetaTracker::default(),
+        );
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let req = PromptLogEntry::new_request(
@@ -7744,7 +8952,10 @@ trace:
     #[test]
     fn stream_finish_reasons_markerless_is_interrupted() {
         let meta = StreamMetaState::default();
-        assert_eq!(stream_finish_reasons(&meta), vec!["interrupted".to_string()]);
+        assert_eq!(
+            stream_finish_reasons(&meta),
+            vec!["interrupted".to_string()]
+        );
     }
 
     #[test]
@@ -7805,10 +9016,18 @@ trace:
             Ok(text_chunk("c")),
             Ok(terminal_chunk()),
         ]));
-        let sse = sse_stream_from_chat_stream(stream, UsageTracker::default(), StreamMetaTracker::default());
+        let sse = sse_stream_from_chat_stream(
+            stream,
+            UsageTracker::default(),
+            StreamMetaTracker::default(),
+        );
 
-        let items: Vec<_> = sse.collect::<Vec<Result<_, Infallible>>>().await
-            .into_iter().map(|r| r.unwrap()).collect();
+        let items: Vec<_> = sse
+            .collect::<Vec<Result<_, Infallible>>>()
+            .await
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
         assert_eq!(items.len(), 5);
         for (i, expected) in ["a", "b", "c", ""].iter().enumerate() {
             let chunk: ChatStreamChunk = serde_json::from_str(&items[i].json_data).unwrap();
@@ -7820,13 +9039,24 @@ trace:
 
     #[tokio::test]
     async fn stream_emits_done_sentinel_after_error() {
-        let stream: ChatStream = Box::pin(futures::stream::iter(vec![
-            Err(GatewayError::UpstreamError { status: 500, message: "boom".into() }),
-        ]));
-        let sse = sse_stream_from_chat_stream(stream, UsageTracker::default(), StreamMetaTracker::default());
+        let stream: ChatStream = Box::pin(futures::stream::iter(vec![Err(
+            GatewayError::UpstreamError {
+                status: 500,
+                message: "boom".into(),
+            },
+        )]));
+        let sse = sse_stream_from_chat_stream(
+            stream,
+            UsageTracker::default(),
+            StreamMetaTracker::default(),
+        );
 
-        let items: Vec<_> = sse.collect::<Vec<Result<_, Infallible>>>().await
-            .into_iter().map(|r| r.unwrap()).collect();
+        let items: Vec<_> = sse
+            .collect::<Vec<Result<_, Infallible>>>()
+            .await
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
         assert_eq!(items.len(), 2);
         let error_body: serde_json::Value = serde_json::from_str(&items[0].json_data).unwrap();
         assert!(error_body.get("error").is_some());
@@ -7840,7 +9070,12 @@ trace:
     }
 
     fn empty_stream_delta() -> StreamDelta {
-        StreamDelta { role: None, content: None, tool_calls: None, reasoning_content: None }
+        StreamDelta {
+            role: None,
+            content: None,
+            tool_calls: None,
+            reasoning_content: None,
+        }
     }
 
     fn stream_meta_chunk(delta: StreamDelta) -> ChatStreamChunk {
@@ -7849,7 +9084,11 @@ trace:
             object: "chat.completion.chunk".to_string(),
             created: 0,
             model: "actual-model".to_string(),
-            choices: vec![StreamChoice { index: 0, delta, finish_reason: None }],
+            choices: vec![StreamChoice {
+                index: 0,
+                delta,
+                finish_reason: None,
+            }],
             usage: None,
             raw_data: None,
         }
@@ -7861,31 +9100,49 @@ trace:
         note_stream_response_id(&tracker, "msg_real");
         let mut first = stream_meta_chunk(StreamDelta {
             content: Some("hello".to_string()),
-            ..StreamDelta { role: None, content: None, tool_calls: None, reasoning_content: None }
+            ..StreamDelta {
+                role: None,
+                content: None,
+                tool_calls: None,
+                reasoning_content: None,
+            }
         });
         first.id = "chatcmpl-not-used".to_string();
         first.choices[0].finish_reason = Some("stop".to_string());
         note_stream_chunk_meta(&tracker, &first);
         note_stream_response_id(&tracker, "msg_later");
-        let mut second = stream_meta_chunk(StreamDelta { role: None, content: None, tool_calls: None, reasoning_content: None });
+        let mut second = stream_meta_chunk(StreamDelta {
+            role: None,
+            content: None,
+            tool_calls: None,
+            reasoning_content: None,
+        });
         second.model = "later-model".to_string();
         second.choices[0].finish_reason = Some("length".to_string());
         note_stream_chunk_meta(&tracker, &second);
         let state = tracker.lock().unwrap();
         assert_eq!(state.response_id.as_deref(), Some("msg_real"));
         assert_eq!(state.response_model.as_deref(), Some("actual-model"));
-        assert_eq!(state.finish_reasons.get(&0).map(String::as_str), Some("stop"));
+        assert_eq!(
+            state.finish_reasons.get(&0).map(String::as_str),
+            Some("stop")
+        );
         drop(state);
 
         let responses_tracker = StreamMetaTracker::default();
         note_stream_response_id(&responses_tracker, "resp_real");
-        assert_eq!(responses_tracker.lock().unwrap().response_id.as_deref(), Some("resp_real"));
+        assert_eq!(
+            responses_tracker.lock().unwrap().response_id.as_deref(),
+            Some("resp_real")
+        );
     }
 
     #[tokio::test]
     async fn openai_producer_records_stable_stream_error() {
         let tracker = StreamMetaTracker::default();
-        let stream: ChatStream = Box::pin(futures::stream::iter(vec![Err(GatewayError::UpstreamTimeout)]));
+        let stream: ChatStream = Box::pin(futures::stream::iter(vec![Err(
+            GatewayError::UpstreamTimeout,
+        )]));
         let sse = sse_stream_from_chat_stream(stream, UsageTracker::default(), tracker.clone());
         let _items: Vec<_> = sse.collect::<Vec<Result<_, Infallible>>>().await;
         let state = tracker.lock().unwrap();
@@ -8056,7 +9313,10 @@ trace:
         assert_eq!(attempts[1].attempt, 2);
         assert_eq!(attempts[0].provider, "openai");
         assert_eq!(attempts[1].provider, "azure");
-        assert_eq!(attempts[0].request_body.as_deref(), Some(r#"{"model":"m1"}"#));
+        assert_eq!(
+            attempts[0].request_body.as_deref(),
+            Some(r#"{"model":"m1"}"#)
+        );
         assert_eq!(attempts[0].response_body.as_deref(), Some("f1\n\nf2"));
         assert_eq!(attempts[1].response_body, None);
     }
@@ -8069,7 +9329,10 @@ trace:
         let attempts = super::map_raw_attempts(cap.snapshot_attempts(), 0);
 
         assert_eq!(attempts.len(), 1);
-        assert_eq!(attempts[0].request_body, None, "empty body must not become Some(\"\")");
+        assert_eq!(
+            attempts[0].request_body, None,
+            "empty body must not become Some(\"\")"
+        );
         assert_eq!(attempts[0].response_body.as_deref(), Some("only-frames"));
     }
 
@@ -8081,7 +9344,11 @@ trace:
         let attempts = super::map_raw_attempts(cap.snapshot_attempts(), 64);
 
         let body = attempts[0].request_body.as_deref().expect("body kept");
-        assert!(body.len() <= 64, "request body retained {} bytes", body.len());
+        assert!(
+            body.len() <= 64,
+            "request body retained {} bytes",
+            body.len()
+        );
         assert!(body.is_char_boundary(body.len()));
     }
 
@@ -8094,9 +9361,19 @@ trace:
 
         let attempts = super::map_raw_attempts(cap.snapshot_attempts(), 5);
 
-        let response = attempts[0].response_body.as_deref().expect("joined frames kept");
-        assert!(response.len() <= 5, "response join retained {} bytes", response.len());
-        assert!(response.starts_with("f1\n\n"), "SSE separator preserved within the cap");
+        let response = attempts[0]
+            .response_body
+            .as_deref()
+            .expect("joined frames kept");
+        assert!(
+            response.len() <= 5,
+            "response join retained {} bytes",
+            response.len()
+        );
+        assert!(
+            response.starts_with("f1\n\n"),
+            "SSE separator preserved within the cap"
+        );
         assert!(response.is_char_boundary(response.len()));
     }
 
@@ -8110,10 +9387,18 @@ trace:
         let attempts = super::map_raw_attempts(cap.snapshot_attempts(), 8);
 
         let body = attempts[0].request_body.as_deref().expect("body kept");
-        assert!(body.len() <= 8, "request body retained {} bytes", body.len());
+        assert!(
+            body.len() <= 8,
+            "request body retained {} bytes",
+            body.len()
+        );
         assert!(body.is_char_boundary(body.len()));
         let response = attempts[0].response_body.as_deref().expect("response kept");
-        assert!(response.len() <= 8, "response body retained {} bytes", response.len());
+        assert!(
+            response.len() <= 8,
+            "response body retained {} bytes",
+            response.len()
+        );
         assert!(response.is_char_boundary(response.len()));
     }
 
@@ -8215,7 +9500,11 @@ trace:
         let attempts = registry
             .with_span_mut(rid, |span| span.upstream_attempts.clone())
             .expect("active span");
-        assert_eq!(attempts.len(), 3, "an unparseable trailing attempt is still recorded");
+        assert_eq!(
+            attempts.len(),
+            3,
+            "an unparseable trailing attempt is still recorded"
+        );
         assert_eq!(
             attempts.iter().map(|a| a.attempt).collect::<Vec<_>>(),
             vec![1, 2, 3]
@@ -8242,9 +9531,17 @@ trace:
             .expect("active span");
         assert_eq!(attempts.len(), 1);
         let request = attempts[0].request_body.as_deref().expect("request kept");
-        assert!(request.len() <= 64, "request body retained {} bytes", request.len());
+        assert!(
+            request.len() <= 64,
+            "request body retained {} bytes",
+            request.len()
+        );
         let response = attempts[0].response_body.as_deref().expect("response kept");
-        assert!(response.len() <= 64, "response body retained {} bytes", response.len());
+        assert!(
+            response.len() <= 64,
+            "response body retained {} bytes",
+            response.len()
+        );
     }
 
     #[test]
@@ -8265,7 +9562,10 @@ trace:
         let attempts = registry
             .with_span_mut(rid, |span| span.upstream_attempts.clone())
             .expect("active span");
-        assert!(attempts[0].request_body.as_deref().is_some_and(|body| body.len() <= 64));
+        assert!(attempts[0]
+            .request_body
+            .as_deref()
+            .is_some_and(|body| body.len() <= 64));
     }
 
     #[tokio::test]
@@ -8449,7 +9749,10 @@ trace:
         assert_eq!(child.parent_span_id, gateway_span_id);
         assert!(child.sampled);
         assert_ne!(child.trace_id, [0u8; 16], "synthetic trace id is non-zero");
-        assert_ne!(child.parent_span_id, [0u8; 8], "gateway span id is non-zero");
+        assert_ne!(
+            child.parent_span_id, [0u8; 8],
+            "gateway span id is non-zero"
+        );
     }
 
     #[test]

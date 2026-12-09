@@ -22,10 +22,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use boom_core::OtlpConfig;
 use boom_core::trace::{ProbeResult, SpanAttributeValue};
-use boom_trace::otlp_export::TraceExporter;
+use boom_core::OtlpConfig;
 use boom_trace::otlp_export::convert_span_to_resource_spans;
+use boom_trace::otlp_export::TraceExporter;
 use boom_trace::{parse_traceparent, synthetic_context, RequestSpan, UpstreamAttempt};
 use opentelemetry_proto::tonic::common::v1::any_value::Value as OtlpAnyValue;
 use wiremock::matchers::{method, path};
@@ -74,11 +74,15 @@ fn make_span(req_id: &str) -> RequestSpan {
 }
 
 fn traces_ok() -> Mock {
-    Mock::given(method("POST")).and(path("/v1/traces")).respond_with(ResponseTemplate::new(200))
+    Mock::given(method("POST"))
+        .and(path("/v1/traces"))
+        .respond_with(ResponseTemplate::new(200))
 }
 
 fn traces_500() -> Mock {
-    Mock::given(method("POST")).and(path("/v1/traces")).respond_with(ResponseTemplate::new(500))
+    Mock::given(method("POST"))
+        .and(path("/v1/traces"))
+        .respond_with(ResponseTemplate::new(500))
 }
 
 /// 轮询直到 server 收到 ≥ n 个请求（超时 false）。
@@ -94,7 +98,9 @@ async fn wait_for_requests(server: &MockServer, n: usize, timeout_ms: u64) -> bo
 }
 
 fn has_header(req: &wiremock::Request, name: &str) -> bool {
-    req.headers.keys().any(|k| k.as_str().eq_ignore_ascii_case(name))
+    req.headers
+        .keys()
+        .any(|k| k.as_str().eq_ignore_ascii_case(name))
 }
 
 /// 可切换状态的响应器：fail=true → 500，false → 200 并计数成功响应
@@ -109,7 +115,8 @@ impl Respond for ToggleRespond {
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             ResponseTemplate::new(500)
         } else {
-            self.successes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.successes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             ResponseTemplate::new(200)
         }
     }
@@ -153,7 +160,10 @@ async fn flush_pushes_batch_with_headers() {
 
     let reqs = server.received_requests().await.unwrap();
     assert_eq!(reqs.len(), 1, "one POST carries the whole batch");
-    assert!(has_header(&reqs[0], "x-otlp-key"), "custom OTLP header attached");
+    assert!(
+        has_header(&reqs[0], "x-otlp-key"),
+        "custom OTLP header attached"
+    );
     assert!(has_header(&reqs[0], "content-type"));
     assert!(!reqs[0].body.is_empty(), "protobuf body non-empty");
 
@@ -170,17 +180,28 @@ async fn flush_failure_requeues_and_offline_only_delays() {
     let server = MockServer::start().await;
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let successes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    Mock::given(method("POST")).and(path("/v1/traces"))
-        .respond_with(ToggleRespond { fail: fail.clone(), successes: successes.clone() })
-        .mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/traces"))
+        .respond_with(ToggleRespond {
+            fail: fail.clone(),
+            successes: successes.clone(),
+        })
+        .mount(&server)
+        .await;
     let exp = make_exporter(&server.uri());
 
     exp.enqueue(make_span("r-1"));
     exp.flush().await;
     let snap = exp.status_snapshot();
-    assert_eq!(snap.status, "offline", "3 failed attempts must flip offline");
+    assert_eq!(
+        snap.status, "offline",
+        "3 failed attempts must flip offline"
+    );
     assert_eq!(snap.total_offline_episodes, 1);
-    assert_eq!(snap.dropped_count, 0, "failed batch is re-queued, not dropped");
+    assert_eq!(
+        snap.dropped_count, 0,
+        "failed batch is re-queued, not dropped"
+    );
     assert!(snap.last_failure_ts.is_some());
     assert_eq!(snap.last_recovery_ts, None);
 
@@ -199,16 +220,26 @@ async fn flush_failure_requeues_and_offline_only_delays() {
     assert_eq!(snap.status, "online");
     assert_eq!(snap.total_offline_episodes, 1, "episode count is sticky");
     assert!(snap.last_recovery_ts.is_some());
-    assert_eq!(snap.consecutive_probe_failures, 0, "recovery resets the streak");
+    assert_eq!(
+        snap.consecutive_probe_failures, 0,
+        "recovery resets the streak"
+    );
 
     // 积压（r-1 + r-2 + r-3）一次性推空；成功计数 ≥ 2（probe + flush POST）
     exp.flush().await;
     let pushed = successes.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(pushed >= 2, "probe plus at least one flush POST succeeded, got {pushed}");
+    assert!(
+        pushed >= 2,
+        "probe plus at least one flush POST succeeded, got {pushed}"
+    );
     // 队列已空：再 flush 早退，成功数不再增长
     exp.flush().await;
     assert_eq!(successes.load(std::sync::atomic::Ordering::SeqCst), pushed);
-    assert_eq!(exp.status_snapshot().dropped_count, 0, "nothing was ever dropped");
+    assert_eq!(
+        exp.status_snapshot().dropped_count,
+        0,
+        "nothing was ever dropped"
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════
@@ -225,7 +256,11 @@ async fn probe_failure_counts_streak_without_offline() {
         ProbeResult::Fail { error } => assert!(!error.is_empty()),
         ProbeResult::Ok { .. } => panic!("dead endpoint must fail"),
     }
-    assert_eq!(exp.status_snapshot().status, "online", "probe failure alone stays online");
+    assert_eq!(
+        exp.status_snapshot().status,
+        "online",
+        "probe failure alone stays online"
+    );
     let snap = exp.status_snapshot();
     assert_eq!(snap.consecutive_probe_failures, 1);
     assert!(snap.last_failure_ts.is_some());
@@ -297,7 +332,10 @@ async fn spawn_flush_task_flushes_on_tick() {
     exp.enqueue(make_span("r-1"));
 
     let task = exp.spawn_flush_task();
-    assert!(wait_for_requests(&server, 1, 3_500).await, "ticker must flush the queue");
+    assert!(
+        wait_for_requests(&server, 1, 3_500).await,
+        "ticker must flush the queue"
+    );
     task.abort();
 }
 
@@ -309,9 +347,14 @@ async fn flush_task_probes_and_drains_backlog_on_recovery() {
     let server = MockServer::start().await;
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let successes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    Mock::given(method("POST")).and(path("/v1/traces"))
-        .respond_with(ToggleRespond { fail: fail.clone(), successes: successes.clone() })
-        .mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/traces"))
+        .respond_with(ToggleRespond {
+            fail: fail.clone(),
+            successes: successes.clone(),
+        })
+        .mount(&server)
+        .await;
     let exp = make_exporter(&server.uri());
 
     // 先转 Offline（失败批 requeue 留在队列里）
@@ -328,7 +371,10 @@ async fn flush_task_probes_and_drains_backlog_on_recovery() {
     {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(exp.status_snapshot().consecutive_probe_failures >= 1, "failed probe counted");
+    assert!(
+        exp.status_snapshot().consecutive_probe_failures >= 1,
+        "failed probe counted"
+    );
     assert_eq!(exp.status_snapshot().status, "offline");
 
     // 端点恢复 → 下一 tick 探测成功回 Online，积压真实送达
@@ -342,7 +388,10 @@ async fn flush_task_probes_and_drains_backlog_on_recovery() {
     }
     task.abort();
     let snap = exp.status_snapshot();
-    assert_eq!(snap.status, "online", "probe cycle must bring the exporter back");
+    assert_eq!(
+        snap.status, "online",
+        "probe cycle must bring the exporter back"
+    );
     assert_eq!(snap.consecutive_probe_failures, 0);
     assert_eq!(snap.total_offline_episodes, 1);
     assert!(snap.last_recovery_ts.is_some());
@@ -357,7 +406,10 @@ async fn flush_task_probes_and_drains_backlog_on_recovery() {
 // convert_span_to_resource_spans — 纯映射函数
 // ═════════════════════════════════════════════════════════════════
 
-fn attr<'a>(rs: &'a opentelemetry_proto::tonic::trace::v1::ResourceSpans, key: &str) -> Option<&'a OtlpAnyValue> {
+fn attr<'a>(
+    rs: &'a opentelemetry_proto::tonic::trace::v1::ResourceSpans,
+    key: &str,
+) -> Option<&'a OtlpAnyValue> {
     rs.scope_spans[0].spans[0]
         .attributes
         .iter()
@@ -366,7 +418,10 @@ fn attr<'a>(rs: &'a opentelemetry_proto::tonic::trace::v1::ResourceSpans, key: &
         .and_then(|v| v.value.as_ref())
 }
 
-fn resource_attr(rs: &opentelemetry_proto::tonic::trace::v1::ResourceSpans, key: &str) -> Option<String> {
+fn resource_attr(
+    rs: &opentelemetry_proto::tonic::trace::v1::ResourceSpans,
+    key: &str,
+) -> Option<String> {
     rs.resource
         .as_ref()?
         .attributes
@@ -407,7 +462,11 @@ fn convert_span_maps_ids_status_and_attributes() {
     span.set_attribute("k.bool", SpanAttributeValue::Bool(true));
     span.set_attribute("k.dup", SpanAttributeValue::Int(1));
     span.set_attribute("k.dup", SpanAttributeValue::Int(2)); // 覆盖旧值
-    span.set_llm_request(Arc::new(serde_json::json!({"messages": [{"role": "user", "content": "hello"}]})), 0, false);
+    span.set_llm_request(
+        Arc::new(serde_json::json!({"messages": [{"role": "user", "content": "hello"}]})),
+        0,
+        false,
+    );
     span.finalize_ok(2_000_000_000);
 
     let rs = convert_span_to_resource_spans(&span, &empty_resource(), 0);
@@ -439,13 +498,24 @@ fn convert_span_maps_ids_status_and_attributes() {
         Some(OtlpAnyValue::StringValue(v)) => assert_eq!(v, "demo_model"),
         other => panic!("model wrong: {other:?}"),
     }
-    assert!(matches!(attr(&rs, "boom-gateway.is_stream"), Some(OtlpAnyValue::BoolValue(true))));
-    assert!(matches!(attr(&rs, "gen_ai.request.stream"), Some(OtlpAnyValue::BoolValue(true))));
-    assert!(matches!(attr(&rs, "gen_ai.response.time_to_first_chunk"), Some(OtlpAnyValue::DoubleValue(v)) if (*v - 0.25).abs() < f64::EPSILON));
-    assert!(matches!(attr(&rs, "gen_ai.provider.name"), Some(OtlpAnyValue::StringValue(v)) if v == "demo_provider"));
+    assert!(matches!(
+        attr(&rs, "boom-gateway.is_stream"),
+        Some(OtlpAnyValue::BoolValue(true))
+    ));
+    assert!(matches!(
+        attr(&rs, "gen_ai.request.stream"),
+        Some(OtlpAnyValue::BoolValue(true))
+    ));
+    assert!(
+        matches!(attr(&rs, "gen_ai.response.time_to_first_chunk"), Some(OtlpAnyValue::DoubleValue(v)) if (*v - 0.25).abs() < f64::EPSILON)
+    );
+    assert!(
+        matches!(attr(&rs, "gen_ai.provider.name"), Some(OtlpAnyValue::StringValue(v)) if v == "demo_provider")
+    );
     match attr(&rs, "gen_ai.input.messages") {
         Some(OtlpAnyValue::StringValue(v)) => {
-            let messages: serde_json::Value = serde_json::from_str(v).expect("messages must be JSON text");
+            let messages: serde_json::Value =
+                serde_json::from_str(v).expect("messages must be JSON text");
             assert_eq!(messages[0]["role"], "user", "messages json: {v}");
         }
         other => panic!("gen_ai.input.messages wrong: {other:?}"),
@@ -457,32 +527,61 @@ fn convert_span_maps_ids_status_and_attributes() {
 
     // attribute bag 四类 + 覆盖语义
     assert!(matches!(attr(&rs, "k.str"), Some(OtlpAnyValue::StringValue(v)) if v == "v"));
-    assert!(matches!(attr(&rs, "k.int"), Some(OtlpAnyValue::IntValue(7))));
-    assert!(matches!(attr(&rs, "k.bool"), Some(OtlpAnyValue::BoolValue(true))));
-    assert!(matches!(attr(&rs, "k.dup"), Some(OtlpAnyValue::IntValue(2))));
+    assert!(matches!(
+        attr(&rs, "k.int"),
+        Some(OtlpAnyValue::IntValue(7))
+    ));
+    assert!(matches!(
+        attr(&rs, "k.bool"),
+        Some(OtlpAnyValue::BoolValue(true))
+    ));
+    assert!(matches!(
+        attr(&rs, "k.dup"),
+        Some(OtlpAnyValue::IntValue(2))
+    ));
     match attr(&rs, "boom-gateway.llm_request") {
-        Some(OtlpAnyValue::StringValue(v)) => assert!(v.contains("messages"), "json body as string: {v}"),
+        Some(OtlpAnyValue::StringValue(v)) => {
+            assert!(v.contains("messages"), "json body as string: {v}")
+        }
         other => panic!("llm_request wrong: {other:?}"),
     }
 
     // 零 parent → 空 parent_span_id
     let w3c_zero = parse_traceparent(TP_ZERO_PARENT).unwrap();
-    let span_zero = RequestSpan::new("r-z".into(), &w3c_zero, "m".into(), "/p".into(), false, 0, true);
+    let span_zero = RequestSpan::new(
+        "r-z".into(),
+        &w3c_zero,
+        "m".into(),
+        "/p".into(),
+        false,
+        0,
+        true,
+    );
     let rs_zero = convert_span_to_resource_spans(&span_zero, &empty_resource(), 0);
     assert!(rs_zero.scope_spans[0].spans[0].parent_span_id.is_empty());
     // Unset 状态 + 无 deployment/trace_state 属性
-    assert_eq!(rs_zero.scope_spans[0].spans[0].status.as_ref().unwrap().code, 0);
+    assert_eq!(
+        rs_zero.scope_spans[0].spans[0]
+            .status
+            .as_ref()
+            .unwrap()
+            .code,
+        0
+    );
     assert!(attr(&rs_zero, "boom-gateway.deployment_id").is_none());
     assert!(attr(&rs_zero, "boom-gateway.trace_state").is_none());
 
     // Error 状态 → code 2 + message
-    let mut span_err = RequestSpan::new("r-e".into(), &w3c, "m".into(), "/p".into(), false, 0, true);
+    let mut span_err =
+        RequestSpan::new("r-e".into(), &w3c, "m".into(), "/p".into(), false, 0, true);
     span_err.finalize_error(9, "boom".into());
     let rs_err = convert_span_to_resource_spans(&span_err, &empty_resource(), 0);
     let st = rs_err.scope_spans[0].spans[0].status.as_ref().unwrap();
     assert_eq!(st.code, 2);
     assert_eq!(st.message, "boom");
-    assert!(matches!(attr(&rs_err, "error.type"), Some(OtlpAnyValue::StringValue(v)) if v == "_OTHER"));
+    assert!(
+        matches!(attr(&rs_err, "error.type"), Some(OtlpAnyValue::StringValue(v)) if v == "_OTHER")
+    );
 }
 
 #[test]
@@ -514,17 +613,22 @@ fn convert_synthetic_root_includes_genai_bodies() {
     let converted = &rs.scope_spans[0].spans[0];
     assert_eq!(converted.trace_id, w3c.trace_id.to_vec());
     assert!(!converted.span_id.iter().all(|byte| *byte == 0));
-    assert!(converted.parent_span_id.is_empty(), "synthetic span must be a root");
+    assert!(
+        converted.parent_span_id.is_empty(),
+        "synthetic span must be a root"
+    );
     match attr(&rs, "gen_ai.input.messages") {
         Some(OtlpAnyValue::StringValue(value)) => {
-            let messages: serde_json::Value = serde_json::from_str(value).expect("input messages JSON");
+            let messages: serde_json::Value =
+                serde_json::from_str(value).expect("input messages JSON");
             assert_eq!(messages[0]["role"], "user");
         }
         other => panic!("missing gen_ai.input.messages: {other:?}"),
     }
     match attr(&rs, "gen_ai.output.messages") {
         Some(OtlpAnyValue::StringValue(value)) => {
-            let messages: serde_json::Value = serde_json::from_str(value).expect("output messages JSON");
+            let messages: serde_json::Value =
+                serde_json::from_str(value).expect("output messages JSON");
             assert_eq!(messages[0]["role"], "assistant");
         }
         other => panic!("missing gen_ai.output.messages: {other:?}"),
@@ -538,15 +642,19 @@ fn convert_span_carries_resource_metadata() {
     let span = RequestSpan::new("r".into(), &w3c, "m".into(), "/p".into(), false, 0, true);
 
     let mut res = empty_resource();
-    res.attributes.push(opentelemetry_proto::tonic::common::v1::KeyValue {
-        key: "service.name".into(),
-        value: Some(opentelemetry_proto::tonic::common::v1::AnyValue {
-            value: Some(OtlpAnyValue::StringValue("boom-dt".into())),
-        }),
-        ..Default::default()
-    });
+    res.attributes
+        .push(opentelemetry_proto::tonic::common::v1::KeyValue {
+            key: "service.name".into(),
+            value: Some(opentelemetry_proto::tonic::common::v1::AnyValue {
+                value: Some(OtlpAnyValue::StringValue("boom-dt".into())),
+            }),
+            ..Default::default()
+        });
     let rs = convert_span_to_resource_spans(&span, &res, 0);
-    assert_eq!(resource_attr(&rs, "service.name").as_deref(), Some("boom-dt"));
+    assert_eq!(
+        resource_attr(&rs, "service.name").as_deref(),
+        Some("boom-dt")
+    );
     assert!(rs.resource.is_some());
 }
 
@@ -590,7 +698,9 @@ fn convert_span_emits_one_event_per_upstream_attempt() {
             .find(|attribute| attribute.key == "ai.gateway.upstream.attempt.request_body")
             .and_then(|attribute| attribute.value.as_ref())
             .and_then(|value| value.value.as_ref());
-        assert!(matches!(body, Some(OtlpAnyValue::StringValue(b)) if b == &format!("req-{}", index + 1)));
+        assert!(
+            matches!(body, Some(OtlpAnyValue::StringValue(b)) if b == &format!("req-{}", index + 1))
+        );
     }
 }
 
@@ -606,8 +716,7 @@ async fn ping_endpoint_matrix() {
     // 空 endpoint
     let err = boom_otlp::ping_endpoint(&config(""), SignalPath::Traces)
         .await
-        .err()
-        .expect("empty endpoint");
+        .expect_err("empty endpoint");
     assert!(err.contains("endpoint not configured"), "{err}");
 
     // 成功 → 延迟毫秒
@@ -623,15 +732,13 @@ async fn ping_endpoint_matrix() {
     traces_500().mount(&bad).await;
     let err = boom_otlp::ping_endpoint(&config(&bad.uri()), SignalPath::Traces)
         .await
-        .err()
-        .expect("500 fails");
+        .expect_err("500 fails");
     assert!(err.contains("HTTP 500"), "{err}");
 
     // 连接失败
     let err = boom_otlp::ping_endpoint(&config("http://127.0.0.1:1"), SignalPath::Traces)
         .await
-        .err()
-        .expect("refused");
+        .expect_err("refused");
     assert!(!err.is_empty());
 }
 
@@ -705,7 +812,9 @@ fn capture_body_false_root_has_metadata_but_no_messages_or_attempts() {
     assert!(attr(&rs, "gen_ai.input.messages").is_none());
     assert!(attr(&rs, "gen_ai.output.messages").is_none());
     assert!(
-        s.events.iter().all(|event| event.name != "ai.gateway.upstream.attempt"),
+        s.events
+            .iter()
+            .all(|event| event.name != "ai.gateway.upstream.attempt"),
         "capture_body=false records no upstream attempts"
     );
 }

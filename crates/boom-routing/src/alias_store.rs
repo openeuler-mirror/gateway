@@ -1,7 +1,7 @@
+use boom_db::DbPool;
 use dashmap::DashMap;
 use dashmap::DashSet;
 use serde::Serialize;
-use boom_db::DbPool;
 
 /// Column list for the alias upsert INSERT. Kept as a named const so the
 /// manifest cross-check test (tests::alias_sql_columns_match_manifest_fields)
@@ -102,6 +102,11 @@ impl AliasStore {
         self.aliases.len()
     }
 
+    /// Whether no aliases are configured.
+    pub fn is_empty(&self) -> bool {
+        self.aliases.is_empty()
+    }
+
     /// Number of hidden aliases.
     pub fn hidden_count(&self) -> usize {
         self.hidden.len()
@@ -155,9 +160,9 @@ impl AliasStore {
             .bind(&input.target_model)
             .bind(input.hidden),
             || sqlx::query(ALIAS_UPSERT_INSERT_SQL)
-            .bind(&input.alias_name)
-            .bind(&input.target_model)
-            .bind(input.hidden)
+                .bind(&input.alias_name)
+                .bind(&input.target_model)
+                .bind(input.hidden)
         )?;
 
         self.set_alias(
@@ -165,13 +170,17 @@ impl AliasStore {
             input.target_model.clone(),
             input.hidden,
         );
-        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING)
-            .await;
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
         Ok(())
     }
 
     /// Update an alias in DB and memory.
-    pub async fn update_db(&self, pool: &DbPool, alias_name: &str, input: &AliasInput) -> Result<bool, sqlx::Error> {
+    pub async fn update_db(
+        &self,
+        pool: &DbPool,
+        alias_name: &str,
+        input: &AliasInput,
+    ) -> Result<bool, sqlx::Error> {
         let result = sqlx::query(
             r#"UPDATE boom_model_alias
                SET target_model = $2, hidden = $3, updated_at = NOW()
@@ -200,12 +209,10 @@ impl AliasStore {
 
     /// Delete an alias from DB and memory. Returns true if existed.
     pub async fn delete_db(&self, pool: &DbPool, alias_name: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(
-            r#"DELETE FROM boom_model_alias WHERE alias_name = $1"#,
-        )
-        .bind(alias_name)
-        .execute(pool)
-        .await?;
+        let result = sqlx::query(r#"DELETE FROM boom_model_alias WHERE alias_name = $1"#)
+            .bind(alias_name)
+            .execute(pool)
+            .await?;
 
         if result.rows_affected() > 0 {
             self.remove_alias(alias_name);

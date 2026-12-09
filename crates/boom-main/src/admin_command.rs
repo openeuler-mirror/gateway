@@ -61,7 +61,11 @@ async fn process_command(state: &AppState, cmd: AdminCommand) {
             let result = handle_delete_model(state, id).await;
             let _ = reply.send(result);
         }
-        AdminCommand::SetModelRollbackTarget { model_name, targets, reply } => {
+        AdminCommand::SetModelRollbackTarget {
+            model_name,
+            targets,
+            reply,
+        } => {
             let result = handle_set_rollback_targets(state, &model_name, targets).await;
             let _ = reply.send(result);
         }
@@ -93,9 +97,7 @@ async fn process_command(state: &AppState, cmd: AdminCommand) {
         }
         AdminCommand::SetRouterPolicy { policy, reply } => {
             let result = async {
-                if let Err(e) = policy.validate() {
-                    return Err(e);
-                }
+                policy.validate()?;
                 let pool = state.db_pool.as_ref().ok_or_else(|| {
                     "Database not available — the scheduling policy group is DB-backed; \
                              edit the router_settings section in YAML for no-DB mode"
@@ -636,7 +638,9 @@ async fn handle_set_rollback_targets(
     }
     for t in &targets {
         if t == model_name {
-            return Err(format!("rollback target '{t}' must differ from the model itself"));
+            return Err(format!(
+                "rollback target '{t}' must differ from the model itself"
+            ));
         }
         if t == "*" {
             return Err("\"*\" (catch-all) cannot be a rollback target".into());

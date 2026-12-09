@@ -90,6 +90,7 @@ pub struct RollbackRoute<'a> {
 ///   "救" scheme, unchanged from the shipped implementation).
 /// - Availability error (everything else): ALL instances, undeclared ones
 ///   included — config only affects PRIORITY, never participation.
+///
 /// `failed` (ptr-eq) is excluded — never retry the instance that just
 /// failed. Cross-model (stage2) passes `failed = None`: the failed
 /// instance lives in the source pool, not the target pool.
@@ -146,13 +147,9 @@ pub fn select_best(
         if bucket.is_empty() {
             continue;
         }
-        if let Some(sel) = router.select_with_candidates(
-            model,
-            &bucket,
-            key_hash,
-            input_chars,
-            prefix_bytes,
-        ) {
+        if let Some(sel) =
+            router.select_with_candidates(model, &bucket, key_hash, input_chars, prefix_bytes)
+        {
             return Some(sel.provider);
         }
     }
@@ -198,10 +195,7 @@ pub fn stage2_gate(dispatch: &ErrorDispatch, target_pool: &[Arc<dyn Provider>]) 
         .filter_map(|c| c.max_context_tokens())
         .max();
     match best {
-        Some(b) if b < requested => Stage2Gate::Skip {
-            requested,
-            best: b,
-        },
+        Some(b) if b < requested => Stage2Gate::Skip { requested, best: b },
         _ => Stage2Gate::Proceed, // undeclared target (best=None) → 未知≠不可能，放行尝试一次
     }
 }
@@ -254,9 +248,18 @@ mod tests {
                 self.declared
             }
         }
-        let a1: Arc<dyn Provider> = Arc::new(Fake { dep: "a1", declared: Some(200_000) });
-        let a2: Arc<dyn Provider> = Arc::new(Fake { dep: "a2", declared: Some(1_000_000) });
-        let u1: Arc<dyn Provider> = Arc::new(Fake { dep: "u1", declared: None });
+        let a1: Arc<dyn Provider> = Arc::new(Fake {
+            dep: "a1",
+            declared: Some(200_000),
+        });
+        let a2: Arc<dyn Provider> = Arc::new(Fake {
+            dep: "a2",
+            declared: Some(1_000_000),
+        });
+        let u1: Arc<dyn Provider> = Arc::new(Fake {
+            dep: "u1",
+            declared: None,
+        });
         let pool = vec![a1.clone(), a2.clone(), u1.clone()];
 
         // Availability error: all instances minus the failed one.
@@ -314,9 +317,18 @@ mod tests {
                 self.declared
             }
         }
-        let small: Arc<dyn Provider> = Arc::new(Fake { dep: "t1", declared: Some(200_000) });
-        let big: Arc<dyn Provider> = Arc::new(Fake { dep: "t2", declared: Some(1_000_000) });
-        let undeclared: Arc<dyn Provider> = Arc::new(Fake { dep: "t3", declared: None });
+        let small: Arc<dyn Provider> = Arc::new(Fake {
+            dep: "t1",
+            declared: Some(200_000),
+        });
+        let big: Arc<dyn Provider> = Arc::new(Fake {
+            dep: "t2",
+            declared: Some(1_000_000),
+        });
+        let undeclared: Arc<dyn Provider> = Arc::new(Fake {
+            dep: "t3",
+            declared: None,
+        });
 
         let ctx = |req: Option<u64>| ErrorDispatch {
             class: ErrorClass::Context,
@@ -329,19 +341,28 @@ mod tests {
 
         // Context, requested parsed, target too small → skip.
         assert!(matches!(
-            stage2_gate(&ctx(Some(210_000)), &[small.clone()]),
+            stage2_gate(&ctx(Some(210_000)), std::slice::from_ref(&small)),
             Stage2Gate::Skip { .. }
         ));
         // Context, target fits → proceed.
-        assert!(matches!(stage2_gate(&ctx(Some(210_000)), &[big.clone()]), Stage2Gate::Proceed));
+        assert!(matches!(
+            stage2_gate(&ctx(Some(210_000)), std::slice::from_ref(&big)),
+            Stage2Gate::Proceed
+        ));
         // Context, target undeclared (best=None) → proceed (unknown ≠ impossible).
         assert!(matches!(
-            stage2_gate(&ctx(Some(210_000)), &[undeclared.clone()]),
+            stage2_gate(&ctx(Some(210_000)), std::slice::from_ref(&undeclared)),
             Stage2Gate::Proceed
         ));
         // Context, requested unparsed → proceed.
-        assert!(matches!(stage2_gate(&ctx(None), &[small.clone()]), Stage2Gate::Proceed));
+        assert!(matches!(
+            stage2_gate(&ctx(None), std::slice::from_ref(&small)),
+            Stage2Gate::Proceed
+        ));
         // Availability → never gated.
-        assert!(matches!(stage2_gate(&avail, &[small.clone()]), Stage2Gate::Proceed));
+        assert!(matches!(
+            stage2_gate(&avail, std::slice::from_ref(&small)),
+            Stage2Gate::Proceed
+        ));
     }
 }

@@ -23,3 +23,5 @@ rust_decimal = { workspace = true }
 # dev-only: manifest cross-check test (plan SQL columns vs field registry).
 # boom-config is a leaf crate, so this adds no cycle.
 boom-config = { path = "../boom-config" }
+[lints]
+workspace = true

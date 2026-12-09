@@ -85,16 +85,22 @@ use std::sync::OnceLock;
 
 static PREFIX: OnceLock<String> = OnceLock::new();
 
+/// # Safety
+///
+/// The gateway passes a valid config slice (JSON bytes) for the stated
+/// length; null means "no config".
 #[no_mangle]
-pub extern "C" fn hook_init(config: *const c_char, config_len: u32) -> i32 {
-    hook_init_entry(config as *const u8, config_len, |config| {
-        let prefix = config
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-            .and_then(|v| v.get("prefix").and_then(|p| p.as_str()).map(String::from))
-            .unwrap_or_else(|| "sk-default-".to_string());
-        let _ = PREFIX.set(prefix);
-        Ok(())
-    })
+pub unsafe extern "C" fn hook_init(config: *const c_char, config_len: u32) -> i32 {
+    unsafe {
+        hook_init_entry(config as *const u8, config_len, |config| {
+            let prefix = config
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| v.get("prefix").and_then(|p| p.as_str()).map(String::from))
+                .unwrap_or_else(|| "sk-default-".to_string());
+            let _ = PREFIX.set(prefix);
+            Ok(())
+        })
+    }
 }
 
 // ============================================================
@@ -109,10 +115,10 @@ pub extern "C" fn hook_init(config: *const c_char, config_len: u32) -> i32 {
 // ============================================================
 
 enum KeyType {
-    A,            // 场景 A：auto → glm
-    B,            // 场景 B：auto → qwen
-    C,            // 场景 C：auto → minimax
-    Passthrough,  // 不改 model
+    A,           // 场景 A：auto → glm
+    B,           // 场景 B：auto → qwen
+    C,           // 场景 C：auto → minimax
+    Passthrough, // 不改 model
 }
 
 fn classify_key(raw_key: &str) -> KeyType {
@@ -140,16 +146,16 @@ fn classify_key(raw_key: &str) -> KeyType {
 /// 场景 A：auto → glm，gpt-4 → glm-4。
 fn resolve_model_a(req_model: Option<&str>) -> Option<String> {
     match req_model {
-        Some("auto")  => Some("glm".to_string()),
+        Some("auto") => Some("glm".to_string()),
         Some("gpt-4") => Some("glm-4".to_string()),
-        _ => None,  // 其它 model（如 claude-3）原样透传
+        _ => None, // 其它 model（如 claude-3）原样透传
     }
 }
 
 /// 场景 B：auto → qwen，gpt-3.5 → qwen-2.5。
 fn resolve_model_b(req_model: Option<&str>) -> Option<String> {
     match req_model {
-        Some("auto")    => Some("qwen".to_string()),
+        Some("auto") => Some("qwen".to_string()),
         Some("gpt-3.5") => Some("qwen-2.5".to_string()),
         _ => None,
     }
@@ -167,59 +173,65 @@ fn resolve_model_c(req_model: Option<&str>) -> Option<String> {
 // 3. pre_auth 主流程：判断 key 类型 → 替换 key → 分派到转换函数
 // ============================================================
 
+/// # Safety
+///
+/// The gateway passes the request slice and a >=4KB response buffer valid
+/// for the stated lengths (SDK entry contract).
 #[no_mangle]
-pub extern "C" fn pre_auth(
+pub unsafe extern "C" fn pre_auth(
     req: *const c_char,
     req_len: u32,
     out: *mut c_char,
     out_cap: u32,
     out_len: *mut u32,
 ) -> i32 {
-    pre_auth_entry(
-        req as *const u8,
-        req_len,
-        out as *mut u8,
-        out_cap,
-        out_len,
-        |req: PreAuthRequest| {
-            // 1. 替换 key（prefix 拼接）
-            let prefix = PREFIX.get().map(|s| s.as_str()).unwrap_or("sk-default-");
-            let new_key = format!("{prefix}{}", req.raw_key);
+    unsafe {
+        pre_auth_entry(
+            req as *const u8,
+            req_len,
+            out as *mut u8,
+            out_cap,
+            out_len,
+            |req: PreAuthRequest| {
+                // 1. 替换 key（prefix 拼接）
+                let prefix = PREFIX.get().map(|s| s.as_str()).unwrap_or("sk-default-");
+                let new_key = format!("{prefix}{}", req.raw_key);
 
-            // 2. 判断 key 类型
-            let key_type = classify_key(&req.raw_key);
+                // 2. 判断 key 类型
+                let key_type = classify_key(&req.raw_key);
 
-            // 3. 按类型分派到对应转换函数
-            let new_model = match key_type {
-                KeyType::A => resolve_model_a(req.model_name.as_deref()),
-                KeyType::B => resolve_model_b(req.model_name.as_deref()),
-                KeyType::C => resolve_model_c(req.model_name.as_deref()),
-                KeyType::Passthrough => None,
-            };
+                // 3. 按类型分派到对应转换函数
+                let new_model = match key_type {
+                    KeyType::A => resolve_model_a(req.model_name.as_deref()),
+                    KeyType::B => resolve_model_b(req.model_name.as_deref()),
+                    KeyType::C => resolve_model_c(req.model_name.as_deref()),
+                    KeyType::Passthrough => None,
+                };
 
-            // 4. 构造自定义 header：场景标记写入 X-User-Tag。网关把它
-            //    当成普通请求头——审计 user_tag 归属、promptlog 记录、
-            //    deployment 白名单透传全部生效（见模块文档）。
-            let scene = match key_type {
-                KeyType::A => "scene-a",
-                KeyType::B => "scene-b",
-                KeyType::C => "scene-c",
-                KeyType::Passthrough => "uncategorized",
-            };
-            let mut headers = std::collections::HashMap::new();
-            headers.insert("X-User-Tag".to_string(), scene.to_string());
+                // 4. 构造自定义 header：场景标记写入 X-User-Tag。网关把它
+                //    当成普通请求头——审计 user_tag 归属、promptlog 记录、
+                //    deployment 白名单透传全部生效（见模块文档）。
+                let scene = match key_type {
+                    KeyType::A => "scene-a",
+                    KeyType::B => "scene-b",
+                    KeyType::C => "scene-c",
+                    KeyType::Passthrough => "uncategorized",
+                };
+                let mut headers = std::collections::HashMap::new();
+                headers.insert("X-User-Tag".to_string(), scene.to_string());
 
-            // 5. 转换函数返回 Some → ReplaceModel；返回 None → 只换 key
-            match new_model {
-                Some(new_model) => Ok(PreAuthResponse {
-                    action: PreAuthAction::ReplaceModel { new_key, new_model },
-                    headers,
-                }),
-                None => Ok(PreAuthResponse {
-                    action: PreAuthAction::Replace { new_key },
-                    headers,
-                }),
-            }
-        },
-    )
+                // 5. 转换函数返回 Some → ReplaceModel；返回 None → 只换 key
+                match new_model {
+                    Some(new_model) => Ok(PreAuthResponse {
+                        action: PreAuthAction::ReplaceModel { new_key, new_model },
+                        headers,
+                    }),
+                    None => Ok(PreAuthResponse {
+                        action: PreAuthAction::Replace { new_key },
+                        headers,
+                    }),
+                }
+            },
+        )
+    }
 }

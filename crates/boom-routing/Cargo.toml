@@ -27,3 +27,5 @@ reqwest = { workspace = true }
 [dev-dependencies]
 serde_yaml = { workspace = true }
 mockito = "1"
+[lints]
+workspace = true

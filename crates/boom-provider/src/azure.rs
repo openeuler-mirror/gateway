@@ -1,7 +1,7 @@
+use async_trait::async_trait;
 use boom_core::provider::{Provider, ProviderProtocol};
 use boom_core::types::*;
 use boom_core::GatewayError;
-use async_trait::async_trait;
 use futures::stream::StreamExt;
 use reqwest::Client;
 
@@ -66,7 +66,10 @@ impl AzureProvider {
 
 #[async_trait]
 impl Provider for AzureProvider {
-    async fn chat(&self, req: &ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
+    async fn chat(
+        &self,
+        req: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, GatewayError> {
         let gateway_headers = &req.gateway_headers;
         // Serialize from the borrowed request; the model rewrite happens at
         // the Value level (the struct must stay unmutated — the rollback
@@ -84,18 +87,14 @@ impl Provider for AzureProvider {
         if let Some(ref key) = self.api_key {
             builder = builder.header("api-key", key);
         }
-        builder = crate::apply_gateway_headers(builder, &gateway_headers);
+        builder = crate::apply_gateway_headers(builder, gateway_headers);
         // Non-streaming: upstream sends no data until the entire response is ready.
         // Uses the reqwest Client timeout from deployment config (`create_provider`), not a separate 600s cap.
 
-        let resp = builder
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                tracing::error!("Azure request failed: {}", e);
-                GatewayError::ProviderError("Upstream provider unavailable".to_string())
-            })?;
+        let resp = builder.json(&body).send().await.map_err(|e| {
+            tracing::error!("Azure request failed: {}", e);
+            GatewayError::ProviderError("Upstream provider unavailable".to_string())
+        })?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -106,12 +105,10 @@ impl Provider for AzureProvider {
             });
         }
 
-        resp.json::<ChatCompletionResponse>()
-            .await
-            .map_err(|e| {
-                tracing::error!("Failed to parse Azure response: {}", e);
-                GatewayError::ProviderError("Failed to process upstream response".to_string())
-            })
+        resp.json::<ChatCompletionResponse>().await.map_err(|e| {
+            tracing::error!("Failed to parse Azure response: {}", e);
+            GatewayError::ProviderError("Failed to process upstream response".to_string())
+        })
     }
 
     async fn chat_stream(&self, req: &ChatCompletionRequest) -> Result<ChatStream, GatewayError> {
@@ -137,16 +134,12 @@ impl Provider for AzureProvider {
         if let Some(ref key) = self.api_key {
             builder = builder.header("api-key", key);
         }
-        builder = crate::apply_gateway_headers(builder, &gateway_headers);
+        builder = crate::apply_gateway_headers(builder, gateway_headers);
 
-        let resp = builder
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                tracing::error!("Azure stream request failed: {}", e);
-                GatewayError::ProviderError("Upstream provider unavailable".to_string())
-            })?;
+        let resp = builder.json(&body).send().await.map_err(|e| {
+            tracing::error!("Azure stream request failed: {}", e);
+            GatewayError::ProviderError("Upstream provider unavailable".to_string())
+        })?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -214,13 +207,14 @@ impl Provider for AzureProvider {
             }
         });
 
-        let stream = tokio_stream::wrappers::ReceiverStream::new(rx).filter_map(|result| async move {
-            match result {
-                Ok(Some(chunk)) => Some(Ok(chunk)),
-                Ok(None) => None,
-                Err(e) => Some(Err(e)),
-            }
-        });
+        let stream =
+            tokio_stream::wrappers::ReceiverStream::new(rx).filter_map(|result| async move {
+                match result {
+                    Ok(Some(chunk)) => Some(Ok(chunk)),
+                    Ok(None) => None,
+                    Err(e) => Some(Err(e)),
+                }
+            });
 
         Ok(Box::pin(stream))
     }
@@ -331,10 +325,7 @@ mod tests {
             .chat_stream(&minimal_request())
             .await
             .expect("stream must start");
-        let chunks: Vec<_> = stream
-            .filter_map(|c| async move { c.ok() })
-            .collect()
-            .await;
+        let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
         assert_eq!(chunks.len(), 1, "no-space data: chunk must not be dropped");
         assert_eq!(chunks[0].choices[0].delta.content.as_deref(), Some("hi"));
     }

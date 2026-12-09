@@ -7,3 +7,5 @@ edition.workspace = true
 boom-core = { path = "../boom-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+[lints]
+workspace = true

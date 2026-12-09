@@ -86,12 +86,14 @@ fn completion_json() -> serde_json::Value {
 }
 
 fn chat_mock() -> wiremock::Mock {
-    Mock::given(method("POST")).and(path(AZURE_PATH))
+    Mock::given(method("POST"))
+        .and(path(AZURE_PATH))
         .respond_with(ResponseTemplate::new(200).set_body_json(completion_json()))
 }
 
 fn sse_mock(body: String) -> wiremock::Mock {
-    Mock::given(method("POST")).and(path(AZURE_PATH))
+    Mock::given(method("POST"))
+        .and(path(AZURE_PATH))
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
@@ -109,7 +111,10 @@ async fn azure_accessors() {
     let server = MockServer::start().await;
     let p = provider(&server.uri());
     assert_eq!(p.name(), "azure");
-    assert_eq!(p.protocol(), boom_core::provider::ProviderProtocol::OpenAiCompatible);
+    assert_eq!(
+        p.protocol(),
+        boom_core::provider::ProviderProtocol::OpenAiCompatible
+    );
     assert_eq!(p.models(), &[DEP.to_string()]);
     assert_eq!(p.deployment_id(), Some("dep-id-1"));
     // kv_worker_id：deployment_id 优先（id 替换 api_base host 派生）
@@ -144,7 +149,11 @@ async fn azure_chat_success() {
     // api-key 头
     assert!(reqs[0].headers.keys().any(|k| k.as_str() == "api-key"));
     // 默认 api-version
-    assert!(reqs[0].url.query().unwrap().contains("api-version=2024-02-01"));
+    assert!(reqs[0]
+        .url
+        .query()
+        .unwrap()
+        .contains("api-version=2024-02-01"));
     // model 被改写为 deployment 名
     let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
     assert_eq!(body["model"], DEP);
@@ -166,7 +175,11 @@ async fn azure_chat_custom_api_version() {
     );
     assert!(p.chat(&request()).await.is_ok());
     let reqs = server.received_requests().await.unwrap();
-    assert!(reqs[0].url.query().unwrap().contains("api-version=2025-01-01"));
+    assert!(reqs[0]
+        .url
+        .query()
+        .unwrap()
+        .contains("api-version=2025-01-01"));
 }
 
 /// DT-AZ-04：gateway_headers 透传（合法）+ 非法头项丢弃不 panic。
@@ -176,12 +189,17 @@ async fn azure_chat_gateway_headers_forwarded() {
     chat_mock().mount(&server).await;
     let p = provider(&server.uri());
     let mut req = request();
-    req.gateway_headers.insert("X-Gateway-Priority".to_string(), "100".to_string());
-    req.gateway_headers.insert("bad header".to_string(), "x".to_string()); // 非法名 → 丢弃
+    req.gateway_headers
+        .insert("X-Gateway-Priority".to_string(), "100".to_string());
+    req.gateway_headers
+        .insert("bad header".to_string(), "x".to_string()); // 非法名 → 丢弃
 
     assert!(p.chat(&req).await.is_ok());
     let reqs = server.received_requests().await.unwrap();
-    assert!(reqs[0].headers.keys().any(|k| k.as_str() == "x-gateway-priority"));
+    assert!(reqs[0]
+        .headers
+        .keys()
+        .any(|k| k.as_str() == "x-gateway-priority"));
     assert!(!reqs[0].headers.keys().any(|k| k.as_str().contains("bad")));
 }
 
@@ -189,11 +207,13 @@ async fn azure_chat_gateway_headers_forwarded() {
 #[tokio::test]
 async fn azure_chat_non_2xx_error() {
     let server = MockServer::start().await;
-    Mock::given(method("POST")).and(path(AZURE_PATH))
+    Mock::given(method("POST"))
+        .and(path(AZURE_PATH))
         .respond_with(ResponseTemplate::new(429).set_body_string("quota exceeded"))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
     let p = provider(&server.uri());
-    let err = p.chat(&request()).await.err().expect("429 fails");
+    let err = p.chat(&request()).await.expect_err("429 fails");
     match err {
         boom_core::GatewayError::UpstreamError { status, message } => {
             assert_eq!(status, 429);
@@ -207,7 +227,7 @@ async fn azure_chat_non_2xx_error() {
 #[tokio::test]
 async fn azure_chat_connection_refused() {
     let p = provider("http://127.0.0.1:1");
-    let err = p.chat(&request()).await.err().expect("refused");
+    let err = p.chat(&request()).await.expect_err("refused");
     assert!(matches!(err, boom_core::GatewayError::ProviderError(m) if m.contains("unavailable")));
 }
 
@@ -249,9 +269,11 @@ async fn azure_stream_success() {
 #[tokio::test]
 async fn azure_stream_non_2xx_error() {
     let server = MockServer::start().await;
-    Mock::given(method("POST")).and(path(AZURE_PATH))
+    Mock::given(method("POST"))
+        .and(path(AZURE_PATH))
         .respond_with(ResponseTemplate::new(503).set_body_string("overloaded"))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
     let p = provider(&server.uri());
     let err = p.chat_stream(&request()).await.err().expect("503 fails");
     match err {

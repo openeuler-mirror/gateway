@@ -82,7 +82,9 @@ fn normalize_pagination(page: i64, per_page: i64) -> (i64, i64) {
 /// Escape LIKE/ILIKE metacharacters so a literal "%" or "_" in a filter
 /// value can't widen the match to unrelated rows.
 fn escape_like(v: &str) -> String {
-    v.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    v.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 async fn begin_with_timeout(
@@ -105,22 +107,40 @@ pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, sqlx
     let mut param_idx = 1u32;
     macro_rules! slot {
         ($field:expr) => {
-            if $field.is_some() { let i = param_idx; param_idx += 1; Some(i) } else { None }
+            if $field.is_some() {
+                let i = param_idx;
+                param_idx += 1;
+                Some(i)
+            } else {
+                None
+            }
         };
     }
-    let range_param = if query.range_from.is_some() { let i = param_idx; param_idx += 1; Some(i) } else { None };
-    let key_hash_param   = slot!(query.key_hash);
-    let model_param      = slot!(query.model);
-    let status_param     = if query.status.as_deref() == Some("error") { let i = param_idx; param_idx += 1; Some(i) } else { None };
+    let range_param = if query.range_from.is_some() {
+        let i = param_idx;
+        param_idx += 1;
+        Some(i)
+    } else {
+        None
+    };
+    let key_hash_param = slot!(query.key_hash);
+    let model_param = slot!(query.model);
+    let status_param = if query.status.as_deref() == Some("error") {
+        let i = param_idx;
+        param_idx += 1;
+        Some(i)
+    } else {
+        None
+    };
     let request_id_param = slot!(query.request_id);
-    let key_alias_param  = slot!(query.key_alias);
-    let api_path_param   = slot!(query.api_path);
-    let status_code_param= slot!(query.status_code);
-    let error_param      = slot!(query.error);
+    let key_alias_param = slot!(query.key_alias);
+    let api_path_param = slot!(query.api_path);
+    let status_code_param = slot!(query.status_code);
+    let error_param = slot!(query.error);
     let team_alias_param = slot!(query.team_alias);
-    let client_ip_param  = slot!(query.client_ip);
-    let policy_param     = slot!(query.policy);
-    let instance_param   = slot!(query.instance_id);
+    let client_ip_param = slot!(query.client_ip);
+    let policy_param = slot!(query.policy);
+    let instance_param = slot!(query.instance_id);
 
     if let Some(i) = range_param {
         where_clauses.push(format!("rl.created_at >= ${i}"));
@@ -135,10 +155,16 @@ pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, sqlx
         where_clauses.push(format!("rl.status_code != ${}", status_param.unwrap()));
     }
     if query.request_id.is_some() {
-        where_clauses.push(format!("rl.request_id ILIKE ${}", request_id_param.unwrap()));
+        where_clauses.push(format!(
+            "rl.request_id ILIKE ${}",
+            request_id_param.unwrap()
+        ));
     }
     if query.key_alias.is_some() {
-        where_clauses.push(format!("(rl.key_alias ILIKE ${0} OR rl.key_name ILIKE ${0})", key_alias_param.unwrap()));
+        where_clauses.push(format!(
+            "(rl.key_alias ILIKE ${0} OR rl.key_name ILIKE ${0})",
+            key_alias_param.unwrap()
+        ));
     }
     if query.api_path.is_some() {
         where_clauses.push(format!("rl.api_path ILIKE ${}", api_path_param.unwrap()));
@@ -158,10 +184,16 @@ pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, sqlx
         where_clauses.push(format!("rl.error_type ILIKE ${}", error_param.unwrap()));
     }
     if query.team_alias.is_some() {
-        where_clauses.push(format!("bt.team_alias ILIKE ${}", team_alias_param.unwrap()));
+        where_clauses.push(format!(
+            "bt.team_alias ILIKE ${}",
+            team_alias_param.unwrap()
+        ));
     }
     if query.policy.is_some() {
-        where_clauses.push(format!("rl.schedule_policy ILIKE ${}", policy_param.unwrap()));
+        where_clauses.push(format!(
+            "rl.schedule_policy ILIKE ${}",
+            policy_param.unwrap()
+        ));
     }
     if query.instance_id.is_some() {
         where_clauses.push(format!("rl.instance_id ILIKE ${}", instance_param.unwrap()));
@@ -196,15 +228,42 @@ pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, sqlx
     );
     let mut q = sqlx::query_as::<_, LogRow>(&sql);
 
-    let model_pattern      = query.model.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let request_id_pattern = query.request_id.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let key_alias_pattern  = query.key_alias.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let api_path_pattern   = query.api_path.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let error_pattern      = query.error.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let team_alias_pattern = query.team_alias.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let client_ip_pattern  = query.client_ip.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let policy_pattern     = query.policy.as_ref().map(|v| format!("%{}%", escape_like(v)));
-    let instance_pattern   = query.instance_id.as_ref().map(|v| format!("%{}%", escape_like(v)));
+    let model_pattern = query
+        .model
+        .as_ref()
+        .map(|v| format!("%{}%", escape_like(v)));
+    let request_id_pattern = query
+        .request_id
+        .as_ref()
+        .map(|v| format!("%{}%", escape_like(v)));
+    let key_alias_pattern = query
+        .key_alias
+        .as_ref()
+        .map(|v| format!("%{}%", escape_like(v)));
+    let api_path_pattern = query
+        .api_path
+        .as_ref()
+        .map(|v| format!("%{}%", escape_like(v)));
+    let error_pattern = query
+        .error
+        .as_ref()
+        .map(|v| format!("%{}%", escape_like(v)));
+    let team_alias_pattern = query
+        .team_alias
+        .as_ref()
+        .map(|v| format!("%{}%", escape_like(v)));
+    let client_ip_pattern = query
+        .client_ip
+        .as_ref()
+        .map(|v| format!("%{}%", escape_like(v)));
+    let policy_pattern = query
+        .policy
+        .as_ref()
+        .map(|v| format!("%{}%", escape_like(v)));
+    let instance_pattern = query
+        .instance_id
+        .as_ref()
+        .map(|v| format!("%{}%", escape_like(v)));
 
     if let Some(from) = query.range_from {
         q = q.bind(from);
@@ -310,14 +369,20 @@ pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, sqlx
         Err(e) => return Err(e),
     };
     let total_capped = total >= LOGS_COUNT_CAP;
-    Ok(LogsPage { logs: rows, page, per_page, total, total_capped })
+    Ok(LogsPage {
+        logs: rows,
+        page,
+        per_page,
+        total,
+        total_capped,
+    })
 }
 
 /// has_next 判定:主查询取 per_page+1 探测;计数达到截断值时,
 /// total >= offset+per_page+1 同样视为有下一页。
 pub fn has_next(page: &LogsPage) -> bool {
     let offset = (page.page - 1) * page.per_page;
-    page.logs.len() > page.per_page as usize || page.total >= offset + page.per_page + 1
+    page.logs.len() > page.per_page as usize || page.total > offset + page.per_page
 }
 
 /// 用户密钥日志(用户面板"我的请求"页):单 key 分页 + 有界计数。

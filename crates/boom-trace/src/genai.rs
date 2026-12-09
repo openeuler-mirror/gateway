@@ -54,9 +54,9 @@ pub fn convert_input_messages(
                     "user",
                     vec![json!({"type": "text", "content": prompt})],
                 )]),
-                Value::Array(items) => Value::Array(
-                    items.iter().filter_map(convert_response_item).collect(),
-                ),
+                Value::Array(items) => {
+                    Value::Array(items.iter().filter_map(convert_response_item).collect())
+                }
                 _ => return None,
             }
         }
@@ -149,9 +149,11 @@ pub fn convert_tool_definitions(request: &Value, include_details: bool) -> Optio
         );
     }
     if let Some(functions) = request.get("functions").and_then(Value::as_array) {
-        definitions.extend(functions.iter().filter_map(|function| {
-            definition_value("function", function, include_details)
-        }));
+        definitions.extend(
+            functions
+                .iter()
+                .filter_map(|function| definition_value("function", function, include_details)),
+        );
     }
     non_empty_array(Value::Array(definitions))
 }
@@ -187,7 +189,10 @@ fn definition_value(tool_type: &str, source: &Value, include_details: bool) -> O
     }
     if let Some(parameters) = source.get("parameters") {
         if !parameters.is_object() {
-            tracing::debug!(tool = name, "skipping tool definition with non-object parameters");
+            tracing::debug!(
+                tool = name,
+                "skipping tool definition with non-object parameters"
+            );
             return None;
         }
         definition["parameters"] = parameters.clone();
@@ -228,9 +233,9 @@ fn oldest_removable_range(messages: &[Value]) -> Option<(usize, usize)> {
             .get("parts")
             .and_then(Value::as_array)
             .is_some_and(|parts| {
-                parts.iter().any(|part| {
-                    part.get("type").and_then(Value::as_str) == Some("tool_call")
-                })
+                parts
+                    .iter()
+                    .any(|part| part.get("type").and_then(Value::as_str) == Some("tool_call"))
             });
         if has_tool_call {
             while end < messages.len() && message_role(&messages[end]) == Some("tool") {
@@ -291,9 +296,7 @@ fn apply_next_part_action(
     current_bytes: usize,
     max_bytes: usize,
 ) -> Option<usize> {
-    let Some(parts) = message.get_mut("parts").and_then(Value::as_array_mut) else {
-        return None;
-    };
+    let parts = message.get_mut("parts").and_then(Value::as_array_mut)?;
     for index in 0..parts.len() {
         let part_type = parts[index].get("type").and_then(Value::as_str);
         if (text && part_type == Some("text")) || (reasoning && part_type == Some("reasoning")) {
@@ -305,7 +308,11 @@ fn apply_next_part_action(
                 if defer_last_text_for_tools {
                     continue;
                 }
-                let first_char_len = content.chars().next().map(char::len_utf8).unwrap_or_default();
+                let first_char_len = content
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or_default();
                 if first_char_len == 0 || first_char_len == content.len() {
                     continue;
                 }
@@ -492,10 +499,7 @@ fn convert_chat_choices(response: &Value) -> Option<Value> {
                     convert_message(message, Some("assistant"))?
                 } else {
                     let text = choice.get("text")?.as_str()?;
-                    message_from_parts(
-                        "assistant",
-                        vec![json!({"type": "text", "content": text})],
-                    )
+                    message_from_parts("assistant", vec![json!({"type": "text", "content": text})])
                 };
                 Some(message)
             })
@@ -544,10 +548,7 @@ fn convert_response_item(item: &Value) -> Option<Value> {
             vec![convert_tool_response(item)?],
         )),
         Some("reasoning") => {
-            let parts = item
-                .get("summary")
-                .map(convert_content)
-                .unwrap_or_default();
+            let parts = item.get("summary").map(convert_content).unwrap_or_default();
             Some(message_from_parts("assistant", parts))
         }
         Some("message") => convert_message(item, Some("assistant")),
@@ -567,10 +568,7 @@ fn convert_content(content: &Value) -> Vec<Value> {
 fn convert_part(part: &Value) -> Option<Value> {
     match part.get("type").and_then(Value::as_str)? {
         "text" | "input_text" | "output_text" => {
-            let content = part
-                .get("content")
-                .or_else(|| part.get("text"))?
-                .as_str()?;
+            let content = part.get("content").or_else(|| part.get("text"))?.as_str()?;
             Some(json!({"type": "text", "content": content}))
         }
         "reasoning" | "thinking" | "summary_text" => {
@@ -667,14 +665,16 @@ fn retain_actual_content(messages: &mut Value) {
             .get("parts")
             .and_then(Value::as_array)
             .is_some_and(|parts| {
-                parts.iter().any(|part| match part.get("type").and_then(Value::as_str) {
-                    Some("text" | "reasoning") => part
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .is_some_and(|content| !content.is_empty()),
-                    Some("tool_call" | "tool_call_response") => true,
-                    _ => false,
-                })
+                parts
+                    .iter()
+                    .any(|part| match part.get("type").and_then(Value::as_str) {
+                        Some("text" | "reasoning") => part
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|content| !content.is_empty()),
+                        Some("tool_call" | "tool_call_response") => true,
+                        _ => false,
+                    })
             })
     });
 }
@@ -686,9 +686,14 @@ fn non_empty_array(messages: Value) -> Option<Value> {
     }
 }
 
-fn into_converted_messages(messages: Value, original_messages: &Value) -> Option<ConvertedMessages> {
+fn into_converted_messages(
+    messages: Value,
+    original_messages: &Value,
+) -> Option<ConvertedMessages> {
     let messages = non_empty_array(messages)?;
-    let original_bytes = serde_json::to_string(original_messages).unwrap_or_default().len();
+    let original_bytes = serde_json::to_string(original_messages)
+        .unwrap_or_default()
+        .len();
     let final_bytes = serde_json::to_string(&messages).unwrap_or_default().len();
     let truncated = messages != *original_messages;
     Some(ConvertedMessages {
@@ -1044,15 +1049,22 @@ mod tests {
         ]});
         let converted = convert_input_messages("/v1/chat/completions", &request, 16_384)
             .expect("multi-part messages remain structured");
-        let serialized = serde_json::to_string(&converted.messages).expect("messages remain valid JSON");
+        let serialized =
+            serde_json::to_string(&converted.messages).expect("messages remain valid JSON");
         assert!(
             serialized.len() <= 16_384,
             "structured messages exceed total budget: {} bytes",
             serialized.len()
         );
         let latest = converted.messages.as_array().unwrap().last().unwrap();
-        assert_eq!(latest["parts"][0]["content"].as_str().unwrap().len(), 12_000);
-        assert!(latest["parts"][0]["content"].as_str().unwrap().starts_with('d'));
+        assert_eq!(
+            latest["parts"][0]["content"].as_str().unwrap().len(),
+            12_000
+        );
+        assert!(latest["parts"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with('d'));
         assert!(converted.truncated);
     }
 
@@ -1065,8 +1077,13 @@ mod tests {
             {"role": "user", "content": "LATEST"}
         ]});
         let c = convert_input_messages("/v1/chat/completions", &request, 2000).unwrap();
-        let roles: Vec<&str> = c.messages.as_array().unwrap().iter()
-            .map(|m| m["role"].as_str().unwrap()).collect();
+        let roles: Vec<&str> = c
+            .messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
         assert_eq!(roles, vec!["system", "user"]);
         assert_eq!(c.messages[1]["parts"][0]["content"], "LATEST");
         assert!(c.truncated);
@@ -1086,8 +1103,13 @@ mod tests {
             ]
         });
         let c = convert_input_messages("/v1/messages", &request, 2000).unwrap();
-        let roles: Vec<&str> = c.messages.as_array().unwrap().iter()
-            .map(|m| m["role"].as_str().unwrap()).collect();
+        let roles: Vec<&str> = c
+            .messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
         assert_eq!(roles, vec!["system", "user"]);
         assert_eq!(c.messages[0]["parts"][0]["content"], "SYS");
         assert_eq!(c.messages[1]["parts"][0]["content"], "LATEST");
@@ -1108,10 +1130,18 @@ mod tests {
             {"role": "user", "content": "LATEST"}
         ]});
         let c = convert_input_messages("/v1/chat/completions", &request, 500).unwrap();
-        let roles: Vec<&str> = c.messages.as_array().unwrap().iter()
-            .map(|m| m["role"].as_str().unwrap()).collect();
+        let roles: Vec<&str> = c
+            .messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
         assert_eq!(roles, vec!["system", "user"]);
-        assert!(serde_json::to_string(&c.messages).unwrap().find("tool_call_response").is_none());
+        assert!(serde_json::to_string(&c.messages)
+            .unwrap()
+            .find("tool_call_response")
+            .is_none());
         assert!(c.truncated);
     }
 
@@ -1160,7 +1190,11 @@ mod tests {
         }]});
         let c = convert_input_messages("/v1/chat/completions", &request, 150).unwrap();
         let serialized = serde_json::to_string(&c.messages).expect("valid JSON");
-        assert!(serialized.len() <= 150, "budget exceeded: {} bytes", serialized.len());
+        assert!(
+            serialized.len() <= 150,
+            "budget exceeded: {} bytes",
+            serialized.len()
+        );
         let content = c.messages[0]["parts"][0]["content"].as_str().unwrap();
         assert!(!content.is_empty());
         assert!(content.len() < 100);
@@ -1177,9 +1211,18 @@ mod tests {
         ]});
         let c = convert_input_messages("/v1/chat/completions", &request, 121).unwrap();
         let serialized = serde_json::to_string(&c.messages).expect("valid JSON");
-        assert!(serialized.len() <= 121, "budget exceeded: {} bytes", serialized.len());
-        let roles: Vec<&str> = c.messages.as_array().unwrap().iter()
-            .map(|m| m["role"].as_str().unwrap()).collect();
+        assert!(
+            serialized.len() <= 121,
+            "budget exceeded: {} bytes",
+            serialized.len()
+        );
+        let roles: Vec<&str> = c
+            .messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
         assert_eq!(roles, vec!["system", "user"]);
         assert!(c.truncated);
     }
@@ -1193,7 +1236,10 @@ mod tests {
         }}]});
         let c = convert_output_messages("/v1/chat/completions", &response, false, 10_000).unwrap();
         let parts = c.messages[0]["parts"].as_array().unwrap();
-        let reasoning = parts.iter().find(|part| part["type"] == "reasoning").unwrap();
+        let reasoning = parts
+            .iter()
+            .find(|part| part["type"] == "reasoning")
+            .unwrap();
         let text = parts.iter().find(|part| part["type"] == "text").unwrap();
         assert!(reasoning["content"].as_str().unwrap().len() < 8000);
         assert_eq!(text["content"].as_str().unwrap().len(), 8000);
@@ -1215,7 +1261,10 @@ mod tests {
         let serialized = serde_json::to_string(&c.messages).expect("valid JSON");
         assert!(serialized.len() <= 10_000);
         let final_message = c.messages.as_array().unwrap().last().unwrap();
-        assert_eq!(final_message["parts"][0]["content"].as_str().unwrap().len(), 8000);
+        assert_eq!(
+            final_message["parts"][0]["content"].as_str().unwrap().len(),
+            8000
+        );
         assert!(serialized.find("tool_call").is_none());
         assert!(c.truncated);
     }
@@ -1243,7 +1292,11 @@ mod tests {
             "error": {"type": "upstream_error"},
             "choices": [{"message": {"role": "assistant", "content": ""}}]
         });
-        assert_eq!(convert_output_messages("/v1/chat/completions", &empty_error, true, 16_384).map(|converted| converted.messages), None);
+        assert_eq!(
+            convert_output_messages("/v1/chat/completions", &empty_error, true, 16_384)
+                .map(|converted| converted.messages),
+            None
+        );
 
         let partial_error = json!({
             "error": {"type": "upstream_error"},
@@ -1258,9 +1311,21 @@ mod tests {
 
     #[test]
     fn genai_unknown_paths_and_malformed_shapes_return_none() {
-        assert_eq!(convert_input_messages("/v1/unknown", &json!({}), 16_384).map(|converted| converted.messages), None);
-        assert_eq!(convert_input_messages("/v1/chat/completions", &json!({"messages": {}}), 16_384).map(|converted| converted.messages), None);
-        assert_eq!(convert_output_messages("/v1/responses", &json!({"output": "bad"}), false, 16_384).map(|converted| converted.messages), None);
+        assert_eq!(
+            convert_input_messages("/v1/unknown", &json!({}), 16_384)
+                .map(|converted| converted.messages),
+            None
+        );
+        assert_eq!(
+            convert_input_messages("/v1/chat/completions", &json!({"messages": {}}), 16_384)
+                .map(|converted| converted.messages),
+            None
+        );
+        assert_eq!(
+            convert_output_messages("/v1/responses", &json!({"output": "bad"}), false, 16_384)
+                .map(|converted| converted.messages),
+            None
+        );
     }
 
     #[test]
@@ -1292,7 +1357,11 @@ mod tests {
         );
 
         for key in ["gen_ai.input.messages", "gen_ai.output.messages"] {
-            let (_, value) = span.attributes.iter().find(|(name, _)| name == key).expect(key);
+            let (_, value) = span
+                .attributes
+                .iter()
+                .find(|(name, _)| name == key)
+                .expect(key);
             let boom_core::trace::SpanAttributeValue::Json(messages) = value else {
                 panic!("{key} must be structured JSON");
             };
@@ -1307,22 +1376,30 @@ mod tests {
                 "description": "get weather", "parameters": {"type": "object"}}},
             {"type": "web_search", "name": "search"}
         ]});
-        assert_eq!(convert_tool_definitions(&request, false), Some(json!([
-            {"type": "function", "name": "weather"},
-            {"type": "web_search", "name": "search"}
-        ])));
-        assert_eq!(convert_tool_definitions(&request, true), Some(json!([
-            {"type": "function", "name": "weather", "description": "get weather",
-             "parameters": {"type": "object"}},
-            {"type": "web_search", "name": "search"}
-        ])));
+        assert_eq!(
+            convert_tool_definitions(&request, false),
+            Some(json!([
+                {"type": "function", "name": "weather"},
+                {"type": "web_search", "name": "search"}
+            ]))
+        );
+        assert_eq!(
+            convert_tool_definitions(&request, true),
+            Some(json!([
+                {"type": "function", "name": "weather", "description": "get weather",
+                 "parameters": {"type": "object"}},
+                {"type": "web_search", "name": "search"}
+            ]))
+        );
     }
 
     #[test]
     fn tool_definitions_convert_legacy_functions() {
         let request = json!({"functions": [{"name": "f", "description": "d"}]});
-        assert_eq!(convert_tool_definitions(&request, true),
-            Some(json!([{"type": "function", "name": "f", "description": "d"}])));
+        assert_eq!(
+            convert_tool_definitions(&request, true),
+            Some(json!([{"type": "function", "name": "f", "description": "d"}]))
+        );
     }
 
     #[test]
@@ -1332,13 +1409,18 @@ mod tests {
             {"type": "function", "function": {"name": "ok", "parameters": "not-an-object"}}, // bad parameters -> skip
             {"type": "function", "function": {"name": "good"}}
         ]});
-        assert_eq!(convert_tool_definitions(&request, true),
-            Some(json!([{"type": "function", "name": "good"}])));
+        assert_eq!(
+            convert_tool_definitions(&request, true),
+            Some(json!([{"type": "function", "name": "good"}]))
+        );
     }
 
     #[test]
     fn tool_definitions_absent_when_no_tools() {
-        assert_eq!(convert_tool_definitions(&json!({"messages": []}), true), None);
+        assert_eq!(
+            convert_tool_definitions(&json!({"messages": []}), true),
+            None
+        );
         assert_eq!(convert_tool_definitions(&json!({"tools": []}), true), None);
     }
 }

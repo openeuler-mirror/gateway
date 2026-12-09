@@ -33,3 +33,5 @@ reqwest = { workspace = true }
 dashmap = { workspace = true }
 rust_decimal = { workspace = true }
 csv = { workspace = true }
+[lints]
+workspace = true

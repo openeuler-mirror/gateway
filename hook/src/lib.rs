@@ -57,43 +57,53 @@ fn mask_key(key: &str) -> String {
     }
 }
 
+/// # Safety
+///
+/// 网关是唯一调用方：`req` 指向 `req_len` 字节的请求 JSON，`out` 指向
+/// 至少 `out_cap` 字节的响应缓冲（网关侧分配）。
 #[no_mangle]
-pub extern "C" fn pre_auth(
+pub unsafe extern "C" fn pre_auth(
     req: *const c_char,
     req_len: u32,
     out: *mut c_char,
     out_cap: u32,
     out_len: *mut u32,
 ) -> i32 {
-    pre_auth_entry(
-        req as *const u8,
-        req_len,
-        out as *mut u8,
-        out_cap,
-        out_len,
-        |req: PreAuthRequest| {
-            // 打印 masked key + 原始 model name（None 表示 body 里没有
-            // 顶层 model 字段，或 body 不是合法 JSON）
-            eprintln!(
-                "[pre-auth-demo] key={} model={:?}",
-                mask_key(&req.raw_key),
-                req.model_name,
-            );
+    // Safety: the gateway passes the request slice and a response buffer
+    // valid for the stated lengths (SDK entry contract).
+    unsafe {
+        pre_auth_entry(
+            req as *const u8,
+            req_len,
+            out as *mut u8,
+            out_cap,
+            out_len,
+            |req: PreAuthRequest| {
+                // 打印 masked key + 原始 model name（None 表示 body 里没有
+                // 顶层 model 字段，或 body 不是合法 JSON）
+                eprintln!(
+                    "[pre-auth-demo] key={} model={:?}",
+                    mask_key(&req.raw_key),
+                    req.model_name,
+                );
 
-            // —— 默认：透传，不改 key 也不改 model ——
-            Ok(PreAuthResponse {
-                action: PreAuthAction::Continue,
-            })
+                // —— 默认：透传，不改 key 也不改 model ——
+                Ok(PreAuthResponse {
+                    action: PreAuthAction::Continue,
+                    headers: Default::default(),
+                })
 
-            // —— 改 model name：把上面 4 行注释掉，用下面这段 ——
-            // Ok(PreAuthResponse {
-            //     action: PreAuthAction::ReplaceModel {
-            //         new_key: req.raw_key.clone(),
-            //         new_model: "your-real-model".to_string(),
-            //     },
-            // })
-        },
-    )
+                // —— 改 model name：把上面 4 行注释掉，用下面这段 ——
+                // Ok(PreAuthResponse {
+                //     action: PreAuthAction::ReplaceModel {
+                //         new_key: req.raw_key.clone(),
+                //         new_model: "your-real-model".to_string(),
+                //     },
+                //     headers: Default::default(),
+                // })
+            },
+        )
+    }
 }
 
 #[cfg(test)]

@@ -18,10 +18,10 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
+use boom_db::DbPool;
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use serde::Serialize;
 use sqlx::FromRow;
-use boom_db::DbPool;
 
 /// Dashboard timezone for "today 00:00" boundaries. Fixed UTC+8 (same
 /// convention as the limiter's Beijing-time day key) — no tz-database
@@ -34,7 +34,12 @@ fn cst() -> FixedOffset {
 pub fn cst_today_start_utc() -> DateTime<Utc> {
     let now_cst = Utc::now().with_timezone(&cst());
     let midnight_cst = cst()
-        .from_local_datetime(&now_cst.date_naive().and_hms_opt(0, 0, 0).expect("valid midnight"))
+        .from_local_datetime(
+            &now_cst
+                .date_naive()
+                .and_hms_opt(0, 0, 0)
+                .expect("valid midnight"),
+        )
         .single()
         .expect("midnight is unambiguous");
     midnight_cst.with_timezone(&Utc)
@@ -257,10 +262,7 @@ impl DailyStatsTracker {
 }
 
 /// Run the three aggregate queries and assemble the snapshot.
-async fn query_snapshot(
-    range: StatsRange,
-    pool: &DbPool,
-) -> Result<DailySnapshot, sqlx::Error> {
+async fn query_snapshot(range: StatsRange, pool: &DbPool) -> Result<DailySnapshot, sqlx::Error> {
     let (since, bucket, total_slots) = range.window();
 
     let model_rows = sqlx::query_as::<_, ModelAggRow>(
@@ -402,7 +404,7 @@ mod tests {
             assert_eq!(since_ts.rem_euclid(bucket), 0, "start on bucket grid");
             let span = now - since_ts;
             match range {
-                StatsRange::Today => assert!(span >= 0 && span <= 86400),
+                StatsRange::Today => assert!((0..=86400).contains(&span)),
                 // Flooring the start to the bucket grid grows the span by
                 // up to one bucket beyond the nominal window.
                 StatsRange::Last1d => assert!((86400..86400 + bucket).contains(&span)),

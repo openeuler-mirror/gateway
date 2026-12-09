@@ -5,8 +5,8 @@
 
 use boom_config::{
     is_secret_field, load_config, mask_secrets_in_place, read_raw_yaml, resolve_env_value,
-    set_yaml_path, write_yaml_atomic, BlockOp, KvcAwareSettings, ModelGroupAlias,
-    ProviderParams, RouterSettings,
+    set_yaml_path, write_yaml_atomic, BlockOp, KvcAwareSettings, ModelGroupAlias, ProviderParams,
+    RouterSettings,
 };
 use std::collections::HashMap;
 
@@ -36,15 +36,30 @@ fn provider_params(model: &str) -> ProviderParams {
 #[test]
 fn resolve_explicit_provider_prefix() {
     let p = provider_params("openai/gpt-4o");
-    assert_eq!(p.resolve_provider_and_model(), ("openai".into(), "gpt-4o".into()));
+    assert_eq!(
+        p.resolve_provider_and_model(),
+        ("openai".into(), "gpt-4o".into())
+    );
     let p = provider_params("anthropic/claude-sonnet-4");
-    assert_eq!(p.resolve_provider_and_model(), ("anthropic".into(), "claude-sonnet-4".into()));
+    assert_eq!(
+        p.resolve_provider_and_model(),
+        ("anthropic".into(), "claude-sonnet-4".into())
+    );
 }
 
 /// DT-CFG-02：无前缀时 auto_detect 按 model 名识别 OpenAI 系列。
 #[test]
 fn auto_detect_openai_family() {
-    for m in ["gpt-4o", "o1-preview", "o3-mini", "o4-mini", "text-embedding-3", "dall-e-3", "chatgpt-4o", "ft:gpt-4o"] {
+    for m in [
+        "gpt-4o",
+        "o1-preview",
+        "o3-mini",
+        "o4-mini",
+        "text-embedding-3",
+        "dall-e-3",
+        "chatgpt-4o",
+        "ft:gpt-4o",
+    ] {
         let p = provider_params(m);
         assert_eq!(p.resolve_provider_and_model().0, "openai", "model {m}");
     }
@@ -53,21 +68,67 @@ fn auto_detect_openai_family() {
 /// DT-CFG-03：auto_detect 识别 anthropic / gemini / bedrock。
 #[test]
 fn auto_detect_other_providers() {
-    assert_eq!(provider_params("claude-3-opus").resolve_provider_and_model().0, "anthropic");
-    assert_eq!(provider_params("gemini-1.5-pro").resolve_provider_and_model().0, "gemini");
-    assert_eq!(provider_params("gemma-2b").resolve_provider_and_model().0, "gemini");
-    assert_eq!(provider_params("anthropic.claude-3").resolve_provider_and_model().0, "bedrock");
-    assert_eq!(provider_params("amazon.titan-text").resolve_provider_and_model().0, "bedrock");
-    assert_eq!(provider_params("meta.llama3").resolve_provider_and_model().0, "bedrock");
-    assert_eq!(provider_params("cohere.command").resolve_provider_and_model().0, "bedrock");
-    assert_eq!(provider_params("ai21.j2").resolve_provider_and_model().0, "bedrock");
-    assert_eq!(provider_params("mistral.mistral-large").resolve_provider_and_model().0, "bedrock");
+    assert_eq!(
+        provider_params("claude-3-opus")
+            .resolve_provider_and_model()
+            .0,
+        "anthropic"
+    );
+    assert_eq!(
+        provider_params("gemini-1.5-pro")
+            .resolve_provider_and_model()
+            .0,
+        "gemini"
+    );
+    assert_eq!(
+        provider_params("gemma-2b").resolve_provider_and_model().0,
+        "gemini"
+    );
+    assert_eq!(
+        provider_params("anthropic.claude-3")
+            .resolve_provider_and_model()
+            .0,
+        "bedrock"
+    );
+    assert_eq!(
+        provider_params("amazon.titan-text")
+            .resolve_provider_and_model()
+            .0,
+        "bedrock"
+    );
+    assert_eq!(
+        provider_params("meta.llama3")
+            .resolve_provider_and_model()
+            .0,
+        "bedrock"
+    );
+    assert_eq!(
+        provider_params("cohere.command")
+            .resolve_provider_and_model()
+            .0,
+        "bedrock"
+    );
+    assert_eq!(
+        provider_params("ai21.j2").resolve_provider_and_model().0,
+        "bedrock"
+    );
+    assert_eq!(
+        provider_params("mistral.mistral-large")
+            .resolve_provider_and_model()
+            .0,
+        "bedrock"
+    );
 }
 
 /// DT-CFG-04：无法识别时默认 openai。
 #[test]
 fn auto_detect_unknown_defaults_to_openai() {
-    assert_eq!(provider_params("some-unknown-model").resolve_provider_and_model().0, "openai");
+    assert_eq!(
+        provider_params("some-unknown-model")
+            .resolve_provider_and_model()
+            .0,
+        "openai"
+    );
 }
 
 // ── ModelGroupAlias ──
@@ -79,11 +140,17 @@ fn model_group_alias_variants() {
     assert_eq!(simple.target_model(), "gpt-4o");
     assert!(!simple.is_hidden());
 
-    let ext = ModelGroupAlias::Extended { model: "gpt-4o".into(), hidden: true };
+    let ext = ModelGroupAlias::Extended {
+        model: "gpt-4o".into(),
+        hidden: true,
+    };
     assert_eq!(ext.target_model(), "gpt-4o");
     assert!(ext.is_hidden());
 
-    let ext_visible = ModelGroupAlias::Extended { model: "gpt-4o".into(), hidden: false };
+    let ext_visible = ModelGroupAlias::Extended {
+        model: "gpt-4o".into(),
+        hidden: false,
+    };
     assert!(!ext_visible.is_hidden());
 }
 
@@ -95,13 +162,19 @@ fn resolve_env_value_patterns() {
     std::env::set_var("BOOM_DT_TEST_VAR", "resolved-value");
 
     assert_eq!(resolve_env_value("${BOOM_DT_TEST_VAR}"), "resolved-value");
-    assert_eq!(resolve_env_value("os.environ/BOOM_DT_TEST_VAR"), "resolved-value");
+    assert_eq!(
+        resolve_env_value("os.environ/BOOM_DT_TEST_VAR"),
+        "resolved-value"
+    );
     // 字面量原样返回
     assert_eq!(resolve_env_value("plain-text"), "plain-text");
     // 带空格的字面量
     assert_eq!(resolve_env_value("  spaced  "), "  spaced  ");
     // 未设置的变量回退原值
-    assert_eq!(resolve_env_value("${BOOM_DT_NO_SUCH_VAR}"), "${BOOM_DT_NO_SUCH_VAR}");
+    assert_eq!(
+        resolve_env_value("${BOOM_DT_NO_SUCH_VAR}"),
+        "${BOOM_DT_NO_SUCH_VAR}"
+    );
     assert_eq!(
         resolve_env_value("os.environ/BOOM_DT_NO_SUCH_VAR"),
         "os.environ/BOOM_DT_NO_SUCH_VAR"
@@ -115,34 +188,52 @@ fn resolve_env_value_patterns() {
 /// DT-CFG-07：合法 kvc_aware 配置校验通过。
 #[test]
 fn kvc_aware_valid_passes() {
-    let s = KvcAwareSettings { max_blocks: 1000, router_ttl_secs: 600.0 };
+    let s = KvcAwareSettings {
+        max_blocks: 1000,
+        router_ttl_secs: 600.0,
+    };
     assert!(s.validate().is_ok());
 }
 
 /// DT-CFG-08：router_ttl_secs 非法（NaN/负数/无穷）校验失败。
 #[test]
 fn kvc_aware_invalid_ttl_rejected() {
-    let neg = KvcAwareSettings { max_blocks: 1000, router_ttl_secs: -1.0 };
+    let neg = KvcAwareSettings {
+        max_blocks: 1000,
+        router_ttl_secs: -1.0,
+    };
     assert!(neg.validate().is_err());
 
-    let nan = KvcAwareSettings { max_blocks: 1000, router_ttl_secs: f64::NAN };
+    let nan = KvcAwareSettings {
+        max_blocks: 1000,
+        router_ttl_secs: f64::NAN,
+    };
     assert!(nan.validate().is_err());
 
-    let inf = KvcAwareSettings { max_blocks: 1000, router_ttl_secs: f64::INFINITY };
+    let inf = KvcAwareSettings {
+        max_blocks: 1000,
+        router_ttl_secs: f64::INFINITY,
+    };
     assert!(inf.validate().is_err());
 }
 
 /// DT-CFG-09：max_blocks=0 校验失败。
 #[test]
 fn kvc_aware_zero_max_blocks_rejected() {
-    let s = KvcAwareSettings { max_blocks: 0, router_ttl_secs: 600.0 };
+    let s = KvcAwareSettings {
+        max_blocks: 0,
+        router_ttl_secs: 600.0,
+    };
     assert!(s.validate().is_err());
 }
 
 /// DT-CFG-10：router_ttl_secs=0 合法（表示禁用 TTL prune）。
 #[test]
 fn kvc_aware_zero_ttl_is_valid() {
-    let s = KvcAwareSettings { max_blocks: 1000, router_ttl_secs: 0.0 };
+    let s = KvcAwareSettings {
+        max_blocks: 1000,
+        router_ttl_secs: 0.0,
+    };
     assert!(s.validate().is_ok());
 }
 
@@ -154,8 +245,10 @@ fn flow_control_queue_timeout_secs_default_and_override() {
     let r = RouterSettings::default();
     assert_eq!(r.flow_control_queue_timeout_secs(), 1200);
 
-    let mut r = RouterSettings::default();
-    r.flow_control_queue_timeout_secs = Some(300);
+    let r = RouterSettings {
+        flow_control_queue_timeout_secs: Some(300),
+        ..Default::default()
+    };
     assert_eq!(r.flow_control_queue_timeout_secs(), 300);
 }
 
@@ -188,7 +281,10 @@ general_settings:
     let config = load_config(&path).expect("load");
     assert_eq!(config.model_list.len(), 1);
     assert_eq!(config.model_list[0].model_name, "dt-mock");
-    assert_eq!(config.general_settings.master_key.as_deref(), Some("sk-master"));
+    assert_eq!(
+        config.general_settings.master_key.as_deref(),
+        Some("sk-master")
+    );
 }
 
 /// DT-CFG-13：kvc_aware 非法配置 load_config 失败（validate 拦截）。
@@ -264,7 +360,10 @@ general_settings:
 "#,
     );
     let config = load_config(&path).expect("load");
-    assert_eq!(config.general_settings.master_key.as_deref(), Some("sk-from-env"));
+    assert_eq!(
+        config.general_settings.master_key.as_deref(),
+        Some("sk-from-env")
+    );
     assert_eq!(
         config.model_list[0].litellm_params.api_key.as_deref(),
         Some("sk-key-from-env")
@@ -308,7 +407,10 @@ fn read_raw_yaml_preserves_env_refs() {
     assert!(raw.is_mapping());
     // 原始值保留 ${SECRET}，未解析
     let m = raw.as_mapping().unwrap();
-    assert_eq!(m.get("port").unwrap(), &serde_yaml::Value::Number(serde_yaml::Number::from(8080u64)));
+    assert_eq!(
+        m.get("port").unwrap(),
+        &serde_yaml::Value::Number(serde_yaml::Number::from(8080u64))
+    );
 }
 
 /// DT-CFG-19：write_yaml_atomic 原子写入并回读一致。
@@ -319,14 +421,22 @@ fn write_yaml_atomic_roundtrip() {
     let val: serde_yaml::Value = serde_yaml::from_str("a: 1\nb: hello\n").unwrap();
     write_yaml_atomic(&path, &val).expect("write");
     let raw = read_raw_yaml(&path).expect("read");
-    assert_eq!(raw.as_mapping().unwrap().get("a").unwrap(), &serde_yaml::Value::Number(serde_yaml::Number::from(1i64)));
+    assert_eq!(
+        raw.as_mapping().unwrap().get("a").unwrap(),
+        &serde_yaml::Value::Number(serde_yaml::Number::from(1i64))
+    );
 }
 
 /// DT-CFG-20：set_yaml_path 设置嵌套路径，自动创建中间 mapping。
 #[test]
 fn set_yaml_path_creates_nested() {
     let mut root = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
-    set_yaml_path(&mut root, &["server", "host"], serde_yaml::Value::String("0.0.0.0".into())).unwrap();
+    set_yaml_path(
+        &mut root,
+        &["server", "host"],
+        serde_yaml::Value::String("0.0.0.0".into()),
+    )
+    .unwrap();
     let server = root.as_mapping().unwrap().get("server").unwrap();
     assert_eq!(
         server.as_mapping().unwrap().get("host").unwrap(),
@@ -387,7 +497,10 @@ fn mask_secrets_masks_recursively_preserves_null() {
     assert_eq!(v["database_url"], "****");
     assert_eq!(v["model_list"][0]["litellm_params"]["api_key"], "****");
     // 非密钥字段保留
-    assert_eq!(v["model_list"][0]["litellm_params"]["model"], "openai/gpt-4o");
+    assert_eq!(
+        v["model_list"][0]["litellm_params"]["model"],
+        "openai/gpt-4o"
+    );
     // null 保留
     assert!(v["unset_key"].is_null());
 }

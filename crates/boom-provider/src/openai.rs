@@ -1,7 +1,7 @@
+use async_trait::async_trait;
 use boom_core::provider::{Provider, ProviderProtocol};
 use boom_core::types::*;
 use boom_core::GatewayError;
-use async_trait::async_trait;
 use futures::stream::StreamExt;
 use reqwest::Client;
 use std::collections::BTreeMap;
@@ -46,7 +46,10 @@ fn assemble_sse_response(text: &str) -> Result<ChatCompletionResponse, String> {
         let chunk: ChatStreamChunk = match serde_json::from_str(data) {
             Ok(chunk) => chunk,
             Err(e) => {
-                tracing::warn!("Skipping unparseable SSE chunk in non-stream response: {}", e);
+                tracing::warn!(
+                    "Skipping unparseable SSE chunk in non-stream response: {}",
+                    e
+                );
                 continue;
             }
         };
@@ -173,14 +176,17 @@ fn assemble_sse_response(text: &str) -> Result<ChatCompletionResponse, String> {
 /// the shape; strictness is best-effort on upstreams without native support.
 fn downgrade_response_format_to_prompt(body: &serde_json::Value) -> serde_json::Value {
     let mut out = body.clone();
-    out.as_object_mut().map(|o| {
+    if let Some(o) = out.as_object_mut() {
         o.remove("response_format");
-    });
+    }
     let describe = |rf: &serde_json::Value| -> String {
         let ty = rf.get("type").and_then(|t| t.as_str()).unwrap_or("");
         if ty == "json_schema" {
             let js = rf.get("json_schema").cloned().unwrap_or_default();
-            let name = js.get("name").and_then(|n| n.as_str()).unwrap_or("response");
+            let name = js
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("response");
             let schema = js.get("schema").unwrap_or(&serde_json::Value::Null);
             format!(
                 "Respond with a single JSON object matching this schema (field `{name}`):\n{schema}\n                 Output ONLY the JSON object, no prose, no code fences."
@@ -225,7 +231,10 @@ fn parse_completion_body(raw_text: &str) -> Result<ChatCompletionResponse, Gatew
         match assemble_sse_response(parse_input) {
             Ok(assembled) => assembled,
             Err(e) => {
-                tracing::error!("Failed to assemble SSE response for non-stream request: {}", e);
+                tracing::error!(
+                    "Failed to assemble SSE response for non-stream request: {}",
+                    e
+                );
                 return Err(GatewayError::UpstreamParseError {
                     parse_error: e,
                     raw_body: raw_text.to_string(),
@@ -314,8 +323,7 @@ impl OpenAIProvider {
         Self {
             client,
             api_key,
-            base_url: api_base
-                .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
+            base_url: api_base.unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
             model: model.to_string(),
             deployment_id,
             kv_worker_id,
@@ -332,7 +340,10 @@ impl OpenAIProvider {
         self
     }
 
-    pub fn with_request_defaults(mut self, defaults: serde_json::Map<String, serde_json::Value>) -> Self {
+    pub fn with_request_defaults(
+        mut self,
+        defaults: serde_json::Map<String, serde_json::Value>,
+    ) -> Self {
         self.request_defaults = defaults;
         self
     }
@@ -398,9 +409,9 @@ impl OpenAIProvider {
         if from_anthropic_protocol {
             let needs_effort = body.get("reasoning_effort").is_none();
             if needs_effort {
-                let effort = body
-                    .get("thinking")
-                    .and_then(boom_core::anthropic::translate_anthropic_thinking_to_reasoning_effort);
+                let effort = body.get("thinking").and_then(
+                    boom_core::anthropic::translate_anthropic_thinking_to_reasoning_effort,
+                );
                 if let Some(effort) = effort {
                     if let Some(obj) = body.as_object_mut() {
                         obj.insert(
@@ -433,7 +444,10 @@ impl OpenAIProvider {
 
 #[async_trait]
 impl Provider for OpenAIProvider {
-    async fn chat(&self, req: &ChatCompletionRequest) -> Result<ChatCompletionResponse, GatewayError> {
+    async fn chat(
+        &self,
+        req: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, GatewayError> {
         // Gateway-internal side channels are read out of the borrowed request
         // (skip-serialized, so they never reach the wire). raw_capture is an
         // Arc handle — cloning it is cheap; the request itself is never
@@ -453,16 +467,12 @@ impl Provider for OpenAIProvider {
         if let Some(ref key) = self.api_key {
             builder = builder.bearer_auth(key);
         }
-        builder = crate::apply_gateway_headers(builder, &gateway_headers);
+        builder = crate::apply_gateway_headers(builder, gateway_headers);
 
-        let resp = builder
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                tracing::error!("OpenAI request failed: {}", e);
-                GatewayError::ProviderError("Upstream provider unavailable".to_string())
-            })?;
+        let resp = builder.json(&body).send().await.map_err(|e| {
+            tracing::error!("OpenAI request failed: {}", e);
+            GatewayError::ProviderError("Upstream provider unavailable".to_string())
+        })?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -492,7 +502,7 @@ impl Provider for OpenAIProvider {
                 if let Some(ref key) = self.api_key {
                     builder = builder.bearer_auth(key);
                 }
-                builder = crate::apply_gateway_headers(builder, &gateway_headers);
+                builder = crate::apply_gateway_headers(builder, gateway_headers);
                 let resp2 = builder.json(&downgraded).send().await.map_err(|e| {
                     tracing::error!("OpenAI retry failed: {}", e);
                     GatewayError::ProviderError("Upstream provider unavailable".to_string())
@@ -566,16 +576,12 @@ impl Provider for OpenAIProvider {
         if let Some(ref key) = self.api_key {
             builder = builder.bearer_auth(key);
         }
-        builder = crate::apply_gateway_headers(builder, &gateway_headers);
+        builder = crate::apply_gateway_headers(builder, gateway_headers);
 
-        let resp = builder
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                tracing::error!("OpenAI stream request failed: {}", e);
-                GatewayError::ProviderError("Upstream provider unavailable".to_string())
-            })?;
+        let resp = builder.json(&body).send().await.map_err(|e| {
+            tracing::error!("OpenAI stream request failed: {}", e);
+            GatewayError::ProviderError("Upstream provider unavailable".to_string())
+        })?;
 
         // Same structured-output fallback as the non-stream path: retry once
         // with the schema prompt-injected (Codex title-gen turns stream and
@@ -603,7 +609,7 @@ impl Provider for OpenAIProvider {
                     if let Some(ref key) = self.api_key {
                         builder = builder.bearer_auth(key);
                     }
-                    builder = crate::apply_gateway_headers(builder, &gateway_headers);
+                    builder = crate::apply_gateway_headers(builder, gateway_headers);
                     match builder.json(&downgraded).send().await {
                         Ok(resp2) if resp2.status().is_success() => resp2,
                         Ok(resp2) => {
@@ -671,18 +677,15 @@ impl Provider for OpenAIProvider {
                             serde_json::from_str::<serde_json::Value>(data)
                                 .ok()
                                 .and_then(|v| {
-                                    v.get("error")
-                                        .filter(|e| e.is_object())
-                                        .and_then(|e| {
-                                            e.get("message").and_then(|m| m.as_str()).map(String::from)
-                                        })
+                                    v.get("error").filter(|e| e.is_object()).and_then(|e| {
+                                        e.get("message").and_then(|m| m.as_str()).map(String::from)
+                                    })
                                 })
                         } else {
                             None
                         };
                         if let Some(msg) = parsed_error {
-                            let msg =
-                                msg; // Upstream error frame: surface as stream error (see comment above).
+                            // Upstream error frame: surface as stream error (see comment above).
                             let _ = tx
                                 .send(Err(GatewayError::ProviderError(format!(
                                     "Upstream in-stream error: {msg}"
@@ -728,18 +731,17 @@ impl Provider for OpenAIProvider {
                                 serde_json::from_str::<serde_json::Value>(data)
                                     .ok()
                                     .and_then(|v| {
-                                        v.get("error")
-                                            .filter(|e| e.is_object())
-                                            .and_then(|e| {
-                                                e.get("message").and_then(|m| m.as_str()).map(String::from)
-                                            })
+                                        v.get("error").filter(|e| e.is_object()).and_then(|e| {
+                                            e.get("message")
+                                                .and_then(|m| m.as_str())
+                                                .map(String::from)
+                                        })
                                     })
                             } else {
                                 None
                             };
                             if let Some(msg) = parsed_error {
-                                let msg =
-                                    msg; // Upstream error frame: surface as stream error (see comment above).
+                                // Upstream error frame: surface as stream error (see comment above).
                                 let _ = tx
                                     .send(Err(GatewayError::ProviderError(format!(
                                         "Upstream in-stream error: {msg}"
@@ -825,7 +827,7 @@ impl Provider for OpenAIProvider {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use wiremock::matchers::{body_partial_json, method, path, header};
+    use wiremock::matchers::{body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Build a minimal request, optionally carrying gateway-internal headers.
@@ -915,18 +917,12 @@ mod tests {
 
         let provider = provider_for(server.uri(), None);
         let mut req = request_with_headers(&[]);
-        req.extra.insert(
-            "reasoning_effort".to_string(),
-            serde_json::json!("high"),
-        );
-        req.extra.insert(
-            "service_tier".to_string(),
-            serde_json::json!("auto"),
-        );
-        req.extra.insert(
-            "prompt_cache_key".to_string(),
-            serde_json::json!("pc-1"),
-        );
+        req.extra
+            .insert("reasoning_effort".to_string(), serde_json::json!("high"));
+        req.extra
+            .insert("service_tier".to_string(), serde_json::json!("auto"));
+        req.extra
+            .insert("prompt_cache_key".to_string(), serde_json::json!("pc-1"));
         let _ = provider.chat(&req).await.unwrap();
     }
 
@@ -1023,10 +1019,8 @@ mod tests {
     async fn explicit_reasoning_effort_wins_over_translation() {
         let mut req = request_with_headers(&[]);
         req.from_anthropic_protocol = true;
-        req.extra.insert(
-            "reasoning_effort".to_string(),
-            serde_json::json!("low"),
-        );
+        req.extra
+            .insert("reasoning_effort".to_string(), serde_json::json!("low"));
         req.extra.insert(
             "thinking".to_string(),
             serde_json::json!({"type": "enabled", "budget_tokens": 10000}),
@@ -1203,7 +1197,10 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(&request_with_headers(&[])).await.expect("missing usage must not fail parsing");
+        let resp = provider
+            .chat(&request_with_headers(&[]))
+            .await
+            .expect("missing usage must not fail parsing");
         assert!(resp.usage.is_none());
     }
 
@@ -1223,7 +1220,10 @@ mod tests {
         let provider = provider_for(server.uri(), None);
         let err = provider.chat(&request_with_headers(&[])).await.unwrap_err();
         match err {
-            GatewayError::UpstreamParseError { parse_error, raw_body } => {
+            GatewayError::UpstreamParseError {
+                parse_error,
+                raw_body,
+            } => {
                 assert!(
                     parse_error.contains("missing field")
                         || parse_error.contains("no recognizable completion fields"),
@@ -1249,7 +1249,10 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(&request_with_headers(&[])).await.expect("BOM-prefixed JSON must parse");
+        let resp = provider
+            .chat(&request_with_headers(&[]))
+            .await
+            .expect("BOM-prefixed JSON must parse");
         assert!(resp.usage.is_some());
     }
 
@@ -1277,7 +1280,10 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(&request_with_headers(&[])).await.expect("SSE answer must be assembled");
+        let resp = provider
+            .chat(&request_with_headers(&[]))
+            .await
+            .expect("SSE answer must be assembled");
         assert_eq!(resp.id, "chatcmpl-1");
         assert_eq!(resp.object, "chat.completion");
         assert_eq!(resp.choices.len(), 1);
@@ -1312,7 +1318,10 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(&request_with_headers(&[])).await.expect("missing passthrough fields must not fail parsing");
+        let resp = provider
+            .chat(&request_with_headers(&[]))
+            .await
+            .expect("missing passthrough fields must not fail parsing");
         assert!(matches!(
             &resp.choices[0].message.content,
             MessageContent::Text(text) if text == "hi"
@@ -1341,16 +1350,13 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let stream = provider.chat_stream(&request_with_headers(&[])).await.expect("stream must start");
-        let chunks: Vec<_> = stream
-            .filter_map(|c| async move { c.ok() })
-            .collect()
-            .await;
+        let stream = provider
+            .chat_stream(&request_with_headers(&[]))
+            .await
+            .expect("stream must start");
+        let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
         assert_eq!(chunks.len(), 2, "both chunks must survive parsing");
-        assert_eq!(
-            chunks[0].choices[0].delta.content.as_deref(),
-            Some("hi")
-        );
+        assert_eq!(chunks[0].choices[0].delta.content.as_deref(), Some("hi"));
         assert_eq!(chunks[1].usage.as_ref().unwrap().prompt_tokens, Some(5));
     }
 
@@ -1370,7 +1376,10 @@ mod tests {
             },
         });
         let out = downgrade_response_format_to_prompt(&body);
-        assert!(out.get("response_format").is_none(), "field must be stripped");
+        assert!(
+            out.get("response_format").is_none(),
+            "field must be stripped"
+        );
         let messages = out["messages"].as_array().unwrap();
         assert_eq!(messages[0]["role"], "system");
         let sys = messages[0]["content"].as_str().unwrap();
@@ -1411,11 +1420,11 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let stream = provider.chat_stream(&request_with_headers(&[])).await.expect("stream must start");
-        let chunks: Vec<_> = stream
-            .filter_map(|c| async move { c.ok() })
-            .collect()
-            .await;
+        let stream = provider
+            .chat_stream(&request_with_headers(&[]))
+            .await
+            .expect("stream must start");
+        let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
         assert_eq!(chunks.len(), 3, "no-space data: chunks must not be dropped");
         assert_eq!(
             chunks[0].choices[0].delta.content.as_deref(),
@@ -1450,12 +1459,16 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let stream = provider.chat_stream(&request_with_headers(&[])).await.expect("stream must start");
-        let chunks: Vec<_> = stream
-            .filter_map(|c| async move { c.ok() })
-            .collect()
-            .await;
-        assert_eq!(chunks.len(), 1, "CRLF-framed chunk must not hang the stream");
+        let stream = provider
+            .chat_stream(&request_with_headers(&[]))
+            .await
+            .expect("stream must start");
+        let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
+        assert_eq!(
+            chunks.len(),
+            1,
+            "CRLF-framed chunk must not hang the stream"
+        );
         assert_eq!(chunks[0].choices[0].delta.content.as_deref(), Some("hi"));
     }
 
@@ -1481,11 +1494,11 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let stream = provider.chat_stream(&request_with_headers(&[])).await.expect("stream must start");
-        let chunks: Vec<_> = stream
-            .filter_map(|c| async move { c.ok() })
-            .collect()
-            .await;
+        let stream = provider
+            .chat_stream(&request_with_headers(&[]))
+            .await
+            .expect("stream must start");
+        let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
         assert_eq!(chunks.len(), 1, "unknown-role chunk must not be dropped");
         assert!(
             matches!(chunks[0].choices[0].delta.role, Some(MessageRole::Unknown)),
@@ -1515,12 +1528,16 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let stream = provider.chat_stream(&request_with_headers(&[])).await.expect("stream must start");
-        let chunks: Vec<_> = stream
-            .filter_map(|c| async move { c.ok() })
-            .collect()
-            .await;
-        assert_eq!(chunks.len(), 1, "index-less tool_call chunk must not be dropped");
+        let stream = provider
+            .chat_stream(&request_with_headers(&[]))
+            .await
+            .expect("stream must start");
+        let chunks: Vec<_> = stream.filter_map(|c| async move { c.ok() }).collect().await;
+        assert_eq!(
+            chunks.len(),
+            1,
+            "index-less tool_call chunk must not be dropped"
+        );
         let calls = chunks[0].choices[0].delta.tool_calls.as_ref().unwrap();
         assert_eq!(calls[0].index, 0);
         assert_eq!(calls[0].id.as_deref(), Some("call_1"));
@@ -1549,7 +1566,10 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(&request_with_headers(&[])).await.expect("partial usage must not fail parsing");
+        let resp = provider
+            .chat(&request_with_headers(&[]))
+            .await
+            .expect("partial usage must not fail parsing");
         let usage = resp.usage.expect("usage must be captured");
         assert_eq!(usage.prompt_tokens, 5);
         assert_eq!(usage.completion_tokens, 0);
@@ -1580,7 +1600,10 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(&request_with_headers(&[])).await.expect("null identity fields must not fail parsing");
+        let resp = provider
+            .chat(&request_with_headers(&[]))
+            .await
+            .expect("null identity fields must not fail parsing");
         assert_eq!(resp.id, "");
         assert_eq!(resp.model, "");
     }
@@ -1607,7 +1630,10 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(&request_with_headers(&[])).await.expect("unknown role must not fail parsing");
+        let resp = provider
+            .chat(&request_with_headers(&[]))
+            .await
+            .expect("unknown role must not fail parsing");
         assert!(matches!(resp.choices[0].message.role, MessageRole::Unknown));
     }
 
@@ -1643,7 +1669,10 @@ mod tests {
             .await;
 
         let provider = provider_for(server.uri(), None);
-        let resp = provider.chat(&request_with_headers(&[])).await.expect("unknown content part must not fail parsing");
+        let resp = provider
+            .chat(&request_with_headers(&[]))
+            .await
+            .expect("unknown content part must not fail parsing");
         let MessageContent::Parts(parts) = &resp.choices[0].message.content else {
             panic!("expected parts content");
         };

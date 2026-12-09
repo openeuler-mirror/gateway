@@ -85,12 +85,18 @@ impl Default for MessageContent {
 
 #[derive(Debug, Clone)]
 pub enum ContentPart {
-    Text { text: String },
-    ImageUrl { image_url: ImageUrl },
+    Text {
+        text: String,
+    },
+    ImageUrl {
+        image_url: ImageUrl,
+    },
     /// Carries Anthropic "thinking" content through the internal OpenAI-format pipeline.
     /// Non-Anthropic providers concatenate this as regular text; the Anthropic provider
     /// converts it back to a `{"type":"thinking"}` block.
-    Reasoning { reasoning: String },
+    Reasoning {
+        reasoning: String,
+    },
     /// Content part with a type the gateway doesn't model (audio, file, ...).
     /// The raw JSON is preserved verbatim and serialized back as-is: lossless
     /// pass-through beats failing the whole payload on a closed type set.
@@ -130,7 +136,8 @@ impl<'de> Deserialize<'de> for ContentPart {
         let v = serde_json::Value::deserialize(deserializer)?;
         Ok(match v.get("type").and_then(|t| t.as_str()) {
             Some("text") => ContentPart::Text {
-                text: v.get("text")
+                text: v
+                    .get("text")
                     .and_then(|t| t.as_str())
                     .unwrap_or_default()
                     .to_string(),
@@ -142,7 +149,8 @@ impl<'de> Deserialize<'de> for ContentPart {
                 None => ContentPart::Unknown(v),
             },
             Some("reasoning") => ContentPart::Reasoning {
-                reasoning: v.get("reasoning")
+                reasoning: v
+                    .get("reasoning")
                     .and_then(|r| r.as_str())
                     .unwrap_or_default()
                     .to_string(),
@@ -739,6 +747,7 @@ impl AuthIdentity {
     /// - "all-proxy-models" → cleared (all allowed)
     /// - Empty list → all models allowed
     /// - Non-empty list → exact match or wildcard "*"
+    ///
     /// Simple direct-match check (used internally).
     /// Deployment-aware wildcard logic is handled in the route handler.
     pub fn can_call_model(&self, model: &str) -> bool {
@@ -975,15 +984,11 @@ pub struct AnthropicUsage {
 /// - `Team`: plan is assigned to a team. Only `team_*` fields apply.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, Hash, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum PlanType {
+    #[default]
     Key,
     Team,
-}
-
-impl Default for PlanType {
-    fn default() -> Self {
-        PlanType::Key
-    }
 }
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
@@ -1072,9 +1077,7 @@ impl WindowLimit {
 /// Lives in boom-core so every boom-* module that owns a struct with
 /// `Vec<WindowLimit>` fields can attach it via `#[serde(deserialize_with = ...)]`
 /// without depending on boom-config.
-pub fn deserialize_window_limit_vec<'de, D>(
-    deserializer: D,
-) -> Result<Vec<WindowLimit>, D::Error>
+pub fn deserialize_window_limit_vec<'de, D>(deserializer: D) -> Result<Vec<WindowLimit>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -1140,7 +1143,12 @@ mod header_policy_tests {
 
     #[test]
     fn allows_ordinary_custom_names() {
-        for name in ["x-request-id", "user-agent", "anthropic-beta", "x-custom-header"] {
+        for name in [
+            "x-request-id",
+            "user-agent",
+            "anthropic-beta",
+            "x-custom-header",
+        ] {
             assert!(!is_hard_blocked_header(name), "{name} must be allowed");
         }
     }
@@ -1165,7 +1173,11 @@ mod budget_duration_tests {
     #[test]
     fn rejects_invalid_values() {
         for raw in ["", "d", "30", "0d", "-1d", "1.5d", "1y", "abc", "30 d"] {
-            assert_eq!(parse_budget_duration_secs(raw), None, "{raw:?} must be rejected");
+            assert_eq!(
+                parse_budget_duration_secs(raw),
+                None,
+                "{raw:?} must be rejected"
+            );
         }
         // Multiplication overflow must not wrap into a tiny period.
         assert_eq!(parse_budget_duration_secs("18446744073709551615w"), None);
