@@ -3691,7 +3691,7 @@ pub struct ListLogsQuery {
     /// instance id, e.g. "127.0.0.1:8080"). ILIKE for prefix matching.
     pub instance_id: Option<String>,
     pub client_ip: Option<String>,
-    /// Time window: "1h" / "6h" (default) / "24h" / "3d" / "7d" / "30d" / "all".
+    /// Time window: "1h" / "6h" / "24h" (default) / "3d" / "7d" / "30d" / "all".
     /// Bounds the scan to the created_at index range so filters only apply within
     /// the window instead of scanning the whole ever-growing log table.
     pub range: Option<String>,
@@ -3701,10 +3701,10 @@ pub struct ListLogsQuery {
     pub skip_count: bool,
 }
 
-const DEFAULT_LOGS_RANGE: &str = "6h";
+const DEFAULT_LOGS_RANGE: &str = "24h";
 
 /// Resolve the range param to a lower bound on created_at.
-/// Unknown values fall back to the 6h default.
+/// Unknown values fall back to the 24h default.
 fn logs_range_from(range: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let now = chrono::Utc::now();
     match range {
@@ -3715,7 +3715,7 @@ fn logs_range_from(range: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         "3d" => Some(now - chrono::Duration::days(3)),
         "7d" => Some(now - chrono::Duration::days(7)),
         "30d" => Some(now - chrono::Duration::days(30)),
-        _ => Some(now - chrono::Duration::hours(6)),
+        _ => Some(now - chrono::Duration::hours(24)),
     }
 }
 
@@ -8062,7 +8062,7 @@ mod tests {
     }
 
     #[test]
-    fn logs_range_from_supports_short_windows_and_defaults_to_6h() {
+    fn logs_range_from_supports_short_windows_and_defaults_to_24h() {
         let now = chrono::Utc::now();
         assert!(super::logs_range_from("all").is_none());
 
@@ -8080,6 +8080,6 @@ mod tests {
         assert_near_secs("3d", 3 * 86_400);
         assert_near_secs("7d", 7 * 86_400);
         assert_near_secs("30d", 30 * 86_400);
-        assert_near_secs("unknown", 6 * 3_600);
+        assert_near_secs("unknown", 24 * 3_600);
     }
 }

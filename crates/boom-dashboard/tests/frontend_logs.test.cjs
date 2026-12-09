@@ -45,7 +45,7 @@ function dashboard() {
     ["logs-tbody", makeElement()],
     ["logs-pagination", makeElement()],
     ["user-logs-pagination", makeElement()],
-    ["logs-range", makeElement({ value: "6h" })],
+    ["logs-range", makeElement({ value: "24h" })],
     ["logs-filter-key-alias", keyAliasInput],
     ["logs-key-suggestions", makeElement({ classes: ["hidden"] })],
     ["btn-apply-logs-filters", makeElement()],
@@ -112,11 +112,11 @@ function dashboard() {
   };
 }
 
-test("logs page defaults to 6h range and reset restores 6h", async () => {
+test("logs page defaults to 24h range and reset restores 24h", async () => {
   const app = dashboard();
   const initial = app.window.logsTest.enter();
-  assert.equal(app.rangeSelect.value, "6h");
-  assert.equal(app.requests[0].url, "/dashboard/api/admin/logs?page=1&per_page=50&range=6h");
+  assert.equal(app.rangeSelect.value, "24h");
+  assert.equal(app.requests[0].url, "/dashboard/api/admin/logs?page=1&per_page=50&range=24h");
   app.requests[0].reply({ logs: [], page: 1, per_page: 50, total: 0, total_capped: false, has_next: false });
   await initial;
 
@@ -129,11 +129,11 @@ test("logs page defaults to 6h range and reset restores 6h", async () => {
   assert.match(app.pagination(), /"total":"2\+"/);
   assert.match(app.pagination(), /"count":"51\+"/);
 
-  // Reset filters -> restores default 6h range and clears filter inputs.
+  // Reset filters -> restores default 24h range and clears filter inputs.
   app.resetBtn.dispatch("click");
-  assert.equal(app.rangeSelect.value, "6h");
+  assert.equal(app.rangeSelect.value, "24h");
   assert.equal(app.filterInputs[0].value, "");
-  assert.equal(app.requests[2].url, "/dashboard/api/admin/logs?page=1&per_page=50&range=6h");
+  assert.equal(app.requests[2].url, "/dashboard/api/admin/logs?page=1&per_page=50&range=24h");
 });
 
 test("selecting an active key suggestion pins key_hash, while editing reverts to strict key_alias", async () => {
@@ -159,7 +159,7 @@ test("selecting an active key suggestion pins key_hash, while editing reverts to
     target: { dataset: { tokenHash: "hash-yww", label: "杨文武-001657126" } },
   });
   assert.equal(app.keyAliasInput.classList.contains("key-hash-pinned"), true);
-  assert.equal(app.requests[2].url, "/dashboard/api/admin/logs?page=1&per_page=50&range=6h&key_hash=hash-yww");
+  assert.equal(app.requests[2].url, "/dashboard/api/admin/logs?page=1&per_page=50&range=24h&key_hash=hash-yww");
   app.requests[2].reply({ logs: [], page: 1, per_page: 50, total: 0, total_capped: false, has_next: false });
   await new Promise((r) => setImmediate(r));
 
@@ -168,7 +168,7 @@ test("selecting an active key suggestion pins key_hash, while editing reverts to
   app.table.dispatch("input", { target: app.keyAliasInput });
   assert.equal(app.keyAliasInput.classList.contains("key-hash-pinned"), false);
   app.table.dispatch("keydown", { key: "Enter", target: app.keyAliasInput, preventDefault() {} });
-  assert.equal(app.requests[3].url, "/dashboard/api/admin/logs?page=1&per_page=50&range=6h&key_alias=001");
+  assert.equal(app.requests[3].url, "/dashboard/api/admin/logs?page=1&per_page=50&range=24h&key_alias=001");
 });
 
 test("user logs pagination renders lower-bound 2+ pages rather than inflated 1000+ pages", () => {
@@ -189,11 +189,11 @@ test("kvc dfx table requests skip_count=true since it only renders page and has_
   await pending;
 });
 
-test("index.html and i18n.js declare 1h, 6h (selected), and 24h range options", () => {
+test("index.html and i18n.js declare 1h, 6h, and 24h (selected) range options", () => {
   const html = readFileSync(join(__dirname, "../src/frontend/index.html"), "utf8");
   assert.match(html, /<option value="1h" data-i18n="logs\.range\.1h">/);
-  assert.match(html, /<option value="6h" selected data-i18n="logs\.range\.6h">/);
-  assert.match(html, /<option value="24h" data-i18n="logs\.range\.24h">/);
+  assert.match(html, /<option value="6h" data-i18n="logs\.range\.6h">/);
+  assert.match(html, /<option value="24h" selected data-i18n="logs\.range\.24h">/);
 
   const i18n = readFileSync(join(__dirname, "../src/frontend/i18n.js"), "utf8");
   for (const key of ["logs.range.1h", "logs.range.6h", "logs.range.24h"]) {

@@ -10842,10 +10842,10 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
   let logsPage = 1;
   let logsFilters = {};
   let logsFiltersSetup = false;
-  // Time window for the logs query: "1h" / "6h" (default) / "24h" / "3d" / "7d" / "30d" / "all".
+  // Time window for the logs query: "1h" / "6h" / "24h" (default) / "3d" / "7d" / "30d" / "all".
   // Keeps the backend filters bounded to an indexed created_at range
   // instead of scanning the whole log table.
-  let logsRange = "6h";
+  let logsRange = "24h";
   // AbortController for the in-flight logs request (Cancel button).
   let logsAbort = null;
   // Monotonic token used by loadLogs to drop stale responses. Each call
@@ -10982,7 +10982,7 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
       resetBtn.addEventListener("click", () => {
         logsFilters = {};
         logsPage = 1;
-        logsRange = "6h";
+        logsRange = "24h";
         if (rangeSelect) rangeSelect.value = logsRange;
         clearTimeout(logsKeySuggestTimer);
         logsKeySuggestToken++;
