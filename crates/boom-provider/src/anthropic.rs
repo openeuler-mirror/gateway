@@ -641,7 +641,9 @@ impl Provider for AnthropicProvider {
 
         tokio::spawn(async move {
             let mut stream = resp.bytes_stream();
-            let mut parser = crate::sse::SseParser::new();
+            // This path never reads SseEvent::raw (no wire capture) — skip
+            // the per-frame accumulation entirely.
+            let mut parser = crate::sse::SseParser::without_raw_capture();
             let response_id = generate_response_id();
             let created = now_timestamp();
 
@@ -719,7 +721,6 @@ impl Provider for AnthropicProvider {
                                                     finish_reason: None,
                                                 }],
                                                 usage: None,
-                                                raw_data: None,
                                             };
                                             if tx.send(Ok(Some(chunk))).await.is_err() {
                                                 return;
@@ -766,7 +767,6 @@ impl Provider for AnthropicProvider {
                                                         finish_reason: None,
                                                     }],
                                                     usage: None,
-                                                    raw_data: None,
                                                 };
                                                 if tx.send(Ok(Some(chunk))).await.is_err() {
                                                     return;
@@ -807,7 +807,6 @@ impl Provider for AnthropicProvider {
                                                     finish_reason: None,
                                                 }],
                                                 usage: None,
-                                                raw_data: None,
                                             };
                                             if tx.send(Ok(Some(chunk))).await.is_err() {
                                                 return;
@@ -838,7 +837,6 @@ impl Provider for AnthropicProvider {
                                                         finish_reason: None,
                                                     }],
                                                     usage: None,
-                                                    raw_data: None,
                                                 };
                                                 if tx.send(Ok(Some(chunk))).await.is_err() {
                                                     return;
@@ -904,7 +902,6 @@ impl Provider for AnthropicProvider {
                                             cache_creation_input_tokens: cache_creation,
                                             ..Default::default()
                                         }),
-                                        raw_data: None,
                                     };
                                     if tx.send(Ok(Some(chunk))).await.is_err() {
                                         return;
@@ -968,7 +965,6 @@ impl Provider for AnthropicProvider {
                                             cache_creation_input_tokens: cache_creation,
                                             ..Default::default()
                                         }),
-                                        raw_data: None,
                                     };
                                     if tx.send(Ok(Some(role_chunk))).await.is_err() {
                                         return;
