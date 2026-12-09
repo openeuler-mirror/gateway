@@ -8,8 +8,9 @@
 //! write and read incrementally, while still resolving pressure bursts to
 //! the bucket granularity.
 //!
-//! Sampling (reading `/proc`, tokio metrics, the inflight tracker) lives in
-//! boom-main's `spawn_stressmon_sampler` task; this crate stays a leaf
+//! Sampling (reading `/proc`, tokio metrics, the inflight and flow-control
+//! trackers) lives in boom-main's `spawn_stressmon_sampler` task; this crate
+//! stays a leaf
 //! (boom-core + boom-db only) per CLAUDE.md §1. The sampler pushes 1Hz samples
 //! in via [`StressmonCollector::observe`], which folds them into the open
 //! bucket and returns each bucket on close for the caller to persist.
@@ -149,6 +150,7 @@ impl StressmonCollector {
                 acc.max.blocking_tasks_queued =
                     acc.max.blocking_tasks_queued.max(sample.blocking_tasks_queued);
                 acc.max.inflight = acc.max.inflight.max(sample.inflight);
+                acc.max.fc_queue = acc.max.fc_queue.max(sample.fc_queue);
                 None
             }
             Some(acc) if acc.bucket_ts < bucket_ts => {
@@ -220,9 +222,9 @@ pub async fn fetch_history(
     pool: &DbPool,
     since_ts: i64,
 ) -> Result<Vec<StressHistorySample>, DbError> {
-    qa::<(String, i64, f32, i64, i32, i32, i32)>(
+    qa::<(String, i64, f32, i64, i32, i32, i32, i32)>(
         "SELECT instance_id, ts_secs, cpu_pct, rss_bytes, worker_queue_depth, \
-         blocking_tasks_queued, inflight FROM boom_stress_sample \
+         blocking_tasks_queued, inflight, fc_queue FROM boom_stress_sample \
          WHERE ts_secs > $1 ORDER BY ts_secs ASC LIMIT 300000",
     )
     .bind(since_ts)
@@ -230,15 +232,20 @@ pub async fn fetch_history(
     .await
     .map(|rows| {
         rows.into_iter()
-            .map(|(instance_id, ts, cpu_pct, rss_bytes, wq, bq, inflight)| StressHistorySample {
-                instance_id,
-                ts,
-                cpu_pct,
-                rss_bytes: rss_bytes as u64,
-                worker_queue_depth: wq as u32,
-                blocking_tasks_queued: bq as u32,
-                inflight: inflight as u32,
-            })
+            .map(
+                |(instance_id, ts, cpu_pct, rss_bytes, wq, bq, inflight, fc_queue)| {
+                    StressHistorySample {
+                        instance_id,
+                        ts,
+                        cpu_pct,
+                        rss_bytes: rss_bytes as u64,
+                        worker_queue_depth: wq as u32,
+                        blocking_tasks_queued: bq as u32,
+                        inflight: inflight as u32,
+                        fc_queue: fc_queue as u32,
+                    }
+                },
+            )
             .collect()
     })
 }
@@ -256,7 +263,8 @@ pub async fn write_sample(
         || {
             q(
                 "UPDATE boom_stress_sample SET cpu_pct=$3, rss_bytes=$4, \
-                 worker_queue_depth=$5, blocking_tasks_queued=$6, inflight=$7 \
+                 worker_queue_depth=$5, blocking_tasks_queued=$6, inflight=$7, \
+                 fc_queue=$8 \
                  WHERE instance_id=$1 AND ts_secs=$2",
             )
             .bind(instance_id)
@@ -266,12 +274,14 @@ pub async fn write_sample(
             .bind(s.worker_queue_depth as i32)
             .bind(s.blocking_tasks_queued as i32)
             .bind(s.inflight as i32)
+            .bind(s.fc_queue as i32)
         },
         || {
             q(
                 "INSERT INTO boom_stress_sample (instance_id, ts_secs, cpu_pct, \
-                 rss_bytes, worker_queue_depth, blocking_tasks_queued, inflight) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                 rss_bytes, worker_queue_depth, blocking_tasks_queued, inflight, \
+                 fc_queue) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
             )
             .bind(instance_id)
             .bind(s.ts)
@@ -280,6 +290,7 @@ pub async fn write_sample(
             .bind(s.worker_queue_depth as i32)
             .bind(s.blocking_tasks_queued as i32)
             .bind(s.inflight as i32)
+            .bind(s.fc_queue as i32)
         }
     )
 }
@@ -307,6 +318,7 @@ mod tests {
             worker_queue_depth: 0,
             blocking_tasks_queued: 0,
             inflight: 0,
+            fc_queue: 0,
         }
     }
 
@@ -347,11 +359,13 @@ mod tests {
         b.cpu_pct = 10.0;
         b.inflight = 9;
         b.rss_bytes = 500;
+        b.fc_queue = 7;
         assert_eq!(c.observe(b), None);
         let closed = c.observe(sample(2010)).unwrap();
         assert_eq!(closed.cpu_pct, 90.0);
         assert_eq!(closed.inflight, 9);
         assert_eq!(closed.rss_bytes, 500);
+        assert_eq!(closed.fc_queue, 7);
     }
 
     #[test]

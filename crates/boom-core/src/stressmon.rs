@@ -39,6 +39,11 @@ pub struct StressmonSample {
     pub blocking_tasks_queued: usize,
     /// In-flight request count at sample time (from `InFlightTracker`).
     pub inflight: u64,
+    /// Flow-control queue depth across all deployment slots at sample
+    /// time — waiting requests only (normal + VIP). Dispatched requests
+    /// are excluded; they are the `inflight` number. Together the two
+    /// give total flow-control occupancy.
+    pub fc_queue: u64,
 }
 
 /// One persisted 10s point as stored in `boom_stress_sample`. Same fields
@@ -53,6 +58,7 @@ pub struct StressHistorySample {
     pub worker_queue_depth: u32,
     pub blocking_tasks_queued: u32,
     pub inflight: u32,
+    pub fc_queue: u32,
 }
 
 /// Response to `timeseries()` — samples plus the cached worker count so the

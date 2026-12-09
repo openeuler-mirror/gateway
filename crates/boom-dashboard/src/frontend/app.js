@@ -2579,9 +2579,25 @@
       formatY: (v) => String(Math.round(v)),
       overlays: overlayFor("inflight"),
     });
+
+    // Flow-control queue depth — requests waiting for a slot (normal + VIP
+    // summed across deployments). Dispatched requests are the inflight chart
+    // above; together they give total flow-control occupancy.
+    drawMetricCanvas({
+      canvasId: "stress-fc-queue-canvas",
+      valueId: "stress-fc-queue-value",
+      samples,
+      accessor: (s) => s.fc_queue,
+      yMax: "auto",
+      color: cssVar("--primary") || "#9376ff",
+      emptyHint: "—",
+      formatValue: (v) => String(v),
+      formatY: (v) => String(Math.round(v)),
+      overlays: overlayFor("fc_queue"),
+    });
   }
 
-  // One shared legend for all five charts — they always show the same
+  // One shared legend for all six charts — they always show the same
   // instance set. Hidden when self is alone. A peer whose newest point is
   // >30s old (sampler writes every 10s) is dimmed: instance down, line
   // kept for its remaining history.

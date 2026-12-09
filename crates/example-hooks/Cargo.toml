@@ -9,7 +9,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 boom-hooks-sdk = { path = "../boom-hooks-sdk" }
-serde = { workspace = true }
 serde_json = { workspace = true }
 [lints]
 workspace = true

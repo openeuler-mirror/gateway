@@ -166,11 +166,13 @@ async fn async_main(
     alert_reconciler::spawn_alert_reconciler(state.clone(), shutdown_tx.subscribe());
 
     // Spawn the system pressure sampler (1 Hz — CPU, RSS, tokio worker queue
-    // depth, blocking pool queue, inflight — folded into 10s MAX points and,
-    // with a DB, persisted to boom_stress_sample). See `spawn_stressmon_sampler`.
+    // depth, blocking pool queue, inflight, flow-control queue depth —
+    // folded into 10s MAX points and, with a DB, persisted to
+    // boom_stress_sample). See `spawn_stressmon_sampler`.
     spawn_stressmon_sampler(
         state.stressmon.clone(),
         state.inflight.clone(),
+        state.flow_controller.clone(),
         state.instance_id.clone(),
         state.db_pool.clone(),
         shutdown_tx.subscribe(),
@@ -528,7 +530,8 @@ fn spawn_request_summary(
 }
 
 /// Background task: every 1s, sample system pressure (CPU, RSS, tokio
-/// worker queue depth, blocking pool queue, inflight) and fold it into the
+/// worker queue depth, blocking pool queue, inflight, flow-control queue
+/// depth) and fold it into the
 /// collector's open 10s MAX bucket. Each closed bucket is persisted to
 /// `boom_stress_sample` (one row per instance per bucket, wall-clock
 /// aligned — see boom-stressmon) and the retention window is pruned
@@ -540,6 +543,7 @@ fn spawn_request_summary(
 fn spawn_stressmon_sampler(
     collector: std::sync::Arc<boom_stressmon::StressmonCollector>,
     inflight: std::sync::Arc<boom_routing::InFlightTracker>,
+    flow_controller: std::sync::Arc<boom_flowcontrol::FlowController>,
     instance_id: std::sync::Arc<str>,
     pool: Option<boom_db::DbPool>,
     mut shutdown: tokio::sync::broadcast::Receiver<()>,
@@ -552,7 +556,7 @@ fn spawn_stressmon_sampler(
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    let sample = sample_pressure_once(&inflight);
+                    let sample = sample_pressure_once(&inflight, &flow_controller);
                     if let Some(point) = collector.observe(sample) {
                         let Some(pool) = &pool else { continue };
                         if let Err(e) =
@@ -594,6 +598,7 @@ fn spawn_stressmon_sampler(
 /// auto-scales to whatever the peak is.
 fn sample_pressure_once(
     inflight: &std::sync::Arc<boom_routing::InFlightTracker>,
+    flow_controller: &std::sync::Arc<boom_flowcontrol::FlowController>,
 ) -> boom_core::StressmonSample {
     use std::sync::Mutex;
 
@@ -662,6 +667,16 @@ fn sample_pressure_once(
         .map(|s| s.inflight_requests)
         .sum::<u64>();
 
+    // Flow-control queue depth: waiting requests (normal + VIP) across all
+    // deployment slots, instance-local. Dispatched requests are excluded —
+    // they are the inflight number above; together the two give total
+    // flow-control occupancy.
+    let fc_queue = flow_controller
+        .get_stats()
+        .iter()
+        .map(|s| s.waiters + s.vip_waiters)
+        .sum::<usize>() as u64;
+
     boom_core::StressmonSample {
         ts: now_ts,
         cpu_pct,
@@ -669,6 +684,7 @@ fn sample_pressure_once(
         worker_queue_depth,
         blocking_tasks_queued,
         inflight: inflight_count,
+        fc_queue,
     }
 }
 

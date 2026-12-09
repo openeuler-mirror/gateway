@@ -21,7 +21,6 @@ chrono = { workspace = true }
 arc-swap = { workspace = true }
 tracing = { workspace = true }
 futures = { workspace = true }
-hex = { workspace = true }
 sha2 = { workspace = true }
 twox-hash = { workspace = true }
 zstd = { workspace = true }
@@ -29,7 +28,6 @@ crc32fast = { workspace = true }
 fs2 = { workspace = true }
 clap = { workspace = true }
 lru = { workspace = true }
-thiserror = { workspace = true }
 
 # OTLP-exporter deps — only pulled in when the `otlp` feature is on.
 # Shared transport lives in boom-otlp; this crate keeps only the

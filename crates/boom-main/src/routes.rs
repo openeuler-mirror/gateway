@@ -4474,6 +4474,7 @@ fn done_sse_item() -> SseItem {
     SseItem {
         event: Event::default().data("[DONE]"),
         json_data: "[DONE]".to_string(),
+        chat_chunk: None,
     }
 }
 
@@ -4508,6 +4509,7 @@ fn sse_stream_from_chat_stream(
                         .send(SseItem {
                             event: Event::default().data(&data),
                             json_data: data,
+                            chat_chunk: Some(chunk),
                         })
                         .await
                         .is_err()
@@ -4524,6 +4526,7 @@ fn sse_stream_from_chat_stream(
                         .send(SseItem {
                             event: Event::default().data(&error_data),
                             json_data: error_data,
+                            chat_chunk: None,
                         })
                         .await;
                     let _ = tx.send(done_sse_item()).await;
@@ -5560,6 +5563,7 @@ fn sse_stream_from_anthropic_chat_stream(
                         let item = SseItem {
                             event: Event::default().event(&ev.event).data(&ev.data),
                             json_data: ev.data,
+                            chat_chunk: None,
                         };
                         if tx.send(item).await.is_err() {
                             return;
@@ -5578,6 +5582,7 @@ fn sse_stream_from_anthropic_chat_stream(
                         .send(SseItem {
                             event: Event::default().event("error").data(&data_str),
                             json_data: data_str,
+                            chat_chunk: None,
                         })
                         .await;
                     return;
@@ -5590,6 +5595,7 @@ fn sse_stream_from_anthropic_chat_stream(
             let item = SseItem {
                 event: Event::default().event(&ev.event).data(&ev.data),
                 json_data: ev.data,
+                chat_chunk: None,
             };
             if tx.send(item).await.is_err() {
                 return;
@@ -7066,6 +7072,7 @@ fn sse_stream_from_responses_chat_stream(
             let item = SseItem {
                 event: Event::default().event(&ev.event).data(&ev.data),
                 json_data: ev.data,
+                chat_chunk: None,
             };
             if tx.send(item).await.is_err() {
                 client_gone = true;
@@ -7087,6 +7094,7 @@ fn sse_stream_from_responses_chat_stream(
                             let item = SseItem {
                                 event: Event::default().event(&ev.event).data(&ev.data),
                                 json_data: ev.data,
+                                chat_chunk: None,
                             };
                             if tx.send(item).await.is_err() {
                                 client_gone = true;
@@ -7104,6 +7112,7 @@ fn sse_stream_from_responses_chat_stream(
                             let item = SseItem {
                                 event: Event::default().event(&ev.event).data(&ev.data),
                                 json_data: ev.data,
+                                chat_chunk: None,
                             };
                             let _ = tx.send(item).await;
                         }
@@ -7118,6 +7127,7 @@ fn sse_stream_from_responses_chat_stream(
                 let item = SseItem {
                     event: Event::default().event(&ev.event).data(&ev.data),
                     json_data: ev.data,
+                    chat_chunk: None,
                 };
                 // No client_gone flag here: drain() is eager, so the
                 // transcoder already reached its terminal state — dropping
@@ -7418,22 +7428,25 @@ fn sse_responses_extractor(
 struct SseItem {
     event: Event,
     json_data: String,
+    /// The typed chunk this item's json_data was serialized from — set only
+    /// on the OpenAI chat path (`sse_stream_from_chat_stream`). Lets the
+    /// prompt-log extractor read fields directly instead of re-parsing the
+    /// JSON string. `ChatStreamChunk` is a closed type (unknown upstream
+    /// fields are dropped at provider parse time), so the typed fields carry
+    /// exactly the information re-parsing json_data would find. `None` on
+    /// error-body, `[DONE]`, and transcoder-minted items — those still go
+    /// through the json_data path.
+    chat_chunk: Option<ChatStreamChunk>,
 }
 
 /// Convert a stream of `Result<SseItem, Infallible>` into `Result<Event, Infallible>`
 /// for consumption by `Sse::new()`.
 fn sse_item_to_event<S>(stream: S) -> impl futures::Stream<Item = Result<Event, Infallible>>
 where
-    S: futures::Stream<Item = Result<SseItem, Infallible>> + Unpin,
+    S: futures::Stream<Item = Result<SseItem, Infallible>>,
 {
-    futures::stream::unfold(stream, |mut s| async move {
-        use futures::StreamExt;
-        match s.next().await {
-            Some(Ok(item)) => Some((Ok(item.event), s)),
-            Some(Err(e)) => Some((Err(e), s)),
-            None => None,
-        }
-    })
+    use futures::StreamExt;
+    stream.map(|item| item.map(|sse_item| sse_item.event))
 }
 
 /// Shared slot carrying the streamed response's real id from the extractor
@@ -7498,6 +7511,41 @@ fn sse_raw_data_extractor(
     // won't accumulate from that chunk, no harm done.
     move |item: &Result<SseItem, Infallible>| match item {
         Ok(sse_item) => {
+            // Typed fast path: `chat_chunk` is attached exactly where
+            // `json_data` is that chunk's re-serialization, so every field
+            // the JSON path below would parse back out is already in hand.
+            // Error bodies, `[DONE]`, and transcoder-minted items carry no
+            // chunk and keep the full JSON path (error sentinel lives there).
+            if let Some(chunk) = &sse_item.chat_chunk {
+                note_streamed_response_id(&response_id_slot, &chunk.id);
+                let choice = chunk.choices.first();
+                let delta = choice.map(|c| &c.delta);
+                let tool_calls = delta
+                    .and_then(|d| d.tool_calls.as_ref())
+                    .map(|calls| {
+                        calls
+                            .iter()
+                            .map(|call| ToolCallDelta {
+                                index: call.index as u64,
+                                id: call.id.clone(),
+                                name: call.function.as_ref().and_then(|f| f.name.clone()),
+                                arguments: call.function.as_ref().and_then(|f| f.arguments.clone()),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Some(ChunkDelta {
+                    content: delta.and_then(|d| d.content.clone()),
+                    finish_reason: choice.and_then(|c| c.finish_reason.clone()),
+                    usage: chunk
+                        .usage
+                        .as_ref()
+                        .map(|u| serde_json::to_value(u).unwrap_or_default()),
+                    error: None,
+                    reasoning: delta.and_then(|d| d.reasoning_content.clone()),
+                    tool_calls,
+                });
+            }
             let raw = sse_item.json_data.as_str();
             if raw.is_empty() || raw == "[DONE]" {
                 return None;
@@ -8738,7 +8786,6 @@ trace:
                 finish_reason: Some("stop".to_string()),
             }],
             usage: None,
-            raw_data: None,
         }
     }
 
@@ -8760,7 +8807,6 @@ trace:
                 finish_reason: None,
             }],
             usage: None,
-            raw_data: None,
         };
         let stream: ChatStream =
             Box::pin(futures::stream::iter(vec![Ok(chunk), Ok(terminal_chunk())]));
@@ -8807,7 +8853,6 @@ trace:
                 finish_reason: finish.map(|s| s.to_string()),
             }],
             usage: None,
-            raw_data: None,
         };
 
         // Incremental fragments including a self-contained trailing fragment
@@ -8880,7 +8925,6 @@ trace:
                 finish_reason: finish.map(|s| s.to_string()),
             }],
             usage: None,
-            raw_data: None,
         };
         let chunks: Vec<Result<ChatStreamChunk, GatewayError>> =
             vec![Ok(text_chunk("Hi", None)), Ok(text_chunk("", Some("stop")))];
@@ -8930,6 +8974,7 @@ trace:
         let item = Ok(super::SseItem {
             event: axum::response::sse::Event::default(),
             json_data: r#"{"type":"message_start","message":{"id":"msg_transcoded_1","usage":{"input_tokens":5,"output_tokens":0}}}"#.to_string(),
+            chat_chunk: None,
         });
         let delta = f(&item).expect("message_start yields a delta");
         assert_eq!(
@@ -8978,6 +9023,7 @@ trace:
                 r#"[{"index":0,"id":"c1","function":{"name":"f","arguments":"{\""}}]}}]}"#
             )
             .to_string(),
+            chat_chunk: None,
         });
         let delta = extract(&item).expect("delta extracted");
         assert_eq!(delta.reasoning.as_deref(), Some("r"));
@@ -9006,7 +9052,6 @@ trace:
                 finish_reason: None,
             }],
             usage: None,
-            raw_data: None,
         };
         let stream: ChatStream = Box::pin(futures::stream::iter(vec![
             Ok(text_chunk("a")),
@@ -9088,7 +9133,6 @@ trace:
                 finish_reason: None,
             }],
             usage: None,
-            raw_data: None,
         }
     }
 

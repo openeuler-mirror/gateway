@@ -28,9 +28,23 @@
 //!   "once the end of the file is reached, any pending event must be
 //!   dispatched" — upstreams that omit the final blank line still deliver.
 //!
+//! Throughput details (hot path — every upstream chunk goes through here):
+//!
+//! - Line boundaries are found in a single scan (first `\n` or `\r`),
+//!   not two passes (one per terminator byte).
+//! - Consumed bytes are tracked by a cursor and compacted once per
+//!   `push`, instead of a per-line `drain` memmove of the remaining
+//!   buffer — a TCP chunk carrying many events used to be quadratic.
+//! - Lines are matched at the byte level; only `data`/`event` values are
+//!   ever converted to String, once, at parse time. Comment, empty, and
+//!   unknown-field lines allocate nothing.
+//! - `raw_frame` accumulation (a full copy of every frame) is gated on
+//!   `capture_raw` — only wire-capture consumers pay it.
+//!
 //! `SseEvent::raw` preserves the original frame bytes (line endings exactly
 //! as sent) for wire-level capture; `take_pending_raw` exposes bytes that
-//! never completed an event when the stream dies mid-frame.
+//! never completed an event when the stream dies mid-frame. Both are empty
+//! unless the parser was constructed with raw capture enabled.
 
 /// One dispatched SSE event: the (possibly absent) `event:` field value,
 /// the joined `data` payload, and the original frame text.
@@ -38,16 +52,26 @@
 pub struct SseEvent {
     pub event_type: String,
     pub data: String,
-    /// Original frame text with line endings exactly as received.
+    /// Original frame text with line endings exactly as received. Empty
+    /// unless the parser was constructed with raw capture enabled — the
+    /// only consumer is wire capture, and accumulating it costs a copy of
+    /// every frame.
     pub raw: String,
 }
 
 pub struct SseParser {
+    /// Consumed bytes live at `[0, cursor)`; the unconsumed tail is
+    /// `[cursor, buffer.len())`. The consumed prefix is compacted (drained)
+    /// once per `push` — never per line, so draining N lines costs one
+    /// memmove instead of N quadratic ones.
     buffer: Vec<u8>,
+    cursor: usize,
     data_lines: Vec<String>,
     event_type: Option<String>,
     /// Raw text of the event currently being accumulated (for capture).
+    /// Only written when `capture_raw` is set.
     raw_frame: String,
+    capture_raw: bool,
     bom_seen: bool,
 }
 
@@ -59,11 +83,25 @@ impl Default for SseParser {
 
 impl SseParser {
     pub fn new() -> Self {
+        Self::with_raw_capture(true)
+    }
+
+    /// Construct without raw-frame accumulation — `SseEvent::raw` (and
+    /// `take_pending_raw`) will be empty. Providers that only dispatch
+    /// events (no wire capture) should use this: raw accumulation copies
+    /// every frame's bytes for nobody.
+    pub fn without_raw_capture() -> Self {
+        Self::with_raw_capture(false)
+    }
+
+    pub fn with_raw_capture(capture: bool) -> Self {
         Self {
             buffer: Vec::new(),
+            cursor: 0,
             data_lines: Vec::new(),
             event_type: None,
             raw_frame: String::new(),
+            capture_raw: capture,
             bom_seen: false,
         }
     }
@@ -76,13 +114,21 @@ impl SseParser {
                 bytes = &bytes[3..];
             }
         }
+        if self.cursor > 0 {
+            let drained = self.cursor;
+            self.buffer.drain(..drained);
+            self.cursor = 0;
+        }
         self.buffer.extend_from_slice(bytes);
 
         let mut events = Vec::new();
-        while let Some((line, terminator)) = self.next_line() {
-            self.raw_frame.push_str(&line);
-            self.raw_frame.push_str(terminator);
-            self.process_line(&line, &mut events);
+        while let Some((start, end, terminator)) = self.next_line() {
+            if self.capture_raw {
+                let line = String::from_utf8_lossy(&self.buffer[start..end]);
+                self.raw_frame.push_str(&line);
+                self.raw_frame.push_str(terminator);
+            }
+            self.process_line(start, end, &mut events);
         }
         events
     }
@@ -92,26 +138,28 @@ impl SseParser {
     /// plus any leftover raw bytes for wire capture.
     pub fn finish(&mut self) -> (Vec<SseEvent>, String) {
         let mut events = Vec::new();
-        if !self.buffer.is_empty() {
-            self.raw_frame
-                .push_str(&String::from_utf8_lossy(&self.buffer));
+        if self.cursor < self.buffer.len() {
+            if self.capture_raw {
+                // Verbatim tail — including a lone `\r` that EOF promotes
+                // to a terminator below (raw keeps what was received).
+                let tail = String::from_utf8_lossy(&self.buffer[self.cursor..]);
+                self.raw_frame.push_str(&tail);
+            }
             // A lone trailing \r was held by next_line awaiting a possible
             // \n; at EOF it *is* the terminator — strip it from the line.
-            let mut tail_len = self.buffer.len();
-            if self.buffer[tail_len - 1] == b'\r' {
-                tail_len -= 1;
+            let mut line_end = self.buffer.len();
+            if self.buffer[line_end - 1] == b'\r' {
+                line_end -= 1;
             }
-            let tail = String::from_utf8_lossy(&self.buffer[..tail_len]).into_owned();
+            let start = self.cursor;
+            self.process_line(start, line_end, &mut events);
+            // The tail is consumed (EOF terminated it) — clear before
+            // take_pending_raw appends it a second time.
             self.buffer.clear();
-            self.process_line(&tail, &mut events);
+            self.cursor = 0;
         }
         if !self.data_lines.is_empty() {
-            events.push(SseEvent {
-                event_type: self.event_type.take().unwrap_or_default(),
-                data: self.data_lines.join("\n"),
-                raw: std::mem::take(&mut self.raw_frame),
-            });
-            self.data_lines.clear();
+            self.dispatch(&mut events);
         }
         self.event_type = None;
         let leftover = self.take_pending_raw();
@@ -120,78 +168,114 @@ impl SseParser {
 
     /// Raw bytes accumulated for an event that never completed (stream died
     /// mid-frame, or an `event:`-only frame with no data was skipped).
-    /// Used by wire capture on abnormal stream end.
+    /// Used by wire capture on abnormal stream end. Empty when the parser
+    /// runs without raw capture.
     pub fn take_pending_raw(&mut self) -> String {
-        if !self.buffer.is_empty() {
-            self.raw_frame
-                .push_str(&String::from_utf8_lossy(&self.buffer));
+        if self.cursor < self.buffer.len() {
+            if self.capture_raw {
+                let rest = String::from_utf8_lossy(&self.buffer[self.cursor..]);
+                self.raw_frame.push_str(&rest);
+            }
             self.buffer.clear();
+            self.cursor = 0;
         }
         std::mem::take(&mut self.raw_frame)
     }
 
-    /// Pop the next complete line and its terminator as received.
-    /// Returns None when no complete line is available. A trailing lone `\r`
-    /// waits for the next byte — it may be the first half of a `\r\n`.
-    fn next_line(&mut self) -> Option<(String, &'static str)> {
-        let pos = {
-            let bytes = &self.buffer;
-            let nl = bytes.iter().position(|&b| b == b'\n');
-            let cr = bytes.iter().position(|&b| b == b'\r');
-            match (nl, cr) {
-                (Some(a), Some(b)) => a.min(b),
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => return None,
+    /// Bounds of the next complete line (buffer coordinates, exclusive
+    /// `end`) and its terminator. Returns None when no complete line is
+    /// available. A trailing lone `\r` waits for the next byte — it may be
+    /// the first half of a `\r\n`.
+    ///
+    /// Single scan: the first `\n` or `\r` is the line end — equal to
+    /// min(first `\n`, first `\r`) without walking the buffer twice.
+    fn next_line(&mut self) -> Option<(usize, usize, &'static str)> {
+        let start = self.cursor;
+        let line_end = start
+            + self.buffer[start..]
+                .iter()
+                .position(|&b| b == b'\n' || b == b'\r')?;
+        let terminator: &'static str = match self.buffer[line_end] {
+            b'\r' => {
+                if line_end + 1 == self.buffer.len() {
+                    return None; // lone trailing \r — may pair with a following \n
+                }
+                if self.buffer[line_end + 1] == b'\n' {
+                    "\r\n"
+                } else {
+                    "\r"
+                }
             }
+            _ => "\n",
         };
-        let terminator: &'static str = if self.buffer[pos] == b'\r' {
-            if pos + 1 == self.buffer.len() {
-                return None; // lone trailing \r — may pair with a following \n
-            }
-            if self.buffer[pos + 1] == b'\n' {
-                "\r\n"
-            } else {
-                "\r"
-            }
-        } else {
-            "\n"
-        };
-        let line = String::from_utf8_lossy(&self.buffer[..pos]).into_owned();
-        self.buffer.drain(..pos + terminator.len());
-        Some((line, terminator))
+        self.cursor = line_end + terminator.len();
+        Some((start, line_end, terminator))
     }
 
-    fn process_line(&mut self, line: &str, events: &mut Vec<SseEvent>) {
-        if line.is_empty() {
-            if !self.data_lines.is_empty() {
-                events.push(SseEvent {
-                    event_type: self.event_type.take().unwrap_or_default(),
-                    data: self.data_lines.join("\n"),
-                    raw: std::mem::take(&mut self.raw_frame),
-                });
-                self.data_lines.clear();
+    /// Process one line given as buffer bounds `[start, end)`. An empty
+    /// line dispatches the pending event. Field matching happens on bytes;
+    /// only `data`/`event` values are materialized (once, at parse time).
+    fn process_line(&mut self, start: usize, end: usize, events: &mut Vec<SseEvent>) {
+        if start == end {
+            self.dispatch(events);
+            return;
+        }
+        if self.buffer[start] == b':' {
+            return; // comment line
+        }
+        // `field: value` — one optional leading space after the colon is
+        // stripped; beyond that the value is kept verbatim. A line without
+        // a colon is a field with an empty value (spec §9.2.9).
+        let colon = start
+            + self.buffer[start..end]
+                .iter()
+                .position(|&b| b == b':')
+                .unwrap_or(end - start);
+        let field_end = colon;
+        let value_start = if colon < end {
+            let after = colon + 1;
+            if after < end && self.buffer[after] == b' ' {
+                after + 1
             } else {
-                // A frame with no data (keep-alive, `event:`-only ping) is
-                // not dispatched — drop its raw text too so raw stays 1:1
-                // with dispatched events.
-                self.raw_frame.clear();
+                after
             }
+        } else {
+            end
+        };
+        if &self.buffer[start..field_end] == b"data" {
+            let value = String::from_utf8_lossy(&self.buffer[value_start..end]).into_owned();
+            self.data_lines.push(value);
+        } else if &self.buffer[start..field_end] == b"event" {
+            let value = String::from_utf8_lossy(&self.buffer[value_start..end]).into_owned();
+            self.event_type = Some(value);
+        }
+        // id / retry / unknown — not consumed by the gateway
+    }
+
+    /// Dispatch the pending event (empty line / end of stream).
+    fn dispatch(&mut self, events: &mut Vec<SseEvent>) {
+        if self.data_lines.is_empty() {
+            // A frame with no data (keep-alive, `event:`-only ping) is
+            // not dispatched — drop its raw text too so raw stays 1:1
+            // with dispatched events.
+            self.raw_frame.clear();
             self.event_type = None;
             return;
         }
-        if line.starts_with(':') {
-            return; // comment line
-        }
-        let (field, value) = match line.split_once(':') {
-            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
-            None => (line, ""),
+        // Single-line events (the overwhelmingly common case) re-use the
+        // parsed line instead of joining a copy.
+        let data = if self.data_lines.len() == 1 {
+            self.data_lines.pop().unwrap_or_default()
+        } else {
+            let joined = self.data_lines.join("\n");
+            self.data_lines.clear();
+            joined
         };
-        match field {
-            "data" => self.data_lines.push(value.to_string()),
-            "event" => self.event_type = Some(value.to_string()),
-            _ => {} // id / retry / unknown — not consumed by the gateway
-        }
+        events.push(SseEvent {
+            event_type: self.event_type.take().unwrap_or_default(),
+            data,
+            raw: std::mem::take(&mut self.raw_frame),
+        });
     }
 }
 
@@ -237,6 +321,18 @@ mod tests {
             ["{\"a\":1}\n{\"b\":2}"],
             "two data lines join into one event"
         );
+    }
+
+    /// Cursor compaction must not disturb an event still being assembled:
+    /// the first line is consumed (cursor advances), the second push
+    /// compacts the buffer, and the multi-line event still joins.
+    #[test]
+    fn compaction_between_pushes_keeps_pending_event() {
+        let mut p = SseParser::new();
+        let events = p.push(b"data: a\n");
+        assert!(events.is_empty(), "line consumed, event still pending");
+        let events = p.push(b"data: b\n\n");
+        assert_eq!(datas(&events), ["a\nb"]);
     }
 
     #[test]
@@ -290,7 +386,7 @@ mod tests {
         assert!(p.push(b"data: tail").is_empty());
         let (events, leftover) = p.finish();
         assert_eq!(datas(&events), ["tail"]);
-        assert!(leftover.is_empty());
+        assert_eq!(leftover, String::new());
     }
 
     #[test]
@@ -313,5 +409,35 @@ mod tests {
         p.push(b"data: partial\r\n");
         let pending = p.take_pending_raw();
         assert_eq!(pending, "data: partial\r\n");
+    }
+
+    /// Without raw capture the parser must produce events with identical
+    /// `event_type`/`data` and empty `raw` — and nothing may change for
+    /// `finish`/leftover.
+    #[test]
+    fn capture_off_yields_same_events_with_empty_raw() {
+        let strip = |evs: Vec<SseEvent>| -> Vec<(String, String)> {
+            evs.into_iter().map(|e| (e.event_type, e.data)).collect()
+        };
+        let mut on = SseParser::new();
+        let mut off = SseParser::without_raw_capture();
+        let input = b"event: x\ndata: {\"a\":1}\r\ndata: {\"b\":2}\r\n\r\ndata: tail\r";
+        let ev_on = on.push(input);
+        let ev_off = off.push(input);
+        assert_eq!(datas(&ev_on), ["{\"a\":1}\n{\"b\":2}"]);
+        assert_eq!(datas(&ev_on), datas(&ev_off));
+        assert!(ev_off.iter().all(|e| e.raw.is_empty()));
+        let (fin_on, left_on) = on.finish();
+        let (fin_off, left_off) = off.finish();
+        assert_eq!(datas(&fin_on), datas(&fin_off));
+        assert_eq!(datas(&fin_off), ["tail"]);
+        assert!(fin_off.iter().all(|e| e.raw.is_empty()));
+        assert_eq!(left_off, String::new());
+        assert_eq!(left_on, String::new());
+        // Capture on: the EOF-promoted tail rides the dispatched event's
+        // raw (verbatim, lone \r included) — the leftover itself is empty.
+        assert_eq!(fin_on.last().unwrap().raw, "data: tail\r");
+        assert_eq!(strip(ev_on), strip(ev_off));
+        assert_eq!(strip(fin_on), strip(fin_off));
     }
 }

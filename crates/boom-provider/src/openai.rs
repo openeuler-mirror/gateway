@@ -647,7 +647,9 @@ impl Provider for OpenAIProvider {
 
         tokio::spawn(async move {
             let mut stream = resp.bytes_stream();
-            let mut parser = crate::sse::SseParser::new();
+            // Raw-frame accumulation only pays off when wire capture is
+            // configured — otherwise it copies every frame for nobody.
+            let mut parser = crate::sse::SseParser::with_raw_capture(raw_capture.is_some());
 
             loop {
                 let chunk_result = tokio::select! {
@@ -659,9 +661,9 @@ impl Provider for OpenAIProvider {
                     // pending event, and flush leftover raw bytes so capture
                     // shows exactly where truncation hit.
                     let (events, leftover) = parser.finish();
-                    for event in events {
+                    for mut event in events {
                         if let Some(ref cap) = raw_capture {
-                            cap.push_response_frame(event.raw.clone());
+                            cap.push_response_frame(std::mem::take(&mut event.raw));
                         }
                         let data = event.data.trim();
                         if data.is_empty() || data == "[DONE]" {
@@ -673,34 +675,51 @@ impl Provider for OpenAIProvider {
                         // marker-less stream end (prompt-log 499 mislabel).
                         // Surface it as a stream error instead — every path
                         // downstream already knows how to render Err.
-                        let parsed_error = if data.starts_with('{') {
-                            serde_json::from_str::<serde_json::Value>(data)
-                                .ok()
-                                .and_then(|v| {
-                                    v.get("error").filter(|e| e.is_object()).and_then(|e| {
-                                        e.get("message").and_then(|m| m.as_str()).map(String::from)
-                                    })
-                                })
-                        } else {
-                            None
-                        };
-                        if let Some(msg) = parsed_error {
-                            // Upstream error frame: surface as stream error (see comment above).
-                            let _ = tx
-                                .send(Err(GatewayError::ProviderError(format!(
-                                    "Upstream in-stream error: {msg}"
-                                ))))
-                                .await;
-                            return;
-                        }
-                        match serde_json::from_str::<ChatStreamChunk>(data) {
-                            Ok(mut chunk) => {
-                                chunk.raw_data = Some(data.to_string());
-                                if tx.send(Ok(Some(chunk))).await.is_err() {
-                                    return;
+                        if data.starts_with('{') {
+                            // Single parse shared by the error check and the
+                            // chunk derivation (see the live-loop comment).
+                            match serde_json::from_str::<serde_json::Value>(data) {
+                                Ok(v) => {
+                                    let parsed_error = v
+                                        .get("error")
+                                        .filter(|e| e.is_object())
+                                        .and_then(|e| e.get("message").and_then(|m| m.as_str()))
+                                        .map(String::from);
+                                    if let Some(msg) = parsed_error {
+                                        // Upstream error frame: surface as stream error (see comment above).
+                                        let _ = tx
+                                            .send(Err(GatewayError::ProviderError(format!(
+                                                "Upstream in-stream error: {msg}"
+                                            ))))
+                                            .await;
+                                        return;
+                                    }
+                                    match serde_json::from_value::<ChatStreamChunk>(v) {
+                                        Ok(chunk) => {
+                                            if tx.send(Ok(Some(chunk))).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!("Failed to parse SSE chunk: {}", e)
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!("Failed to parse SSE chunk: {}", e)
                                 }
                             }
-                            Err(e) => tracing::warn!("Failed to parse SSE chunk: {}", e),
+                        } else {
+                            match serde_json::from_str::<ChatStreamChunk>(data) {
+                                Ok(chunk) => {
+                                    if tx.send(Ok(Some(chunk))).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!("Failed to parse SSE chunk: {}", e)
+                                }
+                            }
                         }
                     }
                     if let Some(ref cap) = raw_capture {
@@ -712,12 +731,12 @@ impl Provider for OpenAIProvider {
                 };
                 match chunk_result {
                     Ok(bytes) => {
-                        for event in parser.push(&bytes) {
+                        for mut event in parser.push(&bytes) {
                             // Capture the raw frame before any parsing —
                             // keeps event:/data: prefixes and frames that
                             // fail JSON parse.
                             if let Some(ref cap) = raw_capture {
-                                cap.push_response_frame(event.raw.clone());
+                                cap.push_response_frame(std::mem::take(&mut event.raw));
                             }
                             let data = event.data.trim();
                             if data.is_empty() {
@@ -727,37 +746,53 @@ impl Provider for OpenAIProvider {
                                 let _ = tx.send(Ok(None)).await;
                                 return;
                             }
-                            let parsed_error = if data.starts_with('{') {
-                                serde_json::from_str::<serde_json::Value>(data)
-                                    .ok()
-                                    .and_then(|v| {
-                                        v.get("error").filter(|e| e.is_object()).and_then(|e| {
-                                            e.get("message")
-                                                .and_then(|m| m.as_str())
-                                                .map(String::from)
-                                        })
-                                    })
-                            } else {
-                                None
-                            };
-                            if let Some(msg) = parsed_error {
-                                // Upstream error frame: surface as stream error (see comment above).
-                                let _ = tx
-                                    .send(Err(GatewayError::ProviderError(format!(
-                                        "Upstream in-stream error: {msg}"
-                                    ))))
-                                    .await;
-                                return;
-                            }
-                            match serde_json::from_str::<ChatStreamChunk>(data) {
-                                Ok(mut chunk) => {
-                                    chunk.raw_data = Some(data.to_string());
-                                    if tx.send(Ok(Some(chunk))).await.is_err() {
-                                        return;
+                            // One parse serves both consumers: the Value tree
+                            // feeds the in-stream error check, then (error-free)
+                            // derives the ChatStreamChunk via from_value —
+                            // previously this was two full from_str passes
+                            // over every chunk.
+                            if data.starts_with('{') {
+                                match serde_json::from_str::<serde_json::Value>(data) {
+                                    Ok(v) => {
+                                        let parsed_error = v
+                                            .get("error")
+                                            .filter(|e| e.is_object())
+                                            .and_then(|e| e.get("message").and_then(|m| m.as_str()))
+                                            .map(String::from);
+                                        if let Some(msg) = parsed_error {
+                                            // Upstream error frame: surface as stream error (see comment above).
+                                            let _ = tx
+                                                .send(Err(GatewayError::ProviderError(format!(
+                                                    "Upstream in-stream error: {msg}"
+                                                ))))
+                                                .await;
+                                            return;
+                                        }
+                                        match serde_json::from_value::<ChatStreamChunk>(v) {
+                                            Ok(chunk) => {
+                                                if tx.send(Ok(Some(chunk))).await.is_err() {
+                                                    return;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!("Failed to parse SSE chunk: {}", e);
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("Failed to parse SSE chunk: {}", e);
                                     }
                                 }
-                                Err(e) => {
-                                    tracing::warn!("Failed to parse SSE chunk: {}", e);
+                            } else {
+                                match serde_json::from_str::<ChatStreamChunk>(data) {
+                                    Ok(chunk) => {
+                                        if tx.send(Ok(Some(chunk))).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("Failed to parse SSE chunk: {}", e);
+                                    }
                                 }
                             }
                         }
