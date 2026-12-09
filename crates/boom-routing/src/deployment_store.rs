@@ -154,6 +154,8 @@ pub struct DeploymentRow {
     pub deployment_id: Option<String>,
     pub quota_count_ratio: Option<i64>,
     pub max_inflight_queue_len: Option<i32>,
+    #[sqlx(default)]
+    pub inflight_scope: Option<String>,
     pub max_context_len: Option<i64>,
     pub client_type_header: Option<bool>,
     /// Whether this deployment also serves as catch-all for unmatched model
@@ -211,6 +213,8 @@ pub struct DeploymentProviderRow {
     pub quota_count_ratio: Option<i64>,
     #[sqlx(default)]
     pub max_inflight_queue_len: Option<i32>,
+    #[sqlx(default)]
+    pub inflight_scope: Option<String>,
     #[sqlx(default)]
     pub max_context_len: Option<i64>,
     /// Context capability for rollback tiering (tokens). NULL = not
@@ -282,6 +286,7 @@ pub const DEPLOYMENT_CORE_COLUMNS: &[&str] = &[
     "visibility",
     "max_context_tokens",
     "request_defaults",
+    "inflight_scope",
 ];
 
 /// Build an INSERT statement for `boom_model_deployment` from the canonical
@@ -352,6 +357,7 @@ const UPDATE_DB_SQL_PG: &str = r#"WITH old AS (
                    visibility = $26,
                    max_context_tokens = $27,
                    request_defaults = $28,
+                   inflight_scope = COALESCE($29, inflight_scope),
                    updated_at = NOW()
                WHERE id = $1
                RETURNING (SELECT model_name FROM old) AS old_model_name"#;
@@ -382,6 +388,7 @@ const UPDATE_DB_SQL_MYSQL: &str = r#"UPDATE boom_model_deployment
                    visibility = $26,
                    max_context_tokens = $27,
                    request_defaults = $28,
+                   inflight_scope = COALESCE($29, inflight_scope),
                    updated_at = NOW()
                    WHERE id = $1"#;
 
@@ -454,7 +461,7 @@ const DEPLOYMENT_ROW_SELECT_COLUMNS: &str = concat!(
     "source, deployment_id, quota_count_ratio, ",
     "max_inflight_queue_len, max_context_len, client_type_header, ",
     "serve_not_match, model_info, allowed_teams, visibility, ",
-    "max_context_tokens, request_defaults, created_at, updated_at"
+    "max_context_tokens, request_defaults, inflight_scope, created_at, updated_at"
 );
 
 /// Canonical SELECT column list for provider-building reads
@@ -465,7 +472,7 @@ const PROVIDER_ROW_COLUMNS: &str = concat!(
     "aws_region_name, timeout, headers, deployment_id, client_type_header, ",
     "serve_not_match, quota_count_ratio, max_inflight_queue_len, ",
     "max_context_len, max_context_tokens, ",
-    "model_info, allowed_teams, visibility, request_defaults"
+    "model_info, allowed_teams, visibility, request_defaults, inflight_scope"
 );
 
 /// SQL for `snapshot_db` — config export MUST include disabled rows.
@@ -474,7 +481,7 @@ const PROVIDER_ROW_COLUMNS: &str = concat!(
 /// statically verify the absence of `enabled IS NOT FALSE`. Putting the filter
 /// back here would silently turn "disable" into "delete" on the next
 /// `persist_config_in_place` → `sync_yaml_to_db` round-trip.
-const SNAPSHOT_DB_SQL: &str = "SELECT id, model_name, litellm_model, api_key, api_key_env, api_base, api_version, aws_region_name, aws_access_key_id, aws_secret_access_key, rpm, tpm, timeout, headers, temperature, max_tokens, enabled, auto_disabled, source, deployment_id, quota_count_ratio, max_inflight_queue_len, max_context_len, client_type_header, serve_not_match, model_info, allowed_teams, visibility, max_context_tokens, request_defaults, created_at, updated_at FROM boom_model_deployment ORDER BY model_name, created_at";
+const SNAPSHOT_DB_SQL: &str = "SELECT id, model_name, litellm_model, api_key, api_key_env, api_base, api_version, aws_region_name, aws_access_key_id, aws_secret_access_key, rpm, tpm, timeout, headers, temperature, max_tokens, enabled, auto_disabled, source, deployment_id, quota_count_ratio, max_inflight_queue_len, max_context_len, client_type_header, serve_not_match, model_info, allowed_teams, visibility, max_context_tokens, request_defaults, inflight_scope, created_at, updated_at FROM boom_model_deployment ORDER BY model_name, created_at";
 
 /// Input for creating/updating a deployment in DB.
 ///
@@ -503,6 +510,9 @@ pub struct DeploymentInput {
     pub deployment_id: Option<String>,
     pub quota_count_ratio: i64,
     pub max_inflight_queue_len: Option<i32>,
+    /// `None` on update preserves the existing DB column via COALESCE;
+    /// inserts default `None` to `per_node`.
+    pub inflight_scope: Option<boom_core::InflightScope>,
     pub max_context_len: Option<i64>,
     pub client_type_header: bool,
     pub serve_not_match: bool,
@@ -1031,6 +1041,7 @@ impl DeploymentStore {
                 // 27" on every fresh-DB YAML boot (e2e-caught).
                 .bind(d.max_context_tokens)
                 .bind(&d.request_defaults)
+                .bind(d.inflight_scope.unwrap_or_default().as_str())
                 .execute(&mut conn)
                 .await?;
         }
@@ -1224,6 +1235,7 @@ impl DeploymentStore {
                     .bind(visibility_str(input.visibility))
                     .bind(input.max_context_tokens)
                     .bind(&input.request_defaults)
+                    .bind(input.inflight_scope.unwrap_or_default().as_str())
                     .fetch_one(pool)
                     .await?;
                 Ok(id)
@@ -1265,6 +1277,7 @@ impl DeploymentStore {
                     .bind(visibility_str(input.visibility))
                     .bind(input.max_context_tokens)
                     .bind(&input.request_defaults)
+                    .bind(input.inflight_scope.unwrap_or_default().as_str())
                     .execute(&mut conn)
                     .await?;
                 Ok(id)
@@ -1346,6 +1359,7 @@ impl DeploymentStore {
             .bind(visibility_str(input.visibility))
             .bind(input.max_context_tokens)
             .bind(&input.request_defaults)
+            .bind(input.inflight_scope.map(|s| s.as_str()))
             .execute(&mut conn)
             .await?;
             return Ok(old_model_name);
@@ -1386,6 +1400,7 @@ impl DeploymentStore {
         .bind(visibility_str(input.visibility))
         .bind(input.max_context_tokens)
         .bind(&input.request_defaults)
+        .bind(input.inflight_scope.map(|s| s.as_str()))
         .fetch_optional(&mut conn)
         .await?;
         Ok(result.and_then(|(old_model_name,)| old_model_name))

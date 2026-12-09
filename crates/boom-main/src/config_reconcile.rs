@@ -426,6 +426,9 @@ pub async fn apply_model_rows_from_db(
                 &boom_flowcontrol::FlowControlConfig {
                     max_inflight: row.max_inflight_queue_len.unwrap_or(0).max(0) as u32,
                     max_context: row.max_context_len.unwrap_or(0).max(0) as u64,
+                    inflight_scope: boom_core::InflightScope::from_db_str(
+                        row.inflight_scope.as_deref(),
+                    ),
                 },
             );
             new_ids.insert(did.to_string());
@@ -697,6 +700,13 @@ pub(crate) fn deployment_inputs_from_config(config: &Config) -> Vec<DeploymentIn
                 .as_ref()
                 .and_then(|fc| fc.model_queue_limit)
                 .map(|v| v as i32),
+            inflight_scope: Some(
+                entry
+                    .flow_control
+                    .as_ref()
+                    .map(|fc| fc.inflight_scope)
+                    .unwrap_or_default(),
+            ),
             max_context_len: entry
                 .flow_control
                 .as_ref()

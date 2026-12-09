@@ -20,7 +20,11 @@ use boom_flowcontrol::{
 use futures::{Stream, StreamExt};
 
 fn cfg(max_inflight: u32, max_context: u64) -> FlowControlConfig {
-    FlowControlConfig { max_inflight, max_context }
+    FlowControlConfig {
+        max_inflight,
+        max_context,
+        ..Default::default()
+    }
 }
 
 /// poll 一次 future 使其入队但不 await（用 noop waker）。

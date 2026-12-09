@@ -72,6 +72,8 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
     // run_ddl + `?` discipline as visibility: DeploymentRow SELECTs
     // reference the column, so a failed add must fail startup loudly.
     boom_routing::migrations::ensure_max_context_tokens(&mut conn).await?;
+    // Add inflight_scope ('per_node' | 'cluster', default 'per_node').
+    boom_routing::migrations::ensure_inflight_scope(&mut conn).await?;
     // Intent-carrying drop of rollback_enabled (pool toggle removal):
     // clears declarations in pools that had rollback disabled, then drops
     // the column. No-op on fresh DBs.

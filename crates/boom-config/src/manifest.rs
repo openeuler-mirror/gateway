@@ -184,6 +184,14 @@ pub fn model_deployment_fields() -> &'static [FieldMeta] {
             home: ConfigHome::Db,
         },
         FieldMeta {
+            field: "inflight_scope",
+            section: "flow_control",
+            input_type: "select",
+            label_key: "form.model.inflight_scope",
+            tip_key: "tip.model.inflight_scope",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
             field: "max_context_len",
             section: "flow_control",
             input_type: "number",
@@ -1337,6 +1345,7 @@ mod tests {
             "model_info.cost_template",
             "quota_count_ratio",
             "max_inflight_queue_len",
+            "inflight_scope",
             "max_context_len",
             // UI virtual
             "provider",

@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS boom_model_deployment (
     temperature       DOUBLE PRECISION,
     max_tokens        INTEGER,
     max_context_tokens BIGINT,
+    inflight_scope    TEXT    NOT NULL DEFAULT 'per_node',
     enabled           BOOLEAN NOT NULL DEFAULT true,
     auto_disabled     BOOLEAN NOT NULL DEFAULT false,
     source            TEXT    NOT NULL DEFAULT 'yaml',
@@ -61,6 +62,7 @@ CREATE TABLE IF NOT EXISTS boom_model_deployment (
     temperature       DOUBLE PRECISION,
     max_tokens        INTEGER,
     max_context_tokens BIGINT,
+    inflight_scope    VARCHAR(64) NOT NULL DEFAULT 'per_node',
     enabled           BOOLEAN NOT NULL DEFAULT true,
     auto_disabled     BOOLEAN NOT NULL DEFAULT false,
     source            VARCHAR(64) NOT NULL DEFAULT 'yaml',
@@ -270,6 +272,28 @@ pub async fn ensure_max_context_tokens(conn: &mut DbConnection) -> Result<(), Db
             Ok(())
         }
     }
+}
+
+/// Migration: add `inflight_scope` ('per_node' | 'cluster', default 'per_node')
+/// controlling whether `max_inflight_queue_len` is enforced per gateway node
+/// or split across live cluster instances.
+pub fn migration_add_inflight_scope(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Pg => r#"
+ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS inflight_scope TEXT NOT NULL DEFAULT 'per_node';
+"#,
+        Dialect::MySql => r#"
+ALTER TABLE boom_model_deployment ADD COLUMN inflight_scope VARCHAR(64) NOT NULL DEFAULT 'per_node';
+"#,
+    }
+}
+
+/// [`migration_add_inflight_scope`] 的执行入口：探针先行，避免暖库重放 DDL 锁表。
+pub async fn ensure_inflight_scope(conn: &mut DbConnection) -> Result<(), DbError> {
+    if columns_missing(conn, "boom_model_deployment", &["inflight_scope"]).await {
+        run_ddl(conn, migration_add_inflight_scope(conn.dialect())).await?;
+    }
+    Ok(())
 }
 
 /// Model-level rollback target table (docs/rollback-design.md §3.2):

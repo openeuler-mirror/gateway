@@ -398,6 +398,16 @@ impl AppState {
                 Err(e) => anyhow::bail!("instance id registration failed: {e}"),
             }
 
+            // Initialize cluster topology before loading deployments so
+            // `inflight_scope = cluster` slots compute accurate local shares
+            // immediately at boot.
+            crate::revision_watcher::sync_flow_control_topology(
+                pool,
+                &flow_controller,
+                &instance_id,
+            )
+            .await;
+
             // Stable id ⇒ the watermark namespace spans boots: continue the
             // push sequence after the last committed row (MAX(seq)).
             limiter.hydrate_push_seq(pool).await?;
@@ -2323,6 +2333,7 @@ fn seed_flow_controller_from_config(config: &Config, flow_controller: &Arc<FlowC
                 &FlowControlConfig {
                     max_inflight,
                     max_context,
+                    inflight_scope: fc.inflight_scope,
                 },
             );
             active_ids.push(deployment_id.clone());
@@ -2330,6 +2341,7 @@ fn seed_flow_controller_from_config(config: &Config, flow_controller: &Arc<FlowC
                 deployment_id = %deployment_id,
                 max_inflight,
                 max_context,
+                inflight_scope = fc.inflight_scope.as_str(),
                 "Flow control configured"
             );
         }
@@ -2619,7 +2631,11 @@ pub(crate) async fn build_config_snapshot_value(
             // ── flow_control: emit as a dedicated node. Include only when
             // at least one limit is set so we don't litter YAML with empty
             // `flow_control: {}` blocks on every row.
-            if r.max_inflight_queue_len.is_some() || r.max_context_len.is_some() {
+            let scope = boom_core::InflightScope::from_db_str(r.inflight_scope.as_deref());
+            if r.max_inflight_queue_len.is_some()
+                || r.max_context_len.is_some()
+                || scope == boom_core::InflightScope::Cluster
+            {
                 let mut fc = serde_json::Map::new();
                 if let Some(v) = r.max_inflight_queue_len {
                     fc.insert(
@@ -2631,6 +2647,12 @@ pub(crate) async fn build_config_snapshot_value(
                     fc.insert(
                         "model_context_limit".into(),
                         serde_json::Value::Number(v.into()),
+                    );
+                }
+                if scope != boom_core::InflightScope::PerNode {
+                    fc.insert(
+                        "inflight_scope".into(),
+                        serde_json::Value::String(scope.as_str().to_string()),
                     );
                 }
                 entry

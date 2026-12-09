@@ -242,6 +242,43 @@ fn category_dispatch_rank(category: &str) -> u8 {
     }
 }
 
+/// Refresh `FlowController`'s cluster membership view from
+/// `boom_instance_state`. Called once at boot (after instance registration,
+/// before deployment slots are created) and on every 5s revision-watcher tick
+/// so `inflight_scope = cluster` deployments rescale automatically on
+/// cluster scale-up / scale-down.
+pub async fn sync_flow_control_topology(
+    pool: &DbPool,
+    flow_controller: &boom_flowcontrol::FlowController,
+    self_id: &str,
+) {
+    match boom_state::registry::live_instances(
+        pool,
+        std::time::Duration::from_secs(boom_state::INSTANCE_TTL_SECS),
+    )
+    .await
+    {
+        Ok(instances) => {
+            let ids: Vec<String> = instances.into_iter().map(|i| i.instance_id).collect();
+            if flow_controller.update_cluster_topology(&ids, self_id) {
+                let (total_nodes, self_rank) = flow_controller.cluster_topology();
+                tracing::info!(
+                    instance_id = %self_id,
+                    cluster_nodes = total_nodes,
+                    self_rank,
+                    "flow control cluster topology updated"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::debug!(
+                error = %e,
+                "flow control topology poll failed (keeping previous view)"
+            );
+        }
+    }
+}
+
 /// Poll the revision counters and reconcile changed categories. The
 /// baseline snapshot is taken AFTER startup seed/reconcile finished (this
 /// task spawns later), so boot-time bumps do not trigger redundant work.
@@ -288,6 +325,10 @@ pub fn spawn_revision_watcher(state: AppState, mut shutdown: Receiver<()>) {
                     return;
                 }
             }
+            // Refresh cluster membership for `inflight_scope = cluster` slots
+            // unconditionally on every tick — scale-up/scale-down updates
+            // `boom_instance_state` rather than `boom_config_revision`.
+            sync_flow_control_topology(&pool, &state.flow_controller, &state.instance_id).await;
             let current = match boom_state::revision::snapshot(&pool).await {
                 Ok(map) => map,
                 Err(e) => {
@@ -529,6 +570,8 @@ mod tests {
             waiters: 1,
             vip_waiters: 2,
             max_inflight: 10,
+            configured_max_inflight: 10,
+            inflight_scope: boom_core::InflightScope::PerNode,
             max_context: 100_000,
         }];
         let tracker = vec![

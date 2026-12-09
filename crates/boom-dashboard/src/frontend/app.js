@@ -3115,11 +3115,26 @@
     // All instances (self + peers) summed for one deployment.
     function clusterSums(d, pids) {
       var fc = d.fc_queue, reqs = d.in_reqs, ctx = d.in_context, peerReqs = 0;
+      var reqsMax = d.in_reqs_max || 0;
+      var allPeersHaveReqsMax = d.in_reqs_max > 0;
       pids.forEach(function (pid) {
         var s = peerStat(pid, d.deployment_id);
         fc += s.fc_queue; reqs += s.in_reqs; ctx += s.in_context; peerReqs += s.in_reqs;
+        if (s.in_reqs_max > 0) {
+          reqsMax += s.in_reqs_max;
+        } else {
+          allPeersHaveReqsMax = false;
+        }
       });
-      return { fc: fc, reqs: reqs, ctx: ctx, selfReqs: d.in_reqs, peerReqs: peerReqs };
+      return {
+        fc: fc,
+        reqs: reqs,
+        ctx: ctx,
+        selfReqs: d.in_reqs,
+        peerReqs: peerReqs,
+        reqsMax: reqsMax,
+        allPeersHaveReqsMax: allPeersHaveReqsMax,
+      };
     }
     // Peer row: badge-only leading cell (deployment id is already on the
     // self row above); the 24h columns are cluster-global aggregates and
@@ -3233,7 +3248,10 @@
         var sums = clusterSums(d, pids);
         var n = pids.length + 1;
         fcCell = fmtSumCell(sums.fc, 0, 0, t("stats.inflight.sum_total", { n: n }));
-        reqsCell = fmtSumCell(sums.reqs, d.in_reqs_max, n,
+        var reqsMaxTotal = d.inflight_scope === "cluster" && d.in_reqs_configured_max > 0
+          ? (sums.allPeersHaveReqsMax ? sums.reqsMax : Math.max(d.in_reqs_configured_max, n))
+          : (d.in_reqs_max > 0 ? d.in_reqs_max * n : 0);
+        reqsCell = fmtSumCell(sums.reqs, reqsMaxTotal, 1,
           t("stats.inflight.sum_breakdown", { n: n, self: sums.selfReqs, peers: sums.peerReqs }));
         ctxCell = fmtSumCell(sums.ctx, d.in_context_max, n, t("stats.inflight.sum_ctx", { n: n }));
       }
@@ -6598,6 +6616,7 @@
             <div class="form-group"><label>${t("form.model.tpm")} ${tip(t("tip.model.tpm"))}</label><input id="m-model-tpm" type="number" value="${p.tpm || ""}"></div>
             <div class="form-group"><label>${t("form.model.ratio")} ${tip(t("tip.model.ratio"))}</label><input id="m-model-ratio" type="number" min="1" step="1" value="${p.quota_count_ratio || 1}"></div>
             <div class="form-group"><label>${t("form.model.maxinflight")} ${tip(t("tip.model.maxinflight"))}</label><input id="m-model-maxinflight" type="number" min="0" value="${p.max_inflight_queue_len || ""}"></div>
+            <div class="form-group"><label>${t("form.model.inflight_scope")} ${tip(t("tip.model.inflight_scope"))}</label><select id="m-model-inflight-scope"><option value="per_node" ${(p.inflight_scope || "per_node") !== "cluster" ? "selected" : ""}>${t("form.model.inflight_scope.per_node")}</option><option value="cluster" ${p.inflight_scope === "cluster" ? "selected" : ""}>${t("form.model.inflight_scope.cluster")}</option></select></div>
             <div class="form-group"><label>${t("form.model.maxctx")} ${tip(t("tip.model.maxctx"))}</label><input id="m-model-maxctx" type="number" min="0" value="${p.max_context_len || ""}"></div>
           </div>
         </div>
@@ -6836,6 +6855,7 @@
           temperature: document.getElementById("m-model-temp").value ? Number(document.getElementById("m-model-temp").value) : null,
           max_tokens: document.getElementById("m-model-maxtok").value ? Number(document.getElementById("m-model-maxtok").value) : null,
           max_inflight_queue_len: document.getElementById("m-model-maxinflight").value ? Number(document.getElementById("m-model-maxinflight").value) : null,
+          inflight_scope: document.getElementById("m-model-inflight-scope").value || "per_node",
           max_context_len: document.getElementById("m-model-maxctx").value ? Number(document.getElementById("m-model-maxctx").value) : null,
           max_context_tokens: document.getElementById("m-model-max-context-tokens").value ? Math.round(Number(document.getElementById("m-model-max-context-tokens").value) * 1000) : null,
           enabled: document.getElementById("m-model-enabled").checked,

@@ -351,6 +351,27 @@ fn parse_model_visibility(s: &Option<String>) -> Result<boom_config::ModelVisibi
     }
 }
 
+/// Parse the request's inflight_scope string into an optional enum.
+/// `None` / empty string returns `Ok(None)` so updates preserve the stored DB
+/// scope via `COALESCE` (legacy PUT clients omitting the field won't reset
+/// `cluster` back to `per_node`), while inserts default to `per_node`.
+/// Unknown non-empty values are rejected at the boundary.
+fn parse_inflight_scope(
+    s: &Option<String>,
+) -> Result<Option<boom_core::InflightScope>, String> {
+    match s.as_deref() {
+        None | Some("") => Ok(None),
+        Some(raw) => boom_core::InflightScope::parse_strict(raw)
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "invalid inflight_scope '{}': expected per_node|cluster",
+                    raw
+                )
+            }),
+    }
+}
+
 async fn handle_create_model(
     state: &AppState,
     req: boom_dashboard::handlers_admin::CreateDeploymentRequest,
@@ -360,6 +381,7 @@ async fn handle_create_model(
     let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
     let headers_json = serde_json::to_value(&req.headers).unwrap_or(json!({}));
     let visibility = parse_model_visibility(&req.visibility)?;
+    let inflight_scope = parse_inflight_scope(&req.inflight_scope)?;
 
     let input = boom_routing::DeploymentInput {
         model_name: req.model_name.clone(),
@@ -382,6 +404,7 @@ async fn handle_create_model(
         deployment_id: req.deployment_id.clone(),
         quota_count_ratio: req.quota_count_ratio.unwrap_or(1),
         max_inflight_queue_len: req.max_inflight_queue_len,
+        inflight_scope,
         max_context_len: req.max_context_len,
         max_context_tokens: req.max_context_tokens,
         client_type_header: req.client_type_header,
@@ -417,6 +440,7 @@ async fn handle_update_model(
     let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
     let headers_json = serde_json::to_value(&req.headers).unwrap_or(json!({}));
     let visibility = parse_model_visibility(&req.visibility)?;
+    let inflight_scope = parse_inflight_scope(&req.inflight_scope)?;
 
     let mut tx = db_pool
         .begin()
@@ -452,6 +476,7 @@ async fn handle_update_model(
         deployment_id: req.deployment_id.clone(),
         quota_count_ratio: req.quota_count_ratio.unwrap_or(1),
         max_inflight_queue_len: req.max_inflight_queue_len,
+        inflight_scope,
         max_context_len: req.max_context_len,
         max_context_tokens: req.max_context_tokens,
         client_type_header: req.client_type_header,
@@ -1058,5 +1083,20 @@ model_list:
         let (missing, skipped) = partition_import_groups(&[], &HashSet::new());
         assert!(missing.is_empty());
         assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn parse_inflight_scope_preserves_missing_and_validates_known() {
+        assert_eq!(parse_inflight_scope(&None), Ok(None));
+        assert_eq!(parse_inflight_scope(&Some(String::new())), Ok(None));
+        assert_eq!(
+            parse_inflight_scope(&Some("per_node".to_string())),
+            Ok(Some(boom_core::InflightScope::PerNode))
+        );
+        assert_eq!(
+            parse_inflight_scope(&Some("cluster".to_string())),
+            Ok(Some(boom_core::InflightScope::Cluster))
+        );
+        assert!(parse_inflight_scope(&Some("bogus".to_string())).is_err());
     }
 }
