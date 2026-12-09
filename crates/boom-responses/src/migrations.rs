@@ -35,19 +35,10 @@ CREATE INDEX IF NOT EXISTS idx_boom_response_item_resp ON boom_response_item (re
 "#
 }
 
-/// Run the response-store migration. Mirrors the other crates' pattern: a
-/// dedicated connection with a best-effort `lock_timeout` (GaussDB may not
-/// support it), then the idempotent DDL statements one by one.
-pub async fn run(pool: &boom_db::DbPool) -> Result<(), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    if let Err(e) = sqlx::query("SET lock_timeout = '10s'").execute(&mut *conn).await {
-        tracing::warn!("SET lock_timeout failed on responses-store migration connection: {e}");
-    }
-    for stmt in response_store_ddl().split(';') {
-        let trimmed = stmt.trim();
-        if !trimmed.is_empty() {
-            sqlx::query(trimmed).execute(&mut *conn).await?;
-        }
-    }
-    Ok(())
+/// Run the response-store migration: a dedicated connection with a
+/// best-effort `lock_timeout` (GaussDB may not support it), then the
+/// idempotent DDL as one raw batch (dollar-quote safe).
+pub async fn run(pool: &boom_db::DbPool) -> Result<(), boom_db::DbError> {
+    let mut conn = boom_db::prepare_migration_conn(pool).await?;
+    boom_db::run_ddl(&mut conn, response_store_ddl()).await
 }

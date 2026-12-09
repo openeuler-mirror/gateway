@@ -22,14 +22,14 @@
 //! 可选 DDL（lock_timeout、GaussDB DISTRIBUTE BY）在序列内部已降级
 //! 为 warn。
 
-use boom_db::DbPool;
+use boom_db::{q, DbError, DbPool};
 
 /// Run all persistence-table migrations, in dependency order.
 ///
 /// All DDL runs on a single acquired connection with `lock_timeout` set
 /// (boom-db `prepare_migration_conn`), so stale locks from previous crashed
 /// sessions can't cause indefinite hangs.
-pub async fn run_all_migrations(pool: &DbPool) -> Result<(), sqlx::Error> {
+pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
     let mut conn = boom_db::prepare_migration_conn(pool).await?;
 
     // 0. Dialect/version consistency marker (boom-db mechanism table).
@@ -53,59 +53,59 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), sqlx::Error> {
         .await?;
     }
     // Add deployment_id column to existing tables (no-op if already present).
-    let _ = sqlx::query(
+    let _ = q(
         r#"ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS deployment_id TEXT"#,
     )
     .execute(&mut *conn)
     .await;
     // Add quota_count_ratio column (no-op if already present).
-    let _ = sqlx::query(
+    let _ = q(
         r#"ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS quota_count_ratio BIGINT DEFAULT 1"#,
     )
     .execute(&mut *conn)
     .await;
     // Add auto_disabled column (no-op if already present).
-    let _ = sqlx::query(boom_routing::migrations::migration_add_auto_disabled())
+    let _ = q(boom_routing::migrations::migration_add_auto_disabled())
         .execute(&mut *conn)
         .await;
     // Add flow control columns (no-op if already present).
-    let _ = sqlx::query(
+    let _ = q(
         r#"ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS max_inflight_queue_len INTEGER"#,
     )
     .execute(&mut *conn)
     .await;
-    let _ = sqlx::query(
+    let _ = q(
         r#"ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS max_context_len BIGINT"#,
     )
     .execute(&mut *conn)
     .await;
     // Add client_type_header column (no-op if already present).
-    let _ = sqlx::query(
+    let _ = q(
         r#"ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS client_type_header BOOLEAN NOT NULL DEFAULT false"#,
     )
     .execute(&mut *conn)
     .await;
     // Add serve_not_match column (no-op if already present).
-    let _ = sqlx::query(
+    let _ = q(
         r#"ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS serve_not_match BOOLEAN NOT NULL DEFAULT false"#,
     )
     .execute(&mut *conn)
     .await;
     // Add model_info column as JSONB for cost metadata (no-op if already present).
-    let _ = sqlx::query(
+    let _ = q(
         r#"ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS model_info JSONB"#,
     )
     .execute(&mut *conn)
     .await;
     // Add allowed_teams column as JSONB team ACL (no-op if already present).
     // NULL = public; JSONB array of team_ids = private; [] = locked.
-    let _ = sqlx::query(boom_routing::migrations::migration_add_allowed_teams())
+    let _ = q(boom_routing::migrations::migration_add_allowed_teams())
         .execute(&mut *conn)
         .await;
     // Add the unified visibility column (no legacy-row UPDATE — see the
     // migration fn doc for why a boot-time flip was removed).
     // MUST go through run_ddl (raw_sql simple-query protocol).
-    // sqlx::query() uses the prepared protocol, which rejects multi-command
+    // q() uses the prepared protocol, which rejects multi-command
     // strings; combined with the previous `let _ =` error-swallowing that
     // left the column uncreated while every DeploymentRow SELECT referenced
     // it ("visibility" does not exist). Propagates with `?` — startup
@@ -146,7 +146,7 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), sqlx::Error> {
     // flow-control slots and kv affinity. Idempotent — fires at most once
     // per row. Warn-and-continue: a failed backfill only degrades those rows
     // to host-derived kv identity, it must not block startup.
-    match sqlx::query(boom_routing::migrations::migration_backfill_deployment_id())
+    match q(boom_routing::migrations::migration_backfill_deployment_id())
         .execute(&mut *conn)
         .await
     {
@@ -240,7 +240,7 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), sqlx::Error> {
             "Migration 6c: no pgxc_class (single-node deployment), skipping DISTRIBUTE BY"
         ),
         boom_db::PgxcClass::NeedsDistribute | boom_db::PgxcClass::ProbeFailed => {
-            match sqlx::query("ALTER TABLE boom_rate_limit_cumulative DISTRIBUTE BY REPLICATION")
+            match q("ALTER TABLE boom_rate_limit_cumulative DISTRIBUTE BY REPLICATION")
                 .execute(&mut *conn)
                 .await
             {
@@ -346,8 +346,8 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), sqlx::Error> {
 /// must not resurrect them from YAML.
 ///
 /// Idempotent — safe on every boot.
-pub async fn ensure_config_meta_table(pool: &DbPool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+pub async fn ensure_config_meta_table(pool: &DbPool) -> Result<(), DbError> {
+    q(
         r#"CREATE TABLE IF NOT EXISTS boom_config_meta (
         key        TEXT PRIMARY KEY,
         value      JSONB NOT NULL,

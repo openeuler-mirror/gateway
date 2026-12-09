@@ -10,8 +10,7 @@
 //! by older binaries before the column existed → the "unknown" bucket.
 
 use serde::Serialize;
-use sqlx::FromRow;
-use boom_db::DbPool;
+use boom_db::{qa, DbError, DbPool, FromRow};
 
 use crate::daily_stats::StatsRange;
 
@@ -76,10 +75,10 @@ pub struct InstanceSnapshot {
 pub async fn query_instances(
     range: StatsRange,
     pool: &DbPool,
-) -> Result<InstanceSnapshot, sqlx::Error> {
+) -> Result<InstanceSnapshot, DbError> {
     let (since, _, _) = range.window();
 
-    let rows = sqlx::query_as::<_, InstanceAggRow>(
+    let rows = qa::<InstanceAggRow>(
         r#"SELECT COALESCE(instance_id, 'unknown') AS instance_id,
                   COUNT(*)::BIGINT AS requests,
                   COUNT(CASE WHEN status_code >= 400 THEN 1 END)::BIGINT AS errors,

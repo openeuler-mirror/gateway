@@ -45,6 +45,7 @@ csv = "1"
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 futures = "0.3"
+futures-core = "0.3"
 
 # allocator (boom-main binary): jemalloc for dirty-page decay — freed memory
 # is returned to the OS instead of fragmenting inside glibc arenas.

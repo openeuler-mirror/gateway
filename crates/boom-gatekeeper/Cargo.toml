@@ -8,6 +8,7 @@ boom-core = { path = "../boom-core" }
 boom-db = { path = "../boom-db" }
 boom-state = { path = "../boom-state" }
 boom-config = { path = "../boom-config" }
+# FromRow derive 生成代码引用 ::sqlx 绝对路径——仅链接用途，源码零 sqlx 引用
 sqlx = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

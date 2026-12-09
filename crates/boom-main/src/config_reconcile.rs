@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use boom_config::Config;
-use boom_db::DbPool;
+use boom_db::{q, qs, DbError, DbPool};
 use boom_flowcontrol::FlowController;
 use boom_gatekeeper::BlockRuleStore;
 use boom_limiter::{PlanStore, RateLimitPlan};
@@ -68,7 +68,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
         .await
         .map_err(|e| anyhow::anyhow!("seed: begin transaction: {}", e))?;
 
-    if let Err(e) = sqlx::query("SELECT pg_advisory_xact_lock($1)")
+    if let Err(e) = q("SELECT pg_advisory_xact_lock($1)")
         .bind(SEED_ADVISORY_LOCK_KEY)
         .execute(&mut *tx)
         .await
@@ -80,7 +80,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
     }
 
     let marker: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM boom_config_meta WHERE key = $1")
+        qs("SELECT value FROM boom_config_meta WHERE key = $1")
             .bind(SEED_MARKER_KEY)
             .fetch_optional(&mut *tx)
             .await
@@ -95,7 +95,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
     let mut outcome = SeedOutcome::default();
 
     // ── Deployments ──
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_model_deployment")
+    let count: i64 = qs("SELECT COUNT(*) FROM boom_model_deployment")
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count deployments: {}", e))?;
@@ -108,7 +108,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
     }
 
     // ── Aliases ──
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_model_alias")
+    let count: i64 = qs("SELECT COUNT(*) FROM boom_model_alias")
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count aliases: {}", e))?;
@@ -135,7 +135,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
     // Same seed semantics as deployments/aliases: once-only on an empty
     // table, marker-gated. The YAML section comes from the export/write-back
     // (disaster-recovery artifact) or hand authoring.
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_model_rollback_target")
+    let count: i64 = qs("SELECT COUNT(*) FROM boom_model_rollback_target")
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count rollback targets: {}", e))?;
@@ -156,7 +156,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
     }
 
     // ── Block rules ──
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_client_block_rule")
+    let count: i64 = qs("SELECT COUNT(*) FROM boom_client_block_rule")
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count block rules: {}", e))?;
@@ -173,7 +173,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
     }
 
     // ── Plans (+ default pointers) ──
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_rate_limit_plan")
+    let count: i64 = qs("SELECT COUNT(*) FROM boom_rate_limit_plan")
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count plans: {}", e))?;
@@ -211,7 +211,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
     }
 
     // ── Cost templates ──
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM boom_cost_template")
+    let count: i64 = qs("SELECT COUNT(*) FROM boom_cost_template")
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| anyhow::anyhow!("seed: count cost templates: {}", e))?;
@@ -223,7 +223,7 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
     }
 
     // ── Marker (last, same transaction) ──
-    sqlx::query("INSERT INTO boom_config_meta (key, value) VALUES ($1, $2)")
+    q("INSERT INTO boom_config_meta (key, value) VALUES ($1, $2)")
         .bind(SEED_MARKER_KEY)
         .bind(serde_json::json!({ "seeded_by": env!("CARGO_PKG_VERSION") }))
         .execute(&mut *tx)
@@ -739,7 +739,7 @@ pub async fn adopt_blocklist_enabled_db(
     pool: &DbPool,
     store: &BlockRuleStore,
     config: &Config,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     let yaml_default = config
         .client_blocklist
         .as_ref()
@@ -757,7 +757,7 @@ pub async fn adopt_user_tag_headers_db(
     pool: &DbPool,
     store: &boom_audit::UserTagStore,
     config: &Config,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     store
         .adopt_headers_db(pool, config.general_settings.user_tag_headers.clone())
         .await?;
@@ -773,7 +773,7 @@ pub async fn adopt_rate_limit_fallback_db(
     pool: &DbPool,
     plan_store: &boom_limiter::PlanStore,
     config: &Config,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     let seed = fallback_from_config(&config.rate_limit);
     let seed_json = serde_json::to_value(&seed).unwrap_or(serde_json::json!({}));
     let value = boom_dashboard::config_kv::adopt_value(
@@ -839,7 +839,7 @@ impl RouterBehavior {
 pub async fn adopt_router_behavior_db(
     pool: &DbPool,
     config: &mut Config,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     let seed = RouterBehavior::from_settings(&config.router_settings);
     let seed_json = serde_json::to_value(&seed).unwrap_or(serde_json::json!({}));
     let value = boom_dashboard::config_kv::adopt_value(
@@ -870,7 +870,7 @@ pub async fn adopt_router_behavior_db(
 pub async fn adopt_prompt_log_retention_db(
     pool: &DbPool,
     prompt_log: &mut boom_promptlog::PromptLogConfig,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     let seed = prompt_log.retention.clone();
     let seed_json = serde_json::to_value(&seed).unwrap_or(serde_json::json!({}));
     let value = boom_dashboard::config_kv::adopt_value(

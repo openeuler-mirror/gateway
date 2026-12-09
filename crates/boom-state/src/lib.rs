@@ -24,7 +24,7 @@ pub mod revision;
 
 pub use registry::{
     heartbeat, live_instances, register, resolve_hostname, Heartbeat, InstanceInfo, InstanceRow,
-    Registration, RegisterError,
+    RegisterError, Registration,
 };
 pub use revision::{
     bump, bump_best_effort, snapshot, CATEGORY_ASSIGNMENT, CATEGORY_AUTH, CATEGORY_BLOCKLIST,

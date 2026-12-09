@@ -1,6 +1,6 @@
 use chrono::NaiveDateTime;
 use serde::Deserialize;
-use sqlx::FromRow;
+use boom_db::FromRow;
 
 /// Maps to `boom_verification_token` table (formerly litellm's `LiteLLM_VerificationToken`).
 /// Only includes fields needed for key authentication.

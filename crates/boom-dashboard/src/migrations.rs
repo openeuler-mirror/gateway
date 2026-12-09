@@ -9,7 +9,7 @@
 //! 领域数据但 DDL 归 dashboard——auth 只读，而唯一写方 dashboard 被架构
 //! 规则禁止依赖 boom-auth，因此 DDL 挂靠在写方一侧。
 
-use sqlx::PgConnection;
+use boom_db::{q, qs, DbConnection, DbError};
 
 /// `boom_config` KV 表（含历史 shape 修复）。
 ///
@@ -18,20 +18,20 @@ use sqlx::PgConnection;
 /// 回 KV 形态——先探测列形态再显式 DROP（ba4b68f 时代 section_store
 /// 条件性 legacy-KV DROP 的镜像，方向相反）。Section 行属于已回退的
 /// 实验线，当前代码无任何读者。
-pub async fn ensure_config_kv_table(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
-    let section_shaped: Option<String> = sqlx::query_scalar(
+pub async fn ensure_config_kv_table(conn: &mut DbConnection) -> Result<(), DbError> {
+    let section_shaped: Option<String> = qs(
         r#"SELECT column_name FROM information_schema.columns
            WHERE table_name = 'boom_config' AND column_name = 'section'"#,
     )
     .fetch_optional(&mut *conn)
     .await?;
     if section_shaped.is_some() {
-        sqlx::query("DROP TABLE boom_config").execute(&mut *conn).await?;
+        q("DROP TABLE boom_config").execute(&mut *conn).await?;
         tracing::info!(
             "Dropped section-shaped boom_config (reverted config-db-authority experiment leftover)"
         );
     }
-    sqlx::query(
+    q(
         r#"CREATE TABLE IF NOT EXISTS boom_config (
             key         TEXT PRIMARY KEY,
             value       JSONB NOT NULL,
@@ -44,8 +44,8 @@ pub async fn ensure_config_kv_table(conn: &mut PgConnection) -> Result<(), sqlx:
 }
 
 /// `boom_team_table`（team 元数据）。
-pub async fn ensure_team_table(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
-    sqlx::query(
+pub async fn ensure_team_table(conn: &mut DbConnection) -> Result<(), DbError> {
+    q(
         r#"CREATE TABLE IF NOT EXISTS boom_team_table (
             team_id     TEXT PRIMARY KEY,
             team_alias  TEXT,
@@ -64,14 +64,14 @@ pub async fn ensure_team_table(conn: &mut PgConnection) -> Result<(), sqlx::Erro
 /// 幂等 ALTER：为前缀密钥特性加 `key_prefix` 列、为用户自分类加
 /// `tag` 列（均已存在时 no-op；上面 CREATE 的新表已含两列）。
 /// `tag` 向后兼容——旧行为 NULL。
-pub async fn ensure_verification_token_table(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+pub async fn ensure_verification_token_table(conn: &mut DbConnection) -> Result<(), DbError> {
     boom_db::run_ddl(conn, verification_token_ddl()).await?;
-    let _ = sqlx::query(
+    let _ = q(
         r#"ALTER TABLE "boom_verification_token" ADD COLUMN IF NOT EXISTS key_prefix TEXT"#,
     )
     .execute(&mut *conn)
     .await;
-    let _ = sqlx::query(
+    let _ = q(
         r#"ALTER TABLE "boom_verification_token" ADD COLUMN IF NOT EXISTS tag TEXT"#,
     )
     .execute(&mut *conn)

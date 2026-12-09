@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use boom_core::provider::{Authenticator, KeyAliasLookup};
 use boom_core::types::AuthIdentity;
 use boom_core::GatewayError;
-use boom_db::DbPool;
+use boom_db::{qa, DbPool};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -99,7 +99,7 @@ impl DbAuthenticator {
 
         // 3. Query database
         tracing::debug!("Token cache miss, querying DB: {}", &hashed[..8]);
-        let result = sqlx::query_as::<_, VerificationToken>(
+        let result = qa::<VerificationToken>(
             r#"SELECT token, key_name, key_alias, key_prefix, tag, spend, expires, models,
                       aliases, config, user_id, team_id,
                       max_parallel_requests, metadata, blocked,
@@ -203,7 +203,7 @@ impl DbAuthenticator {
         db: &DbPool,
         team_id: &str,
     ) -> Result<(Vec<String>, Option<String>), GatewayError> {
-        let result = sqlx::query_as::<_, TeamRow>(
+        let result = qa::<TeamRow>(
             r#"SELECT models, team_alias FROM "boom_team_table" WHERE team_id = $1"#,
         )
         .bind(team_id)
@@ -362,7 +362,7 @@ impl KeyAliasLookup for DbAuthenticator {
         }
         // Note: the `token` column in boom_verification_token stores the SHA-256 hash
         // of the API key (not the raw key), which matches the key_hashes parameter.
-        match sqlx::query_as::<_, (String, Option<String>)>(
+        match qa::<(String, Option<String>)>(
             r#"SELECT token, key_alias FROM "boom_verification_token" WHERE token = ANY($1)"#,
         )
         .bind(key_hashes)

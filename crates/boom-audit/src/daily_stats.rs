@@ -18,10 +18,9 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
-use boom_db::DbPool;
+use boom_db::{qa, DbError, DbPool, FromRow};
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use serde::Serialize;
-use sqlx::FromRow;
 
 /// Dashboard timezone for "today 00:00" boundaries. Fixed UTC+8 (same
 /// convention as the limiter's Beijing-time day key) — no tz-database
@@ -244,7 +243,7 @@ impl DailyStatsTracker {
         pool: &DbPool,
         max_age_secs: i64,
         force: bool,
-    ) -> Result<Arc<DailySnapshot>, sqlx::Error> {
+    ) -> Result<Arc<DailySnapshot>, DbError> {
         let slot = &self.slots[range.index()];
         let _guard = slot.refresh_lock.lock().await;
         if !force {
@@ -262,10 +261,10 @@ impl DailyStatsTracker {
 }
 
 /// Run the three aggregate queries and assemble the snapshot.
-async fn query_snapshot(range: StatsRange, pool: &DbPool) -> Result<DailySnapshot, sqlx::Error> {
+async fn query_snapshot(range: StatsRange, pool: &DbPool) -> Result<DailySnapshot, DbError> {
     let (since, bucket, total_slots) = range.window();
 
-    let model_rows = sqlx::query_as::<_, ModelAggRow>(
+    let model_rows = qa::<ModelAggRow>(
         // CASE-based conditional aggregation: the aggregate FILTER clause
         // needs PG 9.4+ and GaussDB (PG 9.2-based) rejects it.
         r#"SELECT model,
@@ -291,7 +290,7 @@ async fn query_snapshot(range: StatsRange, pool: &DbPool) -> Result<DailySnapsho
     .fetch_all(pool)
     .await?;
 
-    let active = sqlx::query_as::<_, ActiveRow>(
+    let active = qa::<ActiveRow>(
         r#"SELECT COUNT(DISTINCT key_hash)::BIGINT AS active_keys,
                   COUNT(DISTINCT team_id)::BIGINT AS active_teams
            FROM boom_request_log
@@ -301,7 +300,7 @@ async fn query_snapshot(range: StatsRange, pool: &DbPool) -> Result<DailySnapsho
     .fetch_one(pool)
     .await?;
 
-    let series_rows = sqlx::query_as::<_, SeriesRow>(
+    let series_rows = qa::<SeriesRow>(
         r#"SELECT (FLOOR(EXTRACT(EPOCH FROM created_at) / $2) * $2)::BIGINT AS slot_epoch,
                   COUNT(*)::BIGINT AS requests,
                   COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,

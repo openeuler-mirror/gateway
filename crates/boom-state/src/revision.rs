@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use boom_db::DbPool;
+use boom_db::{q, qa, DbError, DbPool};
 
 /// Plan definitions changed (`boom_rate_limit_plan`).
 pub const CATEGORY_PLAN: &str = "plan";
@@ -68,16 +68,16 @@ pub const CATEGORY_PROMPTLOG: &str = "promptlog";
 /// the next bump of that category (or the next periodic full reconcile,
 /// which re-asserts every category regardless of the counters) — the
 /// local instance already applied the change in memory, only peers lag.
-pub async fn bump(pool: &DbPool, category: &str) -> Result<(), sqlx::Error> {
+pub async fn bump(pool: &DbPool, category: &str) -> Result<(), DbError> {
     boom_db::gaussdb_upsert!(
         pool,
-        || sqlx::query(
+        || q(
             r#"UPDATE boom_config_revision
                SET revision = revision + 1, updated_at = NOW()
                WHERE category = $1"#,
         )
         .bind(category),
-        || sqlx::query(
+        || q(
             r#"INSERT INTO boom_config_revision (category, revision)
                VALUES ($1, 1)"#,
         )
@@ -88,11 +88,10 @@ pub async fn bump(pool: &DbPool, category: &str) -> Result<(), sqlx::Error> {
 /// Current revision counters. Watchers diff this against their last-seen
 /// snapshot; any category whose counter moved triggers a reconcile of
 /// that category (idempotent — a redundant trigger is harmless).
-pub async fn snapshot(pool: &DbPool) -> Result<HashMap<String, i64>, sqlx::Error> {
-    let rows =
-        sqlx::query_as::<_, (String, i64)>(r#"SELECT category, revision FROM boom_config_revision"#)
-            .fetch_all(pool)
-            .await?;
+pub async fn snapshot(pool: &DbPool) -> Result<HashMap<String, i64>, DbError> {
+    let rows = qa::<(String, i64)>(r#"SELECT category, revision FROM boom_config_revision"#)
+        .fetch_all(pool)
+        .await?;
     Ok(rows.into_iter().collect())
 }
 

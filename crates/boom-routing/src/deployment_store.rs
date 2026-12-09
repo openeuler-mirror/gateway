@@ -1,9 +1,8 @@
 use boom_core::provider::Provider;
-use boom_db::DbPool;
+use boom_db::{q, qa, qs, DbConnection, DbError, DbPool, FromRow, Json};
 use dashmap::DashMap;
 use rust_decimal::Decimal;
 use serde::Serialize;
-use sqlx::Row;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -130,7 +129,7 @@ pub struct DeploymentStore {
 
 /// Full deployment row from boom_model_deployment table.
 /// Used for list queries and snapshots.
-#[derive(Debug, sqlx::FromRow, Serialize)]
+#[derive(Debug, FromRow, Serialize)]
 pub struct DeploymentRow {
     pub id: uuid::Uuid,
     pub model_name: String,
@@ -188,7 +187,7 @@ pub struct DeploymentRow {
 /// `reload_model_deployments` can apply EVERY in-memory consumer of a row in
 /// one place — not just the provider list. Dropping columns here re-introduces
 /// the "saved in web UI but not effective until manual reload" class of bug.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, FromRow)]
 pub struct DeploymentProviderRow {
     pub model_name: String,
     pub litellm_model: String,
@@ -229,7 +228,7 @@ pub struct DeploymentProviderRow {
 }
 
 /// Minimal deployment row used by boom-main health monitor.
-#[derive(Debug, sqlx::FromRow, Clone)]
+#[derive(Debug, FromRow, Clone)]
 pub struct DeploymentHealthTarget {
     pub model_name: String,
     pub deployment_id: String,
@@ -501,8 +500,8 @@ impl DeploymentStore {
 
     /// All targets from DB (config export / write-back snapshot — the
     /// disaster-recovery artifact must carry them, design §3.2).
-    pub async fn rollback_targets_db(pool: &DbPool) -> Result<Vec<(String, String)>, sqlx::Error> {
-        sqlx::query_as(
+    pub async fn rollback_targets_db(pool: &DbPool) -> Result<Vec<(String, String)>, DbError> {
+        qa::<(String, String)>(
             r#"SELECT model_name, target_model FROM boom_model_rollback_target
                ORDER BY model_name, priority, target_model"#,
         )
@@ -514,13 +513,13 @@ impl DeploymentStore {
     /// (first boot). Runs on the seed transaction; the marker row makes the
     /// whole pass once-only.
     pub async fn seed_rollback_targets_db(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut DbConnection,
         targets: &[(String, String)],
-    ) -> Result<usize, sqlx::Error> {
+    ) -> Result<usize, DbError> {
         let mut n = 0;
         for (i, (model, target)) in targets.iter().enumerate() {
             // No ON CONFLICT (GaussDB): UPDATE first, INSERT if 0 rows.
-            let updated = sqlx::query(
+            let updated = q(
                 "UPDATE boom_model_rollback_target \
                  SET priority = $3, updated_at = NOW() \
                  WHERE model_name = $1 AND target_model = $2",
@@ -533,7 +532,7 @@ impl DeploymentStore {
             let n_rows = if updated.rows_affected() > 0 {
                 updated.rows_affected() as usize
             } else {
-                let res = sqlx::query(
+                let res = q(
                     "INSERT INTO boom_model_rollback_target (model_name, target_model, priority) \
                      VALUES ($1, $2, $3)",
                 )
@@ -556,9 +555,9 @@ impl DeploymentStore {
     pub async fn model_group_exists_db(
         pool: &DbPool,
         model_name: &str,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         let row: Option<(i64,)> =
-            sqlx::query_as(r#"SELECT 1 FROM boom_model_deployment WHERE model_name = $1 LIMIT 1"#)
+            qa::<(i64,)>(r#"SELECT 1 FROM boom_model_deployment WHERE model_name = $1 LIMIT 1"#)
                 .bind(model_name)
                 .fetch_optional(pool)
                 .await?;
@@ -568,8 +567,8 @@ impl DeploymentStore {
     /// Full reload from DB (small table — no incremental need). Called by the
     /// boot/reload reconciler and the CATEGORY_ROUTING watcher branch after a
     /// peer writes a target. Replaces the map wholesale: DB is the authority.
-    pub async fn reload_rollback_targets_db(&self, pool: &DbPool) -> Result<(), sqlx::Error> {
-        let rows: Vec<(String, String, i32)> = sqlx::query_as(
+    pub async fn reload_rollback_targets_db(&self, pool: &DbPool) -> Result<(), DbError> {
+        let rows: Vec<(String, String, i32)> = qa::<(String, String, i32)>(
             r#"SELECT model_name, target_model, priority FROM boom_model_rollback_target
                ORDER BY model_name, priority, target_model"#,
         )
@@ -611,12 +610,12 @@ impl DeploymentStore {
         pool: &DbPool,
         model_name: &str,
         targets: &[String],
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), DbError> {
         let mut tx = pool
             .begin()
             .await
-            .map_err(|e| sqlx::Error::Configuration(Box::new(e)))?;
-        sqlx::query("DELETE FROM boom_model_rollback_target WHERE model_name = $1")
+            .map_err(|e| DbError::Configuration(Box::new(e)))?;
+        q("DELETE FROM boom_model_rollback_target WHERE model_name = $1")
             .bind(model_name)
             .execute(&mut *tx)
             .await?;
@@ -624,7 +623,7 @@ impl DeploymentStore {
             // No ON CONFLICT (GaussDB, same as router_policy.rs): UPDATE
             // first, INSERT if 0 rows. We already DELETEd all rows for this
             // model, so the INSERT only races with a concurrent writer.
-            let updated = sqlx::query(
+            let updated = q(
                 "UPDATE boom_model_rollback_target \
                  SET priority = $3, updated_at = NOW() \
                  WHERE model_name = $1 AND target_model = $2",
@@ -635,7 +634,7 @@ impl DeploymentStore {
             .execute(&mut *tx)
             .await?;
             if updated.rows_affected() == 0 {
-                sqlx::query(
+                q(
                     "INSERT INTO boom_model_rollback_target (model_name, target_model, priority) \
                      VALUES ($1, $2, $3)",
                 )
@@ -648,7 +647,7 @@ impl DeploymentStore {
         }
         tx.commit()
             .await
-            .map_err(|e| sqlx::Error::Configuration(Box::new(e)))?;
+            .map_err(|e| DbError::Configuration(Box::new(e)))?;
         if targets.is_empty() {
             self.rollback_targets.remove(model_name);
         } else {
@@ -669,9 +668,9 @@ impl DeploymentStore {
         &self,
         pool: &DbPool,
         gone_model: &str,
-    ) -> Result<Vec<String>, sqlx::Error> {
+    ) -> Result<Vec<String>, DbError> {
         // Names of models that referenced the gone model (report BEFORE deleting).
-        let referrers: Vec<(String,)> = sqlx::query_as(
+        let referrers: Vec<(String,)> = qa::<(String,)>(
             r#"SELECT model_name FROM boom_model_rollback_target WHERE target_model = $1"#,
         )
         .bind(gone_model)
@@ -679,7 +678,7 @@ impl DeploymentStore {
         .await?;
         let referrers: Vec<String> = referrers.into_iter().map(|(m,)| m).collect();
 
-        let res = sqlx::query(
+        let res = q(
             r#"DELETE FROM boom_model_rollback_target
                WHERE model_name = $1 OR target_model = $1"#,
         )
@@ -901,16 +900,16 @@ impl DeploymentStore {
     /// advisory lock. deployment_id is auto-generated when missing, matching
     /// `create_db` (FlowController requires a non-empty id to register a slot).
     pub async fn seed_rows_db(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut DbConnection,
         deployments: &[DeploymentInput],
-    ) -> Result<usize, sqlx::Error> {
+    ) -> Result<usize, DbError> {
         let insert_sql = deployment_insert_sql("yaml");
         for d in deployments {
             let deployment_id: String = match &d.deployment_id {
                 Some(id) if !id.is_empty() => id.clone(),
                 _ => uuid::Uuid::new_v4().to_string(),
             };
-            sqlx::query(&insert_sql)
+            q(insert_sql.as_str())
                 .bind(&d.model_name)
                 .bind(&d.litellm_model)
                 .bind(&d.api_key)
@@ -956,8 +955,8 @@ impl DeploymentStore {
     /// caller). The DB is the runtime authority — no source filter.
     pub async fn load_all_enabled_rows(
         pool: &boom_db::DbPool,
-    ) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
-        sqlx::query_as::<_, DeploymentProviderRow>(&format!(
+    ) -> Result<Vec<DeploymentProviderRow>, DbError> {
+        qa::<DeploymentProviderRow>(format!(
             r#"SELECT {PROVIDER_ROW_COLUMNS}
                FROM boom_model_deployment
                WHERE enabled IS NOT FALSE
@@ -971,8 +970,8 @@ impl DeploymentStore {
     /// reconcile removal diff uses this — a model whose rows are all disabled
     /// must keep an EMPTY provider list ("configured but all down"), not be
     /// removed from the store ("never configured" falls through to '*').
-    pub async fn distinct_model_names(pool: &boom_db::DbPool) -> Result<Vec<String>, sqlx::Error> {
-        sqlx::query_scalar::<_, String>(
+    pub async fn distinct_model_names(pool: &boom_db::DbPool) -> Result<Vec<String>, DbError> {
+        qs::<String>(
             r#"SELECT DISTINCT model_name FROM boom_model_deployment ORDER BY model_name"#,
         )
         .fetch_all(pool)
@@ -982,8 +981,8 @@ impl DeploymentStore {
     /// Load all deployment rows that can be probed by the health monitor.
     pub async fn list_health_check_targets(
         pool: &boom_db::DbPool,
-    ) -> Result<Vec<DeploymentHealthTarget>, sqlx::Error> {
-        sqlx::query_as::<_, DeploymentHealthTarget>(
+    ) -> Result<Vec<DeploymentHealthTarget>, DbError> {
+        qa::<DeploymentHealthTarget>(
             r#"SELECT model_name, deployment_id, api_base, enabled, auto_disabled
                FROM boom_model_deployment
                WHERE deployment_id IS NOT NULL
@@ -999,8 +998,8 @@ impl DeploymentStore {
     /// `auto_disabled=false` and are excluded.
     pub async fn list_auto_disabled(
         pool: &boom_db::DbPool,
-    ) -> Result<Vec<DeploymentHealthTarget>, sqlx::Error> {
-        sqlx::query_as::<_, DeploymentHealthTarget>(
+    ) -> Result<Vec<DeploymentHealthTarget>, DbError> {
+        qa::<DeploymentHealthTarget>(
             r#"SELECT model_name, deployment_id, api_base, enabled, auto_disabled
                FROM boom_model_deployment
                WHERE enabled = false AND auto_disabled = true AND deployment_id IS NOT NULL
@@ -1014,8 +1013,8 @@ impl DeploymentStore {
     pub async fn load_model_rows(
         pool: &boom_db::DbPool,
         model_name: &str,
-    ) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
-        sqlx::query_as::<_, DeploymentProviderRow>(&format!(
+    ) -> Result<Vec<DeploymentProviderRow>, DbError> {
+        qa::<DeploymentProviderRow>(format!(
             r#"SELECT {PROVIDER_ROW_COLUMNS}
                FROM boom_model_deployment
                WHERE model_name = $1 AND enabled IS NOT FALSE
@@ -1033,8 +1032,8 @@ impl DeploymentStore {
     /// deployments.
     pub async fn load_wildcard_rows(
         pool: &boom_db::DbPool,
-    ) -> Result<Vec<DeploymentProviderRow>, sqlx::Error> {
-        sqlx::query_as::<_, DeploymentProviderRow>(&format!(
+    ) -> Result<Vec<DeploymentProviderRow>, DbError> {
+        qa::<DeploymentProviderRow>(format!(
             r#"SELECT {PROVIDER_ROW_COLUMNS}
                FROM boom_model_deployment
                WHERE serve_not_match = true AND enabled IS NOT FALSE
@@ -1050,8 +1049,8 @@ impl DeploymentStore {
     pub async fn models_using_cost_template(
         pool: &boom_db::DbPool,
         template_name: &str,
-    ) -> Result<Vec<String>, sqlx::Error> {
-        let rows: Vec<(String,)> = sqlx::query_as(
+    ) -> Result<Vec<String>, DbError> {
+        let rows: Vec<(String,)> = qa::<(String,)>(
             r#"SELECT DISTINCT model_name FROM boom_model_deployment
                WHERE model_info->>'cost_template' = $1"#,
         )
@@ -1070,12 +1069,12 @@ impl DeploymentStore {
     pub async fn create_db(
         pool: &boom_db::DbPool,
         input: &DeploymentInput,
-    ) -> Result<uuid::Uuid, sqlx::Error> {
+    ) -> Result<uuid::Uuid, DbError> {
         let deployment_id: String = match &input.deployment_id {
             Some(d) if !d.is_empty() => d.clone(),
             _ => uuid::Uuid::new_v4().to_string(),
         };
-        let row = sqlx::query(&deployment_insert_sql("db"))
+        let (id,) = qa::<(uuid::Uuid,)>(deployment_insert_sql("db"))
             .bind(&input.model_name)
             .bind(&input.litellm_model)
             .bind(&input.api_key)
@@ -1112,7 +1111,7 @@ impl DeploymentStore {
             .await?;
 
         boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
-        Ok(row.get("id"))
+        Ok(id)
     }
 
     /// Insert a deployment row tagged source='yaml' — the explicit
@@ -1122,12 +1121,12 @@ impl DeploymentStore {
     pub async fn insert_yaml_source_db(
         pool: &boom_db::DbPool,
         input: &DeploymentInput,
-    ) -> Result<uuid::Uuid, sqlx::Error> {
+    ) -> Result<uuid::Uuid, DbError> {
         let deployment_id: String = match &input.deployment_id {
             Some(d) if !d.is_empty() => d.clone(),
             _ => uuid::Uuid::new_v4().to_string(),
         };
-        let row = sqlx::query(&deployment_insert_sql("yaml"))
+        let (id,) = qa::<(uuid::Uuid,)>(deployment_insert_sql("yaml"))
             .bind(&input.model_name)
             .bind(&input.litellm_model)
             .bind(&input.api_key)
@@ -1164,16 +1163,16 @@ impl DeploymentStore {
             .await?;
 
         boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
-        Ok(row.get("id"))
+        Ok(id)
     }
 
     /// Read the current defaults and lock the deployment until the caller
     /// writes its update, so an omitted field cannot overwrite a concurrent edit.
     pub async fn request_defaults_for_update(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut DbConnection,
         id: uuid::Uuid,
-    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, sqlx::Error> {
-        let defaults = sqlx::query_scalar::<_, sqlx::types::Json<_>>(
+    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, DbError> {
+        let defaults = qs::<Json<serde_json::Map<String, serde_json::Value>>>(
             "SELECT request_defaults FROM boom_model_deployment WHERE id = $1 FOR UPDATE",
         )
         .bind(id)
@@ -1188,13 +1187,13 @@ impl DeploymentStore {
     /// key keeps stale providers and lingers in /v1/models until a full
     /// reload.
     pub async fn update_db(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut DbConnection,
         id: uuid::Uuid,
         input: &DeploymentInput,
-    ) -> Result<Option<String>, sqlx::Error> {
+    ) -> Result<Option<String>, DbError> {
         // The CTE captures the pre-update model_name from the statement's
         // snapshot; RETURNING alone can only see the new row image.
-        let result = sqlx::query(
+        let result = qa::<(Option<String>,)>(
             r#"WITH old AS (
                    SELECT model_name FROM boom_model_deployment WHERE id = $1
                )
@@ -1261,16 +1260,16 @@ impl DeploymentStore {
         .bind(&input.request_defaults)
         .fetch_optional(conn)
         .await?;
-        Ok(result.and_then(|row| row.get::<Option<String>, _>("old_model_name")))
+        Ok(result.and_then(|(old_model_name,)| old_model_name))
     }
 
     /// Delete a deployment from DB by ID. Returns (model_name, deployment_id) of the deleted row.
     pub async fn delete_db(
         pool: &boom_db::DbPool,
         id: uuid::Uuid,
-    ) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    ) -> Result<Option<(String, Option<String>)>, DbError> {
         // Get info before deleting.
-        let info: Option<(String, Option<String>)> = sqlx::query_as(
+        let info: Option<(String, Option<String>)> = qa::<(String, Option<String>)>(
             r#"SELECT model_name, deployment_id FROM boom_model_deployment WHERE id = $1"#,
         )
         .bind(id)
@@ -1282,7 +1281,7 @@ impl DeploymentStore {
             None => return Ok(None),
         };
 
-        sqlx::query(r#"DELETE FROM boom_model_deployment WHERE id = $1"#)
+        q(r#"DELETE FROM boom_model_deployment WHERE id = $1"#)
             .bind(id)
             .execute(pool)
             .await?;
@@ -1299,8 +1298,8 @@ impl DeploymentStore {
     pub async fn auto_disable_db(
         pool: &boom_db::DbPool,
         deployment_id: &str,
-    ) -> Result<Option<String>, sqlx::Error> {
-        let row: Option<(String,)> = sqlx::query_as(
+    ) -> Result<Option<String>, DbError> {
+        let row: Option<(String,)> = qa::<(String,)>(
             r#"UPDATE boom_model_deployment
                SET enabled = false, auto_disabled = true, updated_at = NOW()
                WHERE deployment_id = $1 AND enabled IS NOT FALSE
@@ -1324,8 +1323,8 @@ impl DeploymentStore {
     pub async fn auto_enable_db(
         pool: &boom_db::DbPool,
         deployment_id: &str,
-    ) -> Result<Option<String>, sqlx::Error> {
-        let row: Option<(String,)> = sqlx::query_as(
+    ) -> Result<Option<String>, DbError> {
+        let row: Option<(String,)> = qa::<(String,)>(
             r#"UPDATE boom_model_deployment
                SET enabled = true, auto_disabled = false, updated_at = NOW()
                WHERE deployment_id = $1 AND auto_disabled = true
@@ -1354,8 +1353,8 @@ impl DeploymentStore {
         pool: &boom_db::DbPool,
         deployment_id: &str,
         enabled: bool,
-    ) -> Result<Vec<String>, sqlx::Error> {
-        let rows: Vec<(String,)> = sqlx::query_as(
+    ) -> Result<Vec<String>, DbError> {
+        let rows: Vec<(String,)> = qa::<(String,)>(
             r#"UPDATE boom_model_deployment
                SET enabled = $2,
                    auto_disabled = CASE WHEN $2 THEN false ELSE auto_disabled END,
@@ -1371,8 +1370,8 @@ impl DeploymentStore {
         Ok(rows.into_iter().map(|(name,)| name).collect())
     }
 
-    pub async fn list_all_db(pool: &boom_db::DbPool) -> Result<Vec<DeploymentRow>, sqlx::Error> {
-        sqlx::query_as::<_, DeploymentRow>(&format!(
+    pub async fn list_all_db(pool: &boom_db::DbPool) -> Result<Vec<DeploymentRow>, DbError> {
+        qa::<DeploymentRow>(format!(
             "SELECT {} FROM boom_model_deployment ORDER BY model_name, created_at",
             DEPLOYMENT_ROW_SELECT_COLUMNS,
         ))
@@ -1386,8 +1385,8 @@ impl DeploymentStore {
     /// state — turning "disable" into "delete" on export/re-seed. Routing
     /// exclusion is handled by the loader, which filters disabled rows for
     /// the in-memory routing table.
-    pub async fn snapshot_db(pool: &boom_db::DbPool) -> Result<Vec<DeploymentRow>, sqlx::Error> {
-        sqlx::query_as::<_, DeploymentRow>(SNAPSHOT_DB_SQL)
+    pub async fn snapshot_db(pool: &boom_db::DbPool) -> Result<Vec<DeploymentRow>, DbError> {
+        qa::<DeploymentRow>(SNAPSHOT_DB_SQL)
             .fetch_all(pool)
             .await
     }

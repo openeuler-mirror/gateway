@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use boom_db::{q, qa, qs, DbConnection, DbError, FromRow};
+
 /// Convert Decimal USD → integer micros (1e-6 USD) for DB storage.
 /// Local copy to avoid a cross-crate dependency on boom-quota.
 fn decimal_to_micros(d: Decimal) -> i64 {
@@ -420,7 +422,7 @@ impl PlanStore {
         pool: &boom_db::DbPool,
         plan_store: &PlanStore,
         name: Option<&str>,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         Self::set_default_flag_db(pool, plan_store, name, false).await
     }
 
@@ -429,7 +431,7 @@ impl PlanStore {
         pool: &boom_db::DbPool,
         plan_store: &PlanStore,
         name: Option<&str>,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         Self::set_default_flag_db(pool, plan_store, name, true).await
     }
 
@@ -438,7 +440,7 @@ impl PlanStore {
         plan_store: &PlanStore,
         name: Option<&str>,
         team: bool,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         let flag_col = if team {
             "is_default_team"
         } else {
@@ -446,7 +448,7 @@ impl PlanStore {
         };
         let mut tx = pool.begin().await?;
         if let Some(name) = name {
-            let exists: bool = sqlx::query_scalar::<_, bool>(
+            let exists: bool = qs::<bool>(
                 r#"SELECT EXISTS(SELECT 1 FROM boom_rate_limit_plan WHERE name = $1)"#,
             )
             .bind(name)
@@ -458,12 +460,12 @@ impl PlanStore {
             }
         }
         let clear = format!("UPDATE boom_rate_limit_plan SET {flag_col} = false WHERE {flag_col}");
-        sqlx::query(&clear).execute(&mut *tx).await?;
+        q(clear.as_str()).execute(&mut *tx).await?;
         if let Some(name) = name {
             let set = format!(
                 "UPDATE boom_rate_limit_plan SET {flag_col} = true, updated_at = NOW() WHERE name = $1"
             );
-            sqlx::query(&set).bind(name).execute(&mut *tx).await?;
+            q(set.as_str()).bind(name).execute(&mut *tx).await?;
         }
         tx.commit().await?;
 
@@ -849,7 +851,7 @@ impl Default for PlanStore {
 /// limit columns (a plan is a generic template — `type` only gates which
 /// entity it can be assigned to). The old `key_*` / `team_*` columns were
 /// dropped/renamed by `plan_alter_ddl`.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, FromRow)]
 pub struct PlanRow {
     pub name: String,
     pub r#type: Option<String>,
@@ -893,11 +895,11 @@ impl PlanStore {
     /// (`seed_if_empty`) — the caller guarantees the table is empty and the
     /// seed is serialized by an advisory lock.
     pub async fn seed_plans_db(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut DbConnection,
         plans: &[(String, &RateLimitPlan)],
         default_plan_name: Option<&str>,
         default_team_plan_name: Option<&str>,
-    ) -> Result<usize, sqlx::Error> {
+    ) -> Result<usize, DbError> {
         for (name, pc) in plans {
             let wl = serde_json::to_value(&pc.window_limits).unwrap_or(serde_json::json!([]));
             let schedule_json = serde_json::to_value(
@@ -922,7 +924,7 @@ impl PlanStore {
                 PlanType::Team => "team",
             };
 
-            sqlx::query(PLAN_SEED_INSERT_SQL)
+            q(PLAN_SEED_INSERT_SQL)
                 .bind(name)
                 .bind(type_str)
                 .bind(&pc.member_plan)
@@ -951,15 +953,15 @@ impl PlanStore {
     /// Runs on the caller's transaction connection (`seed_if_empty`),
     /// before the seed marker lands (exactly-once).
     pub async fn adopt_default_team_plan_db(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut DbConnection,
         plan_name: &str,
-    ) -> Result<u64, sqlx::Error> {
-        sqlx::query(
+    ) -> Result<u64, DbError> {
+        q(
             "UPDATE boom_rate_limit_plan SET is_default_team = false WHERE is_default_team",
         )
         .execute(&mut *conn)
         .await?;
-        let adopted = sqlx::query(
+        let adopted = q(
             "UPDATE boom_rate_limit_plan SET is_default_team = true, updated_at = NOW() WHERE name = $1",
         )
         .bind(plan_name)
@@ -970,7 +972,7 @@ impl PlanStore {
 
     /// Restore key→plan assignments from DB.
     pub async fn restore_assignments_from_db(&self, pool: &boom_db::DbPool) {
-        match sqlx::query_as::<_, (String, Option<String>)>(
+        match qa::<(String, Option<String>)>(
             r#"SELECT key_hash, plan_name FROM boom_key_plan_assignment"#,
         )
         .fetch_all(pool)
@@ -991,7 +993,7 @@ impl PlanStore {
 
     /// Restore team→plan assignments from DB.
     pub async fn restore_team_assignments_from_db(&self, pool: &boom_db::DbPool) {
-        match sqlx::query_as::<_, (String, String)>(
+        match qa::<(String, String)>(
             r#"SELECT team_id, plan_name FROM boom_team_plan_assignment"#,
         )
         .fetch_all(pool)
@@ -1020,8 +1022,8 @@ impl PlanStore {
     pub async fn reconcile_assignments_from_db(
         &self,
         pool: &boom_db::DbPool,
-    ) -> Result<(), sqlx::Error> {
-        let rows = sqlx::query_as::<_, (String, Option<String>)>(
+    ) -> Result<(), DbError> {
+        let rows = qa::<(String, Option<String>)>(
             r#"SELECT key_hash, plan_name FROM boom_key_plan_assignment"#,
         )
         .fetch_all(pool)
@@ -1045,7 +1047,7 @@ impl PlanStore {
             "Reconciled key→plan assignments from DB"
         );
 
-        let rows = sqlx::query_as::<_, (String, String)>(
+        let rows = qa::<(String, String)>(
             r#"SELECT team_id, plan_name FROM boom_team_plan_assignment"#,
         )
         .fetch_all(pool)
@@ -1079,7 +1081,7 @@ impl PlanStore {
         &self,
         pool: &boom_db::DbPool,
         plan: &RateLimitPlan,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), DbError> {
         let wl = serde_json::to_value(&plan.window_limits).unwrap_or(serde_json::json!([]));
         let schedule_json = serde_json::to_value(
             plan.schedule
@@ -1105,7 +1107,7 @@ impl PlanStore {
 
         boom_db::gaussdb_upsert!(
             pool,
-            || sqlx::query(
+            || q(
                 r#"UPDATE boom_rate_limit_plan
                    SET type = $2, member_plan = $3,
                        concurrency_limit = $4, rpm_limit = $5,
@@ -1125,7 +1127,7 @@ impl PlanStore {
             .bind(plan.total_token_limit.map(|v| v as i64))
             .bind(plan.total_cost_limit.map(decimal_to_micros))
             .bind(&schedule_json),
-            || sqlx::query(
+            || q(
                 r#"INSERT INTO boom_rate_limit_plan
                    (name, type, member_plan,
                     concurrency_limit, rpm_limit, tpm_limit,
@@ -1161,18 +1163,18 @@ impl PlanStore {
         &self,
         pool: &boom_db::DbPool,
         name: &str,
-    ) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(r#"DELETE FROM boom_rate_limit_plan WHERE name = $1"#)
+    ) -> Result<bool, DbError> {
+        let result = q(r#"DELETE FROM boom_rate_limit_plan WHERE name = $1"#)
             .bind(name)
             .execute(pool)
             .await?;
 
         if result.rows_affected() > 0 {
-            sqlx::query(r#"DELETE FROM boom_key_plan_assignment WHERE plan_name = $1"#)
+            q(r#"DELETE FROM boom_key_plan_assignment WHERE plan_name = $1"#)
                 .bind(name)
                 .execute(pool)
                 .await?;
-            sqlx::query(r#"DELETE FROM boom_team_plan_assignment WHERE plan_name = $1"#)
+            q(r#"DELETE FROM boom_team_plan_assignment WHERE plan_name = $1"#)
                 .bind(name)
                 .execute(pool)
                 .await?;
@@ -1270,7 +1272,7 @@ impl PlanStore {
         pool: &boom_db::DbPool,
         key_hash: &str,
     ) -> Result<bool, String> {
-        let result = sqlx::query(r#"DELETE FROM boom_key_plan_assignment WHERE key_hash = $1"#)
+        let result = q(r#"DELETE FROM boom_key_plan_assignment WHERE key_hash = $1"#)
             .bind(key_hash)
             .execute(pool)
             .await
@@ -1324,7 +1326,7 @@ impl PlanStore {
         pool: &boom_db::DbPool,
         team_id: &str,
     ) -> Result<bool, String> {
-        let result = sqlx::query(r#"DELETE FROM boom_team_plan_assignment WHERE team_id = $1"#)
+        let result = q(r#"DELETE FROM boom_team_plan_assignment WHERE team_id = $1"#)
             .bind(team_id)
             .execute(pool)
             .await
@@ -1340,8 +1342,8 @@ impl PlanStore {
     }
 
     /// Snapshot all plans from DB (for config export).
-    pub async fn snapshot_plans_db(pool: &boom_db::DbPool) -> Result<Vec<PlanRow>, sqlx::Error> {
-        sqlx::query_as::<_, PlanRow>(PLAN_SNAPSHOT_SELECT_SQL)
+    pub async fn snapshot_plans_db(pool: &boom_db::DbPool) -> Result<Vec<PlanRow>, DbError> {
+        qa::<PlanRow>(PLAN_SNAPSHOT_SELECT_SQL)
             .fetch_all(pool)
             .await
     }
@@ -1350,10 +1352,10 @@ impl PlanStore {
 /// Failure modes of [`upsert_plan_assignment`].
 enum UpsertAssignmentError {
     /// A statement hit a DB error (first UPDATE, INSERT, or retry UPDATE).
-    Db(sqlx::Error),
+    Db(DbError),
     /// The INSERT failed AND the retry UPDATE affected 0 rows — the row never
     /// landed, so callers must not apply memory state on top of it.
-    NotLanded(sqlx::Error),
+    NotLanded(DbError),
 }
 
 /// Persist a plan-assignment row with the GaussDB-compatible upsert
@@ -1374,20 +1376,20 @@ async fn upsert_plan_assignment(
     let insert_sql = format!(
         r#"INSERT INTO {table} ({key_col}, plan_name, assigned_at) VALUES ($1, $2, NOW())"#
     );
-    let updated = sqlx::query(&update_sql)
+    let updated = q(update_sql.as_str())
         .bind(key_val)
         .bind(plan_name)
         .execute(pool)
         .await
         .map_err(UpsertAssignmentError::Db)?;
     if updated.rows_affected() == 0 {
-        if let Err(insert_err) = sqlx::query(&insert_sql)
+        if let Err(insert_err) = q(insert_sql.as_str())
             .bind(key_val)
             .bind(plan_name)
             .execute(pool)
             .await
         {
-            let retry = sqlx::query(&update_sql)
+            let retry = q(update_sql.as_str())
                 .bind(key_val)
                 .bind(plan_name)
                 .execute(pool)

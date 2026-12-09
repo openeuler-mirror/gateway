@@ -29,7 +29,7 @@
 
 use std::time::Duration;
 
-use boom_db::DbPool;
+use boom_db::{q, qa, qs, DbError, DbPool};
 
 use crate::INSTANCE_TTL_SECS;
 
@@ -86,7 +86,11 @@ fn os_hostname() -> Option<String> {
     }
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     let s = String::from_utf8_lossy(&buf[..end]).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 #[cfg(not(unix))]
@@ -186,15 +190,13 @@ type InstanceReadTuple = (
 pub async fn register(pool: &DbPool, info: &InstanceInfo) -> Result<Registration, RegisterError> {
     let mut tx = pool.begin().await.map_err(RegisterError::Db)?;
 
-    let existing: Option<InstanceReadTuple> = sqlx::query_as::<_, InstanceReadTuple>(
-        &format!(
-            r#"SELECT {}, (heartbeat_at < NOW() - ($2 * interval '1 second'))
-               FROM boom_instance_state
-               WHERE instance_id = $1
-               FOR UPDATE"#,
-            INSTANCE_COLUMNS
-        ),
-    )
+    let existing: Option<InstanceReadTuple> = qa::<InstanceReadTuple>(format!(
+        r#"SELECT {}, (heartbeat_at < NOW() - ($2 * interval '1 second'))
+           FROM boom_instance_state
+           WHERE instance_id = $1
+           FOR UPDATE"#,
+        INSTANCE_COLUMNS
+    ))
     .bind(&info.instance_id)
     .bind(INSTANCE_TTL_SECS as i64)
     .fetch_optional(&mut *tx)
@@ -204,11 +206,9 @@ pub async fn register(pool: &DbPool, info: &InstanceInfo) -> Result<Registration
     let Some(existing) = existing else {
         // Absent — insert. A concurrent boot with the same id wins the PK
         // race; we lose, re-read the row, and report it as the holder.
-        let insert = sqlx::query(
-            r#"INSERT INTO boom_instance_state
+        let insert = q(r#"INSERT INTO boom_instance_state
                (instance_id, hostname, pid, version, advertise_addr)
-               VALUES ($1, $2, $3, $4, $5)"#,
-        )
+               VALUES ($1, $2, $3, $4, $5)"#)
         .bind(&info.instance_id)
         .bind(&info.hostname)
         .bind(info.pid as i64)
@@ -231,8 +231,17 @@ pub async fn register(pool: &DbPool, info: &InstanceInfo) -> Result<Registration
         return Ok(Registration::Registered);
     };
 
-    let (instance_id, hostname, pid, version, advertise_addr, snapshot, started_at, heartbeat_at, stale) =
-        existing;
+    let (
+        instance_id,
+        hostname,
+        pid,
+        version,
+        advertise_addr,
+        snapshot,
+        started_at,
+        heartbeat_at,
+        stale,
+    ) = existing;
     let read = InstanceRead {
         row: InstanceRow {
             instance_id,
@@ -257,13 +266,11 @@ pub async fn register(pool: &DbPool, info: &InstanceInfo) -> Result<Registration
     // Take over: rewrite the row with this boot's incarnation. The previous
     // incarnation's telemetry snapshot must not survive the boundary — the
     // new one repopulates it within one telemetry tick.
-    sqlx::query(
-        r#"UPDATE boom_instance_state
+    q(r#"UPDATE boom_instance_state
            SET hostname = $2, pid = $3, version = $4, advertise_addr = $5,
                snapshot = NULL,
                started_at = NOW(), heartbeat_at = NOW()
-           WHERE instance_id = $1"#,
-    )
+           WHERE instance_id = $1"#)
     .bind(&info.instance_id)
     .bind(&info.hostname)
     .bind(info.pid as i64)
@@ -274,9 +281,7 @@ pub async fn register(pool: &DbPool, info: &InstanceInfo) -> Result<Registration
     .map_err(RegisterError::Db)?;
     tx.commit().await.map_err(RegisterError::Db)?;
 
-    Ok(Registration::TookOver {
-        previous: read.row,
-    })
+    Ok(Registration::TookOver { previous: read.row })
 }
 
 /// Is the row's holder provably gone?
@@ -290,24 +295,17 @@ pub async fn register(pool: &DbPool, info: &InstanceInfo) -> Result<Registration
 ///   coincidentally-dead local pid would fake a takeover).
 fn dead_holder(stale: bool, row_hostname: &str, row_pid: i64, our_hostname: &str) -> bool {
     stale
-        || (row_hostname == our_hostname
-            && our_hostname != "unknown"
-            && !pid_alive_local(row_pid))
+        || (row_hostname == our_hostname && our_hostname != "unknown" && !pid_alive_local(row_pid))
 }
 
 /// Read one instance row (+ DB-side staleness verdict).
-async fn fetch_instance(
-    pool: &DbPool,
-    instance_id: &str,
-) -> Result<Option<InstanceRead>, sqlx::Error> {
-    let row: Option<InstanceReadTuple> = sqlx::query_as::<_, InstanceReadTuple>(
-        &format!(
-            r#"SELECT {}, (heartbeat_at < NOW() - ($2 * interval '1 second'))
-               FROM boom_instance_state
-               WHERE instance_id = $1"#,
-            INSTANCE_COLUMNS
-        ),
-    )
+async fn fetch_instance(pool: &DbPool, instance_id: &str) -> Result<Option<InstanceRead>, DbError> {
+    let row: Option<InstanceReadTuple> = qa::<InstanceReadTuple>(format!(
+        r#"SELECT {}, (heartbeat_at < NOW() - ($2 * interval '1 second'))
+           FROM boom_instance_state
+           WHERE instance_id = $1"#,
+        INSTANCE_COLUMNS
+    ))
     .bind(instance_id)
     .bind(INSTANCE_TTL_SECS as i64)
     .fetch_optional(pool)
@@ -360,14 +358,17 @@ pub enum RegisterError {
         instance_id: String,
         holder: Option<InstanceRow>,
     },
-    Db(sqlx::Error),
+    Db(DbError),
 }
 
 impl std::fmt::Display for RegisterError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RegisterError::Db(e) => write!(f, "instance registration DB error: {e}"),
-            RegisterError::Conflict { instance_id, holder } => match holder {
+            RegisterError::Conflict {
+                instance_id,
+                holder,
+            } => match holder {
                 Some(h) => {
                     let age = (chrono::Utc::now() - h.heartbeat_at).num_seconds().max(0);
                     write!(
@@ -378,7 +379,10 @@ impl std::fmt::Display for RegisterError {
                          heartbeat TTL; if it is dead on this host, reclaim is immediate on \
                          the next attempt. Otherwise every instance needs a unique \
                          server.instance_id.",
-                        h.hostname, h.pid, age, h.started_at.to_rfc3339()
+                        h.hostname,
+                        h.pid,
+                        age,
+                        h.started_at.to_rfc3339()
                     )
                 }
                 None => write!(
@@ -419,24 +423,20 @@ pub async fn heartbeat(
     pool: &DbPool,
     info: &InstanceInfo,
     snapshot: Option<&str>,
-) -> Result<Heartbeat, sqlx::Error> {
+) -> Result<Heartbeat, DbError> {
     let updated = match snapshot {
-        None => sqlx::query(
-            r#"UPDATE boom_instance_state
+        None => q(r#"UPDATE boom_instance_state
                SET heartbeat_at = NOW(), advertise_addr = $2
-               WHERE instance_id = $1 AND pid = $3"#,
-        )
+               WHERE instance_id = $1 AND pid = $3"#)
         .bind(&info.instance_id)
         .bind(&info.advertise_addr)
         .bind(info.pid as i64)
         .execute(pool)
         .await?
         .rows_affected(),
-        Some(s) => sqlx::query(
-            r#"UPDATE boom_instance_state
+        Some(s) => q(r#"UPDATE boom_instance_state
                SET heartbeat_at = NOW(), advertise_addr = $2, snapshot = $3
-               WHERE instance_id = $1 AND pid = $4"#,
-        )
+               WHERE instance_id = $1 AND pid = $4"#)
         .bind(&info.instance_id)
         .bind(&info.advertise_addr)
         .bind(s)
@@ -449,21 +449,18 @@ pub async fn heartbeat(
         return Ok(Heartbeat::Own);
     }
 
-    let holder_pid: Option<i64> = sqlx::query_scalar(
-        r#"SELECT pid FROM boom_instance_state WHERE instance_id = $1"#,
-    )
-    .bind(&info.instance_id)
-    .fetch_optional(pool)
-    .await?;
+    let holder_pid: Option<i64> =
+        qs::<i64>(r#"SELECT pid FROM boom_instance_state WHERE instance_id = $1"#)
+            .bind(&info.instance_id)
+            .fetch_optional(pool)
+            .await?;
 
     match holder_pid {
         None => {
             // Vanished (manual cleanup): re-insert the full row.
-            sqlx::query(
-                r#"INSERT INTO boom_instance_state
+            q(r#"INSERT INTO boom_instance_state
                    (instance_id, hostname, pid, version, advertise_addr)
-                   VALUES ($1, $2, $3, $4, $5)"#,
-            )
+                   VALUES ($1, $2, $3, $4, $5)"#)
             .bind(&info.instance_id)
             .bind(&info.hostname)
             .bind(info.pid as i64)
@@ -483,18 +480,13 @@ pub async fn heartbeat(
 /// Instances whose heartbeat is fresher than `ttl`. Judged entirely on
 /// the DB clock. Stale rows are NOT deleted here — cleanup is a separate
 /// maintenance concern; this query only decides who counts as live.
-pub async fn live_instances(
-    pool: &DbPool,
-    ttl: Duration,
-) -> Result<Vec<InstanceRow>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, InstanceTuple>(
-        &format!(
-            r#"SELECT {}
-               FROM boom_instance_state
-               WHERE heartbeat_at > NOW() - ($1 * interval '1 second')"#,
-            INSTANCE_COLUMNS
-        ),
-    )
+pub async fn live_instances(pool: &DbPool, ttl: Duration) -> Result<Vec<InstanceRow>, DbError> {
+    let rows = qa::<InstanceTuple>(format!(
+        r#"SELECT {}
+           FROM boom_instance_state
+           WHERE heartbeat_at > NOW() - ($1 * interval '1 second')"#,
+        INSTANCE_COLUMNS
+    ))
     .bind(ttl.as_secs() as i64)
     .fetch_all(pool)
     .await?;
@@ -502,7 +494,16 @@ pub async fn live_instances(
     Ok(rows
         .into_iter()
         .map(|t| {
-            let (instance_id, hostname, pid, version, advertise_addr, snapshot, started_at, heartbeat_at) = t;
+            let (
+                instance_id,
+                hostname,
+                pid,
+                version,
+                advertise_addr,
+                snapshot,
+                started_at,
+                heartbeat_at,
+            ) = t;
             InstanceRow {
                 instance_id,
                 hostname,
@@ -525,8 +526,8 @@ pub async fn live_instances(
 pub async fn live_instance_uptimes(
     pool: &DbPool,
     ttl: Duration,
-) -> Result<Vec<(String, i64)>, sqlx::Error> {
-    sqlx::query_as::<_, (String, i64)>(
+) -> Result<Vec<(String, i64)>, DbError> {
+    qa::<(String, i64)>(
         r#"SELECT instance_id, EXTRACT(EPOCH FROM (NOW() - started_at))::bigint
            FROM boom_instance_state
            WHERE heartbeat_at >= NOW() - ($1 * interval '1 second')"#,
@@ -580,7 +581,12 @@ mod tests {
         // (pid 0 is out-of-range ⇒ treated as dead by the probe.)
         assert!(dead_holder(false, "this-host", 0, "this-host"));
         // Fresh + same host + live pid: genuine conflict.
-        assert!(!dead_holder(false, "this-host", std::process::id() as i64, "this-host"));
+        assert!(!dead_holder(
+            false,
+            "this-host",
+            std::process::id() as i64,
+            "this-host"
+        ));
         // Fresh + different host: cannot probe, must conflict.
         assert!(!dead_holder(false, "other-host", 0, "this-host"));
         // "unknown" hostname disables the probe even with a dead pid —

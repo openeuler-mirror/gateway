@@ -6,7 +6,7 @@
 //! read the switch, seeding the row from the YAML default when absent).
 
 use serde::{Deserialize, Serialize};
-use boom_db::DbPool;
+use boom_db::{q, qa, qs, DbConnection, DbError, DbPool, FromRow};
 
 use crate::BlockRuleStore;
 use boom_config::{BlockAction, BlockRule, MatchCondition};
@@ -19,7 +19,7 @@ const BLOCK_RULE_UPSERT_INSERT_SQL: &str = r#"INSERT INTO boom_client_block_rule
                    VALUES ($1, $2, $3, $4, 'db')"#;
 
 /// Row from `boom_client_block_rule`.
-#[derive(Debug, sqlx::FromRow, Serialize)]
+#[derive(Debug, FromRow, Serialize)]
 pub struct BlockRuleRow {
     pub rule_name: String,
     pub enabled: Option<bool>,
@@ -93,11 +93,11 @@ impl BlockRuleStore {
     /// first-boot import). Rows carry source='yaml' provenance. Runs on the
     /// transaction connection held by the caller (`seed_if_empty`).
     pub async fn seed_rows_db(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut DbConnection,
         rules: &[BlockRule],
-    ) -> Result<usize, sqlx::Error> {
+    ) -> Result<usize, DbError> {
         for rule in rules {
-            sqlx::query(
+            q(
                 r#"INSERT INTO boom_client_block_rule (rule_name, enabled, conditions, action, source)
                    VALUES ($1, $2, $3, $4, 'yaml')"#,
             )
@@ -114,8 +114,8 @@ impl BlockRuleStore {
     }
 
     /// List all rules from DB (dashboard table view).
-    pub async fn list_all_db(pool: &DbPool) -> Result<Vec<BlockRuleRow>, sqlx::Error> {
-        sqlx::query_as::<_, BlockRuleRow>(
+    pub async fn list_all_db(pool: &DbPool) -> Result<Vec<BlockRuleRow>, DbError> {
+        qa::<BlockRuleRow>(
             r#"SELECT rule_name, enabled, conditions, action, source, updated_at
                FROM boom_client_block_rule ORDER BY rule_name"#,
         )
@@ -127,10 +127,10 @@ impl BlockRuleStore {
     /// The caller (dashboard handler) is expected to have run `compile_rule`
     /// for input validation already; a late compile failure here only skips
     /// the memory update (warned) — the DB row still wins on next reload.
-    pub async fn create_db(&self, pool: &DbPool, input: &BlockRuleInput) -> Result<(), sqlx::Error> {
+    pub async fn create_db(&self, pool: &DbPool, input: &BlockRuleInput) -> Result<(), DbError> {
         boom_db::gaussdb_upsert!(
             pool,
-            || sqlx::query(
+            || q(
                 r#"UPDATE boom_client_block_rule
                    SET enabled = $2, conditions = $3, action = $4, source = 'db', updated_at = NOW()
                    WHERE rule_name = $1"#,
@@ -139,7 +139,7 @@ impl BlockRuleStore {
             .bind(input.enabled)
             .bind(serde_json::to_value(&input.conditions).unwrap_or(serde_json::Value::Array(vec![])))
             .bind(serde_json::to_value(&input.action).unwrap_or(serde_json::Value::Null)),
-            || sqlx::query(BLOCK_RULE_UPSERT_INSERT_SQL)
+            || q(BLOCK_RULE_UPSERT_INSERT_SQL)
             .bind(&input.name)
             .bind(input.enabled)
             .bind(serde_json::to_value(&input.conditions).unwrap_or(serde_json::Value::Array(vec![])))
@@ -158,8 +158,8 @@ impl BlockRuleStore {
         pool: &DbPool,
         rule_name: &str,
         input: &BlockRuleInput,
-    ) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(
+    ) -> Result<bool, DbError> {
+        let result = q(
             r#"UPDATE boom_client_block_rule
                SET enabled = $2, conditions = $3, action = $4, updated_at = NOW()
                WHERE rule_name = $1"#,
@@ -188,8 +188,8 @@ impl BlockRuleStore {
     }
 
     /// Delete a rule from DB and memory. Returns true if it existed.
-    pub async fn delete_db(&self, pool: &DbPool, rule_name: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(r#"DELETE FROM boom_client_block_rule WHERE rule_name = $1"#)
+    pub async fn delete_db(&self, pool: &DbPool, rule_name: &str) -> Result<bool, DbError> {
+        let result = q(r#"DELETE FROM boom_client_block_rule WHERE rule_name = $1"#)
             .bind(rule_name)
             .execute(pool)
             .await?;
@@ -227,8 +227,8 @@ impl BlockRuleStore {
     /// race with a concurrently-booting instance is handled by re-reading
     /// the row when the insert loses — same tolerance philosophy as
     /// `boom_db::gaussdb_upsert!`.
-    pub async fn adopt_enabled_db(&self, pool: &DbPool, yaml_default: bool) -> Result<bool, sqlx::Error> {
-        let current: Option<bool> = sqlx::query_scalar::<_, bool>(
+    pub async fn adopt_enabled_db(&self, pool: &DbPool, yaml_default: bool) -> Result<bool, DbError> {
+        let current: Option<bool> = qs::<bool>(
             r#"SELECT enabled FROM boom_client_blocklist_state WHERE id = 1"#,
         )
         .fetch_optional(pool)
@@ -237,7 +237,7 @@ impl BlockRuleStore {
         let enabled = match current {
             Some(v) => v,
             None => {
-                let inserted = sqlx::query(
+                let inserted = q(
                     r#"INSERT INTO boom_client_blocklist_state (id, enabled)
                        VALUES (1, $1)"#,
                 )
@@ -252,7 +252,7 @@ impl BlockRuleStore {
                     // Lost the race to a concurrently-booting instance —
                     // adopt whatever it wrote. Any non-race error resurfaces
                     // through this read (row absent → fetch_one fails).
-                    Err(_) => sqlx::query_scalar::<_, bool>(
+                    Err(_) => qs::<bool>(
                         r#"SELECT enabled FROM boom_client_blocklist_state WHERE id = 1"#,
                     )
                     .fetch_one(pool)
@@ -265,16 +265,16 @@ impl BlockRuleStore {
     }
 
     /// Flip the global `enabled` switch in DB and memory.
-    pub async fn set_enabled_db(&self, pool: &DbPool, enabled: bool) -> Result<(), sqlx::Error> {
+    pub async fn set_enabled_db(&self, pool: &DbPool, enabled: bool) -> Result<(), DbError> {
         boom_db::gaussdb_upsert!(
             pool,
-            || sqlx::query(
+            || q(
                 r#"UPDATE boom_client_blocklist_state
                    SET enabled = $1, updated_at = NOW()
                    WHERE id = 1"#,
             )
             .bind(enabled),
-            || sqlx::query(
+            || q(
                 r#"INSERT INTO boom_client_blocklist_state (id, enabled)
                    VALUES (1, $1)"#,
             )

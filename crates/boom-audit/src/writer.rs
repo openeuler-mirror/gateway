@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use boom_core::LogDroppedCounter;
 use boom_core::UserTags;
-use boom_db::DbPool;
+use boom_db::{DbError, DbPool};
 use tokio::sync::mpsc;
 
 /// Channel capacity — sized to absorb ~2s of DB outage at 50K QPS.
@@ -252,7 +252,8 @@ async fn flush_batch(
     }
 }
 
-/// Build and execute a multi-row INSERT via sqlx QueryBuilder.
+/// Build and execute a multi-row INSERT via the driver's QueryBuilder
+/// (re-exported through boom_db).
 ///
 /// Uses `push_values` to construct `VALUES ($1,$2,...), ($31,...), ...` with
 /// 31 placeholders per row. At LOG_BATCH_SIZE=2000, this is 62000 placeholders
@@ -261,10 +262,10 @@ async fn batch_insert(
     pool: &DbPool,
     batch: &[RequestLog],
     instance_id: &str,
-) -> Result<u64, sqlx::Error> {
-    use sqlx::QueryBuilder;
+) -> Result<u64, DbError> {
+    use boom_db::QueryBuilder;
 
-    let mut qb: QueryBuilder<'_, sqlx::Postgres> = QueryBuilder::new(
+    let mut qb = QueryBuilder::new(
         "INSERT INTO boom_request_log \
          (request_id, key_hash, key_name, key_alias, team_id, model, model_name, api_path, \
           is_stream, status_code, error_type, error_message, \

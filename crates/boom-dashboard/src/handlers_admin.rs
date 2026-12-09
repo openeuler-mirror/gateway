@@ -7,7 +7,7 @@ use boom_core::key_format::is_valid_prefix;
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
-use sqlx::FromRow;
+use boom_db::{q, qa, qs, FromRow};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -171,7 +171,7 @@ fn budget_plan_conflict(
 /// Current stored `max_budget` for a key (update payloads use COALESCE
 /// semantics — an absent field leaves the stored value in force).
 async fn state_key_budget(db_pool: &boom_db::DbPool, token_hash: &str) -> Option<f64> {
-    sqlx::query_scalar::<_, Option<f64>>(
+    qs::<Option<f64>>(
         r#"SELECT max_budget FROM "boom_verification_token" WHERE token = $1"#,
     )
     .bind(token_hash)
@@ -183,7 +183,7 @@ async fn state_key_budget(db_pool: &boom_db::DbPool, token_hash: &str) -> Option
 
 /// Current stored `team_id` for a key (None row → None; NULL column → None).
 async fn state_key_team(db_pool: &boom_db::DbPool, token_hash: &str) -> Option<String> {
-    sqlx::query_scalar::<_, Option<String>>(
+    qs::<Option<String>>(
         r#"SELECT team_id FROM "boom_verification_token" WHERE token = $1"#,
     )
     .bind(token_hash)
@@ -202,7 +202,7 @@ async fn state_key_team(db_pool: &boom_db::DbPool, token_hash: &str) -> Option<S
 /// `false` when the DELETE failed. Callers must surface the `false` case:
 /// the orphan token is still a valid, unlimited key and needs manual cleanup.
 async fn rollback_inserted_key(pool: &boom_db::DbPool, token_hash: &str) -> bool {
-    match sqlx::query(r#"DELETE FROM "boom_verification_token" WHERE token = $1"#)
+    match q(r#"DELETE FROM "boom_verification_token" WHERE token = $1"#)
         .bind(token_hash)
         .execute(pool)
         .await
@@ -1006,7 +1006,7 @@ pub async fn list_keys(
 
     // Fetch ALL keys from DB (no LIMIT/OFFSET) for global usage sorting.
     let rows: Vec<KeyRow> = if let Some(ref pattern) = search_pattern {
-        match sqlx::query_as(
+        match qa(
             r#"SELECT token, key_name, key_alias, key_prefix, tag, user_id, team_id, models,
                       blocked, rpm_limit, tpm_limit, max_parallel_requests, max_budget,
                       budget_duration, expires, metadata, created_at
@@ -1028,7 +1028,7 @@ pub async fn list_keys(
             }
         }
     } else {
-        match sqlx::query_as(
+        match qa(
             r#"SELECT token, key_name, key_alias, key_prefix, tag, user_id, team_id, models,
                       blocked, rpm_limit, tpm_limit, max_parallel_requests, max_budget,
                       budget_duration, expires, metadata, created_at
@@ -1528,7 +1528,7 @@ pub async fn create_key(
 
     // 1c. Check key_alias dedup (if provided).
     if let Some(ref alias) = req.key_alias {
-        let exists: bool = sqlx::query_scalar(
+        let exists: bool = qs(
             r#"SELECT EXISTS(SELECT 1 FROM "boom_verification_token" WHERE key_alias = $1)"#,
         )
         .bind(alias)
@@ -1557,7 +1557,7 @@ pub async fn create_key(
 
     // 3. INSERT into DB. (key_name defaults to key_alias)
     let key_name = req.key_name.or(req.key_alias.clone());
-    let result = sqlx::query(
+    let result = q(
         r#"INSERT INTO "boom_verification_token"
            (token, key_name, key_alias, key_prefix, tag, user_id, team_id, models, spend, blocked,
             rpm_limit, tpm_limit, max_parallel_requests, max_budget, budget_duration, expires,
@@ -1719,7 +1719,7 @@ pub async fn update_key(
     // Check key_alias uniqueness if provided.
     if let Some(ref alias) = req.key_alias {
         if !alias.is_empty() {
-            let exists: bool = sqlx::query_scalar(
+            let exists: bool = qs(
                 r#"SELECT EXISTS(SELECT 1 FROM "boom_verification_token" WHERE key_alias = $1 AND token != $2)"#,
             )
             .bind(alias)
@@ -1813,7 +1813,7 @@ pub async fn update_key(
     let team_id_resolved: Option<&str> = req.team_id.as_deref();
     if let Some(id) = team_id_resolved {
         if !id.is_empty() {
-            let exists: bool = sqlx::query_scalar(
+            let exists: bool = qs(
                 r#"SELECT EXISTS(SELECT 1 FROM boom_team_table WHERE team_id = $1)"#,
             )
             .bind(id)
@@ -1835,7 +1835,7 @@ pub async fn update_key(
         .as_deref()
         .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok());
 
-    let result = sqlx::query(
+    let result = q(
         r#"UPDATE "boom_verification_token"
            SET key_name = COALESCE($2, key_name),
                key_alias = COALESCE($3, key_alias),
@@ -1910,7 +1910,7 @@ pub async fn block_key(
         }
     };
 
-    let result = sqlx::query(
+    let result = q(
         r#"UPDATE "boom_verification_token" SET blocked = true, updated_at = NOW() WHERE token = $1"#,
     )
     .bind(&token_hash)
@@ -1955,7 +1955,7 @@ pub async fn unblock_key(
         }
     };
 
-    let result = sqlx::query(
+    let result = q(
         r#"UPDATE "boom_verification_token" SET blocked = false, updated_at = NOW() WHERE token = $1"#,
     )
     .bind(&token_hash)
@@ -2020,7 +2020,7 @@ pub async fn delete_key(
         tracing::warn!(error = %e, "delete_key: unassign_key_db failed (continuing)");
     }
 
-    let result = sqlx::query(r#"DELETE FROM "boom_verification_token" WHERE token = $1"#)
+    let result = q(r#"DELETE FROM "boom_verification_token" WHERE token = $1"#)
         .bind(&token_hash)
         .execute(db_pool)
         .await;
@@ -2210,7 +2210,7 @@ pub struct AssignTeamRequest {
 /// fallback-only policy would silently disable every one of them (same rule
 /// as the per-key paths, applied at the team layer).
 async fn team_has_budgeted_members(db_pool: &boom_db::DbPool, team_id: &str) -> i64 {
-    sqlx::query_scalar::<_, i64>(
+    qs::<i64>(
         r#"SELECT COUNT(*) FROM "boom_verification_token"
             WHERE team_id = $1 AND max_budget IS NOT NULL AND max_budget > 0"#,
     )
@@ -2446,7 +2446,7 @@ async fn insert_single_key(
     }
     // Dedup check on key_alias.
     if let Some(ref alias) = req.key_alias {
-        let exists: bool = sqlx::query_scalar(
+        let exists: bool = qs(
             r#"SELECT EXISTS(SELECT 1 FROM "boom_verification_token" WHERE key_alias = $1)"#,
         )
         .bind(alias)
@@ -2491,7 +2491,7 @@ async fn insert_single_key(
     }
     let key_name = req.key_name.clone().or(req.key_alias.clone());
 
-    let result = sqlx::query(
+    let result = q(
         r#"INSERT INTO "boom_verification_token"
            (token, key_name, key_alias, key_prefix, tag, user_id, team_id, models, spend, blocked,
             rpm_limit, tpm_limit, max_parallel_requests, max_budget, budget_duration, expires,
@@ -3858,7 +3858,7 @@ pub async fn create_team(
     // renderTeamModels/formatTeamModels — no migration needed.
     let models = req.models;
 
-    let result = sqlx::query(
+    let result = q(
         r#"INSERT INTO boom_team_table (team_id, team_alias, models, created_at, updated_at)
            VALUES ($1, $2, $3, NOW(), NOW())"#,
     )
@@ -3925,7 +3925,7 @@ pub async fn update_team(
     // with ["all-team-models"] render correctly via renderTeamModels.
     let models = req.models;
 
-    let result = sqlx::query(
+    let result = q(
         r#"UPDATE boom_team_table
            SET team_alias = COALESCE($2, team_alias),
                models = COALESCE($3, models),
@@ -3943,7 +3943,7 @@ pub async fn update_team(
             // Team models/alias are baked into each key's auth cache entry,
             // so a team edit must evict every member key's cached entry.
             // Single-table query on a small admin table, low-frequency path.
-            let member_tokens: Vec<String> = sqlx::query_scalar(
+            let member_tokens: Vec<String> = qs(
                 r#"SELECT token FROM "boom_verification_token" WHERE team_id = $1"#,
             )
             .bind(&team_id)
@@ -3991,7 +3991,7 @@ pub async fn delete_team(
 
     // Check if team has keys.
     let key_count: i64 =
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM boom_verification_token WHERE team_id = $1"#)
+        qs(r#"SELECT COUNT(*) FROM boom_verification_token WHERE team_id = $1"#)
             .bind(&team_id)
             .fetch_one(db_pool)
             .await
@@ -4005,7 +4005,7 @@ pub async fn delete_team(
             .into_response();
     }
 
-    let result = sqlx::query(r#"DELETE FROM boom_team_table WHERE team_id = $1"#)
+    let result = q(r#"DELETE FROM boom_team_table WHERE team_id = $1"#)
         .bind(&team_id)
         .execute(db_pool)
         .await;
@@ -6310,7 +6310,7 @@ async fn proxy_prompt_log_entry(
 // have served traffic on this instance.
 // ═══════════════════════════════════════════════════════════
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, FromRow)]
 struct QuotaKeyRow {
     token: String,
     key_alias: Option<String>,
@@ -6336,7 +6336,7 @@ pub async fn quota_overview(
 
     // 1. Teams metadata (now includes models array).
     let team_rows: Vec<(String, Option<String>, Option<Vec<String>>)> =
-        match sqlx::query_as("SELECT team_id, team_alias, models FROM boom_team_table")
+        match qa("SELECT team_id, team_alias, models FROM boom_team_table")
             .fetch_all(db_pool)
             .await
         {
@@ -6352,7 +6352,7 @@ pub async fn quota_overview(
         };
 
     // 2. Keys-per-team counts.
-    let key_count_rows: Vec<(Option<String>, i64)> = match sqlx::query_as(
+    let key_count_rows: Vec<(Option<String>, i64)> = match qa(
         "SELECT team_id, COUNT(*)::BIGINT FROM boom_verification_token GROUP BY team_id",
     )
     .fetch_all(db_pool)
@@ -6371,7 +6371,7 @@ pub async fn quota_overview(
 
     // 3. token → team_id (so we can bucket key-level cumulative by team).
     let token_team_rows: Vec<(String, Option<String>)> =
-        match sqlx::query_as("SELECT token, team_id FROM boom_verification_token")
+        match qa("SELECT token, team_id FROM boom_verification_token")
             .fetch_all(db_pool)
             .await
         {
@@ -6657,7 +6657,7 @@ async fn quota_keys_inner(
              FROM boom_verification_token{where_clause} \
              ORDER BY created_at DESC LIMIT ${limit_idx}"
         );
-        let mut query = sqlx::query_as::<_, QuotaKeyRow>(&sql);
+        let mut query = qa::<QuotaKeyRow>(sql.as_str());
         if let Some(tid) = &team_id {
             query = query.bind(tid);
         }
@@ -6699,7 +6699,7 @@ async fn quota_keys_inner(
             "SELECT token, key_alias, key_name, user_id, blocked, created_at FROM boom_verification_token{where_clause} ORDER BY {sort_clause} LIMIT ${limit_idx} OFFSET ${offset_idx}"
         );
 
-        let mut query = sqlx::query_as::<_, QuotaKeyRow>(&sql);
+        let mut query = qa::<QuotaKeyRow>(sql.as_str());
         if let Some(tid) = &team_id {
             query = query.bind(tid);
         }
@@ -6722,7 +6722,7 @@ async fn quota_keys_inner(
 
     // Total count with same WHERE.
     let count_sql = format!("SELECT COUNT(*) FROM boom_verification_token{where_clause}");
-    let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
+    let mut count_query = qs::<i64>(count_sql.as_str());
     if let Some(tid) = &team_id {
         count_query = count_query.bind(tid);
     }
@@ -7089,7 +7089,7 @@ pub async fn quota_reset_team(
     };
 
     // Fetch member key hashes for cascade reset.
-    let member_keys: Vec<String> = match sqlx::query_scalar::<_, String>(
+    let member_keys: Vec<String> = match qs::<String>(
         r#"SELECT token FROM boom_verification_token WHERE team_id = $1"#,
     )
     .bind(&team_id)
@@ -7156,7 +7156,7 @@ pub async fn quota_reset_key_cumulative(
     // Look up the key's team (for rollup subtraction). None if no team.
     // team_id is a nullable column, so decode as Option<String> — otherwise a
     // NULL value fails to decode into String and the handler returns 500.
-    let team_id: Option<String> = match sqlx::query_scalar::<_, Option<String>>(
+    let team_id: Option<String> = match qs::<Option<String>>(
         r#"SELECT team_id FROM boom_verification_token WHERE token = $1"#,
     )
     .bind(&key_hash)
@@ -7257,7 +7257,7 @@ pub async fn quota_reset_team_cumulative(
         Some(pool) => pool,
         None => return Json(json!({"error": "Database not available"})).into_response(),
     };
-    let member_keys: Vec<String> = match sqlx::query_scalar::<_, String>(
+    let member_keys: Vec<String> = match qs::<String>(
         r#"SELECT token FROM boom_verification_token WHERE team_id = $1"#,
     )
     .bind(&team_id)
@@ -7312,7 +7312,7 @@ pub async fn quota_reset_team_windows(
         Some(pool) => pool,
         None => return Json(json!({"error": "Database not available"})).into_response(),
     };
-    let member_keys: Vec<String> = match sqlx::query_scalar::<_, String>(
+    let member_keys: Vec<String> = match qs::<String>(
         r#"SELECT token FROM boom_verification_token WHERE team_id = $1"#,
     )
     .bind(&team_id)
@@ -7602,7 +7602,7 @@ async fn fetch_anomaly_aliases(
     sql: &str,
     keys: &[String],
 ) -> std::collections::HashMap<String, Option<String>> {
-    match sqlx::query_as::<_, (String, Option<String>)>(sql)
+    match qa::<(String, Option<String>)>(sql)
         .bind(keys)
         .fetch_all(pool)
         .await

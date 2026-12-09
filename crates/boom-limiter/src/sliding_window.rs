@@ -17,6 +17,7 @@
 //!   (usage-rate semantics, called after upstream returns real usage).
 
 use boom_core::types::{LimitDimension, RateLimitDecision, RateLimitKey, WindowLimit};
+use boom_db::{q, qa, DbError};
 use dashmap::DashMap;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -333,7 +334,7 @@ impl SlidingWindowLimiter {
     /// down > 2h) restarting from 0 is safe: the pruned namespace cannot
     /// collide, and boot-time mirror restoration comes from the counter
     /// rows, not from the watermark.
-    pub async fn hydrate_push_seq(&self, pool: &boom_db::DbPool) -> Result<(), sqlx::Error> {
+    pub async fn hydrate_push_seq(&self, pool: &boom_db::DbPool) -> Result<(), DbError> {
         let instance_id = match self.instance_id.read() {
             Ok(guard) => guard.clone(),
             Err(_) => None,
@@ -342,7 +343,7 @@ impl SlidingWindowLimiter {
             return Ok(()); // No identity assigned — pushes are disabled anyway.
         };
         let (max_seq,): (Option<i64>,) =
-            sqlx::query_as(r#"SELECT MAX(seq) FROM boom_quota_delta WHERE instance_id = $1"#)
+            qa::<(Option<i64>,)>(r#"SELECT MAX(seq) FROM boom_quota_delta WHERE instance_id = $1"#)
                 .bind(&instance_id)
                 .fetch_one(pool)
                 .await?;
@@ -1169,7 +1170,7 @@ impl SlidingWindowLimiter {
         // The tokens/costs_micros columns are new — old rows have them as NULL
         // (defaults to 0), which is correct: pre-migration counters were
         // counts-only and lived entirely in this same table.
-        match sqlx::query_as::<_, (String, i64, Option<i64>, Option<i64>, i64, i64)>(
+        match qa::<(String, i64, Option<i64>, Option<i64>, i64, i64)>(
             r#"SELECT cache_key, count, tokens, costs_micros, window_start, window_secs
                FROM boom_rate_limit_state
                WHERE window_start + window_secs > EXTRACT(EPOCH FROM NOW())::BIGINT"#,
@@ -1197,7 +1198,7 @@ impl SlidingWindowLimiter {
         }
 
         // Cumulative: load all (never expires).
-        match sqlx::query_as::<_, (String, i64)>(
+        match qa::<(String, i64)>(
             r#"SELECT cache_key, value FROM boom_rate_limit_cumulative"#,
         )
         .fetch_all(pool)
@@ -1238,7 +1239,7 @@ impl SlidingWindowLimiter {
     ///
     /// Single-instance deployments run the exact same path: the deltas land
     /// on rows nobody else touches and pulls read back our own writes.
-    pub async fn sync_delta_cycle(&self, pool: &boom_db::DbPool) -> Result<SyncStats, sqlx::Error> {
+    pub async fn sync_delta_cycle(&self, pool: &boom_db::DbPool) -> Result<SyncStats, DbError> {
         let mut stats = SyncStats::default();
 
         // 0a. Purge fully-expired window rows — unbounded-growth guard. The
@@ -1251,7 +1252,7 @@ impl SlidingWindowLimiter {
         // and silently evaporate every peer's contribution to the shared
         // decision base. 20 minutes covers the max sync interval (600s)
         // three times over — expired rows linger briefly, then go.
-        match sqlx::query(
+        match q(
             r#"DELETE FROM boom_rate_limit_state
                WHERE window_start + window_secs <= EXTRACT(EPOCH FROM NOW())::BIGINT
                  AND updated_at < NOW() - INTERVAL '20 minutes'"#,
@@ -1277,7 +1278,7 @@ impl SlidingWindowLimiter {
         }
 
         // 0b. Prune watermark rows — any retry horizon is far shorter than 2h.
-        match sqlx::query(
+        match q(
             r#"DELETE FROM boom_quota_delta WHERE applied_at < NOW() - INTERVAL '2 hours'"#,
         )
         .execute(pool)
@@ -1312,7 +1313,7 @@ impl SlidingWindowLimiter {
         // 1. Recovery: watermark present ⇒ the previous cycle's ambiguous
         // attempt committed. Re-apply only its mirror effects.
         let committed: Option<(serde_json::Value, serde_json::Value)> =
-            sqlx::query_as::<_, (serde_json::Value, serde_json::Value)>(
+            qa::<(serde_json::Value, serde_json::Value)>(
                 r#"SELECT window_deltas, cumulative_deltas FROM boom_quota_delta
                    WHERE instance_id = $1 AND seq = $2"#,
             )
@@ -1411,7 +1412,7 @@ impl SlidingWindowLimiter {
             // value + δ) both orders land correctly.
             boom_db::gaussdb_upsert_tx!(
                 tx,
-                || sqlx::query(
+                || q(
                     r#"UPDATE boom_rate_limit_state
                        SET count = count + $3,
                            tokens = COALESCE(tokens, 0) + $4,
@@ -1425,7 +1426,7 @@ impl SlidingWindowLimiter {
                 .bind(d.t)
                 .bind(d.m),
                 || {
-                    sqlx::query(
+                    q(
                     r#"INSERT INTO boom_rate_limit_state
                        (cache_key, count, tokens, costs_micros, window_start, window_secs, updated_at)
                        VALUES ($1, $2, $3, $4, $5, $6, NOW())"#,
@@ -1443,14 +1444,14 @@ impl SlidingWindowLimiter {
         for d in &cum_deltas {
             boom_db::gaussdb_upsert_tx!(
                 tx,
-                || sqlx::query(
+                || q(
                     r#"UPDATE boom_rate_limit_cumulative
                        SET value = value + $2, updated_at = NOW()
                        WHERE cache_key = $1"#,
                 )
                 .bind(&d.k)
                 .bind(d.v),
-                || sqlx::query(
+                || q(
                     r#"INSERT INTO boom_rate_limit_cumulative (cache_key, value, updated_at)
                        VALUES ($1, $2, NOW())"#,
                 )
@@ -1462,14 +1463,14 @@ impl SlidingWindowLimiter {
         for (k, v) in &snapshot_writes {
             boom_db::gaussdb_upsert_tx!(
                 tx,
-                || sqlx::query(
+                || q(
                     r#"UPDATE boom_rate_limit_cumulative
                        SET value = $2, updated_at = NOW()
                        WHERE cache_key = $1"#,
                 )
                 .bind(k)
                 .bind(*v),
-                || sqlx::query(
+                || q(
                     r#"INSERT INTO boom_rate_limit_cumulative (cache_key, value, updated_at)
                        VALUES ($1, $2, NOW())"#,
                 )
@@ -1480,7 +1481,7 @@ impl SlidingWindowLimiter {
 
         let wd_value = serde_json::to_value(&win_deltas).unwrap_or(serde_json::json!([]));
         let cd_value = serde_json::to_value(&cum_deltas).unwrap_or(serde_json::json!([]));
-        sqlx::query(
+        q(
             r#"INSERT INTO boom_quota_delta (instance_id, seq, window_deltas, cumulative_deltas)
                VALUES ($1, $2, $3, $4)"#,
         )
@@ -1497,7 +1498,7 @@ impl SlidingWindowLimiter {
         let mut pulled_cum: Vec<(String, i64)> = Vec::new();
         if pull {
             if !pull_window_keys.is_empty() {
-                pulled_win = sqlx::query_as::<_, (String, i64, Option<i64>, Option<i64>, i64)>(
+                pulled_win = qa::<(String, i64, Option<i64>, Option<i64>, i64)>(
                     r#"SELECT cache_key, count, tokens, costs_micros, window_start
                        FROM boom_rate_limit_state
                        WHERE window_start + window_secs > EXTRACT(EPOCH FROM NOW())::BIGINT
@@ -1513,7 +1514,7 @@ impl SlidingWindowLimiter {
                 // (we took it over from them, or traffic is lopsided), and
                 // a stale base silently undercounts budget/total limits.
                 let keys: Vec<String> = self.cumulative.iter().map(|e| e.key().clone()).collect();
-                pulled_cum = sqlx::query_as::<_, (String, i64)>(
+                pulled_cum = qa::<(String, i64)>(
                     r#"SELECT cache_key, value FROM boom_rate_limit_cumulative
                        WHERE cache_key = ANY($1)"#,
                 )
@@ -1648,7 +1649,7 @@ impl CumulativeDb {
 pub async fn peek_cumulative_db(
     pool: &boom_db::DbPool,
     key_hash: &str,
-) -> Result<CumulativeSnapshot, sqlx::Error> {
+) -> Result<CumulativeSnapshot, DbError> {
     let scope = QuotaScope::Key {
         key_hash: key_hash.to_string(),
     };
@@ -1663,7 +1664,7 @@ pub async fn peek_cumulative_db(
 pub async fn peek_cumulative_batch_db(
     pool: &boom_db::DbPool,
     scopes: &[QuotaScope],
-) -> Result<HashMap<QuotaScope, CumulativeDb>, sqlx::Error> {
+) -> Result<HashMap<QuotaScope, CumulativeDb>, DbError> {
     let mut key_lookup: HashMap<String, (QuotaScope, CumulativeKind)> = HashMap::new();
     let mut keys: Vec<String> = Vec::with_capacity(scopes.len() * CUMULATIVE_KINDS.len());
     for scope in scopes {
@@ -1680,7 +1681,7 @@ pub async fn peek_cumulative_batch_db(
     if keys.is_empty() {
         return Ok(out);
     }
-    let rows: Vec<(String, i64)> = sqlx::query_as(
+    let rows = qa::<(String, i64)>(
         "SELECT cache_key, value FROM boom_rate_limit_cumulative WHERE cache_key = ANY($1)",
     )
     .bind(&keys)
@@ -1716,9 +1717,9 @@ pub async fn peek_cumulative_batch_db(
 pub async fn peek_key_windows_db(
     pool: &boom_db::DbPool,
     key_hash: &str,
-) -> Result<Vec<WindowUsage>, sqlx::Error> {
+) -> Result<Vec<WindowUsage>, DbError> {
     let now = now_epoch_secs();
-    let rows: Vec<(String, i64, Option<i64>, Option<i64>, i64, i64)> = sqlx::query_as(
+    let rows = qa::<(String, i64, Option<i64>, Option<i64>, i64, i64)>(
         r#"SELECT cache_key, count, tokens, costs_micros, window_start, window_secs
            FROM boom_rate_limit_state
            WHERE cache_key LIKE $1
@@ -1751,7 +1752,7 @@ pub async fn peek_key_windows_db(
 pub async fn peek_plan_windows_db(
     pool: &boom_db::DbPool,
     key_hashes: &[String],
-) -> Result<HashMap<String, Vec<WindowUsage>>, sqlx::Error> {
+) -> Result<HashMap<String, Vec<WindowUsage>>, DbError> {
     if key_hashes.is_empty() {
         return Ok(HashMap::new());
     }
@@ -1760,7 +1761,7 @@ pub async fn peek_plan_windows_db(
         .iter()
         .map(|h| format!("{}:__plan__:%", h))
         .collect();
-    let rows: Vec<(String, i64, Option<i64>, Option<i64>, i64, i64)> = sqlx::query_as(
+    let rows = qa::<(String, i64, Option<i64>, Option<i64>, i64, i64)>(
         r#"SELECT cache_key, count, tokens, costs_micros, window_start, window_secs
            FROM boom_rate_limit_state
            WHERE cache_key LIKE ANY($1)
@@ -1799,9 +1800,9 @@ async fn delete_prefix_rows(
     pool: &boom_db::DbPool,
     table: &str,
     prefix: &str,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     let sql = format!(r#"DELETE FROM {table} WHERE cache_key LIKE $1"#);
-    sqlx::query(&sql)
+    q(sql.as_str())
         .bind(format!("{}:%", prefix))
         .execute(pool)
         .await?;
@@ -1815,7 +1816,7 @@ impl SlidingWindowLimiter {
         &self,
         pool: &boom_db::DbPool,
         key_hash: &str,
-    ) -> Result<CumulativeSnapshot, sqlx::Error> {
+    ) -> Result<CumulativeSnapshot, DbError> {
         let key_scope = QuotaScope::Key {
             key_hash: key_hash.to_string(),
         };
@@ -1838,7 +1839,7 @@ impl SlidingWindowLimiter {
         pool: &boom_db::DbPool,
         team_id: &str,
         member_keys: &[String],
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), DbError> {
         let team_scope = QuotaScope::Team {
             team_id: team_id.to_string(),
         };
@@ -1869,7 +1870,7 @@ impl SlidingWindowLimiter {
         pool: &boom_db::DbPool,
         key_hash: &str,
         team_id: Option<&str>,
-    ) -> Result<CumulativeSnapshot, sqlx::Error> {
+    ) -> Result<CumulativeSnapshot, DbError> {
         let key_scope = QuotaScope::Key {
             key_hash: key_hash.to_string(),
         };
@@ -1920,7 +1921,7 @@ impl SlidingWindowLimiter {
         &self,
         pool: &boom_db::DbPool,
         key_hash: &str,
-    ) -> Result<usize, sqlx::Error> {
+    ) -> Result<usize, DbError> {
         let removed = self.clear_for_key(key_hash);
         delete_prefix_rows(pool, "boom_rate_limit_state", key_hash).await?;
         Ok(removed)
@@ -1933,7 +1934,7 @@ impl SlidingWindowLimiter {
         pool: &boom_db::DbPool,
         team_id: &str,
         member_keys: &[String],
-    ) -> Result<TeamRecomputeResult, sqlx::Error> {
+    ) -> Result<TeamRecomputeResult, DbError> {
         delete_prefix_rows(pool, "boom_rate_limit_cumulative", &format!("tc:{}", team_id))
             .await?;
         let team_scope = QuotaScope::Team {
@@ -1954,7 +1955,7 @@ impl SlidingWindowLimiter {
         pool: &boom_db::DbPool,
         team_id: &str,
         member_keys: &[String],
-    ) -> Result<usize, sqlx::Error> {
+    ) -> Result<usize, DbError> {
         let team_kh = format!("__team__{}", team_id);
         delete_prefix_rows(pool, "boom_rate_limit_state", &team_kh).await?;
         let mut removed = self.clear_for_key(&team_kh);

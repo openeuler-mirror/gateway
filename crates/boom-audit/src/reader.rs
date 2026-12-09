@@ -2,7 +2,7 @@
 //! boom_request_log 的全部 SQL。Dashboard 的日志/DFX 页通过本模块查询,
 //! 不再手写他人表的 SQL。
 
-use boom_db::DbPool;
+use boom_db::{qa, qs, DbError, DbPool, DbTransaction, FromRow};
 
 /// 上限:有界精确计数的截断值。计数子查询取到该值即止(成本 O(cap)),
 /// 总数达到上限时返回 total_capped,UI 显示"1000+ pages"。
@@ -37,7 +37,7 @@ pub struct LogsPage {
 }
 
 /// 全量行(日志/DFX 展示所需的全部列)。公开字段,消费方直接读。
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, FromRow)]
 pub struct LogRow {
     pub request_id: Option<String>,
     pub key_hash: String,
@@ -87,9 +87,7 @@ fn escape_like(v: &str) -> String {
         .replace('_', "\\_")
 }
 
-async fn begin_with_timeout(
-    pool: &DbPool,
-) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, sqlx::Error> {
+async fn begin_with_timeout(pool: &DbPool) -> Result<DbTransaction<'_>, DbError> {
     boom_db::begin_with_timeout(pool).await
 }
 
@@ -99,7 +97,7 @@ async fn begin_with_timeout(
 /// - 列筛选:ILIKE 子串(值经 escape_like),stream 是静态 WHERE
 /// - 取 per_page+1 探测 has_next;计数子查询截断在 LOGS_COUNT_CAP
 /// - 主/计数双查询跑在同一事务内,10s statement_timeout 防全表扫挂死
-pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, sqlx::Error> {
+pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, DbError> {
     let (page, per_page) = normalize_pagination(query.page, query.per_page);
     let offset = (page - 1) * per_page;
 
@@ -226,7 +224,7 @@ pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, sqlx
            ORDER BY rl.created_at DESC
            LIMIT ${limit_idx} OFFSET ${offset_idx}"#,
     );
-    let mut q = sqlx::query_as::<_, LogRow>(&sql);
+    let mut q = qa::<LogRow>(sql.as_str());
 
     let model_pattern = query
         .model
@@ -314,7 +312,7 @@ pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, sqlx
                LIMIT ${limit_idx}
            ) t"#,
     );
-    let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
+    let mut cq = qs::<i64>(count_sql.as_str());
     if let Some(from) = query.range_from {
         cq = cq.bind(from);
     }
@@ -361,7 +359,7 @@ pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, sqlx
         let rows = q.fetch_all(&mut *tx).await?;
         let total = cq.fetch_one(&mut *tx).await?;
         tx.commit().await?;
-        Ok::<_, sqlx::Error>((rows, total))
+        Ok::<_, DbError>((rows, total))
     }
     .await
     {
@@ -392,12 +390,12 @@ pub async fn list_logs_for_key(
     key_hash: &str,
     page: i64,
     per_page: i64,
-) -> Result<(Vec<LogRow>, i64), sqlx::Error> {
+) -> Result<(Vec<LogRow>, i64), DbError> {
     let (page, per_page) = normalize_pagination(page, per_page);
     let offset = (page - 1) * per_page;
     let (rows, total): (Vec<LogRow>, i64) = match async {
         let mut tx = begin_with_timeout(pool).await?;
-        let rows = sqlx::query_as(
+        let rows = qa::<LogRow>(
             r#"SELECT request_id, key_hash, key_name, model, api_path,
                       is_stream, status_code, error_type, error_message,
                       input_tokens, output_tokens, duration_ms, created_at,
@@ -419,7 +417,7 @@ pub async fn list_logs_for_key(
         .bind(offset)
         .fetch_all(&mut *tx)
         .await?;
-        let total = sqlx::query_scalar(
+        let total = qs::<i64>(
             r#"SELECT COUNT(*) FROM (
                    SELECT 1 FROM boom_request_log WHERE key_hash = $1 LIMIT $2
                ) t"#,
@@ -429,7 +427,7 @@ pub async fn list_logs_for_key(
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok::<_, sqlx::Error>((rows, total))
+        Ok::<_, DbError>((rows, total))
     }
     .await
     {

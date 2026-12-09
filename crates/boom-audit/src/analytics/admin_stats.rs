@@ -8,13 +8,13 @@
 //! endpoints, so they are plain per-call queries with no cache.
 
 use chrono::{DateTime, Utc};
-use boom_db::DbPool;
+use boom_db::{qa, qs, DbError, DbPool, FromRow};
 
 // ═══════════════════════════════════════════════════════════
 // Deployment 24h summary
 // ═══════════════════════════════════════════════════════════
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, FromRow)]
 pub struct DeploymentSummaryRow {
     pub deployment_id: String,
     pub total_requests: i64,
@@ -31,8 +31,8 @@ pub struct DeploymentSummaryRow {
 /// 24h per-deployment aggregates (2xx only, deployment_id NOT NULL).
 pub async fn query_deployment_summary_24h(
     pool: &DbPool,
-) -> Result<Vec<DeploymentSummaryRow>, sqlx::Error> {
-    sqlx::query_as::<_, DeploymentSummaryRow>(
+) -> Result<Vec<DeploymentSummaryRow>, DbError> {
+    qa::<DeploymentSummaryRow>(
         r#"SELECT
              deployment_id,
              COUNT(*)::bigint AS total_requests,
@@ -62,7 +62,7 @@ pub async fn query_deployment_summary_24h(
 /// (trie) hit ratio fell into `pred_bin` and actual (backend cached_tokens)
 /// ratio into `actual_bin`. Bins are deciles — bin 0 = [0%,10%), bin 9 =
 /// [90%,100%].
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, FromRow)]
 pub struct KvcCalibCell {
     pub pred_bin: i32,
     pub actual_bin: i32,
@@ -73,7 +73,7 @@ pub struct KvcCalibCell {
 /// raw sums so the frontend gets precise averages (bin midpoints would lose
 /// precision). over/under use the ±10pt threshold on the exact per-request
 /// ratios; diag (|diff| ≤ 10pt) = n − over − under.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, FromRow)]
 pub struct KvcCalibAgg {
     pub n: i64,
     pub sum_pred_hit: Option<i64>,
@@ -102,14 +102,14 @@ pub async fn query_kvc_calibration(
     pool: &DbPool,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-) -> Result<KvcCalibration, sqlx::Error> {
+) -> Result<KvcCalibration, DbError> {
     let mut tx = boom_db::begin_with_timeout(pool).await?;
 
     // Joint 10×10 grid. kv_input_blocks > 0 selects exactly the requests
     // where the kvc policy made a real decision with at least one prefix
     // block (degraded/short-prefix requests have 0 and carry no
     // comparable prediction).
-    let cells = sqlx::query_as::<_, KvcCalibCell>(
+    let cells = qa::<KvcCalibCell>(
         r#"SELECT
              LEAST(FLOOR(kv_hit_blocks::float * 10 / kv_input_blocks), 9)::int AS pred_bin,
              LEAST(FLOOR(cached_tokens::float * 10 / input_tokens), 9)::int AS actual_bin,
@@ -126,7 +126,7 @@ pub async fn query_kvc_calibration(
     .fetch_all(&mut *tx)
     .await?;
 
-    let agg = sqlx::query_as::<_, KvcCalibAgg>(
+    let agg = qa::<KvcCalibAgg>(
         r#"SELECT
              COUNT(*)::bigint AS n,
              SUM(kv_hit_blocks)::bigint AS sum_pred_hit,
@@ -150,7 +150,7 @@ pub async fn query_kvc_calibration(
     .fetch_one(&mut *tx)
     .await?;
 
-    let excluded = sqlx::query_scalar::<_, i64>(
+    let excluded = qs::<i64>(
         r#"SELECT COUNT(*)::bigint AS excluded
            FROM boom_request_log
            WHERE created_at >= $1 AND created_at < $2
@@ -175,7 +175,7 @@ pub async fn query_kvc_calibration(
 // Time-windowed buckets (request rate + agent stats)
 // ═══════════════════════════════════════════════════════════
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, FromRow)]
 pub struct RateBucketRow {
     pub bucket_epoch: i64,
     pub model_name: String,
@@ -191,8 +191,8 @@ pub async fn query_request_rate_buckets(
     bucket_secs: i64,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-) -> Result<Vec<RateBucketRow>, sqlx::Error> {
-    sqlx::query_as::<_, RateBucketRow>(
+) -> Result<Vec<RateBucketRow>, DbError> {
+    qa::<RateBucketRow>(
         r#"SELECT
              (FLOOR((EXTRACT(EPOCH FROM created_at) - $1) / $2) * $2 + $1)::bigint AS bucket_epoch,
              COALESCE(model_name, '-') AS model_name,
@@ -212,7 +212,7 @@ pub async fn query_request_rate_buckets(
     .await
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, FromRow)]
 pub struct AgentBucketRow {
     pub bucket_epoch: i64,
     pub total: i64,
@@ -230,8 +230,8 @@ pub async fn query_agent_buckets(
     bucket_secs: i64,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-) -> Result<Vec<AgentBucketRow>, sqlx::Error> {
-    sqlx::query_as::<_, AgentBucketRow>(
+) -> Result<Vec<AgentBucketRow>, DbError> {
+    qa::<AgentBucketRow>(
         r#"SELECT
              (FLOOR((EXTRACT(EPOCH FROM created_at) - $1) / $2) * $2 + $1)::bigint AS bucket_epoch,
              COUNT(*)::bigint AS total,
@@ -292,7 +292,7 @@ impl AnomalyDim {
     }
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, FromRow)]
 pub struct CenterRow {
     pub duration_p25: Option<f64>,
     pub duration_p75: Option<f64>,
@@ -311,7 +311,7 @@ pub struct CenterRow {
 /// resolution (key alias / team alias) is the dashboard's concern — the
 /// alias tables' DDL is homed there, so this query stays on boom_request_log
 /// alone (§3).
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, FromRow)]
 pub struct GroupRow {
     pub group_key: Option<String>,
     pub req_count: i64,
@@ -334,13 +334,13 @@ pub async fn query_anomaly_scan(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
     dim: AnomalyDim,
-) -> Result<(CenterRow, Vec<GroupRow>), sqlx::Error> {
+) -> Result<(CenterRow, Vec<GroupRow>), DbError> {
     let dim_col = dim.column();
     let mut tx = boom_db::begin_with_timeout(pool).await?;
 
     // SQL 1: population IQR. percentile_cont ignores NULL inputs,
     // so the CASE-wrapped hit-rate ratio skips rows without input_tokens.
-    let center = sqlx::query_as::<_, CenterRow>(
+    let center = qa::<CenterRow>(
         r#"SELECT
              percentile_cont(0.25) WITHIN GROUP (ORDER BY duration_ms)::float8   AS duration_p25,
              percentile_cont(0.75) WITHIN GROUP (ORDER BY duration_ms)::float8   AS duration_p75,
@@ -390,7 +390,7 @@ pub async fn query_anomaly_scan(
            GROUP BY rlog.{dim_col}
            HAVING COUNT(*) >= 10"#
     );
-    let groups = sqlx::query_as::<_, GroupRow>(&groups_sql)
+    let groups = qa::<GroupRow>(&groups_sql)
         .bind(from)
         .bind(to)
         .fetch_all(&mut *tx)

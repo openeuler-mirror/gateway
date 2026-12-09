@@ -16,6 +16,7 @@
 //! 只告警一次（首连接），连接照常建立——与 seed advisory lock 相同的
 //! 降级姿态。没有守卫时该部署保持旧的"无界挂死"行为。
 
+use crate::facade::Db;
 use sqlx::PgPool;
 
 /// 双池 profile。
@@ -77,18 +78,18 @@ pub async fn connect_pool(url: &str, profile: PoolProfile) -> Result<PgPool, sql
 }
 
 /// 主池（转发路径）。
-pub async fn connect_main_pool(url: &str) -> Result<PgPool, sqlx::Error> {
-    connect_pool(url, PoolProfile::Main).await
+pub async fn connect_main_pool(url: &str) -> Result<Db, sqlx::Error> {
+    Ok(Db::Pg(connect_pool(url, PoolProfile::Main).await?))
 }
 
 /// 看板专用池（聚合查询）。
-pub async fn connect_dashboard_pool(url: &str) -> Result<PgPool, sqlx::Error> {
-    connect_pool(url, PoolProfile::Dashboard).await
+pub async fn connect_dashboard_pool(url: &str) -> Result<Db, sqlx::Error> {
+    Ok(Db::Pg(connect_pool(url, PoolProfile::Dashboard).await?))
 }
 
 /// 审计日志批量写专用池。
-pub async fn connect_log_pool(url: &str) -> Result<PgPool, sqlx::Error> {
-    connect_pool(url, PoolProfile::LogWriter).await
+pub async fn connect_log_pool(url: &str) -> Result<Db, sqlx::Error> {
+    Ok(Db::Pg(connect_pool(url, PoolProfile::LogWriter).await?))
 }
 
 /// 给池构建器挂上 per-connection 超时守卫。
@@ -128,11 +129,7 @@ fn pool_with_timeout_guards(
                 .execute(&mut *conn)
                 .await
                 {
-                    warn_timeout_guard_rejected(
-                        "idle_in_transaction_session_timeout",
-                        &v,
-                        &e,
-                    );
+                    warn_timeout_guard_rejected("idle_in_transaction_session_timeout", &v, &e);
                 }
             }
             Ok(())

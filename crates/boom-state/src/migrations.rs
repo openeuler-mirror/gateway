@@ -1,4 +1,4 @@
-use boom_db::DbPool;
+use boom_db::{q, DbError, DbPool};
 
 /// One row per live gateway process. `snapshot` is a JSON blob (TEXT,
 /// serialized by the caller) carrying coarse telemetry for the cluster
@@ -31,9 +31,9 @@ CREATE TABLE IF NOT EXISTS boom_config_revision (
 "#
 }
 
-pub async fn run(pool: &DbPool) -> Result<(), sqlx::Error> {
-    sqlx::query(instance_state_ddl()).execute(pool).await?;
-    sqlx::query(config_revision_ddl()).execute(pool).await?;
+pub async fn run(pool: &DbPool) -> Result<(), DbError> {
+    q(instance_state_ddl()).execute(pool).await?;
+    q(config_revision_ddl()).execute(pool).await?;
     Ok(())
 }
 
@@ -48,7 +48,10 @@ mod tests {
             let lower = ddl.to_lowercase();
             assert!(lower.contains("create table if not exists"));
             assert!(!lower.contains("on conflict"));
-            assert!(!lower.contains("uuid"), "TEXT ids only — no native uuid type");
+            assert!(
+                !lower.contains("uuid"),
+                "TEXT ids only — no native uuid type"
+            );
         }
     }
 }

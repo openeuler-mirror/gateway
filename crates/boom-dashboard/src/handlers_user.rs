@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use crate::auth::DashboardSession;
 use crate::state::DashboardState;
 use boom_flowcontrol::UserRequestStage;
+use boom_db::{qa, qs};
 use boom_limiter::RateLimitPlan;
 
 /// Per-key in-flight cap from the litellm-compatible
@@ -20,7 +21,7 @@ async fn key_max_parallel_requests(
     key_hash: &str,
 ) -> Option<u32> {
     let pool = db_pool?;
-    let row: Option<Option<i32>> = sqlx::query_scalar(
+    let row: Option<Option<i32>> = qs(
         r#"SELECT max_parallel_requests FROM "boom_verification_token" WHERE token = $1"#,
     )
     .bind(key_hash)
@@ -371,7 +372,7 @@ pub async fn get_key_info(
         Option<String>,
         Option<serde_json::Value>,
         Option<chrono::NaiveDateTime>,
-    )> = sqlx::query_as(
+    )> = qa(
         r#"SELECT key_name, key_alias, spend, expires, blocked,
                   rpm_limit, tpm_limit, max_budget, budget_duration,
                   metadata, created_at

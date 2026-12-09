@@ -1,3 +1,5 @@
+use boom_db::{q, qa, DbConnection, DbError};
+
 /// DDL for boom_model_deployment table.
 pub fn deployment_ddl() -> &'static str {
     r#"
@@ -86,23 +88,23 @@ CREATE TABLE IF NOT EXISTS boom_model_rollback_target (
 /// preserved with priority=0. Runs as ALTER statements guarded by column
 /// existence checks (idempotent).
 pub async fn migration_upgrade_rollback_target_multi(
-    conn: &mut sqlx::PgConnection,
-) -> Result<(), sqlx::Error> {
+    conn: &mut DbConnection,
+) -> Result<(), DbError> {
     // Add priority column if missing
-    let has_priority: Option<(i32,)> = sqlx::query_as(
+    let has_priority: Option<(i32,)> = qa::<(i32,)>(
         "SELECT 1 FROM information_schema.columns \
          WHERE table_name = 'boom_model_rollback_target' AND column_name = 'priority' LIMIT 1",
     )
     .fetch_optional(&mut *conn)
     .await?;
     if has_priority.is_none() {
-        sqlx::query("ALTER TABLE boom_model_rollback_target ADD COLUMN priority INT NOT NULL DEFAULT 0")
+        q("ALTER TABLE boom_model_rollback_target ADD COLUMN priority INT NOT NULL DEFAULT 0")
             .execute(&mut *conn)
             .await?;
     }
 
     // Drop old PK (model_name) and add composite PK if needed
-    let has_composite_pk: Option<(i32,)> = sqlx::query_as(
+    let has_composite_pk: Option<(i32,)> = qa::<(i32,)>(
         "SELECT 1 FROM pg_constraint \
          WHERE conrelid = 'boom_model_rollback_target'::regclass \
            AND contype = 'p' AND pg_get_constraintdef(oid) LIKE '%model_name, target_model%' LIMIT 1",
@@ -111,13 +113,13 @@ pub async fn migration_upgrade_rollback_target_multi(
     .await?;
     if has_composite_pk.is_none() {
         // Drop the old single-column PK (ignore error — may not exist)
-        let _ = sqlx::query(
+        let _ = q(
             "ALTER TABLE boom_model_rollback_target DROP CONSTRAINT boom_model_rollback_target_pkey",
         )
         .execute(&mut *conn)
         .await;
         // Add composite PK
-        sqlx::query(
+        q(
             "ALTER TABLE boom_model_rollback_target \
              ADD PRIMARY KEY (model_name, target_model)",
         )
@@ -136,9 +138,9 @@ pub async fn migration_upgrade_rollback_target_multi(
 /// logged as a recovery trail; operators opt back in by re-declaring in the
 /// dashboard. No-op on fresh DBs (the column no longer exists there).
 pub async fn migration_drop_rollback_enabled(
-    conn: &mut sqlx::PgConnection,
-) -> Result<(), sqlx::Error> {
-    let exists: Option<(i32,)> = sqlx::query_as(
+    conn: &mut DbConnection,
+) -> Result<(), DbError> {
+    let exists: Option<(i32,)> = qa::<(i32,)>(
         "SELECT 1 FROM information_schema.columns \
          WHERE table_name = 'boom_model_deployment' AND column_name = 'rollback_enabled' LIMIT 1",
     )
@@ -149,7 +151,11 @@ pub async fn migration_drop_rollback_enabled(
     }
 
     // Recovery trail BEFORE clearing (this is the only record of the values).
-    let affected: Vec<(String, Option<String>, Option<i64>)> = sqlx::query_as(
+    let affected: Vec<(String, Option<String>, Option<i64>)> = qa::<(
+        String,
+        Option<String>,
+        Option<i64>,
+    )>(
         "SELECT model_name, deployment_id, max_context_tokens \
          FROM boom_model_deployment d \
          WHERE d.max_context_tokens IS NOT NULL \
@@ -173,7 +179,7 @@ pub async fn migration_drop_rollback_enabled(
                 "cleared declaration (rollback was disabled for this pool)"
             );
         }
-        sqlx::query(
+        q(
             "UPDATE boom_model_deployment d \
              SET max_context_tokens = NULL, updated_at = NOW() \
              WHERE d.max_context_tokens IS NOT NULL \
@@ -184,7 +190,7 @@ pub async fn migration_drop_rollback_enabled(
         .await?;
     }
 
-    sqlx::query("ALTER TABLE boom_model_deployment DROP COLUMN IF EXISTS rollback_enabled")
+    q("ALTER TABLE boom_model_deployment DROP COLUMN IF EXISTS rollback_enabled")
         .execute(&mut *conn)
         .await?;
     Ok(())

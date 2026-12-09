@@ -5,7 +5,7 @@ use boom_core::kv_event::KvIndexBackend;
 use boom_core::provider::{Authenticator, KeyAliasLookup};
 use boom_core::DebugErrorStore;
 use boom_ctxaware::AgentStatsTracker;
-use boom_db::DbPool;
+use boom_db::{qs, DbError, DbPool};
 use boom_flowcontrol::{FlowControlConfig, FlowController};
 use boom_kvindex::TokenPrefixIndex;
 use boom_limiter::{PlanStore, RateLimitPlan, ScheduleSlot, SlidingWindowLimiter};
@@ -2526,7 +2526,7 @@ fn normalize_window_limits(raw: &serde_json::Value) -> Vec<serde_json::Value> {
 /// (model_list, router_settings.model_group_alias, plan_settings).
 pub(crate) async fn build_config_snapshot_value(
     pool: &DbPool,
-) -> Result<serde_json::Value, sqlx::Error> {
+) -> Result<serde_json::Value, DbError> {
     // ── Model list (delegated to DeploymentStore) ──
     let model_rows = DeploymentStore::snapshot_db(pool).await?;
 
@@ -2845,14 +2845,14 @@ pub(crate) async fn build_config_snapshot_value(
             }
         })
         .collect();
-    let blocklist_enabled: Option<bool> = sqlx::query_scalar::<_, bool>(
+    let blocklist_enabled: Option<bool> = qs::<bool>(
         r#"SELECT enabled FROM boom_client_blocklist_state WHERE id = 1"#,
     )
     .fetch_optional(pool)
     .await?;
 
     // ── User tag headers (boom-audit, single-row config) ──
-    let user_tag_headers: Option<serde_json::Value> = sqlx::query_scalar::<_, serde_json::Value>(
+    let user_tag_headers: Option<serde_json::Value> = qs::<serde_json::Value>(
         r#"SELECT headers FROM boom_user_tag_config WHERE id = 1"#,
     )
     .fetch_optional(pool)

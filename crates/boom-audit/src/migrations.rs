@@ -1,3 +1,5 @@
+use boom_db::{q, DbConnection, DbError};
+
 /// DDL for boom_request_log table + indexes.
 pub fn request_log_ddl() -> &'static str {
     r#"
@@ -32,12 +34,12 @@ CREATE INDEX IF NOT EXISTS idx_request_log_model ON boom_request_log(model);
 /// boom-main's `run_all_migrations` does this for the whole
 /// migration sequence. All `boom_request_log` DDL lives here, the sole owner
 /// of that table per the architecture rules.
-pub async fn run_request_log_migration(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+pub async fn run_request_log_migration(conn: &mut DbConnection) -> Result<(), DbError> {
     // CREATE TABLE + base indexes.
     for stmt in request_log_ddl().split(';') {
         let trimmed = stmt.trim();
         if !trimmed.is_empty() {
-            sqlx::query(trimmed).execute(&mut *conn).await?;
+            q(trimmed).execute(&mut *conn).await?;
         }
     }
     // key_alias: litellm-compatible alias for display.
@@ -64,7 +66,7 @@ pub async fn run_request_log_migration(conn: &mut sqlx::PgConnection) -> Result<
         r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS client_ip TEXT"#,
     )
     .await;
-    let _ = sqlx::query(
+    let _ = q(
         r#"CREATE INDEX IF NOT EXISTS idx_request_log_model_name ON boom_request_log(model_name)"#,
     )
     .execute(&mut *conn)
@@ -76,7 +78,7 @@ pub async fn run_request_log_migration(conn: &mut sqlx::PgConnection) -> Result<
     )
     .await;
     // Composite index for dashboard time-window aggregations filtering by api_path.
-    let _ = sqlx::query(
+    let _ = q(
         r#"CREATE INDEX IF NOT EXISTS idx_request_log_created_apipath
            ON boom_request_log(created_at DESC, api_path)"#,
     )
@@ -126,7 +128,7 @@ pub async fn run_request_log_migration(conn: &mut sqlx::PgConnection) -> Result<
     // for PG-compatible backends that don't support it (some GaussDB builds).
     // A failed CONCURRENTLY build can leave an INVALID index behind, so the
     // fallback drops it first instead of relying on IF NOT EXISTS.
-    let concurrent = sqlx::query(
+    let concurrent = q(
         r#"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_request_log_key_created
            ON boom_request_log(key_hash, created_at DESC)"#,
     )
@@ -137,10 +139,10 @@ pub async fn run_request_log_migration(conn: &mut sqlx::PgConnection) -> Result<
             "CREATE INDEX CONCURRENTLY failed ({}), falling back to plain CREATE INDEX",
             e
         );
-        let _ = sqlx::query(r#"DROP INDEX IF EXISTS idx_request_log_key_created"#)
+        let _ = q(r#"DROP INDEX IF EXISTS idx_request_log_key_created"#)
             .execute(&mut *conn)
             .await;
-        let _ = sqlx::query(
+        let _ = q(
             r#"CREATE INDEX IF NOT EXISTS idx_request_log_key_created
                ON boom_request_log(key_hash, created_at DESC)"#,
         )
@@ -150,7 +152,7 @@ pub async fn run_request_log_migration(conn: &mut sqlx::PgConnection) -> Result<
     // Composite index for the analytics model detail page: windows filter
     // on one model over a time range (WHERE model = $1 AND created_at >=
     // $2). Same CONCURRENTLY-with-fallback shape as above.
-    let concurrent = sqlx::query(
+    let concurrent = q(
         r#"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_request_log_model_created
            ON boom_request_log(model, created_at DESC)"#,
     )
@@ -161,10 +163,10 @@ pub async fn run_request_log_migration(conn: &mut sqlx::PgConnection) -> Result<
             "CREATE INDEX CONCURRENTLY failed ({}), falling back to plain CREATE INDEX",
             e
         );
-        let _ = sqlx::query(r#"DROP INDEX IF EXISTS idx_request_log_model_created"#)
+        let _ = q(r#"DROP INDEX IF EXISTS idx_request_log_model_created"#)
             .execute(&mut *conn)
             .await;
-        let _ = sqlx::query(
+        let _ = q(
             r#"CREATE INDEX IF NOT EXISTS idx_request_log_model_created
                ON boom_request_log(model, created_at DESC)"#,
         )
@@ -193,6 +195,6 @@ pub fn user_tag_config_ddl() -> &'static str {
 /// returns Ok even if the DB refuses the statement (some PG-compatible
 /// backends reject `IF NOT EXISTS`). Errors on the base `CREATE TABLE`
 /// above are propagated, but column additions are non-fatal.
-async fn execute_alter(conn: &mut sqlx::PgConnection, sql: &str) {
-    let _ = sqlx::query(sql).execute(&mut *conn).await;
+async fn execute_alter(conn: &mut DbConnection, sql: &str) {
+    let _ = q(sql).execute(&mut *conn).await;
 }

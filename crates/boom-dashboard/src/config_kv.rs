@@ -12,7 +12,7 @@
 //! caller). GaussDB has no `ON CONFLICT` — upserts use
 //! `boom_db::gaussdb_upsert!`.
 
-use boom_db::DbPool;
+use boom_db::{q, qs, DbError, DbPool};
 
 /// Metrics channel switch (`trace.metrics.enabled` YAML field is seed-only).
 pub const TRACE_METRICS_ENABLED: &str = "trace_metrics_enabled";
@@ -57,7 +57,7 @@ fn value_to_bool(v: serde_json::Value) -> Option<bool> {
 
 /// Read a boolean KV entry. `None` when the key is absent or the value is
 /// not a JSON bool (caller decides whether to seed or warn).
-pub async fn get_bool(pool: &DbPool, key: &str) -> Result<Option<bool>, sqlx::Error> {
+pub async fn get_bool(pool: &DbPool, key: &str) -> Result<Option<bool>, DbError> {
     Ok(get_value(pool, key).await?.and_then(value_to_bool))
 }
 
@@ -65,15 +65,15 @@ pub async fn get_bool(pool: &DbPool, key: &str) -> Result<Option<bool>, sqlx::Er
 pub async fn get_value(
     pool: &DbPool,
     key: &str,
-) -> Result<Option<serde_json::Value>, sqlx::Error> {
-    sqlx::query_scalar::<_, serde_json::Value>("SELECT value FROM boom_config WHERE key = $1")
+) -> Result<Option<serde_json::Value>, DbError> {
+    qs::<serde_json::Value>("SELECT value FROM boom_config WHERE key = $1")
         .bind(key)
         .fetch_optional(pool)
         .await
 }
 
 /// Write a boolean KV entry (UPDATE → INSERT race-tolerant upsert).
-pub async fn set_bool(pool: &DbPool, key: &str, value: bool) -> Result<(), sqlx::Error> {
+pub async fn set_bool(pool: &DbPool, key: &str, value: bool) -> Result<(), DbError> {
     set_value(pool, key, serde_json::Value::Bool(value)).await
 }
 
@@ -82,16 +82,16 @@ pub async fn set_value(
     pool: &DbPool,
     key: &str,
     json: serde_json::Value,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     boom_db::gaussdb_upsert!(
         pool,
         || {
-            sqlx::query("UPDATE boom_config SET value = $1, updated_at = NOW() WHERE key = $2")
+            q("UPDATE boom_config SET value = $1, updated_at = NOW() WHERE key = $2")
                 .bind(&json)
                 .bind(key)
         },
         || {
-            sqlx::query("INSERT INTO boom_config (key, value) VALUES ($1, $2)")
+            q("INSERT INTO boom_config (key, value) VALUES ($1, $2)")
                 .bind(key)
                 .bind(&json)
         }
@@ -102,7 +102,7 @@ pub async fn set_value(
 /// value) on first boot when the row is absent. A malformed stored value is
 /// treated as absent — the next `set_bool` heals it. An insert race with a
 /// concurrently-booting instance resolves by re-reading the winner's row.
-pub async fn adopt_bool(pool: &DbPool, key: &str, seed: bool) -> Result<bool, sqlx::Error> {
+pub async fn adopt_bool(pool: &DbPool, key: &str, seed: bool) -> Result<bool, DbError> {
     if let Some(v) = get_bool(pool, key).await? {
         return Ok(v);
     }
@@ -118,11 +118,11 @@ pub async fn adopt_value(
     pool: &DbPool,
     key: &str,
     seed: serde_json::Value,
-) -> Result<serde_json::Value, sqlx::Error> {
+) -> Result<serde_json::Value, DbError> {
     if let Some(v) = get_value(pool, key).await? {
         return Ok(v);
     }
-    let inserted = sqlx::query("INSERT INTO boom_config (key, value) VALUES ($1, $2)")
+    let inserted = q("INSERT INTO boom_config (key, value) VALUES ($1, $2)")
         .bind(key)
         .bind(&seed)
         .execute(pool)
@@ -135,7 +135,7 @@ pub async fn adopt_value(
         Err(_) => {
             // Lost the race to a concurrently-booting instance — adopt
             // whatever it wrote. A genuine non-race failure resurfaces here.
-            sqlx::query_scalar("SELECT value FROM boom_config WHERE key = $1")
+            qs("SELECT value FROM boom_config WHERE key = $1")
                 .bind(key)
                 .fetch_one(pool)
                 .await

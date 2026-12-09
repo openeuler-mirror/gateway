@@ -14,8 +14,7 @@
 //! index.
 
 use serde::Serialize;
-use sqlx::FromRow;
-use boom_db::DbPool;
+use boom_db::{qa, DbError, DbPool, FromRow};
 
 use crate::daily_stats::StatsRange;
 
@@ -215,10 +214,10 @@ pub struct KeyConsumptionDetail {
 pub async fn query_consumption(
     range: StatsRange,
     pool: &DbPool,
-) -> Result<ConsumptionSnapshot, sqlx::Error> {
+) -> Result<ConsumptionSnapshot, DbError> {
     let (since, bucket, total_slots) = range.window();
 
-    let key_rows = sqlx::query_as::<_, KeyRow>(
+    let key_rows = qa::<KeyRow>(
         r#"SELECT key_hash,
                   MAX(key_alias) AS key_alias,
                   MAX(key_name) AS key_name,
@@ -239,7 +238,7 @@ pub async fn query_consumption(
     .fetch_all(pool)
     .await?;
 
-    let team_rows = sqlx::query_as::<_, TeamRow>(
+    let team_rows = qa::<TeamRow>(
         r#"SELECT COALESCE(team_id, '') AS team_id,
                   COUNT(*)::BIGINT AS requests,
                   COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
@@ -256,7 +255,7 @@ pub async fn query_consumption(
     .fetch_all(pool)
     .await?;
 
-    let tag_rows = sqlx::query_as::<_, TagRow>(
+    let tag_rows = qa::<TagRow>(
         r#"SELECT user_tag1,
                   COUNT(*)::BIGINT AS requests,
                   COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
@@ -272,7 +271,7 @@ pub async fn query_consumption(
     .fetch_all(pool)
     .await?;
 
-    let ip_rows = sqlx::query_as::<_, IpRow>(
+    let ip_rows = qa::<IpRow>(
         r#"SELECT COALESCE(client_ip, '') AS client_ip,
                   COUNT(*)::BIGINT AS requests,
                   COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
@@ -288,7 +287,7 @@ pub async fn query_consumption(
     .fetch_all(pool)
     .await?;
 
-    let series_rows = sqlx::query_as::<_, SeriesRow>(
+    let series_rows = qa::<SeriesRow>(
         r#"SELECT (FLOOR(EXTRACT(EPOCH FROM created_at) / $2) * $2)::BIGINT AS slot_epoch,
                   COUNT(*)::BIGINT AS requests,
                   COUNT(CASE WHEN status_code >= 400 THEN 1 END)::BIGINT AS errors,
@@ -403,10 +402,10 @@ pub async fn query_key_consumption_detail(
     key_hash: &str,
     range: StatsRange,
     pool: &DbPool,
-) -> Result<KeyConsumptionDetail, sqlx::Error> {
+) -> Result<KeyConsumptionDetail, DbError> {
     let (since, bucket, total_slots) = range.window();
 
-    let rows = sqlx::query_as::<_, KeySeriesRow>(
+    let rows = qa::<KeySeriesRow>(
         r#"SELECT (FLOOR(EXTRACT(EPOCH FROM created_at) / $3) * $3)::BIGINT AS slot_epoch,
                   MAX(key_alias) AS key_alias,
                   MAX(key_name) AS key_name,

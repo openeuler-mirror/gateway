@@ -24,6 +24,7 @@ use std::{
 };
 
 use arc_swap::ArcSwapOption;
+use boom_db::DbError;
 use chrono::Utc;
 
 mod admin_stats;
@@ -100,10 +101,10 @@ impl<T> TtlCache<T> {
         ttl_secs: i64,
         force: bool,
         query_fn: F,
-    ) -> Result<Arc<T>, sqlx::Error>
+    ) -> Result<Arc<T>, DbError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<T, sqlx::Error>>,
+        Fut: Future<Output = Result<T, DbError>>,
     {
         let now = Utc::now().timestamp();
         let slot = {
@@ -208,7 +209,7 @@ mod tests {
         force: bool,
         value: i64,
         calls: &std::sync::atomic::AtomicUsize,
-    ) -> Result<Arc<i64>, sqlx::Error> {
+    ) -> Result<Arc<i64>, DbError> {
         cache
             .get_or_refresh(key, ttl, force, move || {
                 calls.fetch_add(1, Ordering::Relaxed);

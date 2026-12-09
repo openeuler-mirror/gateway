@@ -10,7 +10,7 @@
 //!
 //! Sampling (reading `/proc`, tokio metrics, the inflight tracker) lives in
 //! boom-main's `spawn_stressmon_sampler` task; this crate stays a leaf
-//! (boom-core + sqlx only) per CLAUDE.md §1. The sampler pushes 1Hz samples
+//! (boom-core + boom-db only) per CLAUDE.md §1. The sampler pushes 1Hz samples
 //! in via [`StressmonCollector::observe`], which folds them into the open
 //! bucket and returns each bucket on close for the caller to persist.
 
@@ -18,7 +18,7 @@ pub mod migrations;
 
 use boom_core::{StressHistorySample, StressmonApi, StressmonSample, StressmonSnapshot};
 use async_trait::async_trait;
-use boom_db::DbPool;
+use boom_db::{q, qa, DbError, DbPool};
 use std::sync::{Arc, Mutex};
 
 /// Seconds per persisted point. Buckets are wall-clock aligned
@@ -219,8 +219,8 @@ impl StressmonApi for StressmonCollector {
 pub async fn fetch_history(
     pool: &DbPool,
     since_ts: i64,
-) -> Result<Vec<StressHistorySample>, sqlx::Error> {
-    sqlx::query_as::<_, (String, i64, f32, i64, i32, i32, i32)>(
+) -> Result<Vec<StressHistorySample>, DbError> {
+    qa::<(String, i64, f32, i64, i32, i32, i32)>(
         "SELECT instance_id, ts_secs, cpu_pct, rss_bytes, worker_queue_depth, \
          blocking_tasks_queued, inflight FROM boom_stress_sample \
          WHERE ts_secs > $1 ORDER BY ts_secs ASC LIMIT 300000",
@@ -250,11 +250,11 @@ pub async fn write_sample(
     pool: &DbPool,
     instance_id: &str,
     s: &StressmonSample,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     boom_db::gaussdb_upsert!(
         pool,
         || {
-            sqlx::query(
+            q(
                 "UPDATE boom_stress_sample SET cpu_pct=$3, rss_bytes=$4, \
                  worker_queue_depth=$5, blocking_tasks_queued=$6, inflight=$7 \
                  WHERE instance_id=$1 AND ts_secs=$2",
@@ -268,7 +268,7 @@ pub async fn write_sample(
             .bind(s.inflight as i32)
         },
         || {
-            sqlx::query(
+            q(
                 "INSERT INTO boom_stress_sample (instance_id, ts_secs, cpu_pct, \
                  rss_bytes, worker_queue_depth, blocking_tasks_queued, inflight) \
                  VALUES ($1,$2,$3,$4,$5,$6,$7)",
@@ -286,9 +286,9 @@ pub async fn write_sample(
 
 /// Delete rows past the retention window. Safe to run concurrently from
 /// several instances — the second DELETE simply affects zero rows.
-pub async fn prune(pool: &DbPool) -> Result<u64, sqlx::Error> {
+pub async fn prune(pool: &DbPool) -> Result<u64, DbError> {
     let cutoff = chrono::Utc::now().timestamp() - RETENTION_SECS;
-    let res = sqlx::query("DELETE FROM boom_stress_sample WHERE ts_secs < $1")
+    let res = q("DELETE FROM boom_stress_sample WHERE ts_secs < $1")
         .bind(cutoff)
         .execute(pool)
         .await?;

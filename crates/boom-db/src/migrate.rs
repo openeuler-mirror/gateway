@@ -1,5 +1,6 @@
+use crate::facade::Db;
 use sqlx::pool::PoolConnection;
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgConnection;
 
 /// 本进程实现的方言（Phase 1：仅 PG/GaussDB）。
 /// Phase 2 由配置分派 mysql/oracle；`boom_db_meta` 表保证多实例一致。
@@ -17,9 +18,9 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// PG 兼容库（openGauss）不支持 lock_timeout：告警继续——稳态下多数
 /// ALTER 本就是幂等 no-op。
 pub async fn prepare_migration_conn(
-    pool: &PgPool,
+    pool: &Db,
 ) -> Result<PoolConnection<sqlx::Postgres>, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
+    let mut conn = pool.pg().acquire().await?;
     if let Err(e) = sqlx::query("SET lock_timeout = '10s'")
         .execute(&mut *conn)
         .await
@@ -155,11 +156,10 @@ pub async fn ensure_db_meta(conn: &mut PgConnection) -> Result<(), sqlx::Error> 
     .execute(&mut *conn)
     .await?;
 
-    let existing: Option<(String, i64)> = sqlx::query_as(
-        "SELECT dialect, schema_version FROM boom_db_meta WHERE id = 1",
-    )
-    .fetch_optional(&mut *conn)
-    .await?;
+    let existing: Option<(String, i64)> =
+        sqlx::query_as("SELECT dialect, schema_version FROM boom_db_meta WHERE id = 1")
+            .fetch_optional(&mut *conn)
+            .await?;
 
     match existing {
         Some((dialect, version)) if dialect == DIALECT => {

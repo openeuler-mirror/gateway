@@ -17,7 +17,7 @@
 //! live inner config) — a second copy here would be a drift risk, not a
 //! convenience.
 
-use boom_db::DbPool;
+use boom_db::{q, qa, DbError, DbPool};
 use serde::{Deserialize, Serialize};
 
 /// The DB-authoritative scheduling policy group. Field names mirror the
@@ -140,7 +140,7 @@ impl RouterPolicy {
 /// A row whose `kvc_max_blocks` is NULL predates the column (one-time
 /// migration window): backfill it from the seed's value so the operator's
 /// pre-migration setting survives instead of being reset to the default.
-pub async fn read_or_seed(pool: &DbPool, seed: &RouterPolicy) -> Result<RouterPolicy, sqlx::Error> {
+pub async fn read_or_seed(pool: &DbPool, seed: &RouterPolicy) -> Result<RouterPolicy, DbError> {
     if let Some((row, max_blocks_raw)) = read_row_with_raw_max_blocks(pool).await? {
         return match max_blocks_raw {
             Some(v) if v > 0 => Ok(row),
@@ -191,12 +191,12 @@ pub async fn read_or_seed(pool: &DbPool, seed: &RouterPolicy) -> Result<RouterPo
                     ..row
                 }
             })
-            .ok_or_else(|| sqlx::Error::RowNotFound),
+            .ok_or_else(|| DbError::RowNotFound),
     }
 }
 
-async fn backfill_max_blocks_db(pool: &DbPool, kvc_max_blocks: usize) -> Result<(), sqlx::Error> {
-    sqlx::query(r#"UPDATE boom_router_policy SET kvc_max_blocks = $1 WHERE id = 1"#)
+async fn backfill_max_blocks_db(pool: &DbPool, kvc_max_blocks: usize) -> Result<(), DbError> {
+    q(r#"UPDATE boom_router_policy SET kvc_max_blocks = $1 WHERE id = 1"#)
         .bind(kvc_max_blocks as i64)
         .execute(pool)
         .await?;
@@ -214,7 +214,7 @@ pub async fn write_policy_db(pool: &DbPool, policy: &RouterPolicy) -> Result<(),
         boom_db::gaussdb_upsert!(
             pool,
             || {
-                sqlx::query(
+                q(
                     r#"UPDATE boom_router_policy
                        SET schedule_policy = $1,
                            key_affinity_context_threshold = $2,
@@ -233,7 +233,7 @@ pub async fn write_policy_db(pool: &DbPool, policy: &RouterPolicy) -> Result<(),
                 .bind(policy.kvc_max_blocks as i64)
             },
             || {
-                sqlx::query(
+                q(
                     r#"INSERT INTO boom_router_policy
                        (id, schedule_policy, key_affinity_context_threshold,
                         key_affinity_ttl_secs, rebalance_threshold, kvc_router_ttl_secs,
@@ -250,7 +250,7 @@ pub async fn write_policy_db(pool: &DbPool, policy: &RouterPolicy) -> Result<(),
         )?;
         boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTER_POLICY)
             .await;
-        Ok::<(), sqlx::Error>(())
+        Ok::<(), DbError>(())
     };
     upsert
         .await
@@ -263,8 +263,8 @@ pub async fn write_policy_db(pool: &DbPool, policy: &RouterPolicy) -> Result<(),
 /// NULL/dirty); the raw value is authoritative for the backfill decision.
 async fn read_row_with_raw_max_blocks(
     pool: &DbPool,
-) -> Result<Option<(RouterPolicy, Option<i64>)>, sqlx::Error> {
-    let row = sqlx::query_as::<_, (String, i64, Option<i64>, i16, f64, Option<i64>)>(
+) -> Result<Option<(RouterPolicy, Option<i64>)>, DbError> {
+    let row = qa::<(String, i64, Option<i64>, i16, f64, Option<i64>)>(
         r#"SELECT schedule_policy, key_affinity_context_threshold,
                   key_affinity_ttl_secs, rebalance_threshold, kvc_router_ttl_secs,
                   kvc_max_blocks
@@ -297,8 +297,8 @@ async fn read_row_with_raw_max_blocks(
     ))
 }
 
-async fn insert_row(pool: &DbPool, policy: &RouterPolicy) -> Result<(), sqlx::Error> {
-    sqlx::query(
+async fn insert_row(pool: &DbPool, policy: &RouterPolicy) -> Result<(), DbError> {
+    q(
         r#"INSERT INTO boom_router_policy
            (id, schedule_policy, key_affinity_context_threshold,
             key_affinity_ttl_secs, rebalance_threshold, kvc_router_ttl_secs,
