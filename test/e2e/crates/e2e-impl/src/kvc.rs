@@ -87,23 +87,62 @@ async fn latest_deployment(env: &e2e_envs::TestEnv) -> anyhow::Result<String> {
         .unwrap_or_default())
 }
 
-/// KV-001：同前缀收敛——warmup + 同一 2KB 消息 ×8，最近 6 行单 deployment，
-/// 且全部审计行带 'kvc' 策略标签。
+/// 最近 1 行（kvc-model 200）的 `(deployment_id, kv_hit_blocks)`。
+/// kv_hit_blocks 是 trie 学习状态的黑盒可观察信号：路由时 trie 已学到该
+/// 前缀 → 行携带命中块数 > 0；冷路由 → 0（非 kvc 行为 NULL，折算 0）。
+async fn latest_row_hit(env: &e2e_envs::TestEnv) -> anyhow::Result<(String, i64)> {
+    let v = env
+        .db
+        .scalar_opt(
+            "SELECT deployment_id || '|' || COALESCE(kv_hit_blocks, 0) \
+             FROM boom_request_log \
+             WHERE model = 'kvc-model' AND status_code = 200 \
+             ORDER BY created_at DESC LIMIT 1",
+            &[],
+        )
+        .await?;
+    let s = v
+        .and_then(|x| x.as_str().map(|s| s.to_string()))
+        .unwrap_or_default();
+    match s.split_once('|') {
+        Some((dep, hit)) => Ok((dep.to_string(), hit.parse().unwrap_or(0))),
+        None => Ok((s, 0)),
+    }
+}
+
+/// KV-001：同前缀收敛——warmup + trie-warm 探针 + 同一 2KB 消息 ×8，最近
+/// 6 行单 deployment，且全部审计行带 'kvc' 策略标签。
 fn kv001<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
     Box::pin(async move {
         let c = client(env);
         let msg = content(P1);
         let baseline = row_count(env).await?;
-        // Warmup：先发 1 次同前缀请求并 poll 其审计行落库。record_success 是
-        // spawn_blocking 的 best-effort 任务——warmup 行出现意味着 record 已被
-        // 调度，轮询粒度足以让它落地，随后 8 次测量请求必走命中路径（否则首
-        // 两请求若发生"record 未落地"竞态，双部署都会被记录，tie 轮询会永久
-        // 交替，断言变为竞态敏感）。
+        // Warmup：先发 1 次同前缀请求并 poll 其审计行落库。
         let w = c
             .chat_with_content("kvc-model", &msg, "kv001-warmup")
             .await?;
         anyhow::ensure!(w.status == 200, "warmup must be 200, got {}", w.status);
         wait_rows_since(env, baseline, 1).await?;
+        let (warmup_dep, _) = latest_row_hit(env).await?;
+        // Trie-warm 探针：审计行落库 ≠ trie record 落地（record_success 是
+        // 独立的 spawn_blocking best-effort 任务，与审计写库无因果顺序——
+        // 旧版靠"轮询粒度足够"的时序假设，PR #204 检视指出这是竞态敏感）。
+        // 探针把 record 落地转成可观察信号：record 已落地 → 探针命中已学
+        // 前缀 → 其审计行 kv_hit_blocks > 0 且与 warmup 同 deployment。
+        // 探针未命中即 record 晚于探针路由（异步任务延迟 > 审计落库+轮询
+        // 窗口）——真实的产品时序缺陷暴露，按红断言（不掩盖、不盲等）。
+        let probe = c
+            .chat_with_content("kvc-model", &msg, "kv001-warm-probe")
+            .await?;
+        anyhow::ensure!(probe.status == 200, "probe must be 200, got {}", probe.status);
+        wait_rows_since(env, baseline, 2).await?;
+        let (probe_dep, probe_hit) = latest_row_hit(env).await?;
+        anyhow::ensure!(
+            probe_hit > 0 && probe_dep == warmup_dep,
+            "trie not warm at probe: kv_hit_blocks={probe_hit}, probe dep {probe_dep} \
+             vs warmup dep {warmup_dep} — record_success landed after the probe \
+             routed (async record race, PR #204 review #1)"
+        );
         for i in 0..8 {
             let out = c
                 .chat_with_content("kvc-model", &msg, &format!("kv001-{i}"))
@@ -114,7 +153,7 @@ fn kv001<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<Str
                 out.status
             );
         }
-        let n = wait_rows_since(env, baseline, 9).await?;
+        let n = wait_rows_since(env, baseline, 10).await?;
         let d = recent_distinct_deployments(env, 6).await?;
         anyhow::ensure!(
             d == 1,
@@ -133,12 +172,13 @@ fn kv001<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<Str
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         anyhow::ensure!(
-            labeled >= 9,
-            "all 9 rows must carry schedule_policy='kvc', got {labeled}"
+            labeled >= 10,
+            "all 10 rows must carry schedule_policy='kvc', got {labeled}"
         );
         let winner = latest_deployment(env).await?;
         Ok(vec![
-            format!("warmup + 8 same-prefix requests, {n} audit rows (baseline {baseline})"),
+            format!("warmup + probe + 8 same-prefix requests, {n} audit rows (baseline {baseline})"),
+            format!("probe confirmed trie warm: kv_hit_blocks={probe_hit}, dep {warmup_dep}"),
             format!("last-6 DISTINCT deployment_id = {d} (converged to {winner})"),
             format!("rows with schedule_policy='kvc': {labeled}"),
         ])
