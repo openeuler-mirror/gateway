@@ -1608,12 +1608,17 @@ async fn anthropic_response_thinking_tool_use_cache_usage() {
     assert_eq!(tcs[0].function.arguments, r#"{"city":"BJ"}"#);
     // stop_reason=tool_use → finish_reason=tool_calls
     assert_eq!(resp.choices[0].finish_reason.as_deref(), Some("tool_calls"));
-    // usage 缓存字段
+    // usage 缓存字段（!158 折算语义：input 10 + cache_creation 3 + cache_read 7
+    // 全部折入 prompt_tokens，cached ⊆ prompt 供折扣钩子读取）
     let usage = resp.usage.as_ref().unwrap();
-    assert_eq!(usage.prompt_tokens, 10);
+    assert_eq!(usage.prompt_tokens, 20, "10 uncached + 3 cache_creation + 7 cache_read");
     assert_eq!(usage.completion_tokens, 4);
     assert_eq!(usage.cache_creation_input_tokens, Some(3));
     assert_eq!(usage.cache_read_input_tokens, Some(7));
+    assert_eq!(
+        usage.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens),
+        Some(7)
+    );
 }
 
 /// DT-PRV-ANT-16：响应转换 —— output_json 合成工具结果转 Text、stop_reason=
@@ -2791,8 +2796,15 @@ async fn anthropic_response_deep_block_branches() {
         "max_tokens → length"
     );
     let usage = resp.usage.unwrap();
-    assert_eq!(usage.prompt_tokens, 3);
+    // !158 折算语义：Anthropic input(3) + cache_read(9) 折入 OpenAI 式全量
+    // prompt_tokens（cached ⊆ prompt，折扣钩子读 prompt_tokens_details）
+    assert_eq!(usage.prompt_tokens, 12, "3 uncached + 9 cache_read");
     assert_eq!(usage.cache_read_input_tokens, Some(9));
+    assert_eq!(
+        usage.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens),
+        Some(9),
+        "cache discount hook: cached_tokens ⊆ prompt_tokens"
+    );
 
     // 无 stop_reason / 无 usage → 默认 finish=stop、usage=None
     let server2 = MockServer::start().await;

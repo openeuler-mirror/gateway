@@ -1390,13 +1390,18 @@ impl SlidingWindowLimiter {
         if win_deltas.is_empty()
             && cum_deltas.is_empty()
             && snapshot_writes.is_empty()
-            && (!pull || (pull_window_keys.is_empty() && self.cumulative.is_empty()))
+            && !pull
         {
-            // Nothing to push this cycle. Retire the batch anyway: every key
-            // in it carried no payload (zero-valued or entry gone), so
-            // leaving it dirty would only accumulate idle keys. Cumulative
-            // keys count as pull work in shared mode — an idle instance
-            // (windows all expired/cleaned) still refreshes its bases.
+            // Nothing to push and nothing to pull (non-shared bases are
+            // purely local). Retire the batch anyway: every key in it carried
+            // no payload (zero-valued or entry gone), so leaving it dirty
+            // would only accumulate idle keys.
+            //
+            // Shared mode NEVER takes this exit: the cumulative refresh below
+            // is pull work even on a fully idle instance — a row created by a
+            // peer after this instance's boot must still hydrate the decision
+            // base, or the first request for that key judges quota from a 0
+            // base (MI-019 first-touch blind spot).
             let pushed: HashMap<String, i64> = snapshot_writes.iter().cloned().collect();
             self.confirm_pushed_dirty(&dirty_cum, &pushed);
             return Ok(stats);
@@ -1508,20 +1513,20 @@ impl SlidingWindowLimiter {
                 .fetch_all(&mut tx)
                 .await?;
             }
-            if !self.cumulative.is_empty() {
-                // Refresh every cumulative key we track locally, not just
-                // this cycle's dirty set: a key can be pushed only by peers
-                // (we took it over from them, or traffic is lopsided), and
-                // a stale base silently undercounts budget/total limits.
-                let keys: Vec<String> = self.cumulative.iter().map(|e| e.key().clone()).collect();
-                pulled_cum = qa::<(String, i64)>(
-                    r#"SELECT cache_key, value FROM boom_rate_limit_cumulative
-                       WHERE cache_key = ANY($1)"#,
-                )
-                .bind(&keys)
-                .fetch_all(&mut tx)
-                .await?;
-            }
+            // Full-table cumulative refresh in shared mode — NOT just
+            // locally-tracked keys. A row created by a peer after this
+            // instance's boot restore (a key we have never served) must
+            // still hydrate the decision base, or the first request for
+            // that key would judge quota from a 0 base while the global
+            // total is already over the limit (MI-019 first-touch blind
+            // spot). Scale note: boot restore reads the whole table and
+            // a long-lived instance's local key set converges to the
+            // same size — this is that same read, kept fresh.
+            pulled_cum = qa::<(String, i64)>(
+                r#"SELECT cache_key, value FROM boom_rate_limit_cumulative"#,
+            )
+            .fetch_all(&mut tx)
+            .await?;
         }
 
         tx.commit().await?;
@@ -1554,6 +1559,14 @@ impl SlidingWindowLimiter {
         for (k, v) in &pulled_cum {
             if let Some(mut e) = self.cumulative.get_mut(k.as_str()) {
                 e.value_mut().g = *v;
+            } else {
+                // First sight on this instance: hydrate the global base
+                // straight from the row, zero unpushed local delta — the
+                // same shape boot restore builds. This is the MI-019 fix:
+                // without hydration, a peer-created row refreshes nothing
+                // (get_mut misses) and the key's first request here judges
+                // quota from a 0 base.
+                self.restore_cumulative(k.clone(), *v);
             }
         }
         stats.pulled_windows = pulled_win.len();
