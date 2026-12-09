@@ -54,13 +54,17 @@ pub async fn begin_with_budget(
     match pool {
         Db::Pg(p) => {
             let mut tx = p.begin().await?;
-            let (pid, _): (i32, Option<String>) = sqlx::query_as(
-                "SELECT pg_backend_pid(), set_config('statement_timeout', $1, true)",
+            // `::bigint` 归一化后端类型：原生 PG 的 pg_backend_pid() 返回 INT4，
+            // 部分 PG 兼容库（GaussDB 系）返回 INT8——sqlx 按列类型 OID 严格
+            // 校验，i32 解码在后者上直接报 INT4/INT8 不兼容。统一加宽到
+            // INT8 按 i64 解码，pid 数值恒在 i32 范围内收窄无损。
+            let (pid, _): (i64, Option<String>) = sqlx::query_as(
+                "SELECT pg_backend_pid()::bigint, set_config('statement_timeout', $1, true)",
             )
             .bind(format!("{ms}ms"))
             .fetch_one(&mut *tx)
             .await?;
-            Ok((DbTransaction::Pg(tx), pid))
+            Ok((DbTransaction::Pg(tx), pid as i32))
         }
         Db::MySql {
             pool,
