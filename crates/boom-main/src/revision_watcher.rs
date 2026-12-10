@@ -31,16 +31,23 @@ use boom_state::registry::{heartbeat, InstanceInfo};
 /// process registered the same id) or deleted reports it instead of
 /// silently refreshing a row we no longer own — a duplicate identity is
 /// never silent.
-pub fn spawn_instance_heartbeat(state: AppState, mut shutdown: Receiver<()>) {
+///
+/// Returns the task handle: the shutdown sequence joins it before
+/// deregistering — an in-flight beat whose row vanished would re-INSERT it
+/// and undo the delete.
+pub fn spawn_instance_heartbeat(
+    state: AppState,
+    mut shutdown: Receiver<()>,
+) -> Option<tokio::task::JoinHandle<()>> {
     let Some(pool) = state.db_pool.clone() else {
-        return; // No DB — no cluster to be visible in.
+        return None; // No DB — no cluster to be visible in.
     };
     let info = {
         let server = &state.inner.load().config.server;
         InstanceInfo::current(&state.instance_id, &server.host, server.port)
     };
 
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let mut identity_lost = false;
         loop {
             match heartbeat(&pool, &info, None).await {
@@ -87,7 +94,7 @@ pub fn spawn_instance_heartbeat(state: AppState, mut shutdown: Receiver<()>) {
                 }
             }
         }
-    });
+    }))
 }
 
 /// Publish this instance's telemetry snapshot (counters only — no per-user
@@ -100,16 +107,23 @@ pub fn spawn_instance_heartbeat(state: AppState, mut shutdown: Receiver<()>) {
 ///
 /// Snapshot semantics: overwrite in place, no history — this is a
 /// dashboard view of "now", not an audit source.
-pub fn spawn_instance_telemetry(state: AppState, mut shutdown: Receiver<()>) {
+/// Handle returned for the same reason as [`spawn_instance_heartbeat`]: the
+/// shutdown sequence joins this task before deregistering, because a
+/// telemetry snapshot also piggybacks the pid-guarded heartbeat UPDATE and
+/// would re-INSERT a vanished row.
+pub fn spawn_instance_telemetry(
+    state: AppState,
+    mut shutdown: Receiver<()>,
+) -> Option<tokio::task::JoinHandle<()>> {
     let Some(pool) = state.db_pool.clone() else {
-        return; // No DB — no cluster to share telemetry with.
+        return None; // No DB — no cluster to share telemetry with.
     };
     let info = {
         let server = &state.inner.load().config.server;
         InstanceInfo::current(&state.instance_id, &server.host, server.port)
     };
 
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let mut identity_lost = false;
         loop {
             // base_min captured before snapshot_all(): buckets are
@@ -173,7 +187,7 @@ pub fn spawn_instance_telemetry(state: AppState, mut shutdown: Receiver<()>) {
                 }
             }
         }
-    });
+    }))
 }
 
 /// Merge the two in-flight views into the cross-instance wire snapshot.
