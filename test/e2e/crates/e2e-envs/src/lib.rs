@@ -49,6 +49,8 @@ pub struct EnvParams {
     pub schedule_policy: Option<String>,
     /// 压测台架：rate_limit 兜底关闭（见 config.rs）。
     pub rate_limit_disabled: bool,
+    /// 压测台架：deployment_health_check 节（回退矩阵用）。
+    pub health_check_yaml: Option<String>,
 }
 
 pub struct GatewayHandle {
@@ -166,6 +168,7 @@ pub async fn start_env(root: &std::path::Path, params: &EnvParams) -> anyhow::Re
                 rollback_targets_yaml: params.rollback_targets_yaml.clone(),
                 schedule_policy: params.schedule_policy.clone(),
                 rate_limit_disabled: params.rate_limit_disabled,
+                health_check_yaml: params.health_check_yaml.clone(),
             },
         )?;
         let log = run_root.join("logs").join(format!("{}.log", inst.name));

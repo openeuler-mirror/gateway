@@ -13,4 +13,6 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 e2e-envs = { workspace = true }
 e2e-impl = { workspace = true }
+e2e-tools = { workspace = true }
+serde_json = { workspace = true }
 libc = { workspace = true }

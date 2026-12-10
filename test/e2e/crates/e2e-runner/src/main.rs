@@ -55,6 +55,14 @@ enum Cmd {
         /// 负载持续时间（如 10m）；结束后保留环境看板直到 Ctrl+C
         #[arg(long, default_value = "10m")]
         duration: String,
+        /// 回退链场景矩阵模式：自动 seed rb-a→rb-b 跨模型目标后，依次跑
+        /// 五相位（基线 / stage1 救回 / stage2 救回 / 同池全灭 / 两级全灭），
+        /// 每相位注塑→压测→清注→快照回退计数器，出 markdown 报告。
+        #[arg(long, default_value_t = false)]
+        rollback_matrix: bool,
+        /// 矩阵模式单相位时长（默认 75s：8 相位合计约 10 分钟）
+        #[arg(long, default_value = "75s")]
+        phase_duration: String,
     },
 }
 
@@ -215,16 +223,37 @@ fn bind_check() -> anyhow::Result<()> {
     let ledger = scan_ledger(&e2e_root().join("cases"))?;
     let impls: Vec<&CaseEntry> = all_cases().into_iter().collect();
     let mut problems = Vec::new();
+    let mut warns = Vec::new();
 
     for m in &ledger {
         let implemented = impls.iter().any(|c| c.id == m.id);
-        let needs_impl = m.status == "automated" || m.status == "specified";
-        match (needs_impl, implemented) {
-            (true, false) => problems.push(format!("{}: status={} 但无实现", m.id, m.status)),
-            (false, true) => problems.push(format!(
-                "{}: status={} 未要求实现却已实现（应转 automated）",
-                m.id, m.status
+        match (m.status.as_str(), implemented) {
+            // automated 契约：状态声明已实现——缺实现是硬错（套件会漏跑）。
+            ("automated", false) => {
+                problems.push(format!("{}: status=automated 但无实现", m.id))
+            }
+            // specified 无实现 = 合法暂态（spec 先行 / 已知 bug 证据待产品定夺，
+            // 如 RB-013/014、MI-005/006/012）：warn 提示挂账，不计入失败——
+            // 否则真问题（automated 缺实现、孤儿 ID）被淹没在常红里。
+            ("specified", false) => warns.push(format!(
+                "{}: status=specified 无实现（挂账：spec 先行或 bug 证据待定夺）",
+                m.id
             )),
+            // specified 已有实现：该转 automated（套件才会跑到它）——同为 warn
+            // 而非硬错：转状态是文档动作，不阻塞当次校验。
+            ("specified", true) => warns.push(format!(
+                "{}: status=specified 已有实现（应转 automated）",
+                m.id
+            )),
+            // draft/未知状态 + 已实现：未声明却实现，硬错（防绕过台账）。
+            // 注意 ("automated", true)（正常态）必须先于此通配显式放行，
+            // 否则会被 (st, true) 吞掉误报。
+            ("automated", true) => {}
+            (st, true) => problems.push(format!(
+                "{}: status={} 未要求实现却已实现（应转 automated）",
+                m.id, st
+            )),
+            // draft/未知+未实现（纯 spec）：通过。
             _ => {}
         }
         if let Some(c) = impls.iter().find(|c| c.id == m.id) {
@@ -244,10 +273,14 @@ fn bind_check() -> anyhow::Result<()> {
 
     if problems.is_empty() {
         println!(
-            "bind-check 通过：台账 {} 条，实现 {} 条",
+            "bind-check 通过：台账 {} 条，实现 {} 条（warn {} 条）",
             ledger.len(),
-            impls.len()
+            impls.len(),
+            warns.len()
         );
+        for w in &warns {
+            println!("[warn] {w}");
+        }
         Ok(())
     } else {
         for p in &problems {
@@ -543,6 +576,7 @@ async fn start_group_env(
             _ => None,
         },
         rate_limit_disabled: false,
+        health_check_yaml: None,
     };
     e2e_envs::start_env(&root, &params).await
 }
@@ -679,6 +713,8 @@ async fn main() -> anyhow::Result<()> {
             concurrency,
             prompt_bytes,
             duration,
+            rollback_matrix,
+            phase_duration,
         } => {
             stress(StressArgs {
                 old,
@@ -687,6 +723,8 @@ async fn main() -> anyhow::Result<()> {
                 concurrency,
                 prompt_bytes,
                 duration,
+                rollback_matrix,
+                phase_duration,
             })
             .await
         }
@@ -714,6 +752,8 @@ struct StressArgs {
     concurrency: usize,
     prompt_bytes: usize,
     duration: String,
+    rollback_matrix: bool,
+    phase_duration: String,
 }
 
 /// 双网关 A/B 压测：同一 PG + 同一 mock，两网关各挂一份等量 bench 负载。
@@ -795,6 +835,11 @@ async fn stress(cmd: StressArgs) -> anyhow::Result<()> {
                 rollback_targets_yaml: None,
                 schedule_policy: Some("kvc_aware".to_string()),
                 rate_limit_disabled: true,
+                health_check_yaml: if cmd.rollback_matrix {
+                    Some(HEALTH_CHECK_YAML.to_string())
+                } else {
+                    None
+                },
             },
         )?;
         let log = run_root.join("logs").join(format!("{name}.log"));
@@ -826,8 +871,50 @@ async fn stress(cmd: StressArgs) -> anyhow::Result<()> {
         rollback_targets_yaml: None,
         schedule_policy: Some("kvc_aware".to_string()),
         rate_limit_disabled: true,
+        health_check_yaml: None,
     };
     e2e_envs::fixture::seed(&pg, &run_root, &params)?;
+
+    // 4.5 回退链场景矩阵（--rollback-matrix）：seed rb 模型组 + 八相位循环
+    if cmd.rollback_matrix {
+        run_rollback_matrix(
+            &cmd,
+            &run_root,
+            &pg,
+            mock_port,
+            gateways[1].1,
+            &master_key,
+            &mock_bin_path,
+        )
+        .await?;
+    }
+
+    // 4.6 矩阵模式自带完整报告：短路第 6 步的 A/B 内存对比负载（否则时长
+    // 翻倍、且 rb seed 已清理后 gw-old 陪跑无意义）。环境保留供看板观察，
+    // Ctrl+C 回收（与 A/B 模式一致的退出语义）。
+    if cmd.rollback_matrix {
+        let (old_port, new_port) = (gateways[0].1, gateways[1].1);
+        println!();
+        println!("════════════════════════════════════════════════════════");
+        println!("  矩阵完成。看板：http://127.0.0.1:{new_port}/dashboard → 系统压力页");
+        println!("  （旧版侧 http://127.0.0.1:{old_port}/dashboard 同样可见）");
+        println!("  登录 master key: {master_key}");
+        println!("  Ctrl+C 回收现场");
+        println!("════════════════════════════════════════════════════════");
+        let _ = tokio::signal::ctrl_c().await;
+        println!("[stress] Ctrl+C 收到，回收环境…");
+        for (_, _, _, gw) in &mut gateways {
+            let _ = gw.kill9();
+        }
+        let _ = mock_child.kill9();
+        pg.stop_immediate();
+        for (_, _, _, gw) in &mut gateways {
+            let _ = gw.try_wait().await;
+        }
+        let _ = mock_child.try_wait().await;
+        println!("[stress] 现场已回收（runs 目录保留日志：{}）", run_root.display());
+        return Ok(());
+    }
 
     // 5. 看板指引（两网关看板等价——共享 DB，全集群实例曲线）
     let (old_port, new_port) = (gateways[0].1, gateways[1].1);
@@ -908,5 +995,337 @@ async fn stress(cmd: StressArgs) -> anyhow::Result<()> {
         "[stress] 现场已回收（runs 目录保留日志：{}）",
         run_root.display()
     );
+    Ok(())
+}
+
+// ---------- rollback matrix（回退链场景矩阵压测） ----------
+
+fn parse_stress_duration(s: &str) -> anyhow::Result<u64> {
+    let (num, unit) = s.split_at(s.len().saturating_sub(1));
+    let n: u64 = num.parse().map_err(|_| anyhow::anyhow!("bad duration: {s}"))?;
+    Ok(match unit {
+        "s" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        _ => anyhow::bail!("duration unit must be s/m/h: {s}"),
+    })
+}
+
+/// 矩阵模式注入网关的健康检查节：探测打 /v1/models（mock 的 /health 在
+/// 根路径、api_base 带 /v1 前缀打不到——坑），阈值与间隔调小加速剧情。
+const HEALTH_CHECK_YAML: &str = "auto_offline_enabled: true\nauto_recovery_enabled: true\npath: /models\nfailure_threshold: 3\nrecovery_threshold: 2\noffline_check_interval_secs: 5\nrecovery_check_interval_secs: 5\nrequest_failure_auto_offline_enabled: true\nrequest_failure_threshold: 3";
+
+/// 相位内时间线动作：`(偏移秒, 动作, 参数)`。动作：inject=<实例>（500 注入
+/// 该实例所在 mock）、clear=<实例>、kill_mock=<c|hung>、start_mock=<c|hung>。
+struct RbPhase {
+    name: &'static str,
+    model: &'static str,
+    /// 相位全程生效的 500 注入实例
+    inject: &'static [&'static str],
+    /// 相位内时间线动作（偏移秒, 动作, 参数）
+    timeline: &'static [(u64, &'static str, &'static str)],
+    expect: &'static str,
+}
+
+/// 8 相位 × 75s ≈ 10 分钟：错误型（S1-S5，实例活着报错）+ 下线型（S6-S8）。
+const RB_PHASES: &[RbPhase] = &[
+    RbPhase { name: "S1-baseline", model: "kvc-model", inject: &[], timeline: &[], expect: "零触发全 200" },
+    RbPhase { name: "S2-stage1-rescue", model: "kvc-model", inject: &["a"], timeline: &[], expect: "~50% 触发 s1 救回全 200（tie 交替）" },
+    RbPhase { name: "S3-stage2-rescue", model: "rb-a", inject: &["c"], timeline: &[], expect: "~100% 触发 s2 跨模型救回全 200" },
+    RbPhase { name: "S4-pool-dead", model: "kvc-model", inject: &["a", "b"], timeline: &[], expect: "stage1 重试亦失败，无 s2 目标 → 全 5xx" },
+    RbPhase { name: "S5-all-dead", model: "rb-a", inject: &["c", "d"], timeline: &[], expect: "两级全灭 → 全 5xx（s2_error）" },
+    // ── 下线型故障 ──
+    RbPhase { name: "S6-offline-rescue-recover", model: "rb-a", inject: &[], timeline: &[(15, "kill_mock", "c"), (50, "start_mock", "c")], expect: "15s kill 专用 mock：连接拒绝 s2 救回；50s 重启：探测恢复流量回归" },
+    RbPhase { name: "S7-hung-timeout-offline", model: "rb-a2", inject: &[], timeline: &[], expect: "常挂 mock：先 3s 超时救回（p50 台阶），健康摘除后直连目标零触发" },
+    RbPhase { name: "S8-auth-offline-sawtooth", model: "kvc-model", inject: &[], timeline: &[(15, "inject401", "a"), (50, "clear", "a")], expect: "401 注入（鉴权故障）：救回→3 连败摘除静默→探测恢复→再摘除 锯齿；清注后稳定（500 不触发请求失败摘除——产品语义只认连接错/401/403）" },
+];
+
+#[derive(Default, Clone, Copy)]
+struct RbStats {
+    triggers: i64,
+    s1_success: i64,
+    s1_error: i64,
+    s1_no_candidate: i64,
+    s2_selected: i64,
+    s2_success: i64,
+    s2_error: i64,
+}
+
+async fn rb_stats(admin: &e2e_tools::AdminClient) -> anyhow::Result<RbStats> {
+    let (_, v) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+    let g = |k: &str| v.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
+    Ok(RbStats {
+        triggers: g("triggers"),
+        s1_success: g("s1_success"),
+        s1_error: g("s1_error"),
+        s1_no_candidate: g("s1_no_candidate"),
+        s2_selected: g("s2_selected"),
+        s2_success: g("s2_success"),
+        s2_error: g("s2_error"),
+    })
+}
+
+/// 等待 bench 进程自然退出（限时 phase + 90s，超时 kill9）
+async fn wait_bench(child: &mut e2e_tools::ManagedChild, secs: u64) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs + 90);
+    while tokio::time::Instant::now() < deadline {
+        if child.try_wait().await?.is_some() {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let _ = child.kill9();
+    anyhow::bail!("bench exceeded phase window")
+}
+
+/// 实例标签 → 所在 mock 的 base URL（a/b/d=主 mock，c=mock-c，e=mock-hung）
+fn mock_base_for(inst: &str, main: &str, mock_c: &str, hung: &str) -> String {
+    match inst {
+        "c" => mock_c.to_string(),
+        "e" => hung.to_string(),
+        _ => main.to_string(),
+    }
+}
+
+/// 重启专用 mock（同端口重绑，带重试：kill 后 socket 释放有竞态）
+async fn restart_mock(
+    child: &std::sync::Arc<tokio::sync::Mutex<e2e_tools::ManagedChild>>,
+    log: &Path,
+    bind: &str,
+    mock_bin: &str,
+) -> anyhow::Result<()> {
+    let mut guard = child.lock().await;
+    let _ = guard.kill9();
+    let _ = guard.try_wait().await;
+    for attempt in 0..5 {
+        match e2e_tools::ManagedChild::spawn("mock-restart", mock_bin, &["--bind", bind, "--min-chars", "64", "--max-chars", "64"], log, &[]) {
+            Ok(c) => {
+                *guard = c;
+                return Ok(());
+            }
+            Err(_) => {
+                eprintln!("[rb-matrix] mock rebind busy (attempt {attempt}), retry in 1s");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
+    anyhow::bail!("mock rebind failed after retries: {bind}")
+}
+
+async fn run_rollback_matrix(
+    cmd: &StressArgs,
+    run_root: &Path,
+    pg: &e2e_envs::postgres::PostgresInstance,
+    mock_port: u16,
+    gw_port: u16,
+    master_key: &str,
+    mock_bin: &Path,
+) -> anyhow::Result<()> {
+    let mock_bin_str = mock_bin.to_str().unwrap_or("mock-backend");
+    let main_mock = format!("http://127.0.0.1:{mock_port}");
+
+    // 0. 两个专用 mock：mock-c（rb-a 的后端，可 kill/重启=真下线）、
+    //    mock-hung（常挂 60s TTFT，rb-a2 的后端）。
+    let mc_port = e2e_envs::ports::alloc_tcp();
+    let mh_port = e2e_envs::ports::alloc_tcp();
+    let mc_log = run_root.join("logs").join("mock-c.log");
+    let mh_log = run_root.join("logs").join("mock-hung.log");
+    let mock_c: std::sync::Arc<tokio::sync::Mutex<e2e_tools::ManagedChild>> = std::sync::Arc::new(
+        tokio::sync::Mutex::new(
+            e2e_tools::ManagedChild::spawn("mock-c", mock_bin_str, &["--bind", &format!("127.0.0.1:{mc_port}"), "--min-chars", "64", "--max-chars", "64"], &mc_log, &[])?,
+        ),
+    );
+    let mut mock_hung = e2e_tools::ManagedChild::spawn(
+        "mock-hung",
+        mock_bin_str,
+        &["--bind", &format!("127.0.0.1:{mh_port}"), "--min-chars", "64", "--max-chars", "64", "--ttft-ms", "60000", "--response-delay-ms", "60000"],
+        &mh_log,
+        &[],
+    )?;
+    let mock_c_base = format!("http://127.0.0.1:{mc_port}");
+    let hung_base = format!("http://127.0.0.1:{mh_port}");
+    println!("[rb-matrix] 专用 mock：mock-c={mock_c_base}（rb-a 后端，可 kill）、mock-hung={hung_base}（常挂 60s）");
+
+    // 1. seed：rb-a→mock-c(实例c)、rb-b→主mock(实例d)、rb-a2→mock-hung(实例e, timeout=3s)
+    //    + 回退目标 rb-a→rb-b、rb-a2→rb-b + bump routing
+    let sql = format!(
+        r#"INSERT INTO boom_model_deployment (id, enabled, auto_disabled, model_name, litellm_model, api_key, api_base, headers, deployment_id, source, visibility)
+SELECT gen_random_uuid(), true, false, 'rb-a', litellm_model, api_key, '{mock_c_base}/v1', '{{"x-e2e-instance":"c"}}'::jsonb, gen_random_uuid(), 'db', visibility
+FROM boom_model_deployment WHERE model_name='kvc-model' LIMIT 1;
+INSERT INTO boom_model_deployment (id, enabled, auto_disabled, model_name, litellm_model, api_key, api_base, headers, deployment_id, source, visibility)
+SELECT gen_random_uuid(), true, false, 'rb-b', litellm_model, api_key, '{main_mock}/v1', '{{"x-e2e-instance":"d"}}'::jsonb, gen_random_uuid(), 'db', visibility
+FROM boom_model_deployment WHERE model_name='kvc-model' LIMIT 1;
+INSERT INTO boom_model_deployment (id, enabled, auto_disabled, model_name, litellm_model, api_key, api_base, headers, timeout, deployment_id, source, visibility)
+SELECT gen_random_uuid(), true, false, 'rb-a2', litellm_model, api_key, '{hung_base}/v1', '{{"x-e2e-instance":"e"}}'::jsonb, 3, gen_random_uuid(), 'db', visibility
+FROM boom_model_deployment WHERE model_name='kvc-model' LIMIT 1;
+INSERT INTO boom_model_rollback_target (model_name, target_model, priority) VALUES ('rb-a','rb-b',1), ('rb-a2','rb-b',1) ON CONFLICT DO NOTHING;
+INSERT INTO boom_config_revision (category, revision) VALUES ('routing', 1) ON CONFLICT (category) DO UPDATE SET revision = boom_config_revision.revision + 1;
+"#
+    );
+    let seed_path = run_root.join("configs").join("rb-seed.sql");
+    std::fs::write(&seed_path, &sql)?;
+    pg.psql_file(&seed_path)?;
+    println!("[rb-matrix] rb-a/rb-b/rb-a2 + 回退目标已 seed，routing 已 bump");
+
+    let admin = e2e_tools::AdminClient::login(&format!("http://127.0.0.1:{gw_port}"), master_key).await?;
+    // 红线 3：poll 对账直到三个模型在网关的模型列表可见（watcher 5s 轮询
+    // + 对账耗时；超时 = 3×interval + 余量 = 20s），不做固定 sleep 赌 SLA。
+    let want: Vec<String> = ["rb-a", "rb-b", "rb-a2"].iter().map(|s| s.to_string()).collect();
+    let admin_probe = admin.clone();
+    e2e_tools::poll::poll_until(
+        std::time::Duration::from_secs(20),
+        std::time::Duration::from_millis(500),
+        move || {
+            let admin = admin_probe.clone();
+            let want = want.clone();
+            Box::pin(async move {
+                // 响应是 {"models": [...]} 包裹对象（非顶层数组）。
+                let (_, v) = admin.get_json("/dashboard/api/admin/models").await?;
+                let names: Vec<String> = v
+                    .get("models")
+                    .and_then(|m| m.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| m.get("model_name").and_then(|x| x.as_str()))
+                            .map(|s| s.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let ok = want.iter().all(|w| names.contains(w));
+                Ok(ok.then_some(names))
+            })
+        },
+    )
+    .await?;
+    println!("[rb-matrix] 模型对账完成（rb-a/rb-b/rb-a2 已在路由视图）");
+    let phase_secs = parse_stress_duration(&cmd.phase_duration)?;
+    let bench_bin = cmd.bench.to_str().unwrap_or("bench-client");
+    let mc_log_arc = mc_log.clone();
+
+    let mut report = String::from("| 相位 | 模型 | sent | ok | 5xx | QPS | p50ms | p99ms | Δtrig | Δs1ok | Δs2ok | Δs1err | Δs2err | 预期 |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    println!("[rb-matrix] 开始：{} 相位 × {}（合计 ~{} 分钟）", RB_PHASES.len(), cmd.phase_duration, (RB_PHASES.len() as u64) * phase_secs / 60);
+
+    for phase in RB_PHASES {
+        let pre = rb_stats(&admin).await?;
+        // 相位全程注入
+        for inst in phase.inject {
+            let base = mock_base_for(inst, &main_mock, &mock_c_base, &hung_base);
+            e2e_tools::AdminClient::inject_fail(&base, inst, 1_000_000, 500, "rb-matrix-500").await?;
+        }
+        // 时间线动作执行器
+        let timeline_handles: Vec<_> = phase.timeline.iter().map(|(off, action, arg)| {
+            let off = *off;
+            let action = *action;
+            let arg = *arg;
+            let main_mock = main_mock.clone();
+            let mock_c_base = mock_c_base.clone();
+            let hung_base = hung_base.clone();
+            let mc_log = mc_log_arc.clone();
+            let mock_c_ref = mock_c.clone();
+            let mock_bin_str = mock_bin_str.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(off)).await;
+                match action {
+                    "inject" => {
+                        let base = mock_base_for(arg, &main_mock, &mock_c_base, &hung_base);
+                        let _ = e2e_tools::AdminClient::inject_fail(&base, arg, 1_000_000, 500, "rb-timeline-500").await;
+                    }
+                    "inject401" => {
+                        let base = mock_base_for(arg, &main_mock, &mock_c_base, &hung_base);
+                        let _ = e2e_tools::AdminClient::inject_fail(&base, arg, 1_000_000, 401, "{\"error\":{\"code\":\"authentication_error\",\"message\":\"rb-matrix injected 401\"}}").await;
+                    }
+                    "clear" => {
+                        let base = mock_base_for(arg, &main_mock, &mock_c_base, &hung_base);
+                        let _ = e2e_tools::AdminClient::inject_fail(&base, arg, 0, 500, "").await;
+                    }
+                    "kill_mock" => {
+                        let mut g = mock_c_ref.lock().await;
+                        let _ = g.kill9();
+                        let _ = g.try_wait().await;
+                    }
+                    "start_mock" => {
+                        let bind = format!("127.0.0.1:{}", mock_c_base.rsplit(':').next().unwrap_or("0"));
+                        let _ = restart_mock(&mock_c_ref, &mc_log, &bind, &mock_bin_str).await;
+                    }
+                    _ => {}
+                }
+            })
+        }).collect();
+
+        let report_path = run_root.join(format!("bench-{}.json", phase.name));
+        let args = vec![
+            "--target".to_string(), format!("http://127.0.0.1:{gw_port}"),
+            "--format".to_string(), "openai".to_string(),
+            "--keys".to_string(), e2e_envs::fixture::KEY_MAIN.to_string(),
+            "--model".to_string(), phase.model.to_string(),
+            "--mode".to_string(), format!("concurrent={}", cmd.concurrency),
+            "--prompt-min".to_string(), cmd.prompt_bytes.to_string(),
+            "--prompt-max".to_string(), cmd.prompt_bytes.to_string(),
+            "--stream".to_string(), "false".to_string(),
+            "--request-timeout-secs".to_string(), "30".to_string(),
+            "--duration".to_string(), cmd.phase_duration.clone(),
+            "--report".to_string(), report_path.to_string_lossy().to_string(),
+        ];
+        let arg_refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+        let log = run_root.join("logs").join(format!("bench-{}.log", phase.name));
+        let mut child = e2e_tools::ManagedChild::spawn(phase.name, bench_bin, &arg_refs, &log, &[])?;
+        wait_bench(&mut child, phase_secs).await?;
+        for h in timeline_handles {
+            let _ = h.await;
+        }
+        // 相位收尾清注
+        for inst in phase.inject {
+            let base = mock_base_for(inst, &main_mock, &mock_c_base, &hung_base);
+            let _ = e2e_tools::AdminClient::inject_fail(&base, inst, 0, 500, "").await;
+        }
+        let post = rb_stats(&admin).await?;
+        let d = |a: i64, b: i64| b - a;
+
+        let (sent, ok, err5, qps, p50, p99) = match std::fs::read_to_string(&report_path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        {
+            Some(v) => (
+                v["sent"].as_u64().unwrap_or(0),
+                v["ok"].as_u64().unwrap_or(0),
+                v["err_5xx"].as_u64().unwrap_or(0),
+                v["actual_qps"].as_f64().unwrap_or(0.0),
+                v["e2e"]["p50_us"].as_u64().unwrap_or(0) / 1000,
+                v["e2e"]["p99_us"].as_u64().unwrap_or(0) / 1000,
+            ),
+            None => (0, 0, 0, 0.0, 0, 0),
+        };
+        report.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {:.1} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            phase.name, phase.model, sent, ok, err5, qps, p50, p99,
+            d(pre.triggers, post.triggers), d(pre.s1_success, post.s1_success), d(pre.s2_success, post.s2_success),
+            d(pre.s1_error, post.s1_error), d(pre.s2_error, post.s2_error), phase.expect,
+        ));
+        println!(
+            "[rb-matrix] {}: sent={} ok={} 5xx={} qps={:.1} p50={}ms p99={}ms Δtrig={} Δs1ok={} Δs2ok={} Δs1err={} Δs2err={} Δs1nocand={} Δs2sel={}",
+            phase.name, sent, ok, err5, qps, p50, p99,
+            d(pre.triggers, post.triggers), d(pre.s1_success, post.s1_success), d(pre.s2_success, post.s2_success),
+            d(pre.s1_error, post.s1_error), d(pre.s2_error, post.s2_error),
+            d(pre.s1_no_candidate, post.s1_no_candidate), d(pre.s2_selected, post.s2_selected)
+        );
+    }
+
+    let _ = mock_hung.kill9();
+    let _ = mock_hung.try_wait().await;
+    let _ = mock_c.lock().await.kill9();
+    // 现场清理：删除 rb seed 行（部署 + 回退目标）。专用 mock 已杀，若留着
+    // rb-a/rb-a2 行，网关健康探测（本模式注入的 5s 检查节仍开着）会对死
+    // 端口连败 → auto-disable 告警噪音 + auto_disabled 脏状态。
+    let cleanup_sql = r#"DELETE FROM boom_model_rollback_target WHERE model_name IN ('rb-a','rb-a2');
+DELETE FROM boom_model_deployment WHERE model_name IN ('rb-a','rb-b','rb-a2');
+INSERT INTO boom_config_revision (category, revision) VALUES ('routing', 1) ON CONFLICT (category) DO UPDATE SET revision = boom_config_revision.revision + 1;"#;
+    let cleanup_path = run_root.join("configs").join("rb-cleanup.sql");
+    std::fs::write(&cleanup_path, cleanup_sql)?;
+    pg.psql_file(&cleanup_path)?;
+    println!("[rb-matrix] rb seed 已清理（部署/目标行删除 + routing bump）");
+
+    let report_path = run_root.join("report-rb-matrix.md");
+    std::fs::write(&report_path, format!("# 回退链场景矩阵压测\n\n负载：concurrent={} × {}B × {} × {} 相位\n\n{report}\n", cmd.concurrency, cmd.prompt_bytes, cmd.phase_duration, RB_PHASES.len()))?;
+    println!("[rb-matrix] 报告: {}", report_path.display());
     Ok(())
 }
