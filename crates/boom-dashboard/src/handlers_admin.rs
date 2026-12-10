@@ -3053,6 +3053,40 @@ pub struct CreateDeploymentRequest {
     pub model_info: Option<serde_json::Value>,
 }
 
+/// One row-level update in a batch commit. The deployment fields arrive
+/// flattened alongside `id` (target row) and `base_updated_at` — the
+/// `updated_at` value the editor captured when it loaded the row, used as
+/// the optimistic-lock baseline.
+#[derive(serde::Deserialize)]
+pub struct BatchDeploymentUpdate {
+    pub id: uuid::Uuid,
+    pub base_updated_at: Option<String>,
+    #[serde(flatten)]
+    pub req: CreateDeploymentRequest,
+}
+
+/// One row-level delete in a batch commit, with its optimistic-lock baseline.
+#[derive(serde::Deserialize)]
+pub struct BatchDeploymentDelete {
+    pub id: uuid::Uuid,
+    pub base_updated_at: Option<String>,
+}
+
+/// Body of `POST /dashboard/api/admin/models/batch-commit` — the two-phase
+/// (draft → atomic commit) editor's submit payload. All three lists are
+/// applied in ONE transaction: either the whole page of edits lands or
+/// nothing does (e.g. moving a deployment from model A to B can never
+/// half-apply).
+#[derive(serde::Deserialize)]
+pub struct BatchCommitRequest {
+    #[serde(default)]
+    pub updates: Vec<BatchDeploymentUpdate>,
+    #[serde(default)]
+    pub creates: Vec<CreateDeploymentRequest>,
+    #[serde(default)]
+    pub deletes: Vec<BatchDeploymentDelete>,
+}
+
 fn default_timeout() -> i64 {
     1200
 }
@@ -3255,6 +3289,57 @@ pub async fn delete_model(
     match reply_rx.await {
         Ok(Ok(value)) => Json(value).into_response(),
         Ok(Err(msg)) => Json(json!({"error": msg})).into_response(),
+        Err(_) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Admin command handler dropped reply",
+        )
+            .into_response(),
+    }
+}
+
+/// POST /dashboard/api/admin/models/batch-commit — apply a page of model
+/// deployment edits atomically (two-phase editor submit). Errors come back
+/// as `{error}` JSON; optimistic-lock conflicts use status 409 plus a
+/// `{conflict}` array so the front-end can offer keep-draft vs refresh.
+pub async fn batch_commit_models(
+    _session: AdminSession,
+    Extension(state): Extension<std::sync::Arc<DashboardState>>,
+    Json(req): Json<BatchCommitRequest>,
+) -> Response {
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+
+    if state
+        .admin_tx
+        .send(crate::state::AdminCommand::BatchCommitDeployments {
+            req,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Admin command handler unavailable",
+        )
+            .into_response();
+    }
+
+    match reply_rx.await {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(msg)) => {
+            // Structured conflict payload: "CONFLICT:" prefix + JSON array of
+            // stale rows, produced by the batch handler's optimistic check.
+            if let Some(detail) = msg.strip_prefix("CONFLICT:") {
+                let conflict: serde_json::Value =
+                    serde_json::from_str(detail).unwrap_or(serde_json::Value::Null);
+                return (
+                    axum::http::StatusCode::CONFLICT,
+                    Json(json!({"error": "concurrent modification detected", "conflict": conflict})),
+                )
+                    .into_response();
+            }
+            Json(json!({"error": msg})).into_response()
+        }
         Err(_) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             "Admin command handler dropped reply",

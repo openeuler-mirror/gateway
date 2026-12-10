@@ -4605,3 +4605,352 @@ details.cfg-advanced > .form-card-subtitle { margin-top: 10px; }
 }
 
 
+
+/* ── Model Manage (batch edit tab) ───────────────────── */
+.mg-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 10px 0 12px;
+}
+.mg-toolbar .mg-spacer { flex: 1; }
+.mg-changes {
+  font-size: 12px;
+  color: var(--fg-muted, #888);
+  margin-right: 4px;
+}
+.mg-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--accent, #4a8);
+  border-radius: 8px;
+  background: var(--accent-bg, rgba(74,136,136,.08));
+  font-size: 13px;
+}
+.mg-table { font-size: 13px; }
+.mg-table td { vertical-align: middle; }
+.mg-table input[type="text"],
+.mg-table input[type="number"],
+.mg-table input[type="password"],
+.mg-table select,
+.mg-table textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 3px 6px;
+  font-size: 12px;
+  font-family: var(--mono);
+  background: var(--bg, transparent);
+  color: var(--fg, inherit);
+  border: 1px solid transparent;
+  border-radius: 4px;
+}
+.mg-table input:hover, .mg-table select:hover, .mg-table textarea:hover { border-color: var(--border, #444); }
+.mg-table input:focus, .mg-table select:focus, .mg-table textarea:focus { border-color: var(--accent, #4a8); outline: none; }
+.mg-table input:disabled, .mg-table select:disabled, .mg-table textarea:disabled { opacity: .45; }
+
+.mg-row td { background: var(--surface); }
+.mg-row.grp-b td { background: var(--surface-2, var(--surface)); }
+/* Group bar: distinctive via STRUCTURE (frame + height + weight), not hue.
+   The whole bar is the expand/collapse click target (data-mg-act on the tr);
+   inner buttons carry their own closer acts. */
+.mg-group td {
+  background: var(--surface-2, var(--surface));
+  border-top: 2px solid var(--border, #333);
+  border-bottom: 2px solid var(--border, #333);
+  box-shadow: inset 0 0 0 1px var(--border, #333);
+  padding: 10px 12px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+}
+.mg-group .model-name { font-size: 14px; font-weight: 700; letter-spacing: .2px; }
+.mg-model-ic {
+  width: 20px;
+  height: 20px;
+  margin-right: 7px;
+  vertical-align: middle;
+  border-radius: 5px;
+  object-fit: contain;
+  flex: none;
+}
+.mg-group-sum { margin-left: 10px; color: var(--fg-muted, #888); font-size: 12px; font-weight: 400; }
+.mg-name-input {
+  font-size: 14px;
+  font-weight: 600;
+  background: transparent;
+  border: 1px dashed var(--border, #555);
+  border-radius: 6px;
+  padding: 3px 10px;
+  width: 220px;
+  color: var(--fg, #eee);
+  outline: none;
+}
+.mg-name-input:focus { border: 1px solid var(--accent, #4a90d9); }
+.mg-group .mg-add-inst { margin-left: 10px; }
+.mg-danger { color: var(--danger); font-weight: 600; }
+.mg-autodis { margin-left: 4px; cursor: help; }
+
+/* Pre-commit coloring — one unified system:
+   changed (amber) / new (green) / deleted (red). The control's own
+   background is the primary indicator (input fill / select fill /
+   checkbox ring); the cell or label gets a lighter tint of the same hue;
+   the collapsed group bar + chevron take the strongest tint so pending
+   edits stay visible when rows are folded away. */
+.mg-table input.mg-f-changed,
+.mg-table select.mg-f-changed,
+.mg-table textarea.mg-f-changed {
+  background: rgba(240,180,60,.18);
+  border-color: rgba(240,180,60,.55);
+}
+.mg-table input[type="checkbox"].mg-f-changed {
+  box-shadow: 0 0 0 2px rgba(240,180,60,.45);
+}
+.mg-td-changed { background: rgba(240,180,60,.08); }
+.mg-f.mg-td-changed { border-radius: 4px; padding: 3px 5px; margin: -3px -5px; }
+
+/* Enabled switch (replaces the checkbox in the first column) */
+.mg-en-sw {
+  display: inline-block;
+  width: 30px; height: 17px;
+  border-radius: 10px;
+  background: var(--surface3);
+  box-shadow: inset 0 0 0 1px var(--border);
+  padding: 2px;
+  border: none;
+  cursor: pointer;
+  vertical-align: middle;
+  transition: background var(--transition);
+}
+.mg-en-sw::before {
+  content: "";
+  display: block;
+  width: 13px; height: 13px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform var(--transition);
+}
+.mg-en-sw.on { background: var(--success); box-shadow: none; }
+.mg-en-sw.on::before { transform: translateX(13px); }
+.mg-en-sw:disabled { opacity: .45; cursor: default; }
+.mg-table .mg-en-sw.mg-f-changed { box-shadow: 0 0 0 2px rgba(240,180,60,.55); }
+
+/* Collapsed "⋯" button hint: colored while any more-panel field is pending */
+.mg-table .mg-more-btn.mg-f-changed {
+  background: rgba(240,180,60,.18);
+  border-color: rgba(240,180,60,.55);
+}
+
+/* allowed_teams picker — compact variant of the modal team-picker */
+.mg-teams-wrap { display: block; }
+.mg-teams-wrap .tp-display {
+  display: block;
+  padding: 4px 8px;
+  min-height: 26px;
+  font-size: 12px;
+}
+.mg-teams-wrap .tp-display.mg-f-changed {
+  background: rgba(240,180,60,.18);
+  border-color: rgba(240,180,60,.55);
+}
+.mg-row-deleted .mg-teams-wrap .tp-display { pointer-events: none; opacity: .45; }
+
+.mg-row-new td { background: var(--success-bg) !important; }
+.mg-row-new input, .mg-row-new select, .mg-row-new textarea { background: var(--success-bg); }
+.mg-row-deleted td { background: var(--danger-bg) !important; }
+.mg-row-deleted .mg-cell input, .mg-row-deleted .mg-cell select { text-decoration: line-through; }
+.mg-invalid { border: 1px solid var(--danger) !important; }
+
+/* group bar: pending-change state (survives collapse) */
+.mg-group.mg-group-dirty > td { background: rgba(240,180,60,.16); }
+.mg-group.mg-group-dirty .mg-model-ic { box-shadow: 0 0 0 2px #e8a23d; }
+.mg-group.mg-group-fresh > td { background: var(--success-bg); }
+.mg-group.mg-group-fresh .mg-model-ic { box-shadow: 0 0 0 2px var(--success); }
+.mg-group.mg-group-dying > td { background: var(--danger-bg); }
+.mg-group.mg-group-dying .mg-model-ic { box-shadow: 0 0 0 2px var(--danger); }
+.mg-dirty-badge {
+  display: inline-block;
+  min-width: 18px;
+  padding: 1px 6px;
+  margin-left: 8px;
+  border-radius: 9px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: #2b2313;
+  background: #e8a23d;
+}
+.mg-group.mg-group-fresh .mg-dirty-badge { background: var(--success); color: #fff; }
+.mg-group.mg-group-dying .mg-dirty-badge { background: var(--danger); color: #fff; }
+.mg-group-sum { transition: none; }
+
+/* api_key cell: input + env checkbox side by side */
+.mg-key-cell { display: flex; align-items: center; gap: 6px; }
+.mg-key-cell > input { flex: 1; min-width: 0; }
+.mg-env {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  color: var(--fg-muted, #888);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+.mg-env.mg-td-changed { padding: 2px 4px; margin: 0; }
+
+.mg-more td { padding: 8px 12px 12px; }
+.mg-more-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px 14px;
+  padding: 10px;
+  border: 1px dashed var(--border, #333);
+  border-radius: 8px;
+}
+.mg-f { display: flex; flex-direction: column; gap: 3px; font-size: 11px; }
+.mg-f > span { color: var(--fg-muted, #888); }
+.mg-f textarea { resize: vertical; }
+.mg-f-check { flex-direction: row; align-items: center; gap: 8px; }
+.mg-f-check > span { order: 2; }
+.mg-f-json { grid-column: span 2; }
+.mg-actions { white-space: nowrap; text-align: center; }
+
+/* preview / conflict overlay */
+.mg-overlay {
+  position: fixed; inset: 0; z-index: 1000;
+  background: rgba(0,0,0,.55);
+  display: flex; align-items: center; justify-content: center;
+}
+.mg-overlay-panel {
+  background: var(--surface, #222);
+  color: var(--fg, inherit);
+  border: 1px solid var(--border, #333);
+  border-radius: 12px;
+  padding: 18px 22px;
+  max-width: 720px; width: min(92vw, 720px);
+  max-height: 80vh; display: flex; flex-direction: column;
+  box-shadow: 0 12px 40px rgba(0,0,0,.4);
+}
+.mg-overlay-panel h3 { margin: 0 0 10px; font-size: 15px; }
+.mg-overlay-panel p { font-size: 12px; color: var(--fg-muted, #888); }
+.mg-diff-list { overflow: auto; margin: 8px 0; }
+.mg-diff { padding: 6px 8px; border-radius: 6px; margin-bottom: 6px; font-size: 12px; }
+.mg-diff-upd { background: rgba(240,180,60,.10); }
+.mg-diff-new { background: var(--success-bg); }
+.mg-diff-del { background: var(--danger-bg); }
+.mg-diff-line { font-family: var(--mono); font-size: 11px; margin: 2px 0 2px 12px; }
+.mg-diff-field { color: var(--fg-muted, #888); }
+.mg-diff s { opacity: .55; }
+.mg-diff-sub { color: var(--fg-muted, #888); font-size: 11px; }
+.mg-overlay-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 10px; }
+
+/* ── Deployment topology popup (read-only mind map) ── */
+/* Inner shell inside .mg-overlay (the backdrop + centering come from there) */
+.mg-topo-panel {
+  width: 100%; height: 100%;
+  display: flex; align-items: center; justify-content: center;
+}
+.mg-topo-box {
+  background: var(--surface, #1e1e1e);
+  border: 1px solid var(--border, #333);
+  border-radius: 12px;
+  box-shadow: 0 12px 40px rgba(0,0,0,.4);
+  width: min(94vw, 1440px);
+  height: min(88vh, 920px);
+  display: flex; flex-direction: column;
+  overflow: hidden;
+}
+.mg-topo-head {
+  display: flex; align-items: center; gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border, #333);
+}
+.mg-topo-head h3 { margin: 0; font-size: 15px; flex: 1; }
+.mg-topo-zoomctl { display: flex; align-items: center; gap: 6px; }
+.mg-topo-zoomctl .mg-topo-pct { font-size: 12px; color: var(--fg-muted, #888); min-width: 44px; text-align: center; }
+.mg-topo-canvas {
+  flex: 1;
+  overflow: hidden;
+  position: relative;
+  cursor: grab;
+  background:
+    radial-gradient(circle, var(--border, #333) 1px, transparent 1px) 0 0 / 24px 24px;
+}
+.mg-topo-canvas.grabbing { cursor: grabbing; }
+.mg-topo-inner { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+.mg-topo-inner svg.mg-topo-edges { position: absolute; top: 0; left: 0; overflow: visible; }
+.mg-topo-e { stroke: var(--fg-muted, #888); stroke-opacity: .55; stroke-width: 1.5; fill: none; }
+.mg-topo-rb { stroke: #e8a23d; stroke-width: 1.5; stroke-dasharray: 6 4; fill: none; }
+text.mg-topo-rblabel { fill: #e8a23d; font-size: 10px; }
+.mg-topo-node {
+  position: absolute;
+  display: flex; align-items: center; gap: 8px;
+  background: var(--surface-2, var(--surface, #262626));
+  border: 1px solid var(--border, #333);
+  border-radius: 8px;
+  padding: 8px 12px;
+  box-sizing: border-box;
+}
+.mg-topo-root {
+  background: var(--accent-bg, rgba(74,144,217,.15));
+  border: 2px solid var(--accent, #4a90d9);
+  font-weight: 700;
+}
+.mg-topo-mname { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mg-topo-msub { font-size: 11px; color: var(--fg-muted, #888); white-space: nowrap; }
+.mg-topo-alias {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 8px;
+  background: var(--surface3, #333);
+  color: var(--fg-muted, #aaa);
+  white-space: nowrap;
+}
+.mg-topo-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; flex: none; }
+.mg-topo-dot.ok { background: var(--success, #3aa657); }
+.mg-topo-dot.off { background: var(--fg-muted, #666); }
+.mg-topo-dot.auto { background: #e8a23d; }
+.mg-topo-tag {
+  font-size: 10px; padding: 1px 6px; border-radius: 7px; margin-left: auto;
+  background: var(--surface3, #333); color: var(--fg-muted, #aaa); white-space: nowrap;
+}
+.mg-topo-tag-auto { color: #e8a23d; }
+.mg-topo-itext { min-width: 0; overflow: hidden; }
+.mg-topo-iname {
+  font-size: 12.5px; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mg-topo-isub {
+  font-size: 11px; color: var(--fg-muted, #888);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mg-topo-iurl {
+  font-family: var(--mono, monospace);
+  font-size: 10px; color: var(--fg-muted, #888);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mg-topo-mtext { min-width: 0; overflow: hidden; }
+.mg-topo-legend {
+  position: absolute; left: 14px; bottom: 12px;
+  display: flex; align-items: center; gap: 14px;
+  font-size: 11px; color: var(--fg-muted, #888);
+  background: var(--surface, #1e1e1e);
+  border: 1px solid var(--border, #333);
+  border-radius: 8px;
+  padding: 6px 12px;
+  pointer-events: none;
+}
+.mg-topo-legend .mg-topo-lg-line {
+  display: inline-block; width: 22px; height: 0;
+  border-top: 1.5px solid var(--fg-muted, #888); opacity: .8; margin-right: 5px;
+  vertical-align: middle;
+}
+.mg-topo-legend .mg-topo-lg-rb {
+  display: inline-block; width: 22px; height: 0;
+  border-top: 1.5px dashed #e8a23d; margin-right: 5px;
+  vertical-align: middle;
+}

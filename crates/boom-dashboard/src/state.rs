@@ -43,6 +43,16 @@ pub enum AdminCommand {
         id: Uuid,
         reply: oneshot::Sender<Result<Value, String>>,
     },
+    /// Atomic batch commit for the model-manage editor (two-phase submit):
+    /// updates / creates / deletes land in ONE transaction with an
+    /// optimistic-lock check against each row's `base_updated_at`. Boom-main
+    /// owns validation, the transaction, the in-memory activation, and the
+    /// single revision bump. Conflict replies use the "CONFLICT:" + JSON
+    /// string encoding so the dashboard layer can surface 409.
+    BatchCommitDeployments {
+        req: crate::handlers_admin::BatchCommitRequest,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
     /// Set or clear a model's cross-model rollback target
     /// (`boom_model_rollback_target`, one row per model — design §3.2).
     /// Validation and the write are owned by boom-main: the target must be a

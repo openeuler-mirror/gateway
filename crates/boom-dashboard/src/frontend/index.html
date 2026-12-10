@@ -569,6 +569,11 @@
                 <button class="btn-small btn-primary" id="btn-new-model" data-i18n="models.add">+ Add Model</button>
               </div>
             </div>
+            <div class="an-subtabs" id="models-subtabs">
+              <button class="an-subtab" data-mpage="deployments" data-i18n="models.tab.deployments">Deployments</button>
+              <button class="an-subtab" data-mpage="manage" data-i18n="models.tab.manage">Model Manage</button>
+            </div>
+            <div id="models-deployments-pane">
             <div class="filter-row" id="models-filter-row">
               <input type="text" id="models-filter-search" class="search-input" data-i18n-ph="models.filter.search_ph" placeholder="Search model or deployment ID...">
               <select id="models-filter-vendor" class="search-input" data-i18n-title="models.filter.vendor" title="Vendor">
@@ -583,6 +588,26 @@
               <span class="filter-count" id="models-filter-count"></span>
             </div>
             <div id="models-table-wrap"><p class="loading" data-i18n="common.loading">Loading...</p></div>
+            </div>
+            <div id="models-manage-pane" hidden>
+              <div class="mg-toolbar">
+                <input type="text" id="mg-search" class="search-input" data-i18n-ph="models.mg.search_ph" placeholder="Filter by model name...">
+                <button class="btn-small" id="mg-expand-all" data-i18n="models.mg.expand_all">Expand All</button>
+                <button class="btn-small" id="mg-collapse-all" data-i18n="models.mg.collapse_all">Collapse All</button>
+                <button class="btn-small" id="mg-add-model" data-i18n="models.mg.add_model">+ New Model</button>
+                <button class="btn-small" id="mg-topo" data-i18n="models.mg.topology">Topology</button>
+                <button class="btn-small" id="mg-export-csv" data-i18n="models.mg.export_csv">Export CSV</button>
+                <button class="btn-small" id="mg-import-csv" data-i18n="models.mg.import_csv">Import CSV</button>
+                <input type="file" id="mg-import-file" accept=".csv,text/csv" hidden>
+                <span class="mg-spacer"></span>
+                <span class="mg-changes" id="mg-changes"></span>
+                <button class="btn-small" id="mg-discard" data-i18n="models.mg.discard">Discard</button>
+                <button class="btn-small" id="mg-preview" data-i18n="models.mg.preview">Preview Changes</button>
+                <button class="btn-small btn-primary" id="mg-commit" data-i18n="models.mg.commit" disabled>Commit</button>
+              </div>
+              <div id="mg-banner" class="mg-banner" hidden></div>
+              <div id="mg-table-wrap"><p class="loading" data-i18n="common.loading">Loading...</p></div>
+            </div>
           </section>
 
           <!-- Plans Section -->

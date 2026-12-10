@@ -1191,8 +1191,8 @@ impl DeploymentStore {
     /// - MySQL：id 由客户端生成（v4，与 PG `gen_random_uuid()` 等熵）并
     ///   显式插入 id 列——`LAST_INSERT_ID()` 只对 AUTO_INCREMENT 列有效，
     ///   `BINARY(16)` 主键恒返 0，无法反查。
-    async fn insert_and_fetch_id(
-        pool: &boom_db::DbPool,
+    async fn insert_and_fetch_id<E: boom_db::BiExec>(
+        mut conn: E,
         input: &DeploymentInput,
         source: &'static str,
     ) -> Result<uuid::Uuid, DbError> {
@@ -1200,7 +1200,7 @@ impl DeploymentStore {
             Some(d) if !d.is_empty() => d.clone(),
             _ => uuid::Uuid::new_v4().to_string(),
         };
-        match pool.dialect() {
+        match conn.dialect() {
             Dialect::Pg => {
                 let (id,) = qa::<(uuid::Uuid,)>(deployment_insert_sql(source, Dialect::Pg))
                     .bind(&input.model_name)
@@ -1236,13 +1236,12 @@ impl DeploymentStore {
                     .bind(input.max_context_tokens)
                     .bind(&input.request_defaults)
                     .bind(input.inflight_scope.unwrap_or_default().as_str())
-                    .fetch_one(pool)
+                    .fetch_one(&mut conn)
                     .await?;
                 Ok(id)
             }
             Dialect::MySql => {
                 let id = uuid::Uuid::new_v4();
-                let mut conn = pool.acquire().await?;
                 q(deployment_insert_sql(source, Dialect::MySql))
                     .bind(id)
                     .bind(&input.model_name)
@@ -1298,6 +1297,62 @@ impl DeploymentStore {
         .fetch_optional(&mut conn)
         .await?;
         Ok(defaults.map(|defaults| defaults.0))
+    }
+
+    /// Transaction-scoped insert for the batch-commit path: the caller owns
+    /// the transaction (atomic multi-row commit) and the revision bump.
+    pub async fn create_db_tx<E: boom_db::BiExec>(
+        conn: E,
+        input: &DeploymentInput,
+    ) -> Result<uuid::Uuid, DbError> {
+        Self::insert_and_fetch_id(conn, input, "db").await
+    }
+
+    /// Transaction-scoped delete (FOR UPDATE + DELETE) for the batch-commit
+    /// path. No revision bump — the batch caller bumps once after commit.
+    /// Returns (model_name, deployment_id) of the deleted row.
+    pub async fn delete_db_tx<E: boom_db::BiExec>(
+        mut conn: E,
+        id: uuid::Uuid,
+    ) -> Result<Option<(String, Option<String>)>, DbError> {
+        let info: Option<(String, Option<String>)> = qa::<(String, Option<String>)>(
+            "SELECT model_name, deployment_id FROM boom_model_deployment WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut conn)
+        .await?;
+        let (model_name, deployment_id) = match info {
+            Some(t) => t,
+            None => return Ok(None),
+        };
+        q("DELETE FROM boom_model_deployment WHERE id = $1")
+            .bind(id)
+            .execute(&mut conn)
+            .await?;
+        Ok(Some((model_name, deployment_id)))
+    }
+
+    /// Lock one row (FOR UPDATE) and read its identity + updated_at — the
+    /// batch-commit optimistic-lock pre-check. The caller compares the
+    /// returned timestamp (serialized the same way `list_models` does)
+    /// against the baseline the editor captured, inside the same
+    /// transaction that will perform the writes, so the check is race-free
+    /// against concurrent editors.
+    pub async fn lock_row_for_batch<E: boom_db::BiExec>(
+        mut conn: E,
+        id: uuid::Uuid,
+    ) -> Result<Option<(String, Option<String>, Option<String>)>, DbError> {
+        let row: Option<(
+            String,
+            Option<String>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        )> = qa::<(String, Option<String>, Option<chrono::DateTime<chrono::Utc>>)>(
+            "SELECT model_name, deployment_id, updated_at FROM boom_model_deployment WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut conn)
+        .await?;
+        Ok(row.map(|(m, d, u)| (m, d, u.map(|t| t.to_string()))))
     }
 
     /// Update a deployment in DB by ID. Returns the row's previous

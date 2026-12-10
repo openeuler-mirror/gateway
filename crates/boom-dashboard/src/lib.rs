@@ -130,6 +130,10 @@ pub fn build_router<S: Clone + Send + Sync + 'static>(state: DashboardState) -> 
             "/dashboard/api/admin/models/import-from-yaml",
             post(handlers_admin::import_models_from_yaml),
         )
+        .route(
+            "/dashboard/api/admin/models/batch-commit",
+            post(handlers_admin::batch_commit_models),
+        )
         // Admin — Model alias CRUD (new).
         .route(
             "/dashboard/api/admin/aliases",
