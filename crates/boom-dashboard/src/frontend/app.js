@@ -11337,6 +11337,8 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
       if (instanceId) params.set("instance_id", instanceId);
       const data = await api("/admin/prompt-log/entry/" + encodeURIComponent(requestId) + (params.toString() ? "?" + params : ""));
       const containerId = "plj-" + Date.now();
+      // Serialize once — the Raw view and the download button share it.
+      const rawJson = JSON.stringify(data, null, 2);
       showModal(
         '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">' +
         '<h3 style="margin:0">' + t("logs.detail_title") + '</h3>' +
@@ -11344,9 +11346,10 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
         '<button class="btn-small" id="' + containerId + '-collapse">' + t("action.collapse_all") + '</button>' +
         '<button class="btn-small" id="' + containerId + '-expand">' + t("action.expand_all") + '</button>' +
         '<button class="btn-small" id="' + containerId + '-raw">' + t("action.raw_json") + '</button>' +
+        '<button class="btn-small" id="' + containerId + '-download">' + t("action.download") + '</button>' +
         '</div></div>' +
         '<div id="' + containerId + '" style="max-height:72vh;overflow:auto;background:var(--surface2);color:var(--text);padding:16px;border-radius:8px;font-size:13px;line-height:1.5;font-family:var(--mono)"></div>' +
-        '<pre id="' + containerId + '-rawpre" style="display:none;max-height:72vh;overflow:auto;background:var(--surface2);color:var(--text);padding:16px;border-radius:8px;font-size:13px;line-height:1.5;white-space:pre-wrap;word-break:break-word;font-family:var(--mono)">' + esc(JSON.stringify(data, null, 2)) + '</pre>',
+        '<pre id="' + containerId + '-rawpre" style="display:none;max-height:72vh;overflow:auto;background:var(--surface2);color:var(--text);padding:16px;border-radius:8px;font-size:13px;line-height:1.5;white-space:pre-wrap;word-break:break-word;font-family:var(--mono)">' + esc(rawJson) + '</pre>',
         { wide: true }
       );
       const tree = document.getElementById(containerId);
@@ -11363,6 +11366,17 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
         rawPre.style.display = showing ? "none" : "block";
         tree.style.display = showing ? "block" : "none";
         e.target.textContent = showing ? t("action.raw_json") : t("action.tree_view");
+      };
+      document.getElementById(containerId + "-download").onclick = () => {
+        const blob = new Blob([rawJson], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "prompt-log-" + requestId + ".json";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
       };
     } catch (err) {
       showModal('<div style="padding:20px;color:var(--danger)">' + t("logs.failed_prompt", { message: esc(err.message) }) + '</div>', { wide: true });
