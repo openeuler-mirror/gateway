@@ -987,6 +987,44 @@ pub enum PlanType {
     Team,
 }
 
+/// Scope for a model deployment's `max_inflight_queue_len` limit.
+///
+/// - `PerNode` (default): `max_inflight_queue_len` applies to each gateway
+///   instance independently (legacy behavior).
+/// - `Cluster`: `max_inflight_queue_len` represents the cluster-wide total;
+///   each live gateway instance automatically derives its deterministic local
+///   share from the active cluster membership in `boom_instance_state`.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize, Hash, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum InflightScope {
+    #[default]
+    PerNode,
+    Cluster,
+}
+
+impl InflightScope {
+    pub const PER_NODE_STR: &'static str = "per_node";
+    pub const CLUSTER_STR: &'static str = "cluster";
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            InflightScope::PerNode => Self::PER_NODE_STR,
+            InflightScope::Cluster => Self::CLUSTER_STR,
+        }
+    }
+
+    pub fn parse_strict(s: &str) -> Option<Self> {
+        match s.trim() {
+            "per_node" => Some(InflightScope::PerNode),
+            "cluster" => Some(InflightScope::Cluster),
+            _ => None,
+        }
+    }
+
+    pub fn from_db_str(s: Option<&str>) -> Self {
+        s.and_then(Self::parse_strict).unwrap_or_default()
+    }
+}
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub struct RateLimitKey {
     pub key_hash: String,

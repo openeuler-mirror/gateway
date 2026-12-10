@@ -3024,6 +3024,9 @@ pub struct CreateDeploymentRequest {
     /// Max concurrent in-flight requests (flow control, 0 = no limit).
     #[serde(default)]
     pub max_inflight_queue_len: Option<i32>,
+    /// Scope for `max_inflight_queue_len`: "per_node" (default) | "cluster".
+    #[serde(default)]
+    pub inflight_scope: Option<String>,
     /// Max total input context chars across in-flight requests (flow control, 0 = no limit).
     #[serde(default)]
     pub max_context_len: Option<i64>,
@@ -3116,6 +3119,7 @@ pub async fn list_models(
                 "deployment_id": r.deployment_id,
                 "quota_count_ratio": r.quota_count_ratio.unwrap_or(1),
                 "max_inflight_queue_len": r.max_inflight_queue_len,
+                "inflight_scope": r.inflight_scope.clone().unwrap_or_else(|| "per_node".to_string()),
                 "max_context_len": r.max_context_len,
                 "max_context_tokens": r.max_context_tokens,
                 "client_type_header": r.client_type_header.unwrap_or(false),
@@ -4465,6 +4469,8 @@ pub async fn get_inflight_stats(
                 "fc_queue": fc.waiters + fc.vip_waiters,
                 "in_reqs": fc.current_inflight,
                 "in_reqs_max": fc.max_inflight,
+                "in_reqs_configured_max": fc.configured_max_inflight,
+                "inflight_scope": fc.inflight_scope.as_str(),
                 "in_context": fc.current_context,
                 "in_context_max": fc.max_context,
                 "queued_keys": queued_keys,
@@ -4489,6 +4495,8 @@ pub async fn get_inflight_stats(
                 "fc_queue": 0,
                 "in_reqs": d.inflight_requests,
                 "in_reqs_max": 0,
+                "in_reqs_configured_max": 0,
+                "inflight_scope": "per_node",
                 "in_context": d.inflight_input_chars,
                 "in_context_max": 0,
                 "queued_keys": [],
@@ -4516,6 +4524,8 @@ pub async fn get_inflight_stats(
                             "fc_queue": 0,
                             "in_reqs": 0,
                             "in_reqs_max": 0,
+                            "in_reqs_configured_max": 0,
+                            "inflight_scope": "per_node",
                             "in_context": 0,
                             "in_context_max": 0,
                             "queued_keys": [],
@@ -4584,6 +4594,7 @@ pub async fn get_inflight_stats(
         "deployments": result,
         "peers": peers,
         "self_instance_id": &*state.instance_id,
+        "cluster_nodes": state.flow_controller.cluster_topology().0,
     }))
     .into_response()
 }

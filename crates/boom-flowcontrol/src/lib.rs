@@ -1,4 +1,5 @@
 use boom_core::DeploymentQueueInfo;
+pub use boom_core::InflightScope;
 use dashmap::DashMap;
 use futures::Stream;
 use std::collections::VecDeque;
@@ -14,10 +15,13 @@ use std::time::{Duration, Instant};
 /// Per-deployment flow control configuration.
 #[derive(Debug, Clone, Default)]
 pub struct FlowControlConfig {
-    /// Max concurrent in-flight requests. 0 = unlimited.
+    /// Configured max concurrent in-flight requests. 0 = unlimited.
+    /// Interpreted according to `inflight_scope`.
     pub max_inflight: u32,
     /// Max total input context chars across all in-flight requests. 0 = unlimited.
     pub max_context: u64,
+    /// Whether `max_inflight` applies per gateway node or as a cluster-wide total.
+    pub inflight_scope: InflightScope,
 }
 
 /// Snapshot of a single deployment's flow control state.
@@ -28,8 +32,67 @@ pub struct FlowControlStat {
     pub current_context: u64,
     pub waiters: usize,
     pub vip_waiters: usize,
+    /// Effective local max concurrent in-flight requests on this instance.
     pub max_inflight: u32,
+    /// Configured max_inflight before cluster splitting.
+    pub configured_max_inflight: u32,
+    /// Scope used to derive `max_inflight` from `configured_max_inflight`.
+    pub inflight_scope: InflightScope,
     pub max_context: u64,
+}
+
+/// Compute the effective local `max_inflight` limit for this gateway instance.
+///
+/// - `PerNode`, `configured == 0` (unlimited), or `total_nodes <= 1`: returns
+///   `configured` unchanged.
+/// - `Cluster` with `configured > 0` and `total_nodes > 1`: splits `configured`
+///   deterministically across `total_nodes`, giving `+1` to the lowest-ranked
+///   instances (`self_rank < configured % total_nodes`). Always clamps to at
+///   least `1` so a positive configured cap never degrades to `0` (unlimited)
+///   and never starves traffic hashed to higher-ranked instances when
+///   `configured < total_nodes`.
+pub fn compute_local_inflight(
+    configured: u32,
+    scope: InflightScope,
+    total_nodes: usize,
+    self_rank: usize,
+) -> u32 {
+    if scope == InflightScope::PerNode || configured == 0 || total_nodes <= 1 {
+        return configured;
+    }
+    let n = total_nodes as u64;
+    let g = configured as u64;
+    let base = g / n;
+    let rem = g % n;
+    let extra = if (self_rank as u64) < rem { 1 } else { 0 };
+    (base + extra).max(1).min(u32::MAX as u64) as u32
+}
+
+/// Derive `(total_nodes, self_rank)` deterministically from the set of live
+/// instance IDs reported by `boom_state::registry::live_instances`.
+///
+/// Guarantees `self_id` is included, deduplicates, and sorts lexicographically
+/// so every node in the cluster computes the same partition independently.
+pub fn resolve_cluster_topology(
+    live_instance_ids: &[String],
+    self_id: &str,
+) -> (usize, usize) {
+    let mut ids: Vec<&str> = live_instance_ids
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !self_id.is_empty() {
+        ids.push(self_id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return (1, 0);
+    }
+    let total = ids.len();
+    let rank = ids.binary_search(&self_id).unwrap_or(0);
+    (total, rank)
 }
 
 /// Error returned when flow control acquire fails.
@@ -148,7 +211,12 @@ pub enum UserRequestStage {
 /// `dispatched == true` means in-flight; `dispatched == false` means waiting.
 /// This makes counter leaks structurally impossible.
 struct SlotInner {
+    /// Effective local max concurrent in-flight requests. 0 = unlimited.
     max_inflight: u32,
+    /// Configured max_inflight before cluster splitting.
+    configured_max_inflight: u32,
+    /// Scope governing whether `configured_max_inflight` is split across nodes.
+    inflight_scope: InflightScope,
     max_context: u64,
     vip_queue: VecDeque<QueuedRequest>,
     normal_queue: VecDeque<QueuedRequest>,
@@ -349,6 +417,9 @@ pub struct FlowController {
     /// Reverse index: key_hash → list of (deployment_id, request_id).
     /// Enables O(K) lookup in get_key_request_status.
     key_index: Arc<DashMap<String, Vec<KeyRequestRef>>>,
+    /// Active cluster membership `(total_nodes, self_rank)`, updated by the
+    /// instance registry watcher in `boom-main`. Defaults to `(1, 0)`.
+    topology: std::sync::RwLock<(usize, usize)>,
 }
 
 impl FlowController {
@@ -356,7 +427,55 @@ impl FlowController {
         Self {
             slots: Arc::new(DashMap::new()),
             key_index: Arc::new(DashMap::new()),
+            topology: std::sync::RwLock::new((1, 0)),
         }
+    }
+
+    /// Current `(total_nodes, self_rank)` view used for `InflightScope::Cluster`
+    /// local quota computation.
+    pub fn cluster_topology(&self) -> (usize, usize) {
+        *self.topology.read().unwrap()
+    }
+
+    /// Update the active cluster topology and recompute effective local limits
+    /// for every `InflightScope::Cluster` slot.
+    ///
+    /// Returns `true` if `(total_nodes, self_rank)` changed. When a slot's
+    /// effective limit increases (e.g. after a peer instance scales down),
+    /// queued waiters are dispatched immediately.
+    pub fn update_cluster_topology(&self, live_instance_ids: &[String], self_id: &str) -> bool {
+        let new_topo = resolve_cluster_topology(live_instance_ids, self_id);
+        // Hold the write lock across the slot sweep (lock order: topology ->
+        // slots -> slot.inner; hot-path acquire/drop never touch topology).
+        // This serializes topology updates against concurrent `ensure_slot`
+        // calls so a stale topology snapshot can never be written back after
+        // a topology change.
+        let mut topo = self.topology.write().unwrap();
+        if *topo == new_topo {
+            return false;
+        }
+        *topo = new_topo;
+        let (total_nodes, self_rank) = new_topo;
+        for entry in self.slots.iter() {
+            let mut inner = entry.value().inner.lock().unwrap();
+            if inner.inflight_scope != InflightScope::Cluster {
+                continue;
+            }
+            let effective = compute_local_inflight(
+                inner.configured_max_inflight,
+                inner.inflight_scope,
+                total_nodes,
+                self_rank,
+            );
+            let prev = inner.max_inflight;
+            if effective != prev {
+                inner.max_inflight = effective;
+                if effective == 0 || effective > prev {
+                    FlowControlSlot::dispatch(&mut inner);
+                }
+            }
+        }
+        true
     }
 
     pub fn ensure_slot(&self, deployment_id: &str, config: &FlowControlConfig) {
@@ -364,6 +483,18 @@ impl FlowController {
             self.slots.remove(deployment_id);
             return;
         }
+
+        // Hold the topology read lock across slot creation/update so
+        // `update_cluster_topology` (which holds the write lock) cannot
+        // interleave and get overwritten with a stale-topology quota.
+        let topo = self.topology.read().unwrap();
+        let (total_nodes, self_rank) = *topo;
+        let effective_inflight = compute_local_inflight(
+            config.max_inflight,
+            config.inflight_scope,
+            total_nodes,
+            self_rank,
+        );
 
         let mut created = false;
         let slot = self
@@ -373,7 +504,9 @@ impl FlowController {
                 created = true;
                 FlowControlSlot {
                     inner: std::sync::Mutex::new(SlotInner {
-                        max_inflight: config.max_inflight,
+                        max_inflight: effective_inflight,
+                        configured_max_inflight: config.max_inflight,
+                        inflight_scope: config.inflight_scope,
                         max_context: config.max_context,
                         vip_queue: VecDeque::new(),
                         normal_queue: VecDeque::new(),
@@ -384,9 +517,22 @@ impl FlowController {
 
         if !created {
             let mut inner = slot.inner.lock().unwrap();
-            inner.max_inflight = config.max_inflight;
+            let prev_inflight = inner.max_inflight;
+            let prev_context = inner.max_context;
+            inner.configured_max_inflight = config.max_inflight;
+            inner.inflight_scope = config.inflight_scope;
+            inner.max_inflight = effective_inflight;
             inner.max_context = config.max_context;
+            let inflight_raised = (effective_inflight == 0 && prev_inflight > 0)
+                || effective_inflight > prev_inflight;
+            let context_raised = (config.max_context == 0 && prev_context > 0)
+                || config.max_context > prev_context;
+            if inflight_raised || context_raised {
+                FlowControlSlot::dispatch(&mut inner);
+            }
         }
+        drop(slot);
+        drop(topo);
     }
 
     pub fn remove_slot(&self, deployment_id: &str) {
@@ -611,6 +757,8 @@ impl FlowController {
                     waiters: normal_waiting,
                     vip_waiters: vip_waiting,
                     max_inflight: inner.max_inflight,
+                    configured_max_inflight: inner.configured_max_inflight,
+                    inflight_scope: inner.inflight_scope,
                     max_context: inner.max_context,
                 }
             })
@@ -915,6 +1063,7 @@ mod tests {
             &FlowControlConfig {
                 max_inflight,
                 max_context: 0,
+                inflight_scope: InflightScope::PerNode,
             },
         );
         fc
@@ -1046,6 +1195,7 @@ mod tests {
             &FlowControlConfig {
                 max_inflight: 1,
                 max_context: 0,
+                inflight_scope: InflightScope::PerNode,
             },
         );
 
@@ -1105,5 +1255,163 @@ mod tests {
             use std::future::Future;
             let _ = std::pin::Pin::new(&mut vip_fut).poll(&mut cx);
         }
+    }
+
+    #[test]
+    fn test_compute_local_inflight_splits_and_guards() {
+        // PerNode ignores topology.
+        assert_eq!(compute_local_inflight(60, InflightScope::PerNode, 3, 0), 60);
+        assert_eq!(compute_local_inflight(60, InflightScope::PerNode, 3, 2), 60);
+
+        // 0 means unlimited in both scopes.
+        assert_eq!(compute_local_inflight(0, InflightScope::Cluster, 3, 0), 0);
+        assert_eq!(compute_local_inflight(0, InflightScope::PerNode, 3, 0), 0);
+
+        // Single node keeps full configured limit.
+        assert_eq!(compute_local_inflight(60, InflightScope::Cluster, 1, 0), 60);
+
+        // Even split: 60 / 3 = 20 on every node.
+        for rank in 0..3 {
+            assert_eq!(compute_local_inflight(60, InflightScope::Cluster, 3, rank), 20);
+        }
+
+        // Remainder split: 35 / 3 = 12, 12, 11 (sums to 35).
+        assert_eq!(compute_local_inflight(35, InflightScope::Cluster, 3, 0), 12);
+        assert_eq!(compute_local_inflight(35, InflightScope::Cluster, 3, 1), 12);
+        assert_eq!(compute_local_inflight(35, InflightScope::Cluster, 3, 2), 11);
+
+        // Degenerate case (configured < total_nodes): floor of 1 prevents collapsing to 0 (unlimited)
+        // and prevents starving requests routed to higher-ranked nodes.
+        assert_eq!(compute_local_inflight(2, InflightScope::Cluster, 3, 0), 1);
+        assert_eq!(compute_local_inflight(2, InflightScope::Cluster, 3, 1), 1);
+        assert_eq!(compute_local_inflight(2, InflightScope::Cluster, 3, 2), 1);
+    }
+
+    #[test]
+    fn test_resolve_cluster_topology_deterministic() {
+        let peers = vec![
+            "node-c".to_string(),
+            "node-a".to_string(),
+            "node-b".to_string(),
+            "node-a".to_string(),
+        ];
+        assert_eq!(resolve_cluster_topology(&peers, "node-a"), (3, 0));
+        assert_eq!(resolve_cluster_topology(&peers, "node-b"), (3, 1));
+        assert_eq!(resolve_cluster_topology(&peers, "node-c"), (3, 2));
+        // Self missing from heartbeat table is still included deterministically.
+        assert_eq!(resolve_cluster_topology(&peers, "node-0"), (4, 0));
+        assert_eq!(resolve_cluster_topology(&[], "node-a"), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn test_cluster_topology_rescale_and_wake_waiters() {
+        let fc = FlowController::new();
+        fc.ensure_slot("dep-cluster", &FlowControlConfig {
+            max_inflight: 3,
+            max_context: 0,
+            inflight_scope: InflightScope::Cluster,
+        });
+        fc.ensure_slot("dep-per-node", &FlowControlConfig {
+            max_inflight: 3,
+            max_context: 0,
+            inflight_scope: InflightScope::PerNode,
+        });
+
+        // Scale up to 3 nodes -> cluster slot drops from 3 to 1, per_node stays 3.
+        let three_nodes = vec!["n1".to_string(), "n2".to_string(), "n3".to_string()];
+        assert!(fc.update_cluster_topology(&three_nodes, "n2"));
+        // Calling again with identical topology is a no-op.
+        assert!(!fc.update_cluster_topology(&three_nodes, "n2"));
+
+        assert_eq!(fc.max_capacity("dep-cluster"), 1);
+        assert_eq!(fc.max_capacity("dep-per-node"), 3);
+
+        // Hold the 1 available local slot on dep-cluster, and queue a second request.
+        let _g1 = fc
+            .acquire("dep-cluster", 100, Duration::from_secs(5), false, None, None, None)
+            .await
+            .unwrap();
+
+        let waiter_fut = fc.acquire("dep-cluster", 100, Duration::from_secs(5), false, None, None, None);
+        tokio::pin!(waiter_fut);
+        {
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            use std::future::Future;
+            assert!(std::pin::Pin::new(&mut waiter_fut).poll(&mut cx).is_pending());
+        }
+
+        // Verify 1 waiter is queued.
+        let stat = fc
+            .get_stats()
+            .into_iter()
+            .find(|s| s.deployment_id == "dep-cluster")
+            .unwrap();
+        assert_eq!(stat.max_inflight, 1);
+        assert_eq!(stat.configured_max_inflight, 3);
+        assert_eq!(stat.inflight_scope, InflightScope::Cluster);
+        assert_eq!(stat.waiters, 1);
+
+        // Scale down to 1 node -> effective limit jumps from 1 to 3 and wakes the waiter immediately!
+        assert!(fc.update_cluster_topology(&["n2".to_string()], "n2"));
+        assert_eq!(fc.max_capacity("dep-cluster"), 3);
+
+        let g2 = tokio::time::timeout(Duration::from_millis(200), waiter_fut)
+            .await
+            .expect("waiter should wake immediately on scale-down")
+            .expect("waiter should acquire slot");
+        drop(g2);
+    }
+
+    #[test]
+    fn test_ensure_slot_and_topology_update_no_stale_overwrite() {
+        let fc = Arc::new(FlowController::new());
+        let fc_writer = fc.clone();
+        let fc_topo = fc.clone();
+
+        let t1 = std::thread::spawn(move || {
+            for i in 0..500u32 {
+                let cap = if i % 2 == 0 { 60 } else { 30 };
+                fc_writer.ensure_slot(
+                    "dep-race",
+                    &FlowControlConfig {
+                        max_inflight: cap,
+                        max_context: 0,
+                        inflight_scope: InflightScope::Cluster,
+                    },
+                );
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            let one = vec!["n1".to_string()];
+            let three = vec!["n1".to_string(), "n2".to_string(), "n3".to_string()];
+            for i in 0..500u32 {
+                if i % 2 == 0 {
+                    fc_topo.update_cluster_topology(&three, "n1");
+                } else {
+                    fc_topo.update_cluster_topology(&one, "n1");
+                }
+            }
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let (total_nodes, self_rank) = fc.cluster_topology();
+        let stat = fc
+            .get_stats()
+            .into_iter()
+            .find(|s| s.deployment_id == "dep-race")
+            .unwrap();
+        let expected = compute_local_inflight(
+            stat.configured_max_inflight,
+            stat.inflight_scope,
+            total_nodes,
+            self_rank,
+        );
+        assert_eq!(
+            stat.max_inflight, expected,
+            "slot effective max_inflight must always agree with current topology"
+        );
     }
 }

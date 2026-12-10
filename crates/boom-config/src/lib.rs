@@ -356,6 +356,8 @@ pub struct ModelInfo {
 ///   model_queue_limit: 50
 ///   model_context_limit: 5000000
 /// ```
+pub use boom_core::InflightScope;
+
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct FlowControlEntry {
     /// Max concurrent in-flight requests. 0 or unset = no limit.
@@ -364,6 +366,10 @@ pub struct FlowControlEntry {
     /// Max total input context chars across all in-flight requests. 0 or unset = no limit.
     #[serde(default)]
     pub model_context_limit: Option<u64>,
+    /// Whether `model_queue_limit` is per-node (`per_node`, default) or a
+    /// cluster-wide total automatically split across live instances (`cluster`).
+    #[serde(default)]
+    pub inflight_scope: InflightScope,
 }
 
 /// Unified model visibility parameter. Mutually exclusive by construction —
