@@ -23,6 +23,9 @@ pub struct RenderConfig {
     /// 压测台架：渲染 `rate_limit.enabled=false`（关兜底限流，否则默认
     /// 60rpm 会拦掉压测流量——回退链压测备忘录的坑）。
     pub rate_limit_disabled: bool,
+    /// 压测台架：`deployment_health_check` 节原文（回退矩阵 S6-S8 需要
+    /// 探测摘除/恢复/请求失败摘除；None = 不渲染该节）。
+    pub health_check_yaml: Option<String>,
 }
 
 pub fn render(cfg: &RenderConfig) -> String {
@@ -73,7 +76,11 @@ quota_sync:
     } else {
         String::new()
     };
-    format!("{head}{model_list}{targets}{rate_limit_off}")
+    let health = match &cfg.health_check_yaml {
+        Some(y) => format!("deployment_health_check:\n{}", indent_yaml(y)),
+        None => String::new(),
+    };
+    format!("{head}{model_list}{targets}{rate_limit_off}{health}")
 }
 
 /// 把覆盖 YAML 文本整体缩进两格（嵌入 model_list:/rollback_targets: 节下）。

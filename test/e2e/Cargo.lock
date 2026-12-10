@@ -397,7 +397,9 @@ dependencies = [
  "clap",
  "e2e-envs",
  "e2e-impl",
+ "e2e-tools",
  "libc",
+ "serde_json",
  "tokio",
 ]
 
