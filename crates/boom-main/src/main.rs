@@ -177,7 +177,10 @@ async fn async_main(
         state.inflight.clone(),
         state.flow_controller.clone(),
         state.instance_id.clone(),
-        state.db_pool.clone(),
+        state
+            .dashboard_db_pool
+            .clone()
+            .or_else(|| state.db_pool.clone()),
         shutdown_tx.subscribe(),
     ));
 
@@ -682,37 +685,82 @@ fn spawn_stressmon_sampler(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // 360 closed buckets ≈ 1h — the prune cadence.
         let mut buckets_since_prune: u32 = 0;
+        // Single-flight semaphore: decouples 10s DB persist/prune from the 1 Hz
+        // sampling loop so a slow DB never stalls sampling ticks, while preventing
+        // unbounded task pile-up when DB is down.
+        let persist_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
                     let sample = sample_pressure_once(&inflight, &flow_controller);
                     if let Some(point) = collector.observe(sample) {
-                        let Some(pool) = &pool else { continue };
-                        if let Err(e) =
-                            boom_stressmon::write_sample(pool, &instance_id, &point).await
-                        {
-                            tracing::warn!(error = %e, "stress sample persist failed");
-                        }
+                        let Some(pool) = pool.clone() else { continue };
                         buckets_since_prune += 1;
-                        if buckets_since_prune >= 360 {
+                        let do_prune = if buckets_since_prune >= 360 {
                             buckets_since_prune = 0;
-                            match boom_stressmon::prune(pool).await {
-                                Ok(n) if n > 0 => {
-                                    tracing::debug!(deleted = n, "stress samples pruned");
-                                }
-                                Ok(_) => {}
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "stress sample prune failed");
+                            true
+                        } else {
+                            false
+                        };
+                        let Ok(permit) = persist_gate.clone().try_acquire_owned() else {
+                            tracing::warn!(
+                                ts = point.ts,
+                                "previous stress sample DB persist still in flight; skipping bucket persist"
+                            );
+                            continue;
+                        };
+                        let instance_id = instance_id.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            if let Err(first_err) =
+                                boom_stressmon::write_sample(&pool, &instance_id, &point).await
+                            {
+                                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                                if let Err(retry_err) =
+                                    boom_stressmon::write_sample(&pool, &instance_id, &point).await
+                                {
+                                    tracing::warn!(
+                                        first_error = %first_err,
+                                        retry_error = %retry_err,
+                                        "stress sample persist failed after retry"
+                                    );
                                 }
                             }
-                        }
+                            if do_prune {
+                                match boom_stressmon::prune(&pool).await {
+                                    Ok(n) if n > 0 => {
+                                        tracing::debug!(deleted = n, "stress samples pruned");
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "stress sample prune failed");
+                                    }
+                                }
+                            }
+                        });
                     }
                 }
                 _ = shutdown.recv() => {
-                    tracing::debug!("Stressmon sampler shutting down — flushing open bucket");
+                    tracing::debug!(
+                        "Stressmon sampler shutting down — draining in-flight persist and flushing open bucket"
+                    );
+                    // Wait briefly for any in-flight async 10s persist to finish
+                    // before flushing the trailing open bucket onto the same pool;
+                    // combined bound (1s + 1.5s = 2.5s) fits inside join_or_abort's 3s cap.
+                    if tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        persist_gate.acquire(),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        tracing::warn!(
+                            "in-flight stress sample persist did not finish before shutdown flush"
+                        );
+                    }
                     if let (Some(point), Some(pool)) = (collector.flush_open(), pool.as_ref()) {
                         match tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
+                            std::time::Duration::from_millis(1500),
                             boom_stressmon::write_sample(pool, &instance_id, &point),
                         )
                         .await
@@ -819,11 +867,7 @@ fn sample_pressure_once(
     // deployment slots, instance-local. Dispatched requests are excluded —
     // they are the inflight number above; together the two give total
     // flow-control occupancy.
-    let fc_queue = flow_controller
-        .get_stats()
-        .iter()
-        .map(|s| s.waiters + s.vip_waiters)
-        .sum::<usize>() as u64;
+    let fc_queue = flow_controller.total_waiting() as u64;
 
     boom_core::StressmonSample {
         ts: now_ts,

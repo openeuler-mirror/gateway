@@ -653,8 +653,13 @@ impl AppState {
             .metrics()
             .num_workers()
             .max(1);
-        let stressmon =
-            boom_stressmon::StressmonCollector::new(num_workers, started_at, db_pool.clone());
+        // Use the dedicated dashboard DB pool for pressure-history reads so
+        // heavy multi-instance queries cannot compete with forwarding (`db_pool`).
+        let stressmon = boom_stressmon::StressmonCollector::new(
+            num_workers,
+            started_at,
+            dashboard_db_pool.clone().or_else(|| db_pool.clone()),
+        );
 
         let response_store = Arc::new(boom_responses::ResponseStore::new(db_pool.clone()));
         let state = Self {

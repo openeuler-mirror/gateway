@@ -25,19 +25,36 @@ macro_rules! gaussdb_upsert {
         if updated.rows_affected() != 0 {
             Ok::<(), $crate::DbError>(())
         } else {
-            match ($insert_fn)().execute($pool).await {
-                Ok(_) => Ok(()),
-                Err(err) if err.as_database_error().is_some_and(|e| e.is_unique_violation()) => {
-                    // A different unique constraint may have failed. The retry must
-                    // actually find the intended key before we report success.
-                    if ($update_fn)().execute($pool).await?.rows_affected() == 0 {
-                        Err(err)
-                    } else {
-                        Ok(())
-                    }
+            $crate::gaussdb_upsert_insert_first!($pool, $insert_fn, $update_fn)
+        }
+    }};
+}
+
+/// Insert-first variant of [`gaussdb_upsert!`](crate::gaussdb_upsert).
+///
+/// For append-heavy tables where almost every write inserts a new key
+/// (e.g. 10s time-bucket samples), trying INSERT first saves one SQL
+/// round-trip on the common path while sharing the exact same error
+/// semantics: only a unique-key violation falls back to UPDATE, and the
+/// fallback UPDATE must affect at least one row or the original INSERT
+/// error propagates.
+///
+/// **Autocommit only** (same constraint as [`gaussdb_upsert!`](crate::gaussdb_upsert)).
+#[macro_export]
+macro_rules! gaussdb_upsert_insert_first {
+    ($pool:expr, $insert_fn:expr, $update_fn:expr) => {{
+        match ($insert_fn)().execute($pool).await {
+            Ok(_) => Ok::<(), $crate::DbError>(()),
+            Err(err) if err.as_database_error().is_some_and(|e| e.is_unique_violation()) => {
+                // A different unique constraint may have failed. The retry must
+                // actually find the intended key before we report success.
+                if ($update_fn)().execute($pool).await?.rows_affected() == 0 {
+                    Err(err)
+                } else {
+                    Ok(())
                 }
-                Err(err) => Err(err),
             }
+            Err(err) => Err(err),
         }
     }};
 }

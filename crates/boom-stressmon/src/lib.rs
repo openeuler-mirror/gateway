@@ -235,50 +235,58 @@ pub async fn fetch_history(
     pool: &DbPool,
     since_ts: i64,
 ) -> Result<Vec<StressHistorySample>, DbError> {
-    qa::<(String, i64, f32, i64, i32, i32, i32, i32)>(
+    let mut tx = boom_db::begin_with_timeout(pool).await?;
+    let rows = match qa::<(String, i64, f32, i64, i32, i32, i32, i32)>(
         "SELECT instance_id, ts_secs, cpu_pct, rss_bytes, worker_queue_depth, \
          blocking_tasks_queued, inflight, fc_queue FROM boom_stress_sample \
          WHERE ts_secs > $1 ORDER BY ts_secs ASC LIMIT 300000",
     )
     .bind(since_ts)
-    .fetch_all(pool)
+    .fetch_all(&mut tx)
     .await
-    .map(|rows| {
-        rows.into_iter()
-            .map(
-                |(instance_id, ts, cpu_pct, rss_bytes, wq, bq, inflight, fc_queue)| {
-                    StressHistorySample {
-                        instance_id,
-                        ts,
-                        cpu_pct,
-                        rss_bytes: rss_bytes as u64,
-                        worker_queue_depth: wq as u32,
-                        blocking_tasks_queued: bq as u32,
-                        inflight: inflight as u32,
-                        fc_queue: fc_queue as u32,
-                    }
-                },
-            )
-            .collect()
-    })
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+    };
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(instance_id, ts, cpu_pct, rss_bytes, wq, bq, inflight, fc_queue)| {
+                StressHistorySample {
+                    instance_id,
+                    ts,
+                    cpu_pct,
+                    rss_bytes: rss_bytes as u64,
+                    worker_queue_depth: wq as u32,
+                    blocking_tasks_queued: bq as u32,
+                    inflight: inflight as u32,
+                    fc_queue: fc_queue as u32,
+                }
+            },
+        )
+        .collect())
 }
 
-/// Persist one closed bucket. UPDATE-then-INSERT (`gaussdb_upsert!`) so a
-/// bucket re-finalized after a restart (or a duplicate instance id) lands
-/// on the same row instead of dying on the PK.
+/// Persist one closed bucket using INSERT-first (1 SQL round-trip for every
+/// new 10s bucket, falling back to UPDATE only on unique-key conflict such as
+/// a re-finalized bucket after restart).
 pub async fn write_sample(
     pool: &DbPool,
     instance_id: &str,
     s: &StressmonSample,
 ) -> Result<(), DbError> {
-    boom_db::gaussdb_upsert!(
+    boom_db::gaussdb_upsert_insert_first!(
         pool,
         || {
             q(
-                "UPDATE boom_stress_sample SET cpu_pct=$3, rss_bytes=$4, \
-                 worker_queue_depth=$5, blocking_tasks_queued=$6, inflight=$7, \
-                 fc_queue=$8 \
-                 WHERE instance_id=$1 AND ts_secs=$2",
+                "INSERT INTO boom_stress_sample (instance_id, ts_secs, cpu_pct, \
+                 rss_bytes, worker_queue_depth, blocking_tasks_queued, inflight, \
+                 fc_queue) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
             )
             .bind(instance_id)
             .bind(s.ts)
@@ -291,10 +299,10 @@ pub async fn write_sample(
         },
         || {
             q(
-                "INSERT INTO boom_stress_sample (instance_id, ts_secs, cpu_pct, \
-                 rss_bytes, worker_queue_depth, blocking_tasks_queued, inflight, \
-                 fc_queue) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+                "UPDATE boom_stress_sample SET cpu_pct=$3, rss_bytes=$4, \
+                 worker_queue_depth=$5, blocking_tasks_queued=$6, inflight=$7, \
+                 fc_queue=$8 \
+                 WHERE instance_id=$1 AND ts_secs=$2",
             )
             .bind(instance_id)
             .bind(s.ts)
