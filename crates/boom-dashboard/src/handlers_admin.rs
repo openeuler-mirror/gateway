@@ -796,6 +796,68 @@ pub async fn set_model_rollback_target(
     }
 }
 
+/// PUT /admin/model-config — set a model's LOGICAL-model config
+/// (`boom_model_config`: visibility ACL / quota ratio / cost template
+/// binding). Full-replace semantics: all four fields, absent/null clears.
+/// The write is owned by boom-main via the AdminCommand channel (DB upsert +
+/// CATEGORY_ROUTING bump + immediate local apply). No-DB mode rejects here.
+#[derive(Debug, Deserialize)]
+pub struct ModelConfigRequest {
+    pub model_name: String,
+    pub visibility: String,
+    /// Team ACL — meaningful only for visibility="private".
+    #[serde(default)]
+    pub allowed_teams: Option<Vec<String>>,
+    /// Billing count multiplier; null/absent = 1.
+    #[serde(default)]
+    pub quota_count_ratio: Option<i64>,
+    /// Reference to a cost template by name; null/empty = no binding.
+    #[serde(default)]
+    pub cost_template: Option<String>,
+}
+
+pub async fn set_model_config(
+    _session: AdminSession,
+    Extension(state): Extension<std::sync::Arc<DashboardState>>,
+    Json(req): Json<ModelConfigRequest>,
+) -> Response {
+    if state.db_pool.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "Database not available — model config is DB-backed; \
+                          edit visibility/quota/cost_template in YAML for no-DB mode"
+            })),
+        )
+            .into_response();
+    }
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if state
+        .admin_tx
+        .send(crate::state::AdminCommand::SetModelConfig {
+            req,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Admin command handler unavailable"})),
+        )
+            .into_response();
+    }
+    match reply_rx.await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(msg)) => (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Admin command handler dropped reply"})),
+        )
+            .into_response(),
+    }
+}
+
 /// PUT /admin/router-policy — replace the DB-authoritative scheduling
 /// policy group (`boom_router_policy` single row; the YAML
 /// `router_settings` counterparts are seed-only). The write is owned by
@@ -3018,9 +3080,6 @@ pub struct CreateDeploymentRequest {
     pub enabled: bool,
     #[serde(default)]
     pub deployment_id: Option<String>,
-    /// Quota count multiplier (default 1).
-    #[serde(default)]
-    pub quota_count_ratio: Option<i64>,
     /// Max concurrent in-flight requests (flow control, 0 = no limit).
     #[serde(default)]
     pub max_inflight_queue_len: Option<i32>,
@@ -3040,17 +3099,43 @@ pub struct CreateDeploymentRequest {
     /// When true, this deployment also serves as catch-all for unmatched model names.
     #[serde(default)]
     pub serve_not_match: bool,
-    /// Team ACL (meaningful only when visibility = "private"):
-    /// None = unset; Some(team_ids) = private, only keys of the listed teams
-    /// may access; Some([]) = locked for all teams.
-    #[serde(default)]
-    pub allowed_teams: Option<Vec<String>>,
-    /// Unified access-control state: "normal" | "public" | "private".
-    #[serde(default)]
-    pub visibility: Option<String>,
     /// Cost metadata (input/cached/output cost per million tokens).
     #[serde(default)]
     pub model_info: Option<serde_json::Value>,
+}
+
+/// One row-level update in a batch commit. The deployment fields arrive
+/// flattened alongside `id` (target row) and `base_updated_at` — the
+/// `updated_at` value the editor captured when it loaded the row, used as
+/// the optimistic-lock baseline.
+#[derive(serde::Deserialize)]
+pub struct BatchDeploymentUpdate {
+    pub id: uuid::Uuid,
+    pub base_updated_at: Option<String>,
+    #[serde(flatten)]
+    pub req: CreateDeploymentRequest,
+}
+
+/// One row-level delete in a batch commit, with its optimistic-lock baseline.
+#[derive(serde::Deserialize)]
+pub struct BatchDeploymentDelete {
+    pub id: uuid::Uuid,
+    pub base_updated_at: Option<String>,
+}
+
+/// Body of `POST /dashboard/api/admin/models/batch-commit` — the two-phase
+/// (draft → atomic commit) editor's submit payload. All three lists are
+/// applied in ONE transaction: either the whole page of edits lands or
+/// nothing does (e.g. moving a deployment from model A to B can never
+/// half-apply).
+#[derive(serde::Deserialize)]
+pub struct BatchCommitRequest {
+    #[serde(default)]
+    pub updates: Vec<BatchDeploymentUpdate>,
+    #[serde(default)]
+    pub creates: Vec<CreateDeploymentRequest>,
+    #[serde(default)]
+    pub deletes: Vec<BatchDeploymentDelete>,
 }
 
 fn default_timeout() -> i64 {
@@ -3075,6 +3160,17 @@ pub async fn list_models(
         Ok(r) => r,
         Err(e) => {
             tracing::error!("Dashboard list_models query failed: {}", e);
+            return Json(json!({"error": "Internal error"})).into_response();
+        }
+    };
+
+    // Model-level config (visibility ACL / quota ratio / cost template
+    // binding) — one authoritative row per model in boom_model_config; the
+    // per-deployment columns are frozen defaults and no longer returned.
+    let model_configs = match boom_routing::list_model_configs_db(db_pool).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("Dashboard list_models model_configs query failed: {}", e);
             return Json(json!({"error": "Internal error"})).into_response();
         }
     };
@@ -3117,15 +3213,12 @@ pub async fn list_models(
                 "auto_disabled": r.auto_disabled.unwrap_or(false),
                 "source": r.source,
                 "deployment_id": r.deployment_id,
-                "quota_count_ratio": r.quota_count_ratio.unwrap_or(1),
                 "max_inflight_queue_len": r.max_inflight_queue_len,
                 "inflight_scope": r.inflight_scope.clone().unwrap_or_else(|| "per_node".to_string()),
                 "max_context_len": r.max_context_len,
                 "max_context_tokens": r.max_context_tokens,
                 "client_type_header": r.client_type_header.unwrap_or(false),
                 "serve_not_match": r.serve_not_match,
-                "allowed_teams": r.allowed_teams,
-                "visibility": r.visibility.clone().unwrap_or_else(|| "normal".to_string()),
                 // Model-level cross-model rollback targets (ordered list).
                 // Backward compat: `rollback_target` = first target (single).
                 "rollback_targets": state.deployment_store.rollback_targets_of(&r.model_name),
@@ -3157,7 +3250,11 @@ pub async fn list_models(
         })
         .collect();
 
-    Json(json!({"models": models})).into_response()
+    Json(json!({
+        "models": models,
+        "model_configs": model_configs,
+    }))
+    .into_response()
 }
 pub async fn create_model(
     _session: AdminSession,
@@ -3255,6 +3352,57 @@ pub async fn delete_model(
     match reply_rx.await {
         Ok(Ok(value)) => Json(value).into_response(),
         Ok(Err(msg)) => Json(json!({"error": msg})).into_response(),
+        Err(_) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Admin command handler dropped reply",
+        )
+            .into_response(),
+    }
+}
+
+/// POST /dashboard/api/admin/models/batch-commit — apply a page of model
+/// deployment edits atomically (two-phase editor submit). Errors come back
+/// as `{error}` JSON; optimistic-lock conflicts use status 409 plus a
+/// `{conflict}` array so the front-end can offer keep-draft vs refresh.
+pub async fn batch_commit_models(
+    _session: AdminSession,
+    Extension(state): Extension<std::sync::Arc<DashboardState>>,
+    Json(req): Json<BatchCommitRequest>,
+) -> Response {
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+
+    if state
+        .admin_tx
+        .send(crate::state::AdminCommand::BatchCommitDeployments {
+            req,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Admin command handler unavailable",
+        )
+            .into_response();
+    }
+
+    match reply_rx.await {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(msg)) => {
+            // Structured conflict payload: "CONFLICT:" prefix + JSON array of
+            // stale rows, produced by the batch handler's optimistic check.
+            if let Some(detail) = msg.strip_prefix("CONFLICT:") {
+                let conflict: serde_json::Value =
+                    serde_json::from_str(detail).unwrap_or(serde_json::Value::Null);
+                return (
+                    axum::http::StatusCode::CONFLICT,
+                    Json(json!({"error": "concurrent modification detected", "conflict": conflict})),
+                )
+                    .into_response();
+            }
+            Json(json!({"error": msg})).into_response()
+        }
         Err(_) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             "Admin command handler dropped reply",

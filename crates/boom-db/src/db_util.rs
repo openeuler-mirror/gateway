@@ -84,3 +84,78 @@ macro_rules! gaussdb_upsert_tx {
         Ok::<(), $crate::DbError>(())
     }};
 }
+
+/// Transaction-scoped probe execution primitive.
+///
+/// Runs `$body` (a `Result`-returning `.await` expression) inside a
+/// SAVEPOINT. On `Ok` the savepoint is released and the value returned; on
+/// `Err` the transaction is rolled back to the savepoint — restoring it
+/// after a failed statement (the PG family, GaussDB included, aborts the
+/// surrounding transaction on any statement error, so a swallowed failure
+/// would poison every following statement with "current transaction is
+/// aborted") — and the original error is returned for the caller to
+/// swallow or escalate.
+///
+/// `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO SAVEPOINT` are plain
+/// transaction-control statements: no dialect-translator tokens, valid on
+/// PG / GaussDB (PG mode) / MySQL mode alike.
+///
+/// Constraints:
+/// - `$tx` must be a `&mut` reference to the transaction — pass the `&mut
+///   DbTransaction` parameter itself, or `&mut tx` for an owned binding.
+/// - `$body` must be a **direct expression** containing its own `.await`
+///   and borrowing the transaction itself — a closure capturing the
+///   transaction will not compile (opposite of [`gaussdb_upsert_tx!`],
+///   whose closures must NOT borrow it).
+/// - Fixed savepoint name `boom_probe` coexists with `boom_upsert`, but a
+///   live `boom_probe` scope must not be re-entered in the same transaction.
+///
+/// Usage:
+/// ```ignore
+/// if let Err(e) = boom_db::probe_savepoint_tx!(
+///     tx, // `&mut DbTransaction` parameter; owned binding: `&mut tx`
+///     boom_db::qs::<String>(PROBE_SQL).bind(limit).fetch_all(&mut *tx).await
+/// ) {
+///     // transaction restored and usable; swallow or escalate `e`
+/// }
+/// ```
+#[macro_export]
+macro_rules! probe_savepoint_tx {
+    ($tx:expr, $body:expr) => {{
+        match $crate::q("SAVEPOINT boom_probe")
+            .execute(&mut *$tx)
+            .await
+        {
+            Err(sp_err) => Err(sp_err),
+            Ok(_) => {
+                let outcome: Result<_, $crate::DbError> = $body;
+                match outcome {
+                    Ok(v) => match $crate::q("RELEASE SAVEPOINT boom_probe")
+                        .execute(&mut *$tx)
+                        .await
+                    {
+                        Err(release_err) => Err(release_err),
+                        Ok(_) => Ok(v),
+                    },
+                    Err(e) => {
+                        match $crate::q("ROLLBACK TO SAVEPOINT boom_probe")
+                            .execute(&mut *$tx)
+                            .await
+                        {
+                            // 连接级故障：savepoint 恢复本身失败，该事务已不可
+                            // 用——报 rollback 错误（比原错误更致命），调用方
+                            // 按自己的事务终结纪律收尾。
+                            Err(rb_err) => Err(rb_err),
+                            Ok(_) => {
+                                let _ = $crate::q("RELEASE SAVEPOINT boom_probe")
+                                    .execute(&mut *$tx)
+                                    .await;
+                                Err(e)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }};
+}

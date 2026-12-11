@@ -130,18 +130,21 @@ async fn async_main(
     spawn_sighup_listener(state.clone(), shutdown_tx.subscribe());
 
     // Spawn background sync task (persist rate limit state + cleanup memory).
-    spawn_sync_task(
-        state.clone(),
-        shutdown_tx.subscribe(),
-        shutdown_tx.subscribe(),
-    );
+    // The handle is the delta-sync half only — the in-memory cleanup sweep
+    // below it needs no join.
+    let quota_sync_handle =
+        spawn_sync_task(state.clone(), shutdown_tx.subscribe(), shutdown_tx.subscribe());
 
     // Cross-instance mechanisms: liveness heartbeat + telemetry snapshot
     // (in-flight counters for peer dashboards) + config revision watcher
     // (multi-instance propagation; single-instance no-ops into a cheap
-    // self-reconcile loop).
-    revision_watcher::spawn_instance_heartbeat(state.clone(), shutdown_tx.subscribe());
-    revision_watcher::spawn_instance_telemetry(state.clone(), shutdown_tx.subscribe());
+    // self-reconcile loop). The heartbeat/telemetry handles are joined at
+    // shutdown before deregistering the instance row — an in-flight beat
+    // would re-INSERT the row the deregister just deleted.
+    let heartbeat_handle =
+        revision_watcher::spawn_instance_heartbeat(state.clone(), shutdown_tx.subscribe());
+    let telemetry_handle =
+        revision_watcher::spawn_instance_telemetry(state.clone(), shutdown_tx.subscribe());
     revision_watcher::spawn_revision_watcher(state.clone(), shutdown_tx.subscribe());
 
     // Spawn request summary logger (every 60s).
@@ -193,10 +196,15 @@ async fn async_main(
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     );
 
-    // Ctrl+C: stop server → close DB → exit.
-    // tokio::select! drops the losing future, so when shutdown_signal wins,
-    // the server (and its Router / Extension<DashboardState> / admin_tx) is dropped,
-    // which causes admin_command_handler's mpsc channel to close and exit.
+    // Ctrl+C: stop accepting → stop/join the shared-state writers →
+    // deregister the instance row → final flushes → close DB pools → exit.
+    //
+    // tokio::select! drops the losing future: the server stops accepting and
+    // its Router clone goes away, but connections already accepted run as
+    // detached tasks until the process exits. They may still enqueue
+    // audit/prompt-log records during the drain below — harmless: sends
+    // after the channel close are counted as dropped, and their Drop-time
+    // DB writes are bounded by the pool close at the end.
     tokio::select! {
         result = server => {
             if let Err(e) = result {
@@ -209,25 +217,143 @@ async fn async_main(
             // 1. Signal all background tasks to stop.
             let _ = shutdown_tx.send(());
 
-            // 2. Close DB pool — releases all connections and table locks.
-            //    Server future was just dropped by select!, so admin_tx is dropped,
-            //    admin_command_handler exits, returns its DB connections.
-            //    Background tasks received shutdown signal and will exit promptly.
-            if let Some(pool) = state.db_pool.take() {
-                pool.close().await;
-                tracing::info!("Database pool closed");
+            // 2. Join the tasks that write `boom_instance_state` and the
+            //    quota-delta namespace (concurrently — each is bounded to
+            //    3s, normally sub-millisecond). A detached heartbeat or
+            //    telemetry beat would re-INSERT the row deregister() is
+            //    about to delete (0-row pid-guarded UPDATE → re-register);
+            //    a detached sync cycle would race the final flush's delta
+            //    collection and double-read the unpushed deltas. On
+            //    timeout the task is ABORTED — a timeout only drops the
+            //    JoinHandle, the task itself keeps running otherwise.
+            //    Abort is safe at any await point: the watermark protocol
+            //    recovers from arbitrary kill points, and a mid-transaction
+            //    cancel rolls back.
+            let ((), (), ()) = tokio::join!(
+                join_or_abort(heartbeat_handle),
+                join_or_abort(telemetry_handle),
+                join_or_abort(quota_sync_handle),
+            );
+
+            // 3. Remove our liveness row so a replacement process can claim
+            //    this instance id immediately instead of waiting out the
+            //    heartbeat TTL (the docker stop → container recreate path;
+            //    the cross-container pid probe can't help there). Zero
+            //    rows means the row was already taken over or manually
+            //    deleted — both fine.
+            if let Some(pool) = state.db_pool.as_ref() {
+                let info = {
+                    let server = &state.inner.load().config.server;
+                    boom_state::registry::InstanceInfo::current(
+                        &state.instance_id,
+                        &server.host,
+                        server.port,
+                    )
+                };
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    boom_state::registry::deregister(pool, &info),
+                )
+                .await
+                {
+                    Ok(Ok(n)) if n > 0 => tracing::info!(
+                        instance_id = %info.instance_id,
+                        "instance deregistered — id reclaimable immediately"
+                    ),
+                    Ok(Ok(_)) => tracing::info!(
+                        instance_id = %info.instance_id,
+                        "instance row already gone or taken over — nothing deregistered"
+                    ),
+                    Ok(Err(e)) => tracing::warn!(
+                        error = %e,
+                        "instance deregister failed — row will expire via heartbeat TTL"
+                    ),
+                    Err(_) => tracing::warn!(
+                        "instance deregister timed out — row will expire via heartbeat TTL"
+                    ),
+                }
             }
 
-            // 3. Best-effort flush of any pending OTLP batch — wait up to
-            //    the configured timeout, never longer. Local JSONL was
-            //    already flushed synchronously inside the writer task.
+            // 4. Final quota delta push — the periodic task's last cycle may
+            //    be a full interval away; without this the in-memory
+            //    unpushed deltas (up to `quota_sync.interval_secs` of
+            //    metering) die with the process. sync_delta_cycle is
+            //    idempotent and self-checks identity fencing (sealed after
+            //    a takeover, it returns immediately).
+            if let Some(pool) = state.db_pool.as_ref() {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    state.limiter.sync_delta_cycle(pool),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => tracing::debug!("final quota delta sync complete"),
+                    Ok(Err(e)) => tracing::warn!(
+                        error = %e,
+                        "final quota delta sync failed — unpushed deltas lost"
+                    ),
+                    Err(_) => tracing::warn!(
+                        "final quota delta sync timed out — unpushed deltas lost"
+                    ),
+                }
+            }
+
+            // 5. Audit writer: drain its channel and flush the tail batch
+            //    (bounded inside the writer to LOG_SHUTDOWN_TIMEOUT).
+            if let Some(writer) = state.log_writer.as_ref() {
+                writer.shutdown_flush().await;
+            }
+
+            // 6. Best-effort flush of any pending prompt-log/OTLP batch —
+            //    bounded by the writer's SHUTDOWN_TIMEOUT, never longer.
+            //    Local JSONL was already flushed synchronously inside the
+            //    writer task.
             state.prompt_log_writer.shutdown_flush().await;
+
+            // 7. Close the pools AppState owns. close() marks the pool and
+            //    waits for checked-out connections to return — it does NOT
+            //    interrupt in-flight queries, so bound each wait: a wedged
+            //    DB must not stall the exit past the container's grace
+            //    period. The audit writer's log_pool belongs to its task
+            //    and is intentionally not closed here — a flush still in
+            //    progress may yet land its batch before the process exits.
+            let ((), (), ()) = tokio::join!(
+                close_pool_bounded(state.db_pool.take()),
+                close_pool_bounded(state.dashboard_db_pool.take()),
+                close_pool_bounded(state.logs_db_pool.take()),
+            );
+            tracing::info!("Database pools closed");
 
             tracing::info!("Shutdown complete");
         }
     }
 
     Ok(())
+}
+
+/// Join a background-task handle with a bounded wait. A plain timeout only
+/// drops the JoinHandle — the task would detach and keep running (a beat
+/// would re-INSERT the just-deregistered row; a sync cycle would race the
+/// final flush) — so on timeout the task is aborted and the abort awaited.
+/// Cancellation lands on an await point; the watermark protocol recovers
+/// from any kill point, and a mid-transaction cancel rolls back.
+async fn join_or_abort(handle: Option<tokio::task::JoinHandle<()>>) {
+    let Some(mut handle) = handle else { return };
+    if tokio::time::timeout(std::time::Duration::from_secs(3), &mut handle)
+        .await
+        .is_err()
+    {
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
+/// Close a pool, bounded — close() waits for checked-out connections to
+/// return, which a hung DB could stall forever.
+async fn close_pool_bounded(pool: Option<boom_db::DbPool>) {
+    if let Some(pool) = pool {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pool.close()).await;
+    }
 }
 
 fn build_router(state: AppState) -> Router {
@@ -803,8 +929,14 @@ fn spawn_sync_task(
     state: AppState,
     mut shutdown: tokio::sync::broadcast::Receiver<()>,
     mut cleanup_shutdown: tokio::sync::broadcast::Receiver<()>,
-) {
-    if let Some(pool) = state.db_pool.clone() {
+) -> Option<tokio::task::JoinHandle<()>> {
+    // The delta-sync handle is needed at shutdown: the final
+    // `sync_delta_cycle` in the SIGTERM path must not race an in-flight
+    // cycle (delta collection is non-atomic — the push clears the slot only
+    // after commit — so two overlapping cycles double-read the same
+    // unpushed deltas). The cleanup sweep below writes no shared state and
+    // needs no join.
+    let delta_handle = state.db_pool.clone().map(|pool| {
         let limiter = state.limiter.clone();
         let inner = state.inner.clone();
         tokio::spawn(async move {
@@ -872,7 +1004,9 @@ fn spawn_sync_task(
                     }
                 }
             }
-        });
+        })
+    });
+    if delta_handle.is_some() {
         tracing::info!(
             "Background quota delta sync task spawned (default 60s, 30-600s configurable)"
         );
@@ -901,6 +1035,8 @@ fn spawn_sync_task(
             }
         }
     });
+
+    delta_handle
 }
 
 /// Spawn the TTL prune task if kvc_aware is enabled. Delegates to

@@ -20,7 +20,7 @@ use std::time::Duration;
 use boom_core::LogDroppedCounter;
 use boom_core::UserTags;
 use boom_db::{DbError, DbPool};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Channel capacity — sized to absorb ~2s of DB outage at 50K QPS.
 /// Single RequestLog ≈ 850 bytes → 100K slots × 850B ≈ 85 MB peak.
@@ -32,6 +32,10 @@ const LOG_BATCH_SIZE: usize = 2_000;
 const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 /// Per-batch INSERT timeout. 2000-row INSERT can take ~1s under load.
 const LOG_INSERT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on waiting for the writer's final drain during shutdown.
+/// Must stay well under the docker stop grace period (default 10s) — the
+/// shutdown sequence still has the prompt-log flush and pool close after us.
+const LOG_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A single request log record.
 pub struct RequestLog {
@@ -75,6 +79,7 @@ pub struct RequestLog {
 /// Background audit-log writer.
 pub struct LogWriter {
     tx: mpsc::Sender<RequestLog>,
+    shutdown_tx: mpsc::Sender<oneshot::Sender<()>>,
     dropped: Arc<AtomicU64>,
 }
 
@@ -92,11 +97,31 @@ impl LogWriter {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
-                // Channel closed = writer task died. Static flag would be cleaner,
-                // but emitting on every drop is fine — at 50K QPS the log spam is
-                // self-limiting because new logs aren't being enqueued either.
-                tracing::error!("LogWriter channel closed — log_writer task not running");
+                // Channel closed = writer task exited (shutdown drain finished,
+                // or the task died). debug, not error: during shutdown the tail
+                // of in-flight requests all land here, and the dropped counter
+                // already makes the loss visible.
+                tracing::debug!("LogWriter channel closed — log_writer task not running");
             }
+        }
+    }
+
+    /// Ask the writer task to drain its channel and flush one final batch,
+    /// bounded by [`LOG_SHUTDOWN_TIMEOUT`]. Unlike the prompt-log writer
+    /// there is no caller-side fallback flush: the pool is owned by the
+    /// task, so if the task is already gone (or misses the deadline) the
+    /// tail batch is lost and only warned about.
+    pub async fn shutdown_flush(&self) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self.shutdown_tx.send(ack_tx).await.is_ok() {
+            if tokio::time::timeout(LOG_SHUTDOWN_TIMEOUT, ack_rx).await.is_err() {
+                tracing::warn!(
+                    timeout_secs = LOG_SHUTDOWN_TIMEOUT.as_secs(),
+                    "audit log final flush still in progress — tail batch may be lost"
+                );
+            }
+        } else {
+            tracing::warn!("audit log writer task already gone — unflushed batch (if any) lost");
         }
     }
 }
@@ -117,22 +142,24 @@ impl LogDroppedCounter for LogWriter {
 /// and error helpers) is automatically covered.
 pub fn start_log_writer(pool: DbPool, instance_id: Arc<str>) -> Arc<LogWriter> {
     let (tx, rx) = mpsc::channel(LOG_CHANNEL_CAPACITY);
+    let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
     let dropped = Arc::new(AtomicU64::new(0));
     let writer = Arc::new(LogWriter {
         tx,
+        shutdown_tx,
         dropped: dropped.clone(),
     });
-    tokio::spawn(log_writer_task(rx, pool, dropped, instance_id));
+    tokio::spawn(log_writer_task(rx, shutdown_rx, pool, dropped, instance_id));
     writer
 }
 
 async fn log_writer_task(
     mut rx: mpsc::Receiver<RequestLog>,
+    mut shutdown_rx: mpsc::Receiver<oneshot::Sender<()>>,
     pool: DbPool,
     dropped: Arc<AtomicU64>,
     instance_id: Arc<str>,
-) {
-    tracing::info!(
+) {    tracing::info!(
         channel_capacity = LOG_CHANNEL_CAPACITY,
         batch_size = LOG_BATCH_SIZE,
         flush_ms = LOG_FLUSH_INTERVAL.as_millis() as u64,
@@ -179,6 +206,28 @@ async fn log_writer_task(
                     );
                     last_dropped = total;
                 }
+            }
+            done = shutdown_rx.recv() => {
+                // Graceful shutdown: close the channel (sends after this fail
+                // with Closed → counted as dropped), drain what's already
+                // queued, flush in LOG_BATCH_SIZE chunks — a single
+                // mega-INSERT would blow PG's 65535 placeholder limit — then
+                // ack so the caller knows the tail is durable.
+                rx.close();
+                while let Some(log) = rx.recv().await {
+                    buffer.push(log);
+                    if buffer.len() >= LOG_BATCH_SIZE {
+                        flush_batch(&pool, &mut buffer, &dropped, &instance_id).await;
+                    }
+                }
+                if !buffer.is_empty() {
+                    flush_batch(&pool, &mut buffer, &dropped, &instance_id).await;
+                }
+                tracing::info!("audit log writer drained and exiting");
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
+                return;
             }
         }
     }

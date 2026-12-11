@@ -13,7 +13,7 @@ use boom_promptlog::PromptLogWriter;
 use boom_routing::{
     parse_allowed_teams, AliasStore, CostTemplateStore, DeploymentStore, InFlightTracker,
     KeyAffinityPolicy, KvcSchedulerStats, RebalanceMoveTracker, RequestRateTracker,
-    RoundRobinPolicy, Router, SchedulePolicy, ShufflePolicy, VisibilityState,
+    RoundRobinPolicy, Router, SchedulePolicy, ShufflePolicy,
 };
 use dashmap::DashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64};
@@ -416,6 +416,10 @@ impl AppState {
             if !seed.imported {
                 crate::config_reconcile::warn_inert_yaml_runtime_sections(&config);
             }
+            // One-time materialization of boom_model_config from the legacy
+            // per-deployment columns (existing DBs; fresh DBs were seeded
+            // directly above).
+            crate::config_reconcile::migrate_model_config_if_needed(pool).await?;
 
             crate::config_reconcile::reconcile_db_config(&crate::config_reconcile::ReconcileDeps {
                 pool,
@@ -976,6 +980,7 @@ impl AppState {
             // config still routes).
             crate::config_reconcile::warn_inert_yaml_runtime_sections(&new_config);
             crate::config_reconcile::seed_if_empty(pool, &new_config).await?;
+            crate::config_reconcile::migrate_model_config_if_needed(pool).await?;
             with_db_timeout(
                 "reconcile_db_config",
                 crate::config_reconcile::reconcile_db_config(
@@ -2051,73 +2056,6 @@ where
 // YAML → Memory (no-DB fallback)
 // ═══════════════════════════════════════════════════════════
 
-/// Derive a model's cost rate from its `model_info.cost_template`.
-///
-/// Pricing is sourced exclusively from the CostTemplateStore (DB-authoritative
-/// in DB mode, YAML-seeded in no-DB mode) — model_info no longer carries
-/// inline cost fields (v3 single-source-of-truth refactor). The
-/// `cost_template` name selects which template applies; missing template =
-/// no rate. Rates are per million tokens in the operator's billing currency
-/// (see `boom_config::CostTemplate`), converted to per-token Decimal
-/// internally for accurate accounting on small requests.
-///
-/// Shared by the YAML build path (`build_deployments_from_config`), the
-/// reconciler (`apply_model_rows_from_db`), and the CRUD apply path
-/// (`reload_model_deployments`) so all three stay identical.
-pub(crate) fn cost_rate_from_model_info(
-    templates: &CostTemplateStore,
-    model_name: &str,
-    info: &boom_config::ModelInfo,
-) -> Option<boom_routing::ModelCostRate> {
-    use rust_decimal::prelude::FromPrimitive;
-    let per_million_to_per_token = |v: Option<f64>| -> Option<rust_decimal::Decimal> {
-        v.and_then(rust_decimal::Decimal::from_f64)
-            .map(|d| d / rust_decimal::Decimal::from(1_000_000))
-    };
-
-    // Template lookup is the only source of rates now.
-    let template_rates = info.cost_template.as_ref().and_then(|tn| {
-        templates.lookup(tn).map(|t| {
-            (
-                t.input_cost_per_million_tokens,
-                t.cached_input_cost_per_million_tokens,
-                t.output_cost_per_million_tokens,
-            )
-        })
-    });
-
-    if let (Some(ref tn), None) = (&info.cost_template, &template_rates) {
-        tracing::warn!(
-            model = %model_name,
-            template = %tn,
-            "cost_template not found — no rate registered"
-        );
-    }
-
-    let (src_input, src_cached, src_output) = template_rates?;
-    let input_rate = per_million_to_per_token(src_input);
-    let cached_rate = per_million_to_per_token(src_cached);
-    let output_rate = per_million_to_per_token(src_output);
-
-    if input_rate.is_some() || output_rate.is_some() || cached_rate.is_some() {
-        tracing::info!(
-            model = %model_name,
-            template = ?info.cost_template,
-            input_per_1m = src_input.unwrap_or(0.0),
-            cached_per_1m = src_cached.unwrap_or(0.0),
-            output_per_1m = src_output.unwrap_or(0.0),
-            "Registered cost rate (per million tokens)"
-        );
-        Some(boom_routing::ModelCostRate::with_cached(
-            input_rate.unwrap_or_default(),
-            cached_rate.unwrap_or_default(),
-            output_rate.unwrap_or_default(),
-        ))
-    } else {
-        None
-    }
-}
-
 /// Build deployments directly from YAML config into DeploymentStore.
 /// Cost rates resolve through the CostTemplateStore (YAML-seeded in this mode).
 fn build_deployments_from_config(
@@ -2157,21 +2095,37 @@ fn build_deployments_from_config(
 
         let deployment_id = entry.model_info.as_ref().and_then(|mi| mi.id.clone());
 
-        // Extract quota_count_ratio from model_info (default 1).
-        let ratio = entry
-            .model_info
-            .as_ref()
-            .and_then(|mi| mi.quota_count_ratio)
-            .unwrap_or(1);
-
-        // Visibility applies at model_name granularity and is registered
-        // before the enabled check so a disabled-but-public/private model
-        // keeps its status — visibility filtering (list_models) consults
-        // the state even when no provider is routable.
+        // Model-level config (visibility ACL / quota ratio / cost template
+        // binding) applies at model_name granularity and is registered
+        // before the enabled check so a disabled-but-configured model keeps
+        // its status — visibility filtering (list_models) consults the
+        // state even when no provider is routable.
         let vis = crate::config_reconcile::effective_yaml_visibility(entry, &legacy_public);
-        deployment_store.set_visibility(
+        let (vis_str, teams) = match vis {
+            boom_config::ModelVisibility::Normal => ("normal", None),
+            boom_config::ModelVisibility::Public => ("public", None),
+            boom_config::ModelVisibility::Private => ("private", entry.allowed_teams.clone()),
+        };
+        let row = boom_routing::ModelConfigRow {
+            model_name: entry.model_name.clone(),
+            visibility: Some(vis_str.to_string()),
+            allowed_teams: teams.map(|t| serde_json::json!(t)),
+            quota_count_ratio: entry
+                .model_info
+                .as_ref()
+                .and_then(|mi| mi.quota_count_ratio)
+                .map(|v| v as i64),
+            cost_template: entry
+                .model_info
+                .as_ref()
+                .and_then(|mi| mi.cost_template.clone()),
+            updated_at: None,
+        };
+        boom_routing::apply_model_config(
+            deployment_store,
+            cost_template_store,
             &entry.model_name,
-            VisibilityState::from((vis, entry.allowed_teams.clone())),
+            Some(&row),
         );
 
         // Skip provider creation for disabled deployments.
@@ -2200,26 +2154,6 @@ fn build_deployments_from_config(
                 }
 
                 deployment_store.add_deployment(&entry.model_name, provider);
-
-                if ratio != 1 {
-                    tracing::info!(
-                        model = %entry.model_name,
-                        ratio = ratio,
-                        "Setting quota count ratio"
-                    );
-                }
-                deployment_store.set_quota_ratio(&entry.model_name, ratio);
-
-                // Per-model cost rates for billing/quota accounting.
-                // Derivation lives in `cost_rate_from_model_info` so the YAML
-                // build path and the CRUD apply path stay identical.
-                if let Some(info) = entry.model_info.as_ref() {
-                    if let Some(rate) =
-                        cost_rate_from_model_info(cost_template_store, &entry.model_name, info)
-                    {
-                        deployment_store.set_cost_rate(&entry.model_name, rate);
-                    }
-                }
             }
             Err(e) => {
                 tracing::error!(
@@ -2553,6 +2487,15 @@ pub(crate) async fn build_config_snapshot_value(
 ) -> Result<serde_json::Value, DbError> {
     // ── Model list (delegated to DeploymentStore) ──
     let model_rows = DeploymentStore::snapshot_db(pool).await?;
+    // Model-level semantics (visibility ACL / quota ratio / cost template
+    // binding) live in boom_model_config — the legacy deployment columns are
+    // frozen defaults and are not consulted here anymore.
+    let model_configs: std::collections::HashMap<String, boom_routing::ModelConfigRow> =
+        boom_routing::list_model_configs_db(pool)
+            .await?
+            .into_iter()
+            .map(|row| (row.model_name.clone(), row))
+            .collect();
 
     let model_list: Vec<serde_json::Value> = model_rows
         .into_iter()
@@ -2661,37 +2604,29 @@ pub(crate) async fn build_config_snapshot_value(
                     .insert("flow_control".into(), serde_json::Value::Object(fc));
             }
 
-            // ── model_info: deserialize DB JSONB through the ModelInfo schema
-            // so unknown fields (including the v3-removed inline cost fields)
-            // are dropped automatically — the schema is the whitelist, no
-            // hardcoded blacklist to keep in sync. Then layer in the
-            // canonical `id` (deployment_id column) and quota_count_ratio.
-            // Emit the node only when at least one piece is present so legacy
-            // rows without metadata stay clean.
+            // ── model_info: layer in the canonical `id` (deployment_id
+            // column). The cost/quota semantics moved to boom_model_config —
+            // emitted below from that row. Emit the node only when at least
+            // one piece is present so rows without metadata stay clean.
             let mut mi = serde_json::Map::new();
-            if let Some(info) = r
-                .model_info
-                .as_ref()
-                .and_then(|v| serde_json::from_value::<boom_config::ModelInfo>(v.clone()).ok())
-            {
-                if let Some(ct) = info.cost_template {
-                    mi.insert("cost_template".into(), serde_json::Value::String(ct));
-                }
-            }
             if let Some(ref did) = r.deployment_id {
                 if !did.is_empty() {
                     mi.insert("id".into(), serde_json::Value::String(did.clone()));
                 }
             }
-            // quota_count_ratio lives in its own DB column but YAML schema
-            // wants it under model_info. Emit only when != 1 (default) to
-            // match how a hand-written YAML would look.
-            if let Some(ratio) = r.quota_count_ratio {
-                if ratio != 1 {
-                    mi.insert(
-                        "quota_count_ratio".into(),
-                        serde_json::Value::Number(ratio.into()),
-                    );
+            if let Some(cfg) = model_configs.get(&r.model_name) {
+                if let Some(ct) = cfg.cost_template.as_deref().filter(|s| !s.is_empty()) {
+                    mi.insert("cost_template".into(), serde_json::Value::String(ct.to_string()));
+                }
+                // Emit only when != 1 (default) to match how a hand-written
+                // YAML would look.
+                if let Some(ratio) = cfg.quota_count_ratio {
+                    if ratio != 1 {
+                        mi.insert(
+                            "quota_count_ratio".into(),
+                            serde_json::Value::Number(ratio.into()),
+                        );
+                    }
                 }
             }
             if !mi.is_empty() {
@@ -2716,28 +2651,26 @@ pub(crate) async fn build_config_snapshot_value(
                     .insert("client_type_header".into(), serde_json::Value::Bool(true));
             }
 
-            // ── Visibility + team ACL. Emit `visibility` only when non-normal
-            // so normal rows stay clean; `allowed_teams` only when private —
-            // Some([]) (locked) is emitted as an empty array, a distinct,
-            // intentional state. A stale allowed_teams on a normal row is NOT
-            // round-tripped (the visibility column is authoritative).
-            let vis_str = match r.visibility.as_deref() {
-                Some("public") => Some("public"),
-                Some("private") => Some("private"),
-                _ => None,
-            };
-            if let Some(v) = vis_str {
-                entry.as_object_mut().unwrap().insert(
-                    "visibility".into(),
-                    serde_json::Value::String(v.to_string()),
-                );
-            }
-            if vis_str == Some("private") {
-                if let Some(acl) = parse_allowed_teams(&r.allowed_teams) {
-                    entry
-                        .as_object_mut()
-                        .unwrap()
-                        .insert("allowed_teams".into(), serde_json::json!(acl));
+            // ── Visibility + team ACL — sourced from boom_model_config. Emit
+            // `visibility` only when non-normal so normal rows stay clean;
+            // `allowed_teams` only when private.
+            if let Some(cfg) = model_configs.get(&r.model_name) {
+                match cfg.visibility.as_deref() {
+                    Some("public") | Some("private") => {
+                        entry.as_object_mut().unwrap().insert(
+                            "visibility".into(),
+                            serde_json::Value::String(cfg.visibility.clone().unwrap()),
+                        );
+                    }
+                    _ => {}
+                }
+                if cfg.visibility.as_deref() == Some("private") {
+                    if let Some(acl) = parse_allowed_teams(&cfg.allowed_teams) {
+                        entry
+                            .as_object_mut()
+                            .unwrap()
+                            .insert("allowed_teams".into(), serde_json::json!(acl));
+                    }
                 }
             }
 

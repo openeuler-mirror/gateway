@@ -477,6 +477,24 @@ pub async fn heartbeat(
     }
 }
 
+/// Remove this instance's liveness row on graceful shutdown, so a
+/// replacement process can claim the same id immediately instead of waiting
+/// out the heartbeat TTL. The pid guard is what makes the delete safe: if
+/// the row was taken over by another process (its pid is on the row), the
+/// DELETE matches zero rows and the holder's registration survives. Callers
+/// join the heartbeat and telemetry tasks first — an in-flight beat whose
+/// row vanished would re-INSERT it.
+pub async fn deregister(pool: &DbPool, info: &InstanceInfo) -> Result<u64, DbError> {
+    let deleted = q(r#"DELETE FROM boom_instance_state
+               WHERE instance_id = $1 AND pid = $2"#)
+        .bind(&info.instance_id)
+        .bind(info.pid as i64)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    Ok(deleted)
+}
+
 /// Instances whose heartbeat is fresher than `ttl`. Judged entirely on
 /// the DB clock. Stale rows are NOT deleted here — cleanup is a separate
 /// maintenance concern; this query only decides who counts as live.

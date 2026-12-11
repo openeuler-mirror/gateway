@@ -166,14 +166,9 @@ pub fn model_deployment_fields() -> &'static [FieldMeta] {
             tip_key: "tip.model.tpm",
             home: ConfigHome::Db,
         },
-        FieldMeta {
-            field: "quota_count_ratio",
-            section: "rate_limit",
-            input_type: "number",
-            label_key: "form.model.ratio",
-            tip_key: "tip.model.ratio",
-            home: ConfigHome::Db,
-        },
+        // quota_count_ratio moved to `model_config_fields()` — it is LOGICAL-
+        // model accounting semantics (boom_model_config), not a deployment
+        // column.
         // ── flow_control ──
         FieldMeta {
             field: "max_inflight_queue_len",
@@ -265,7 +260,29 @@ pub fn model_deployment_fields() -> &'static [FieldMeta] {
             tip_key: "tip.model.client_type_header",
             home: ConfigHome::Db,
         },
-        // ── access control ──
+        // visibility / allowed_teams / model_info.cost_template moved to
+        // `model_config_fields()` — access + accounting semantics belong to
+        // the LOGICAL model (boom_model_config), not to a deployment row.
+        // ── rollback ──
+        FieldMeta {
+            field: "max_context_tokens",
+            section: "rollback",
+            input_type: "number",
+            label_key: "form.model.max_context_tokens",
+            tip_key: "tip.model.max_context_tokens",
+            home: ConfigHome::Db,
+        },
+    ]
+}
+
+/// Manifest for the LOGICAL-model config (`boom_model_config`, one row per
+/// model_name): access semantics (visibility + team ACL) and accounting
+/// semantics (quota count ratio + cost template binding). Enforcement happens
+/// at model_name granularity before routing, so these are configured once per
+/// model via the dedicated `PUT /admin/model-config` endpoint — not per
+/// deployment row.
+pub fn model_config_fields() -> &'static [FieldMeta] {
+    &[
         FieldMeta {
             field: "visibility",
             section: "access",
@@ -282,22 +299,20 @@ pub fn model_deployment_fields() -> &'static [FieldMeta] {
             tip_key: "tip.model.allowed_teams",
             home: ConfigHome::Db,
         },
-        // ── cost ──
         FieldMeta {
-            field: "model_info.cost_template",
+            field: "quota_count_ratio",
+            section: "rate_limit",
+            input_type: "number",
+            label_key: "form.model.ratio",
+            tip_key: "tip.model.ratio",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "cost_template",
             section: "cost",
             input_type: "select",
             label_key: "form.model.cost_template",
             tip_key: "tip.model.cost_template",
-            home: ConfigHome::Db,
-        },
-        // ── rollback ──
-        FieldMeta {
-            field: "max_context_tokens",
-            section: "rollback",
-            input_type: "number",
-            label_key: "form.model.max_context_tokens",
-            tip_key: "tip.model.max_context_tokens",
             home: ConfigHome::Db,
         },
     ]
@@ -1336,14 +1351,10 @@ mod tests {
             "enabled",
             "serve_not_match",
             "client_type_header",
-            "allowed_teams",
-            "visibility",
             // DB-derived
             "deployment_id",
             "api_key_env",
-            // ModelInfo / FlowControlEntry (sub-fields exposed in UI)
-            "model_info.cost_template",
-            "quota_count_ratio",
+            // FlowControlEntry (sub-fields exposed in UI)
             "max_inflight_queue_len",
             "inflight_scope",
             "max_context_len",
@@ -1357,6 +1368,20 @@ mod tests {
                 "field `{}` is missing from `model_deployment_fields()` manifest.\n\
                  This breaks the frontend auto-render contract (CLAUDE.md §9).\n\
                  Add a FieldMeta entry in `boom-config/src/manifest.rs`.",
+                f
+            );
+        }
+
+        // Model-level semantics live in the dedicated manifest (§ model-level
+        // config refactor): visibility ACL + accounting. ModelInfo's
+        // cost_template / quota_count_ratio remain YAML seed carriers, but
+        // their runtime authority and UI registration is the model config.
+        let model_config_fields: Vec<&str> =
+            model_config_fields().iter().map(|m| m.field).collect();
+        for f in ["visibility", "allowed_teams", "quota_count_ratio", "cost_template"] {
+            assert!(
+                model_config_fields.contains(&f),
+                "field `{}` is missing from `model_config_fields()` manifest.",
                 f
             );
         }
@@ -1381,6 +1406,7 @@ mod tests {
     fn manifest_well_formed() {
         let all_manifests: &[&[FieldMeta]] = &[
             model_deployment_fields(),
+            model_config_fields(),
             general_settings_fields(),
             router_settings_fields(),
             process_section_fields(),
@@ -1443,6 +1469,7 @@ mod tests {
     fn manifest_homes_match_authority_split() {
         for m in model_deployment_fields()
             .iter()
+            .chain(model_config_fields())
             .chain(cost_template_fields())
             .chain(alias_fields())
             .chain(rate_limit_plan_fields())

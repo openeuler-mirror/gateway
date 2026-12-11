@@ -43,6 +43,16 @@ pub enum AdminCommand {
         id: Uuid,
         reply: oneshot::Sender<Result<Value, String>>,
     },
+    /// Atomic batch commit for the model-manage editor (two-phase submit):
+    /// updates / creates / deletes land in ONE transaction with an
+    /// optimistic-lock check against each row's `base_updated_at`. Boom-main
+    /// owns validation, the transaction, the in-memory activation, and the
+    /// single revision bump. Conflict replies use the "CONFLICT:" + JSON
+    /// string encoding so the dashboard layer can surface 409.
+    BatchCommitDeployments {
+        req: crate::handlers_admin::BatchCommitRequest,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
     /// Set or clear a model's cross-model rollback target
     /// (`boom_model_rollback_target`, one row per model — design §3.2).
     /// Validation and the write are owned by boom-main: the target must be a
@@ -54,6 +64,14 @@ pub enum AdminCommand {
         /// Full target list (empty = clear all). Backward compat: a single
         /// target is a Vec of one; None is normalized to empty.
         targets: Option<Vec<String>>,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    /// Set a model's LOGICAL-model config (`boom_model_config`: visibility
+    /// ACL / quota ratio / cost template binding — full-replace semantics).
+    /// Validation, DB write, CATEGORY_ROUTING bump, and local apply are
+    /// owned by boom-main.
+    SetModelConfig {
+        req: crate::handlers_admin::ModelConfigRequest,
         reply: oneshot::Sender<Result<Value, String>>,
     },
     /// Explicit "import from YAML" pass: import model deployments present in

@@ -92,6 +92,11 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
     {
         tracing::warn!("rollback target multi upgrade failed (continuing): {}", e);
     }
+    // Model-level config table (visibility ACL / quota ratio / cost template
+    // binding — semantics of the LOGICAL model, not of one deployment row).
+    // Legacy deployment columns keep their values but stop being consumed;
+    // boom-main materializes them into this table once after migrations.
+    boom_db::run_ddl(&mut conn, boom_routing::model_config_ddl(dialect)).await?;
     // Backfill deployment_id for legacy rows written before insert-path
     // auto-generation (NULL/''): gives them a stable persisted identity for
     // flow-control slots and kv affinity. Idempotent — fires at most once
