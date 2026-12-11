@@ -50,6 +50,7 @@ fn write_prompt_log_error(
     headers: Option<&std::collections::HashMap<String, String>>,
     error: &GatewayError,
     raw_capture: Option<&boom_core::provider::SharedRawCapture>,
+    pl_raw_capture: Option<&boom_core::provider::SharedRawCapture>,
     start: Instant,
     trace_guard: Option<&mut boom_trace::TraceGuard>,
 ) {
@@ -98,18 +99,19 @@ fn write_prompt_log_error(
     state.prompt_log_writer.send(request_entry.clone());
 
     let mut response_entry = PromptLogEntry::new_response_from(&request_entry);
-    // Raw upstream exchange from the provider side channel (only exists
-    // when capture_raw_upstream is on). Covers upstream HTTP error bodies
-    // and parse failures uniformly.
-    if let Some(cap) = raw_capture {
+    // Raw upstream exchange from the provider side channel. The channel may
+    // exist because trace voted for it — record into the entry only when the
+    // prompt log's own capture_raw_upstream switch is on (pl_raw_capture).
+    // Covers upstream HTTP error bodies and parse failures uniformly.
+    if let Some(cap) = pl_raw_capture {
         response_entry.set_raw_exchange(cap.take_request_body(), cap.take_response_body());
     }
     // Parse failures carry the raw upstream body — record it verbatim
-    // (regardless of capture_raw_upstream) so non-standard upstreams are
-    // diagnosable from the prompt log alone. Valid JSON bodies are stored
-    // as JSON; non-JSON bodies fall back to a string value. Skipped when
-    // the capture channel already provided the same bytes via raw_response.
-    if raw_capture.is_none() {
+    // (when capture_raw_upstream did not supply it via raw_response) so
+    // non-standard upstreams are diagnosable from the prompt log alone.
+    // Valid JSON bodies are stored as JSON; non-JSON bodies fall back to a
+    // string value.
+    if pl_raw_capture.is_none() {
         if let Some(raw) = error.raw_upstream_body() {
             let raw_value = serde_json::from_str::<serde_json::Value>(raw)
                 .unwrap_or_else(|_| serde_json::Value::String(raw.to_string()));
@@ -1279,6 +1281,7 @@ async fn chat_completions_inner(
     .map_err(|e| GatewayErrorReply(e, is_stream))?;
     let prompt_log_should = prep.prompt_log_should;
     let prompt_log_raw_capture = prep.raw_capture;
+    let prompt_log_pl_raw_capture = prep.pl_raw_capture;
     let prompt_log_req_body = prep.req_body;
     let shared_req_body = prep.body;
     let prompt_log_sender = prep.sender;
@@ -1754,6 +1757,7 @@ async fn chat_completions_inner(
                 prompt_log_headers.as_ref(),
                 &rb_final,
                 prompt_log_raw_capture.as_ref(),
+                prompt_log_pl_raw_capture.as_ref(),
                 start,
                 trace_guard.as_mut(),
             );
@@ -2009,7 +2013,7 @@ async fn chat_completions_inner(
                 // finalization side effects and the final captured frames
                 // are visible.
                 let stamp = stamp_streamed_response_id(response_id_slot);
-                let raw_capture = prompt_log_raw_capture.clone();
+                let raw_capture = prompt_log_pl_raw_capture.clone();
                 prompt_logged = prompt_logged.with_entry_enricher(Arc::new(move |entry| {
                     stamp(entry);
                     if let Some(cap) = raw_capture.as_ref() {
@@ -2274,7 +2278,7 @@ async fn chat_completions_inner(
                 if let Some(ra) = resp_arc.clone() {
                     response_entry.set_response(ra);
                 }
-                if let Some(cap) = prompt_log_raw_capture.as_ref() {
+                if let Some(cap) = prompt_log_pl_raw_capture.as_ref() {
                     response_entry
                         .set_raw_exchange(cap.take_request_body(), cap.take_response_body());
                 }
@@ -3071,6 +3075,7 @@ fn check_client_block_rules(
         client_ip,
         header_snapshot.as_ref(),
         &err,
+        None,
         None,
         start,
         None,
@@ -4604,6 +4609,7 @@ pub async fn messages(
     .map_err(|e| AnthropicErrorReply(e, is_stream))?;
     let prompt_log_should = prep.prompt_log_should;
     let prompt_log_raw_capture = prep.raw_capture;
+    let prompt_log_pl_raw_capture = prep.pl_raw_capture;
     let prompt_log_req_body = prep.req_body;
     let shared_req_body = prep.body;
     let prompt_log_sender = prep.sender;
@@ -5044,6 +5050,7 @@ pub async fn messages(
                 prompt_log_headers.as_ref(),
                 &rb_final,
                 prompt_log_raw_capture.as_ref(),
+                prompt_log_pl_raw_capture.as_ref(),
                 start,
                 trace_guard.as_mut(),
             );
@@ -5276,7 +5283,7 @@ pub async fn messages(
                 // inject the raw upstream exchange — after the inner stream
                 // finished so all captured frames are visible.
                 let stamp = stamp_streamed_response_id(response_id_slot);
-                let raw_capture = prompt_log_raw_capture.clone();
+                let raw_capture = prompt_log_pl_raw_capture.clone();
                 prompt_logged = prompt_logged.with_entry_enricher(Arc::new(move |entry| {
                     stamp(entry);
                     if let Some(cap) = raw_capture.as_ref() {
@@ -5510,7 +5517,7 @@ pub async fn messages(
                 );
                 let _ = sender.try_send(request_entry.clone());
                 let mut response_entry = PromptLogEntry::new_response_from(&request_entry);
-                if let Some(cap) = prompt_log_raw_capture.as_ref() {
+                if let Some(cap) = prompt_log_pl_raw_capture.as_ref() {
                     response_entry
                         .set_raw_exchange(cap.take_request_body(), cap.take_response_body());
                 }
@@ -5698,6 +5705,12 @@ impl From<GatewayError> for AnthropicErrorReply {
 struct EdgeRequestPrep {
     prompt_log_should: bool,
     raw_capture: Option<Arc<boom_core::provider::RawCaptureChannel>>,
+    /// Channel view for the prompt log's OWN raw recording — Some only when
+    /// `prompt_log_should && capture_raw_upstream` (same Arc as `raw_capture`;
+    /// the channel exists if ANY consumer voted, but each consumer takes from
+    /// it under its own switch). Trace voting arms the channel without
+    /// arming prompt-log raw recording.
+    pl_raw_capture: Option<Arc<boom_core::provider::RawCaptureChannel>>,
     /// Prompt-log-gated view of `body` (None when the key/team is excluded).
     req_body: Option<Arc<serde_json::Value>>,
     /// Shared serialized body — Some whenever ANY consumer needs it
@@ -5783,18 +5796,22 @@ fn prepare_edge_request<T: serde::Serialize>(
 
     let capture_raw = (prompt_log_should && state.prompt_log_writer.config().capture_raw_upstream)
         || trace_should_raw;
+    let pl_wants_raw =
+        prompt_log_should && state.prompt_log_writer.config().capture_raw_upstream;
     let pl_req_body = if prompt_log_should {
         req_body_value.clone()
     } else {
         None
     };
+    let raw_channel = if capture_raw {
+        Some(Arc::new(boom_core::provider::RawCaptureChannel::default()))
+    } else {
+        None
+    };
     Ok(EdgeRequestPrep {
         prompt_log_should,
-        raw_capture: if capture_raw {
-            Some(Arc::new(boom_core::provider::RawCaptureChannel::default()))
-        } else {
-            None
-        },
+        raw_capture: raw_channel.clone(),
+        pl_raw_capture: if pl_wants_raw { raw_channel } else { None },
         req_body: pl_req_body,
         body: req_body_value,
         sender: if prompt_log_should {
@@ -6029,6 +6046,7 @@ pub async fn responses(
     .map_err(ResponsesErrorReply)?;
     let prompt_log_should = prep.prompt_log_should;
     let prompt_log_raw_capture = prep.raw_capture;
+    let prompt_log_pl_raw_capture = prep.pl_raw_capture;
     let prompt_log_req_body = prep.req_body;
     let shared_req_body = prep.body;
     let prompt_log_sender = prep.sender;
@@ -6495,6 +6513,7 @@ pub async fn responses(
             prompt_log_headers.as_ref(),
             &rb_final,
             prompt_log_raw_capture.as_ref(),
+            prompt_log_pl_raw_capture.as_ref(),
             start,
             trace_guard.as_mut(),
         );
@@ -6744,7 +6763,7 @@ pub async fn responses(
                 // previous_response_id) over the request-uuid placeholder,
                 // then inject the raw upstream exchange.
                 let stamp = stamp_streamed_response_id(response_id_slot);
-                let raw_capture = prompt_log_raw_capture.clone();
+                let raw_capture = prompt_log_pl_raw_capture.clone();
                 prompt_logged = prompt_logged.with_entry_enricher(Arc::new(move |entry| {
                     stamp(entry);
                     if let Some(cap) = raw_capture.as_ref() {
@@ -6989,7 +7008,7 @@ pub async fn responses(
                 if let Some(ra) = resp_arc.clone() {
                     response_entry.set_response(ra);
                 }
-                if let Some(cap) = prompt_log_raw_capture.as_ref() {
+                if let Some(cap) = prompt_log_pl_raw_capture.as_ref() {
                     response_entry
                         .set_raw_exchange(cap.take_request_body(), cap.take_response_body());
                 }
@@ -9646,6 +9665,89 @@ trace:
         assert!(
             prep.raw_capture.is_some(),
             "traced requests capture the raw exchange"
+        );
+        assert!(
+            prep.pl_raw_capture.is_none(),
+            "trace arming the channel must NOT arm prompt-log raw recording"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_log_raw_switch_arms_pl_capture() {
+        let state = state_from_yaml(
+            r#"
+server: { port: 18080 }
+general_settings:
+  master_key: __YOUR_API_KEY__
+prompt_log:
+  enabled: true
+  dir: "/tmp/prompt-log-raw-switch-test"
+  capture_raw_upstream: true
+"#,
+        )
+        .await;
+        let prep = super::prepare_edge_request(
+            &state,
+            &test_identity(),
+            &HeaderMap::new(),
+            &json!({"model": "m", "messages": []}),
+            "m",
+            "/v1/chat/completions",
+            false,
+            "req-pl-raw-on",
+            "127.0.0.1",
+            [None, None, None],
+            std::time::Instant::now(),
+        )
+        .expect("prep ok");
+        assert!(
+            prep.pl_raw_capture.is_some(),
+            "capture_raw_upstream=true ⇒ prompt log records the raw exchange"
+        );
+    }
+
+    #[tokio::test]
+    async fn trace_armed_channel_does_not_leak_into_prompt_log_raw() {
+        let state = state_from_yaml(
+            r#"
+server: { port: 18080 }
+general_settings:
+  master_key: __YOUR_API_KEY__
+prompt_log:
+  enabled: true
+  dir: "/tmp/prompt-log-raw-leak-test"
+  capture_raw_upstream: false
+trace:
+  enabled: true
+  capture_body: true
+"#,
+        )
+        .await;
+        let headers = headers_with(&[(
+            "traceparent",
+            "00-0af76598164860bd9a43d7c1a31725ab-00f067aa0ba902b7-01",
+        )]);
+        let prep = super::prepare_edge_request(
+            &state,
+            &test_identity(),
+            &headers,
+            &json!({"model": "m", "messages": []}),
+            "m",
+            "/v1/chat/completions",
+            false,
+            "req-pl-raw-leak",
+            "127.0.0.1",
+            [None, None, None],
+            std::time::Instant::now(),
+        )
+        .expect("prep ok");
+        assert!(
+            prep.raw_capture.is_some(),
+            "trace votes for the provider side channel"
+        );
+        assert!(
+            prep.pl_raw_capture.is_none(),
+            "capture_raw_upstream=false ⇒ prompt log entry must not carry bg_request/raw_response"
         );
     }
 
