@@ -39,7 +39,9 @@ pub use migrate::{
 pub use pool::{
     connect_dashboard_pool, connect_log_pool, connect_logs_query_pool, connect_main_pool,
 };
-pub use tx::{begin_with_budget, begin_with_timeout, set_tx_statement_timeout};
+pub use tx::{
+    begin_with_budget, begin_with_timeout, is_statement_timeout, set_tx_statement_timeout,
+};
 
 /// 池句柄门面（业务侧统一写 `DbPool`）。
 pub type DbPool = Db;

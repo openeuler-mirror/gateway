@@ -231,21 +231,24 @@ pub async fn ensure_db_meta(conn: &mut DbConnection) -> Result<(), sqlx::Error> 
     let dialect = conn.dialect();
     let dialect_str = dialect.as_str();
 
-    let ddl = match dialect {
-        Dialect::Pg => r#"CREATE TABLE IF NOT EXISTS boom_db_meta (
-            id             INT PRIMARY KEY,
-            dialect        TEXT NOT NULL,
-            schema_version BIGINT NOT NULL,
-            updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )"#,
-        Dialect::MySql => r#"CREATE TABLE IF NOT EXISTS boom_db_meta (
-            id             INT PRIMARY KEY,
-            dialect        VARCHAR(32) NOT NULL,
-            schema_version BIGINT NOT NULL,
-            updated_at     DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
-        )"#,
-    };
-    q(ddl).execute(&mut *conn).await?;
+    // 探针先行：暖库上不发 CREATE TABLE IF NOT EXISTS，避免不必要的元数据锁。
+    if table_missing(conn, "boom_db_meta").await {
+        let ddl = match dialect {
+            Dialect::Pg => r#"CREATE TABLE IF NOT EXISTS boom_db_meta (
+                id             INT PRIMARY KEY,
+                dialect        TEXT NOT NULL,
+                schema_version BIGINT NOT NULL,
+                updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )"#,
+            Dialect::MySql => r#"CREATE TABLE IF NOT EXISTS boom_db_meta (
+                id             INT PRIMARY KEY,
+                dialect        VARCHAR(32) NOT NULL,
+                schema_version BIGINT NOT NULL,
+                updated_at     DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+            )"#,
+        };
+        q(ddl).execute(&mut *conn).await?;
+    }
 
     let existing: Option<(String, i64)> =
         qa::<(String, i64)>("SELECT dialect, schema_version FROM boom_db_meta WHERE id = 1")

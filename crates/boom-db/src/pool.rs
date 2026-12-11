@@ -114,8 +114,14 @@ pub async fn connect_logs_query_pool(url: &str) -> Result<Db, sqlx::Error> {
 /// URL scheme 分派（bootstrap 方言的唯一判定点）。
 async fn connect_profiled(url: &str, profile: PoolProfile) -> Result<Db, sqlx::Error> {
     match dialect_of_url(url) {
-        Ok(Dialect::Pg) => Ok(Db::Pg(connect_pg_pool(url, profile).await?)),
-        Ok(Dialect::MySql) => connect_mysql_pool(url, profile).await,
+        Ok(Dialect::Pg) => {
+            crate::facade::note_connected_dialect(Dialect::Pg);
+            Ok(Db::Pg(connect_pg_pool(url, profile).await?))
+        }
+        Ok(Dialect::MySql) => {
+            crate::facade::note_connected_dialect(Dialect::MySql);
+            connect_mysql_pool(url, profile).await
+        }
         Err(msg) => Err(sqlx::Error::Configuration(msg.into())),
     }
 }
