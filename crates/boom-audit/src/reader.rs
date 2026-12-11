@@ -17,8 +17,13 @@ const LOGS_TOTAL_BUDGET: Duration = Duration::from_secs(10);
 const LOGS_COUNT_MAX_TIMEOUT: Duration = Duration::from_secs(3);
 /// 剩余预算低于该阈值时直接跳过计数查询，降级返回下界总数。
 const LOGS_COUNT_MIN_REMAINING: Duration = Duration::from_millis(500);
-/// 递归 Loose Index Scan 最多枚举的不同模型数；超过该值说明基数异常高，直接回退原 ILIKE。
+/// Loose Index Scan（循环跳跃）最多枚举的不同模型数；超过该值说明基数异常高，直接回退原 ILIKE。
 const MAX_LOOSE_SCAN_MODELS: usize = 500;
+/// 反查循环跳跃的墙钟预算。单语句超时（会话级 10s 总预算）拦不住
+/// 「多步 × 每步几百毫秒」的慢性耗尽——典型库 distinct 模型数是个位数
+/// 到几十，总耗时毫秒级；任何方言把 MIN 步退化成近全表扫时，靠这个
+/// 上限止损并回退 ILIKE（主查询仍有 10s 总预算的绝大部分可用）。
+const LOOSE_SCAN_BUDGET: Duration = Duration::from_secs(2);
 /// 模型子串反查下推 `rl.model = ANY($N)` 的上限；超出时回退原 ILIKE。
 const MAX_MODEL_PUSHDOWN: usize = 50;
 
@@ -282,6 +287,34 @@ enum ModelIndexResolution {
     Fallback,
 }
 
+/// `model` 筛选词按日志页展示形状 `model:deployment_id` 拆分。
+///
+/// 表格 Model 列显示的是 `model` 与 `deployment_id` 的冒号拼接串，用户
+/// 复制该展示串再粘贴进筛选框是第一直觉——纯 `rl.model` 匹配对任何含
+/// 冒号的输入恒 0 命中。拆分后：冒号前段沿用模型列匹配语义（含
+/// `=exact` / `*val*` 显式覆盖与 Loose Index Scan 下推），后段追加
+/// `rl.deployment_id` 的子串谓词，两段取 AND。无冒号输入行为不变。
+/// 只在首个冒号处拆分（deployment_id 不含冒号；模型名自身含冒号的
+/// 病理场景按展示拼接顺序也以首个冒号为准）。
+fn split_model_deploy(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    match trimmed.find(':') {
+        Some(pos) => {
+            let model_part = trimmed[..pos].trim();
+            let deploy_part = trimmed[pos + 1..].trim();
+            (
+                model_part.to_string(),
+                if deploy_part.is_empty() {
+                    None
+                } else {
+                    Some(deploy_part.to_string())
+                },
+            )
+        }
+        None => (trimmed.to_string(), None),
+    }
+}
+
 /// 将 `model` 筛选词与索引去重得到的全量模型列表比对，语义与 `rl.model ILIKE '%...%'` 保持一致。
 fn match_models_against_filter(
     distinct_models: &[String],
@@ -315,81 +348,174 @@ fn match_models_against_filter(
     }
 }
 
-/// 利用存量索引 `idx_request_log_model` / `idx_request_log_model_created` 执行递归
-/// Loose Index Scan（每次迭代仅做一次 Index Only Scan），以毫秒级取出全表（含已下线模型）的
-/// 去重 `model` 列表，避免遗漏历史模型，也无需新增任何索引。
+/// 利用存量索引 `idx_request_log_model` / `idx_request_log_model_created` 执行
+/// Loose Index Scan：首步无谓词取全表最小模型名，后续每步一条
+/// `SELECT MIN(model) WHERE model > $上一步值`（Index Only Scan 取范围首行，
+/// 单步毫秒级），在 Rust 侧循环跳跃枚举全表（含已下线模型）的去重
+/// `model` 列表，避免遗漏历史模型，也无需新增任何索引。步数 = distinct
+/// 模型数 + 1，上限 [`MAX_LOOSE_SCAN_MODELS`] + 1。
 ///
-/// 探测失败纪律：探测语句包在 SAVEPOINT 内（`probe_savepoint_tx!`）——语句失败
-/// 回滚到 savepoint 恢复事务后返回原错误，调用方决定吞掉并回退 ILIKE；事务本身
-/// 不被污染，主查询照常执行。方言门控与失败降级见 `ProbeFailurePolicy`。
+/// 循环版相对递归 CTE 单条实现的理由：GaussDB 对递归有
+/// `Exceeding max recursive times` 硬限制——实测（2026-12，20+ 模型的
+/// 千万行表）直接报错；逐条下发普通聚合查询方言中立（PG / GaussDB /
+/// MySQL 计划形态一致），彻底绕开递归限制。全链平铺迭代、无任何递归
+/// 或嵌套调用（步数上限 [`MAX_LOOSE_SCAN_MODELS`] + 1，无栈深风险）。
+/// 首步不用 `> ''` 起步：A 兼容（Oracle 语义）GaussDB 把 '' 字面量当
+/// NULL，`model > NULL` 恒假，首步 MIN 即返回 NULL → 反查 0 模型 →
+///「穷尽 + 无命中」NoMatch 短路空页——现场 2026-12 GaussDB 模型筛选
+/// 0 命中且无报错的根因。无谓词 MIN 与后续真实字符串 bound 均不触碰
+/// 空串语义（PG 上与 `> ''` 起步实测等价）。
+///
+/// 探测失败纪律：PG 系每步语句包在 SAVEPOINT 内（`probe_savepoint_tx!`）——
+/// 语句失败先回滚到 savepoint 恢复事务（PG 系语句失败会中止整个事务，
+/// 吞错续跑必 25P02 污染），再按 [`ProbeFailurePolicy`] 降级 ILIKE，
+/// 事务完好、主查询照常执行；MySQL 无事务中止语义且 SAVEPOINT 不支持
+/// 预处理协议（ER 1295），直接执行、失败同样按策略降级。返回 `Err` 仅当
+/// SAVEPOINT / ROLLBACK TO 语句本身失败（连接级故障，事务不可用），
+/// 由调用方回滚并上抛首因错误。健康降级路径（墙钟预算耗尽 / MIN 未
+/// 前进护栏 / 输入形状）事务完好，返回 `Ok(Fallback)`。
+///
+/// **错误可见性底线**：DB 报的任何错误（超时/方言/兼容性）一律
+/// `error!` 级原文上日志，绝不隐藏；降级走 ILIKE 是显式决策，与错误
+/// 可见性互不掩盖。
 async fn resolve_models_via_loose_index_scan(
     tx: &mut DbTransaction<'static>,
     raw_model: &str,
-) -> ModelIndexResolution {
+) -> Result<ModelIndexResolution, DbError> {
     let trimmed = raw_model.trim();
     if trimmed.is_empty() || trimmed.starts_with('=') {
-        return ModelIndexResolution::Fallback;
+        return Ok(ModelIndexResolution::Fallback);
     }
-    // MySQL 模式：递归引用在标量子查询内会被 MySQL 8 运行期拒绝（ER 3577），
-    // 方言翻译器对 WITH RECURSIVE 仅词法透传，探测必然白跑——直接跳过。
-    // 已被失败标记永久禁用时同理。
-    if LOOSE_SCAN_DISABLED.load(Ordering::Relaxed) || tx.dialect() == Dialect::MySql {
-        return ModelIndexResolution::Fallback;
+    // 已被失败标记永久禁用时直接跳过，走 ILIKE 回退。MySQL 不整体门控
+    // （原门控为递归 CTE 的 ER 3577 + SAVEPOINT 预处理协议限制而设）：
+    // 循环跳跃无递归引用，SAVEPOINT 限制由循环内按方言分流解决。
+    if LOOSE_SCAN_DISABLED.load(Ordering::Relaxed) {
+        return Ok(ModelIndexResolution::Fallback);
     }
-    let fetch_limit = (MAX_LOOSE_SCAN_MODELS + 1) as i64;
-    let res: Result<Vec<String>, DbError> = boom_db::probe_savepoint_tx!(
-        tx,
-        qs::<String>(
-            r#"WITH RECURSIVE dm AS (
-                   (SELECT model FROM boom_request_log ORDER BY model ASC LIMIT 1)
-                   UNION ALL
-                   SELECT (
-                       SELECT rl.model
-                       FROM boom_request_log rl
-                       WHERE rl.model > dm.model
-                       ORDER BY rl.model ASC
-                       LIMIT 1
-                   )
-                   FROM dm
-                   WHERE dm.model IS NOT NULL
-               )
-               SELECT model FROM dm WHERE model IS NOT NULL LIMIT $1"#,
-        )
-        .bind(fetch_limit)
-        .fetch_all(&mut *tx)
-        .await
-    );
-
-    match res {
-        Ok(models) => {
-            let exhaustive = models.len() <= MAX_LOOSE_SCAN_MODELS;
-            match_models_against_filter(&models, trimmed, exhaustive)
+    // 方言分流（循环内每步查询的执行形态）：MySQL 直连执行，PG 系包
+    // SAVEPOINT——理由见循环内注释。
+    let is_mysql = tx.dialect() == Dialect::MySql;
+    // 起步步无下界（MIN 直接取全表最小），后续步用上一步返回的真实
+    // 模型名做排他下界。不能用 `> ''` 起步：A 兼容（Oracle 语义）
+    // GaussDB 把 '' 字面量当 NULL，`model > NULL` 恒假，首步 MIN 即
+    // 返回 NULL → 0 模型 →「穷尽 + 无命中」NoMatch 短路空页——现场
+    // 2026-12 GaussDB 模型筛选 0 命中且无报错的根因。无谓词 MIN 与
+    // 后续真实字符串 bound 均不触碰空串语义，方言中立（PG 上与
+    // `> ''` 起步实测等价）。
+    let mut models: Vec<String> = Vec::new();
+    let mut bound: Option<String> = None;
+    let mut exhausted = false;
+    let scan_started = Instant::now();
+    while models.len() <= MAX_LOOSE_SCAN_MODELS {
+        if scan_started.elapsed() > LOOSE_SCAN_BUDGET {
+            tracing::warn!(
+                steps = models.len(),
+                elapsed_ms = scan_started.elapsed().as_millis() as u64,
+                "boom_audit::list_logs model loose index scan exceeded budget (falling back to ILIKE)"
+            );
+            return Ok(ModelIndexResolution::Fallback);
         }
-        Err(e) => {
-            match probe_failure_policy(&e) {
-                ProbeFailurePolicy::TransientRetry => {
-                    // 超时属暂时负载，不持久禁用——每次发生都要可见。
-                    tracing::warn!(
-                        "boom_audit::list_logs loose index scan timed out (transient, \
-                         retrying on next request — falling back): {}",
-                        e
-                    );
-                }
-                ProbeFailurePolicy::DisablePermanently => {
-                    // 兼容性失败（如 GaussDB 对递归 CTE 标量子查询的限制）必然
-                    // 每次再败：进程级置位跳过后续往返，warn-once 暴露首错。
-                    if !LOOSE_SCAN_DISABLED.swap(true, Ordering::Relaxed) {
-                        tracing::warn!(
-                            "boom_audit::list_logs loose index scan unsupported by this \
-                             database — permanently falling back to ILIKE window scan: {}",
+        // 每步执行按方言分流：PG 系语句失败会中止整个事务（吞错续跑必
+        // 25P02 污染），每步包 SAVEPOINT（探针纪律）——语句失败先回滚到
+        // savepoint 恢复事务再降级，主查询永远不落在中毒事务上；MySQL
+        // 语句失败仅回滚本语句、事务仍可用（无中止语义），且 SAVEPOINT
+        // 不支持预处理协议（ER 1295）——直接执行，失败同样按策略降级。
+        let step: Result<Option<String>, DbError> = if is_mysql {
+            match bound.as_deref() {
+                None => qs::<Option<String>>("SELECT MIN(model) FROM boom_request_log")
+                    .fetch_one(&mut *tx)
+                    .await,
+                Some(prev) => qs::<Option<String>>(
+                    "SELECT MIN(model) FROM boom_request_log WHERE model > $1",
+                )
+                .bind(prev)
+                .fetch_one(&mut *tx)
+                .await,
+            }
+        } else {
+            match bound.as_deref() {
+                None => boom_db::probe_savepoint_tx!(
+                    tx,
+                    qs::<Option<String>>("SELECT MIN(model) FROM boom_request_log")
+                        .fetch_one(&mut *tx)
+                        .await
+                ),
+                Some(prev) => boom_db::probe_savepoint_tx!(
+                    tx,
+                    qs::<Option<String>>(
+                        "SELECT MIN(model) FROM boom_request_log WHERE model > $1",
+                    )
+                    .bind(prev)
+                    .fetch_one(&mut *tx)
+                    .await
+                ),
+            }
+        };
+        match step {
+            // SQL 的 `>` 按 DB collation 排序，与 Rust 字节序不同序——典型如
+            // en_US.utf8 大小写不敏感排序下 'GLM-4.7' > 'glm-4.7' 为真，字节序
+            // 却是 G < g。推进判定只看「返回值 ≠ bound」：MIN + WHERE model >
+            // bound 语义上不可能返回等于 bound 的值，返回不同值即合法一步
+            // （大小写变体并存的库——同一个模型多种拼法——每步都能正常跳）。
+            // 用字节序 `next > bound` 当推进条件会把 collation 差异误判成
+            // 「原地踏步」，在大小写变体边界触发假 Fallback，反查对此类库
+            // 归零。
+            Ok(Some(next)) if bound.as_deref() != Some(next.as_str()) => {
+                models.push(next.clone());
+                bound = Some(next);
+            }
+            // 范围尽头：没有比 bound 更大的模型名 → 枚举穷尽。
+            Ok(None) => {
+                exhausted = true;
+                break;
+            }
+            // MIN + WHERE model > bound 语义上不可能返回等于 bound 的值；
+            // 真发生说明方言行为异常（或连接串被代理改写），按反查失败
+            // 降级，绝不 claim 穷尽（否则部分列表会被当成全集，NoMatch
+            // 误判成空页）。
+            Ok(Some(next)) => {
+                tracing::warn!(
+                    "boom_audit::list_logs model loose index scan stalled at bound {:?} -> {:?} (falling back to ILIKE)",
+                    bound,
+                    next
+                );
+                return Ok(ModelIndexResolution::Fallback);
+            }
+            // 语句失败：PG 系 savepoint 已把事务恢复到语句前状态（恢复
+            // 本身失败的连接级故障会作为 Err 透传，由调用方回滚上抛）；
+            // MySQL 语句失败不中止事务，直接可用。DB 报的错误一律 ERROR
+            // 级原文上日志——绝不隐藏（降级是决策，可见性是底线）；按
+            // 失败策略降级：超时属暂时负载，下次请求再试；其余（方言/
+            // 兼容性）必然每次再败，进程级置位永久跳过。两种降级事务均
+            // 完好，主查询照常走 ILIKE 窗口扫。
+            Err(e) => {
+                match probe_failure_policy(&e) {
+                    ProbeFailurePolicy::TransientRetry => {
+                        // 超时属暂时负载，不持久禁用——每次发生都要可见。
+                        tracing::error!(
+                            "boom_audit::list_logs loose index scan step timed out (transient, \
+                             retrying on next request — falling back to ILIKE): {}",
                             e
                         );
                     }
+                    ProbeFailurePolicy::DisablePermanently => {
+                        // 兼容性失败必然每次再败：进程级置位跳过后续往返，
+                        // error-once 暴露首错原文（后续跳过是决策，不再报错）。
+                        if !LOOSE_SCAN_DISABLED.swap(true, Ordering::Relaxed) {
+                            tracing::error!(
+                                "boom_audit::list_logs loose index scan unsupported by this \
+                                 database — permanently falling back to ILIKE window scan: {}",
+                                e
+                            );
+                        }
+                    }
                 }
+                return Ok(ModelIndexResolution::Fallback);
             }
-            ModelIndexResolution::Fallback
         }
     }
+    let exhaustive = exhausted && models.len() <= MAX_LOOSE_SCAN_MODELS;
+    Ok(match_models_against_filter(&models, trimmed, exhaustive))
 }
 
 impl LogsFilterPlan {
@@ -409,6 +535,14 @@ impl LogsFilterPlan {
                 clauses.push(format!("rl.key_hash = ${i}"));
             }
         }
+        // 展示形状 `model:deployment` 拆分（见 split_model_deploy）：模型段
+        // 走 resolved_models 精确下推或 ILIKE 子串；deployment 段按同族
+        // 匹配语义（默认子串，支持 `=` / `*val*` 显式覆盖）追加谓词。
+        let (model_part, deploy_part) = query
+            .model
+            .as_deref()
+            .map(split_model_deploy)
+            .unwrap_or_default();
         if let Some(models) = resolved_models {
             if models.len() == 1 {
                 binds.push(FilterBind::Text(models[0].clone()));
@@ -419,9 +553,15 @@ impl LogsFilterPlan {
                 let i = binds.len() as u32;
                 clauses.push(format!("rl.model = ANY(${i})"));
             }
-        } else if let Some(ref v) = query.model {
-            if let Some(m) = resolve_text_match(v, TextMatchDefault::Contains, never_exact) {
+        } else if !model_part.is_empty() {
+            if let Some(m) = resolve_text_match(&model_part, TextMatchDefault::Contains, never_exact)
+            {
                 push_text_clause(&mut clauses, &mut binds, "rl.model", m);
+            }
+        }
+        if let Some(ref dp) = deploy_part {
+            if let Some(m) = resolve_text_match(dp, TextMatchDefault::Contains, never_exact) {
+                push_text_clause(&mut clauses, &mut binds, "rl.deployment_id", m);
             }
         }
         if query.status.as_deref() == Some("error") {
@@ -678,7 +818,13 @@ fn lower_bound_page(logs: Vec<LogRow>, page: i64, per_page: i64, offset: i64) ->
 /// 日志查询(带列筛选 + 分页 + 有界计数)。
 ///
 /// 优化要点：
-/// - `model` 模糊筛选通过 Loose Index Scan 反查全表（含已下线模型）精确模型名，复用 `idx_request_log_model_created`
+/// - `model` 模糊筛选通过 Loose Index Scan 反查全表（含已下线模型）精确模型名，复用 `idx_request_log_model`；
+///   筛选词按展示形状 `model:deployment` 拆分（见 [`split_model_deploy`]），粘贴展示串时
+///   模型段走反查/ILIKE、deployment 段追加 `rl.deployment_id` 谓词
+/// - 反查失败纪律：PG 系每步包 SAVEPOINT / MySQL 直连执行——语句失败先
+///   恢复事务再按策略降级 ILIKE（超时→暂时、兼容性→进程级永久跳过），
+///   主查询永不落在中毒事务上；SAVEPOINT 机制自身失败（连接级故障）才
+///   回滚上抛首因错误
 /// - 高频标识符列按精确/前缀生成谓词，支持 `=` / `*` 显式覆盖
 /// - 主查询已无下一页或 `skip_count=true` 时跳过第二条 `COUNT(*)`
 /// - 主/计数查询共享 10s 总预算，计数查询上限 3s，超时则降级返回下界总数而非整请求失败
@@ -690,9 +836,28 @@ pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, DbEr
     let started = Instant::now();
     let (mut tx, mut cancel_guard) = begin_log_tx(pool).await?;
 
-    let resolved_models = if let Some(ref raw_model) = query.model {
-        match resolve_models_via_loose_index_scan(&mut tx, raw_model).await {
-            ModelIndexResolution::NoMatch => {
+    // 展示形状 `model:deployment` 拆分：反查只针对模型段；deployment 段
+    // 由 LogsFilterPlan 追加谓词。模型段 NoMatch 时合取仍为空，短路返回
+    // 空页依然成立。
+    let (model_part, _deploy_part) = query
+        .model
+        .as_deref()
+        .map(split_model_deploy)
+        .unwrap_or_default();
+    let resolved_models = if !model_part.is_empty() {
+        match resolve_models_via_loose_index_scan(&mut tx, &model_part).await {
+            // Err = SAVEPOINT/ROLLBACK TO 机制自身失败（连接级故障，事务
+            // 已不可用）：回滚终结 + 上抛首因错误。反查语句级失败已由
+            // savepoint 恢复事务并按策略降级 ILIKE（Ok(Fallback)），主查询
+            // 不会落在中毒事务上——!207 在 GaussDB 上的实测教训：吞掉语句
+            // 失败带中毒事务续跑主查询，报的是 current transaction is
+            // aborted 二手错误。
+            Err(e) => {
+                cancel_guard.disarm();
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+            Ok(ModelIndexResolution::NoMatch) => {
                 cancel_guard.disarm();
                 let _ = tx.commit().await;
                 return Ok(LogsPage {
@@ -703,8 +868,8 @@ pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, DbEr
                     total_capped: false,
                 });
             }
-            ModelIndexResolution::Exact(models) => Some(models),
-            ModelIndexResolution::Fallback => None,
+            Ok(ModelIndexResolution::Exact(models)) => Some(models),
+            Ok(ModelIndexResolution::Fallback) => None,
         }
     } else {
         None
@@ -774,9 +939,11 @@ pub async fn list_logs(pool: &DbPool, query: LogsQuery) -> Result<LogsPage, DbEr
         }
         Err(e) if is_statement_timeout(&e) => {
             // 主查询已成功拿到当前页数据，计数超时仅降级为下界总数并回滚事务。
-            tracing::debug!(
-                "boom_audit::list_logs count query timed out after {:?}; falling back to lower bound",
-                count_timeout
+            // DB 报的超时是真实错误：ERROR 级原文上日志（降级是决策，可见性是底线）。
+            tracing::error!(
+                "boom_audit::list_logs count query timed out after {:?}; falling back to lower bound: {}",
+                count_timeout,
+                e
             );
             let _ = tx.rollback().await;
             return Ok(lower_bound_page(rows, page, per_page, offset));
@@ -897,9 +1064,11 @@ pub async fn list_logs_for_key(
             })
         }
         Err(e) if is_statement_timeout(&e) => {
-            tracing::debug!(
-                "boom_audit::list_logs_for_key count query timed out after {:?}; falling back to lower bound",
-                count_timeout
+            // DB 报的超时是真实错误：ERROR 级原文上日志（同 list_logs）。
+            tracing::error!(
+                "boom_audit::list_logs_for_key count query timed out after {:?}; falling back to lower bound: {}",
+                count_timeout,
+                e
             );
             let _ = tx.rollback().await;
             Ok(lower_bound_page(rows, page, per_page, offset))
@@ -1015,6 +1184,63 @@ mod tests {
             plan.binds,
             vec![FilterBind::TextArray(multi_models)]
         );
+    }
+
+    #[test]
+    fn model_filter_splits_display_shape_into_model_and_deployment_predicates() {
+        // 粘贴表格展示串 `model:deployment` → 模型段子串 + deployment 段子串。
+        let mut pasted = empty_query();
+        pasted.model = Some("glm-5.3:ce646a3e".into());
+        let plan = LogsFilterPlan::build(&pasted, None);
+        assert!(plan.where_sql.contains("rl.model ILIKE $1"));
+        assert!(plan.where_sql.contains("rl.deployment_id ILIKE $2"));
+        assert_eq!(
+            plan.binds,
+            vec![
+                FilterBind::Text("%glm-5.3%".into()),
+                FilterBind::Text("%ce646a3e%".into()),
+            ]
+        );
+
+        // 无冒号输入保持纯模型列匹配，行为不变。
+        let mut bare = empty_query();
+        bare.model = Some("glm".into());
+        let plan = LogsFilterPlan::build(&bare, None);
+        assert!(plan.where_sql.contains("rl.model ILIKE $1"));
+        assert!(!plan.where_sql.contains("deployment_id"));
+        assert_eq!(plan.binds, vec![FilterBind::Text("%glm%".into())]);
+
+        // 反查 Exact 下推与 deployment 谓词合取共存。
+        let mut resolved = empty_query();
+        resolved.model = Some("glm-5.3:dep-1".into());
+        let plan = LogsFilterPlan::build(&resolved, Some(&["glm-5.3".to_string()][..]));
+        assert!(plan.where_sql.contains("rl.model = $1"));
+        assert!(plan.where_sql.contains("rl.deployment_id ILIKE $2"));
+
+        // 冒号结尾（模型段后为空）→ 仅模型段谓词。
+        let mut trailing = empty_query();
+        trailing.model = Some("glm-5.3:".into());
+        let plan = LogsFilterPlan::build(&trailing, None);
+        assert!(plan.where_sql.contains("rl.model ILIKE $1"));
+        assert!(!plan.where_sql.contains("deployment_id"));
+
+        // 冒号开头（仅 deployment 段）→ 仅 deployment 谓词。
+        let mut leading = empty_query();
+        leading.model = Some(":ce646a3e".into());
+        let plan = LogsFilterPlan::build(&leading, None);
+        assert!(!plan.where_sql.contains("rl.model ILIKE"));
+        assert!(plan.where_sql.contains("rl.deployment_id ILIKE $1"));
+
+        // 拆分边界：首冒号拆分、两侧去空白、多冒号归 deployment 段。
+        assert_eq!(
+            split_model_deploy(" glm-5.3 : dep-1 "),
+            ("glm-5.3".to_string(), Some("dep-1".to_string()))
+        );
+        assert_eq!(
+            split_model_deploy("a:b:c"),
+            ("a".to_string(), Some("b:c".to_string()))
+        );
+        assert_eq!(split_model_deploy("glm"), ("glm".to_string(), None));
     }
 
     #[test]
