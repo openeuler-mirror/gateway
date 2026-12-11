@@ -572,6 +572,7 @@
             <div class="an-subtabs" id="models-subtabs">
               <button class="an-subtab" data-mpage="deployments" data-i18n="models.tab.deployments">Deployments</button>
               <button class="an-subtab" data-mpage="manage" data-i18n="models.tab.manage">Model Manage</button>
+              <button class="an-subtab" data-mpage="topology" data-i18n="models.tab.topology">Topology</button>
             </div>
             <div id="models-deployments-pane">
             <div class="filter-row" id="models-filter-row">
@@ -595,7 +596,6 @@
                 <button class="btn-small" id="mg-expand-all" data-i18n="models.mg.expand_all">Expand All</button>
                 <button class="btn-small" id="mg-collapse-all" data-i18n="models.mg.collapse_all">Collapse All</button>
                 <button class="btn-small" id="mg-add-model" data-i18n="models.mg.add_model">+ New Model</button>
-                <button class="btn-small" id="mg-topo" data-i18n="models.mg.topology">Topology</button>
                 <button class="btn-small" id="mg-export-csv" data-i18n="models.mg.export_csv">Export CSV</button>
                 <button class="btn-small" id="mg-import-csv" data-i18n="models.mg.import_csv">Import CSV</button>
                 <input type="file" id="mg-import-file" accept=".csv,text/csv" hidden>
@@ -607,6 +607,27 @@
               </div>
               <div id="mg-banner" class="mg-banner" hidden></div>
               <div id="mg-table-wrap"><p class="loading" data-i18n="common.loading">Loading...</p></div>
+            </div>
+            <div id="models-topology-pane" hidden>
+              <div class="mg-topo-head">
+                <h3 data-i18n="models.mg.topo_title">Deployment Topology — live config</h3>
+                <span class="mg-topo-zoomctl">
+                  <button class="btn-small" id="mg-topo-zin" data-i18n-title="models.mg.topo_zin" title="Zoom in">+</button>
+                  <button class="btn-small" id="mg-topo-zout" data-i18n-title="models.mg.topo_zout" title="Zoom out">−</button>
+                  <button class="btn-small" id="mg-topo-fit" data-i18n="models.mg.topo_fit" data-i18n-title="models.mg.topo_fit" title="Fit">Fit</button>
+                  <button class="btn-small" id="mg-topo-100" data-i18n-title="models.mg.topo_orig" title="Reset to 100%">100%</button>
+                  <span id="mg-topo-pct">100%</span>
+                </span>
+              </div>
+              <div class="mg-topo-canvas" id="mg-topo-canvas">
+                <div class="mg-topo-legend">
+                  <span><i class="mg-topo-lg-line"></i><span data-i18n="models.mg.topo_l_deploy">deploy</span></span>
+                  <span><i class="mg-topo-lg-rb"></i><span data-i18n="models.mg.topo_rollback">rollback</span></span>
+                  <span><i class="mg-topo-dot ok"></i><span data-i18n="models.mg.topo_online">Online</span></span>
+                  <span><i class="mg-topo-dot off"></i><span data-i18n="models.mg.topo_disabled">Disabled</span></span>
+                  <span><i class="mg-topo-dot auto"></i><span data-i18n="status.auto_disabled">auto-disabled</span></span>
+                </div>
+              </div>
             </div>
           </section>
 

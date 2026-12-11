@@ -4954,3 +4954,24 @@ text.mg-topo-rblabel { fill: #e8a23d; font-size: 10px; }
   border-top: 1.5px dashed #e8a23d; margin-right: 5px;
   vertical-align: middle;
 }
+
+/* Topology as the third Models subtab (was a modal overlay). The pane is
+   a flex column: toolbar head + flexing canvas. The [hidden] guard keeps
+   the hidden attribute winning over the display:flex below. */
+#models-topology-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: calc(100vh - 240px);
+  min-height: 480px;
+}
+#models-topology-pane[hidden] { display: none; }
+#models-topology-pane .mg-topo-head {
+  padding: 0;
+  border-bottom: none;
+}
+#models-topology-pane .mg-topo-canvas {
+  flex: 1;
+  border: 1px solid var(--border, #333);
+  border-radius: 12px;
+}

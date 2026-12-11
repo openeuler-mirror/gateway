@@ -222,6 +222,23 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
         outcome.imported |= n > 0;
     }
 
+    // ── Model configs ──
+    // Model-level semantics (visibility ACL / quota ratio / cost template
+    // binding). Same once-only-on-empty-table semantics as the other
+    // sections; existing databases get their rows via the one-time
+    // legacy-column materialization instead (`model_config_migrated`).
+    let count: i64 = qs("SELECT COUNT(*) FROM boom_model_config")
+        .fetch_one(&mut tx)
+        .await
+        .map_err(|e| anyhow::anyhow!("seed: count model configs: {}", e))?;
+    if count == 0 {
+        let inputs = model_config_inputs_from_config(config);
+        let n = boom_routing::seed_model_configs_db(&mut tx, &inputs)
+            .await
+            .map_err(|e| anyhow::anyhow!("seed: model configs: {}", e))?;
+        outcome.imported |= n > 0;
+    }
+
     // ── Marker (last, same transaction) ──
     q("INSERT INTO boom_config_meta (key, value) VALUES ($1, $2)")
         .bind(SEED_MARKER_KEY)
@@ -240,6 +257,53 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
         tracing::info!("DB already carries business config — seed skipped (marker set)");
     }
     Ok(outcome)
+}
+
+// ═══════════════════════════════════════════════════════════
+// Legacy-column materialization (one-time, marker-guarded)
+// ═══════════════════════════════════════════════════════════
+
+/// Marker key in `boom_config_meta` for the one-time boom_model_config
+/// materialization below.
+const MODEL_CONFIG_MIGRATED_KEY: &str = "model_config_migrated";
+
+/// One-time materialization of `boom_model_config` rows from the legacy
+/// per-deployment columns, using the aggregation conventions the reconcile
+/// path used before the table existed. Runs on every DB-mode boot after
+/// seed_if_empty; the marker makes it exactly-once. The marker write is an
+/// upsert: two instances booting concurrently against the same pre-migration
+/// DB both derive identical rows (deterministic aggregation), and the loser
+/// of the marker race must not fail its boot.
+pub async fn migrate_model_config_if_needed(pool: &DbPool) -> anyhow::Result<()> {
+    let marker: Option<serde_json::Value> =
+        qs("SELECT value FROM boom_config_meta WHERE key = $1")
+            .bind(MODEL_CONFIG_MIGRATED_KEY)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| anyhow::anyhow!("model_config migrate: read marker: {}", e))?;
+    if marker.is_some() {
+        return Ok(());
+    }
+
+    let written = boom_routing::migrate_model_config_from_deployments(pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("model_config migrate: materialize: {}", e))?;
+
+    boom_db::gaussdb_upsert!(
+        pool,
+        || q("UPDATE boom_config_meta SET value = $2 WHERE key = $1")
+            .bind(MODEL_CONFIG_MIGRATED_KEY)
+            .bind(serde_json::json!({ "migrated_by": env!("CARGO_PKG_VERSION") })),
+        || q("INSERT INTO boom_config_meta (key, value) VALUES ($1, $2)")
+            .bind(MODEL_CONFIG_MIGRATED_KEY)
+            .bind(serde_json::json!({ "migrated_by": env!("CARGO_PKG_VERSION") }))
+    )?;
+
+    tracing::info!(
+        rows = written,
+        "model_config materialization done (legacy visibility/quota/cost columns no longer consumed)"
+    );
+    Ok(())
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -351,7 +415,8 @@ async fn reconcile_deployments(deps: &ReconcileDeps<'_>) -> anyhow::Result<()> {
 }
 
 /// Apply all DB rows for one model_name into the live stores — providers,
-/// visibility, flow-control slots, per-model quota ratio, and cost rate.
+/// flow-control slots, and the model-level config row (visibility ACL /
+/// quota ratio / cost rate from `boom_model_config`).
 /// This is the single apply point shared by the CRUD path
 /// (`reload_model_deployments`) and the reconciler; the two must stay
 /// behaviourally identical or web edits and reloads diverge.
@@ -391,20 +456,6 @@ pub async fn apply_model_rows_from_db(
         }
     }
 
-    // Visibility at model_name granularity: the newest non-normal row wins
-    // (rows are ordered by created_at) — same convention as the quota-ratio
-    // derivation below.
-    let vis = rows.iter().rev().find_map(|r| {
-        match boom_routing::visibility_from_db(&r.visibility, &r.allowed_teams) {
-            boom_routing::VisibilityState::Normal => None,
-            other => Some(other),
-        }
-    });
-    deployment_store.set_visibility(
-        model_name,
-        vis.unwrap_or(boom_routing::VisibilityState::Normal),
-    );
-
     // Always set (even empty) so resolve_candidates can distinguish
     // "configured but all down" from "never configured". An empty provider
     // list prevents silent fallthrough to the wildcard catch-all.
@@ -438,38 +489,21 @@ pub async fn apply_model_rows_from_db(
         flow_controller.remove_slot(gone);
     }
 
-    // Per-model quota ratio (newest row wins; reset to 1 when no rows remain).
-    let ratio = rows
-        .last()
-        .and_then(|r| r.quota_count_ratio)
-        .unwrap_or(1)
-        .max(0) as u64;
-    deployment_store.set_quota_ratio(model_name, ratio);
-
-    // Per-model cost rate from model_info.cost_template — same shared
-    // derivation as the YAML build path. Clear any stale rate when no row
-    // yields one (set_cost_rate removes the entry on a zero rate).
-    let mut applied_cost = false;
-    for row in &rows {
-        let Some(info_value) = row.model_info.as_ref() else {
-            continue;
-        };
-        let Ok(info) = serde_json::from_value::<boom_config::ModelInfo>(info_value.clone()) else {
-            tracing::warn!(
-                model = model_name,
-                "failed to parse model_info JSON on deployment row"
-            );
-            continue;
-        };
-        if let Some(rate) =
-            crate::state::cost_rate_from_model_info(cost_template_store, model_name, &info)
-        {
-            deployment_store.set_cost_rate(model_name, rate);
-            applied_cost = true;
+    // Model-level config (visibility ACL / quota ratio / cost template
+    // binding) lives in boom_model_config — one authoritative row per
+    // model, applied directly. Absent row = defaults (Normal / ratio 1 /
+    // no rate). On a DB error the in-memory values are left untouched
+    // rather than reset to defaults.
+    match boom_routing::get_model_config_db(pool, model_name).await {
+        Ok(row) => boom_routing::apply_model_config(
+            deployment_store,
+            cost_template_store,
+            model_name,
+            row.as_ref(),
+        ),
+        Err(e) => {
+            tracing::error!("Failed to load model config for '{}': {}", model_name, e);
         }
-    }
-    if !applied_cost {
-        deployment_store.set_cost_rate(model_name, Default::default());
     }
 }
 
@@ -653,23 +687,11 @@ pub(crate) fn effective_yaml_visibility(
 /// wildcard key has rows to load from — matching what the pre-flip sync
 /// wrote.
 pub(crate) fn deployment_inputs_from_config(config: &Config) -> Vec<DeploymentInput> {
-    let legacy_public: std::collections::HashSet<&str> = config
-        .general_settings
-        .public_models
-        .iter()
-        .map(|m| m.as_str())
-        .collect();
     let has_explicit_wildcard = config.model_list.iter().any(|e| e.model_name == "*");
 
     let mut inputs: Vec<DeploymentInput> = Vec::new();
     for entry in &config.model_list {
         let p = &entry.litellm_params;
-        // Effective visibility once, shared by the row fields below — the
-        // ACL is persisted only when it is actually in force, mirroring the
-        // CRUD path. Otherwise a leftover `allowed_teams` on a normal entry
-        // lands in the DB and re-privatizes the model on every boot via the
-        // legacy-marker migration UPDATE.
-        let vis = effective_yaml_visibility(entry, &legacy_public);
         let d = DeploymentInput {
             model_name: entry.model_name.clone(),
             litellm_model: p.model.clone(),
@@ -689,12 +711,6 @@ pub(crate) fn deployment_inputs_from_config(config: &Config) -> Vec<DeploymentIn
             temperature: p.temperature,
             max_tokens: p.max_tokens.map(|v| v as i32),
             deployment_id: entry.model_info.as_ref().and_then(|mi| mi.id.clone()),
-            quota_count_ratio: entry
-                .model_info
-                .as_ref()
-                .and_then(|mi| mi.quota_count_ratio)
-                .map(|v| v as i64)
-                .unwrap_or(1),
             max_inflight_queue_len: entry
                 .flow_control
                 .as_ref()
@@ -720,12 +736,6 @@ pub(crate) fn deployment_inputs_from_config(config: &Config) -> Vec<DeploymentIn
                 .model_info
                 .as_ref()
                 .map(|mi| serde_json::to_value(mi).unwrap_or(serde_json::Value::Null)),
-            allowed_teams: if vis == boom_config::ModelVisibility::Private {
-                entry.allowed_teams.clone()
-            } else {
-                None
-            },
-            visibility: vis,
         };
         let serve_not_match = entry.serve_not_match;
         inputs.push(d);
@@ -736,6 +746,62 @@ pub(crate) fn deployment_inputs_from_config(config: &Config) -> Vec<DeploymentIn
             wildcard.model_name = "*".to_string();
             inputs.push(wildcard);
         }
+    }
+    inputs
+}
+
+/// Build model-level config DB inputs from YAML model_list (seed source).
+/// Carries only the semantics of the LOGICAL model — visibility ACL /
+/// quota ratio / cost template binding. Rows are written only when some
+/// field is non-default, matching the legacy-column materializer's
+/// convention (absent row = Normal / ratio 1 / no rate). Auto-generated
+/// `"*"` wildcard copies are skipped: the wildcard is a deployment mirror,
+/// not a logical model.
+pub(crate) fn model_config_inputs_from_config(
+    config: &Config,
+) -> Vec<boom_routing::ModelConfigInput> {
+    let legacy_public: std::collections::HashSet<&str> = config
+        .general_settings
+        .public_models
+        .iter()
+        .map(|m| m.as_str())
+        .collect();
+
+    let mut inputs = Vec::new();
+    for entry in &config.model_list {
+        // Effective visibility once — the ACL is persisted only when it is
+        // actually in force (a leftover `allowed_teams` on a normal entry is
+        // config residue, not a policy).
+        let vis = effective_yaml_visibility(entry, &legacy_public);
+        let (vis_str, teams) = match vis {
+            boom_config::ModelVisibility::Normal => ("normal".to_string(), None),
+            boom_config::ModelVisibility::Public => ("public".to_string(), None),
+            boom_config::ModelVisibility::Private => ("private".to_string(), entry.allowed_teams.clone()),
+        };
+        let ratio = entry
+            .model_info
+            .as_ref()
+            .and_then(|mi| mi.quota_count_ratio)
+            .map(|v| v as i64);
+        let template = entry
+            .model_info
+            .as_ref()
+            .and_then(|mi| mi.cost_template.clone());
+
+        let any = vis_str != "normal"
+            || teams.is_some()
+            || ratio.map(|r| r != 1).unwrap_or(false)
+            || template.is_some();
+        if !any {
+            continue;
+        }
+        inputs.push(boom_routing::ModelConfigInput {
+            model_name: entry.model_name.clone(),
+            visibility: vis_str,
+            allowed_teams: teams,
+            quota_count_ratio: ratio,
+            cost_template: template,
+        });
     }
     inputs
 }
@@ -1157,12 +1223,15 @@ model_list:
     litellm_params:
       model: openai/gpt-4
     allowed_teams: [team-1]
+    model_info:
+      quota_count_ratio: 3
+      cost_template: t-default
   - model_name: m-clean
     litellm_params:
       model: openai/gpt-4
 "#;
         let config: Config = serde_yaml::from_str(yaml).expect("parse yaml");
-        let inputs = deployment_inputs_from_config(&config);
+        let inputs = model_config_inputs_from_config(&config);
         let by_name = |n: &str| {
             inputs
                 .iter()
@@ -1170,20 +1239,24 @@ model_list:
                 .unwrap_or_else(|| panic!("missing {}", n))
         };
 
-        let empty_acl = by_name("m-empty-acl");
-        assert_eq!(empty_acl.visibility, ModelVisibility::Normal);
+        // Empty ACL without explicit visibility is residue — no row at all
+        // (defaults), it must not privatize the model.
         assert!(
-            empty_acl.allowed_teams.is_none(),
-            "empty ACL must not be persisted — it re-privatizes the model via the legacy marker"
+            inputs.iter().all(|d| d.model_name != "m-empty-acl"),
+            "empty ACL must not be persisted — it re-privatizes the model"
         );
 
         let real_acl = by_name("m-real-acl");
-        assert_eq!(real_acl.visibility, ModelVisibility::Private);
-        assert_eq!(real_acl.allowed_teams, Some(vec!["team-1".to_string()]));
+        assert_eq!(real_acl.visibility, "private");
+        assert_eq!(
+            real_acl.allowed_teams,
+            Some(vec!["team-1".to_string()])
+        );
+        assert_eq!(real_acl.quota_count_ratio, Some(3));
+        assert_eq!(real_acl.cost_template.as_deref(), Some("t-default"));
 
-        let clean = by_name("m-clean");
-        assert_eq!(clean.visibility, ModelVisibility::Normal);
-        assert!(clean.allowed_teams.is_none());
+        // m-clean is all-default — no row.
+        assert!(inputs.iter().all(|d| d.model_name != "m-clean"));
     }
 
     #[test]

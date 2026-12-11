@@ -118,10 +118,13 @@ pub struct DeploymentStore {
     /// model_name → cost rates for billing.
     cost_rates: DashMap<String, ModelCostRate>,
     /// model_name → unified access-control state (see [`VisibilityState`]).
-    /// Absent = Normal. Mirrors the per-row `visibility` + `allowed_teams`
-    /// columns at model_name granularity: the newest row carrying a non-normal
-    /// visibility wins, and removal of a model's deployments clears the entry.
+    /// Absent = Normal. Derived from the `boom_model_config` row (or defaults
+    /// when absent) — no longer aggregated from per-deployment columns.
     model_visibility: DashMap<String, VisibilityState>,
+    /// model_name → raw model-level config row mirror (boom_model_config).
+    /// Consumed by the dashboard (effective visibility badges) and by reload
+    /// paths; the derived state lives in the maps above.
+    model_configs: DashMap<String, crate::model_config::ModelConfigRow>,
     /// model_name → ordered rollback target list (docs/rollback-design.md §3.2).
     /// Multiple targets per model; ordered by priority then name.
     rollback_targets: DashMap<String, Vec<String>>,
@@ -276,14 +279,11 @@ pub const DEPLOYMENT_CORE_COLUMNS: &[&str] = &[
     "max_tokens",
     "enabled",
     "deployment_id",
-    "quota_count_ratio",
     "max_inflight_queue_len",
     "max_context_len",
     "client_type_header",
     "serve_not_match",
     "model_info",
-    "allowed_teams",
-    "visibility",
     "max_context_tokens",
     "request_defaults",
     "inflight_scope",
@@ -348,16 +348,16 @@ const UPDATE_DB_SQL_PG: &str = r#"WITH old AS (
                                        WHEN enabled IS NOT FALSE AND $17 = false THEN false
                                        ELSE auto_disabled END,
                    deployment_id = COALESCE(NULLIF($18, ''), deployment_id),
-                   quota_count_ratio = $19,
-                   max_inflight_queue_len = $20, max_context_len = $21,
-                   client_type_header = $22,
-                   serve_not_match = $23,
-                   model_info = COALESCE($24, model_info),
-                   allowed_teams = $25,
-                   visibility = $26,
-                   max_context_tokens = $27,
-                   request_defaults = $28,
-                   inflight_scope = COALESCE($29, inflight_scope),
+                   quota_count_ratio = 1,
+                   max_inflight_queue_len = $19, max_context_len = $20,
+                   client_type_header = $21,
+                   serve_not_match = $22,
+                   model_info = COALESCE($23, model_info),
+                   allowed_teams = NULL,
+                   visibility = 'normal',
+                   max_context_tokens = $24,
+                   request_defaults = $25,
+                   inflight_scope = COALESCE($26, inflight_scope),
                    updated_at = NOW()
                WHERE id = $1
                RETURNING (SELECT model_name FROM old) AS old_model_name"#;
@@ -379,27 +379,18 @@ const UPDATE_DB_SQL_MYSQL: &str = r#"UPDATE boom_model_deployment
                                        WHEN enabled IS NOT FALSE AND $17 = false THEN false
                                        ELSE auto_disabled END,
                    deployment_id = COALESCE(NULLIF($18, ''), deployment_id),
-                   quota_count_ratio = $19,
-                   max_inflight_queue_len = $20, max_context_len = $21,
-                   client_type_header = $22,
-                   serve_not_match = $23,
-                   model_info = COALESCE($24, model_info),
-                   allowed_teams = $25,
-                   visibility = $26,
-                   max_context_tokens = $27,
-                   request_defaults = $28,
-                   inflight_scope = COALESCE($29, inflight_scope),
+                   quota_count_ratio = 1,
+                   max_inflight_queue_len = $19, max_context_len = $20,
+                   client_type_header = $21,
+                   serve_not_match = $22,
+                   model_info = COALESCE($23, model_info),
+                   allowed_teams = NULL,
+                   visibility = 'normal',
+                   max_context_tokens = $24,
+                   request_defaults = $25,
+                   inflight_scope = COALESCE($26, inflight_scope),
                    updated_at = NOW()
                    WHERE id = $1"#;
-
-/// Serialize a team ACL for the JSONB `allowed_teams` column.
-/// None is stored as SQL NULL; Some(list) as a JSON array.
-fn allowed_teams_json(teams: &Option<Vec<String>>) -> serde_json::Value {
-    match teams {
-        None => serde_json::Value::Null,
-        Some(list) => serde_json::json!(list),
-    }
-}
 
 /// Parse the JSONB `allowed_teams` column back into a team ACL.
 /// NULL / malformed → None. `[]` → Some(empty) = private, locked for all teams.
@@ -414,15 +405,6 @@ pub fn parse_allowed_teams(value: &Option<serde_json::Value>) -> Option<Vec<Stri
         ),
         // Non-array garbage: treat as locked rather than guessing intent.
         Some(_) => Some(Vec::new()),
-    }
-}
-
-/// `visibility` column value for a [`boom_config::ModelVisibility`].
-fn visibility_str(v: boom_config::ModelVisibility) -> &'static str {
-    match v {
-        boom_config::ModelVisibility::Normal => "normal",
-        boom_config::ModelVisibility::Public => "public",
-        boom_config::ModelVisibility::Private => "private",
     }
 }
 
@@ -480,8 +462,9 @@ const PROVIDER_ROW_COLUMNS: &str = concat!(
 /// Extracted as a const so the `snapshot_db_includes_disabled_rows` test can
 /// statically verify the absence of `enabled IS NOT FALSE`. Putting the filter
 /// back here would silently turn "disable" into "delete" on the next
-/// `persist_config_in_place` → `sync_yaml_to_db` round-trip.
-const SNAPSHOT_DB_SQL: &str = "SELECT id, model_name, litellm_model, api_key, api_key_env, api_base, api_version, aws_region_name, aws_access_key_id, aws_secret_access_key, rpm, tpm, timeout, headers, temperature, max_tokens, enabled, auto_disabled, source, deployment_id, quota_count_ratio, max_inflight_queue_len, max_context_len, client_type_header, serve_not_match, model_info, allowed_teams, visibility, max_context_tokens, request_defaults, inflight_scope, created_at, updated_at FROM boom_model_deployment ORDER BY model_name, created_at";
+/// `persist_config_in_place` → `sync_yaml_to_db` round-trip. Also consumed by
+/// the one-time model-config materialization migration.
+pub(crate) const SNAPSHOT_DB_SQL: &str = "SELECT id, model_name, litellm_model, api_key, api_key_env, api_base, api_version, aws_region_name, aws_access_key_id, aws_secret_access_key, rpm, tpm, timeout, headers, temperature, max_tokens, enabled, auto_disabled, source, deployment_id, quota_count_ratio, max_inflight_queue_len, max_context_len, client_type_header, serve_not_match, model_info, allowed_teams, visibility, max_context_tokens, request_defaults, inflight_scope, created_at, updated_at FROM boom_model_deployment ORDER BY model_name, created_at";
 
 /// Input for creating/updating a deployment in DB.
 ///
@@ -508,7 +491,6 @@ pub struct DeploymentInput {
     pub max_tokens: Option<i32>,
     pub enabled: bool,
     pub deployment_id: Option<String>,
-    pub quota_count_ratio: i64,
     pub max_inflight_queue_len: Option<i32>,
     /// `None` on update preserves the existing DB column via COALESCE;
     /// inserts default `None` to `per_node`.
@@ -517,11 +499,6 @@ pub struct DeploymentInput {
     pub client_type_header: bool,
     pub serve_not_match: bool,
     pub model_info: Option<serde_json::Value>,
-    /// Team ACL. Meaningful only when visibility = Private; None otherwise.
-    pub allowed_teams: Option<Vec<String>>,
-    /// Unified access-control state. Private consumes `allowed_teams`;
-    /// Normal/Public ignore it (and should carry None).
-    pub visibility: boom_config::ModelVisibility,
     /// Context capability declaration for rollback tiering (tokens).
     /// NULL = not participating.
     pub max_context_tokens: Option<i64>,
@@ -535,6 +512,7 @@ impl DeploymentStore {
             quota_ratios: DashMap::new(),
             cost_rates: DashMap::new(),
             model_visibility: DashMap::new(),
+            model_configs: DashMap::new(),
             rollback_targets: DashMap::new(),
         }
     }
@@ -827,6 +805,31 @@ impl DeploymentStore {
             .unwrap_or(VisibilityState::Normal)
     }
 
+    /// Store the raw model-level config row mirror.
+    pub fn set_model_config(&self, row: crate::model_config::ModelConfigRow) {
+        self.model_configs.insert(row.model_name.clone(), row);
+    }
+
+    /// Remove the raw model-level config row mirror.
+    pub fn remove_model_config(&self, model_name: &str) {
+        self.model_configs.remove(model_name);
+    }
+
+    /// Raw model-level config row, if present (absent = defaults).
+    pub fn model_config(&self, model_name: &str) -> Option<crate::model_config::ModelConfigRow> {
+        self.model_configs
+            .get(model_name)
+            .map(|r| r.value().clone())
+    }
+
+    /// Snapshot of all raw model config rows (dashboard list reads).
+    pub fn model_config_snapshot(&self) -> Vec<crate::model_config::ModelConfigRow> {
+        self.model_configs
+            .iter()
+            .map(|r| r.value().clone())
+            .collect()
+    }
+
     /// Whether the model is public (bypasses all per-key permission checks).
     pub fn is_public_model(&self, model_name: &str) -> bool {
         matches!(self.visibility(model_name), VisibilityState::Public)
@@ -858,6 +861,7 @@ impl DeploymentStore {
     pub fn remove_deployments(&self, model_name: &str) -> bool {
         self.rr_counters.remove(model_name);
         self.model_visibility.remove(model_name);
+        self.model_configs.remove(model_name);
         self.quota_ratios.remove(model_name);
         self.cost_rates.remove(model_name);
         self.deployments.remove(model_name).is_some()
@@ -870,6 +874,7 @@ impl DeploymentStore {
         self.quota_ratios.clear();
         self.cost_rates.clear();
         self.model_visibility.clear();
+        self.model_configs.clear();
     }
 
     /// Set the quota count ratio for a model.
@@ -1028,17 +1033,14 @@ impl DeploymentStore {
                 .bind(d.max_tokens)
                 .bind(d.enabled)
                 .bind(&deployment_id)
-                .bind(d.quota_count_ratio)
                 .bind(d.max_inflight_queue_len)
                 .bind(d.max_context_len)
                 .bind(d.client_type_header)
                 .bind(d.serve_not_match)
                 .bind(d.model_info.as_ref().unwrap_or(&serde_json::Value::Null))
-                .bind(allowed_teams_json(&d.allowed_teams))
-                .bind(visibility_str(d.visibility))
-                // DEPLOYMENT_CORE_COLUMNS tail (positions 26-27). Missing
-                // here = "bind supplies 25 parameters but statement requires
-                // 27" on every fresh-DB YAML boot (e2e-caught).
+                // DEPLOYMENT_CORE_COLUMNS tail. Missing here = "bind supplies
+                // N parameters but statement requires M" on every fresh-DB
+                // YAML boot (e2e-caught).
                 .bind(d.max_context_tokens)
                 .bind(&d.request_defaults)
                 .bind(d.inflight_scope.unwrap_or_default().as_str())
@@ -1148,20 +1150,6 @@ impl DeploymentStore {
     /// Distinct model_names whose model_info references the given cost
     /// template — the re-rate set after a template CRUD. Includes disabled
     /// rows: cost metadata survives enable/disable flips.
-    pub async fn models_using_cost_template(
-        pool: &boom_db::DbPool,
-        template_name: &str,
-    ) -> Result<Vec<String>, DbError> {
-        let rows: Vec<(String,)> = qa::<(String,)>(
-            r#"SELECT DISTINCT model_name FROM boom_model_deployment
-               WHERE model_info->>'cost_template' = $1"#,
-        )
-        .bind(template_name)
-        .fetch_all(pool)
-        .await?;
-        Ok(rows.into_iter().map(|(n,)| n).collect())
-    }
-
     /// Create a deployment in DB. Returns the new row ID.
     ///
     /// If `deployment_id` is None, auto-generates a UUID. FlowController
@@ -1220,7 +1208,6 @@ impl DeploymentStore {
                     .bind(input.max_tokens)
                     .bind(input.enabled)
                     .bind(&deployment_id)
-                    .bind(input.quota_count_ratio)
                     .bind(input.max_inflight_queue_len)
                     .bind(input.max_context_len)
                     .bind(input.client_type_header)
@@ -1231,8 +1218,6 @@ impl DeploymentStore {
                             .as_ref()
                             .unwrap_or(&serde_json::Value::Null),
                     )
-                    .bind(allowed_teams_json(&input.allowed_teams))
-                    .bind(visibility_str(input.visibility))
                     .bind(input.max_context_tokens)
                     .bind(&input.request_defaults)
                     .bind(input.inflight_scope.unwrap_or_default().as_str())
@@ -1261,7 +1246,6 @@ impl DeploymentStore {
                     .bind(input.max_tokens)
                     .bind(input.enabled)
                     .bind(&deployment_id)
-                    .bind(input.quota_count_ratio)
                     .bind(input.max_inflight_queue_len)
                     .bind(input.max_context_len)
                     .bind(input.client_type_header)
@@ -1272,8 +1256,6 @@ impl DeploymentStore {
                             .as_ref()
                             .unwrap_or(&serde_json::Value::Null),
                     )
-                    .bind(allowed_teams_json(&input.allowed_teams))
-                    .bind(visibility_str(input.visibility))
                     .bind(input.max_context_tokens)
                     .bind(&input.request_defaults)
                     .bind(input.inflight_scope.unwrap_or_default().as_str())
@@ -1399,7 +1381,6 @@ impl DeploymentStore {
             .bind(input.max_tokens)
             .bind(input.enabled)
             .bind(&input.deployment_id)
-            .bind(input.quota_count_ratio)
             .bind(input.max_inflight_queue_len)
             .bind(input.max_context_len)
             .bind(input.client_type_header)
@@ -1410,8 +1391,6 @@ impl DeploymentStore {
                     .as_ref()
                     .unwrap_or(&serde_json::Value::Null),
             )
-            .bind(allowed_teams_json(&input.allowed_teams))
-            .bind(visibility_str(input.visibility))
             .bind(input.max_context_tokens)
             .bind(&input.request_defaults)
             .bind(input.inflight_scope.map(|s| s.as_str()))
@@ -1440,7 +1419,6 @@ impl DeploymentStore {
         .bind(input.max_tokens)
         .bind(input.enabled)
         .bind(&input.deployment_id)
-        .bind(input.quota_count_ratio)
         .bind(input.max_inflight_queue_len)
         .bind(input.max_context_len)
         .bind(input.client_type_header)
@@ -1451,8 +1429,6 @@ impl DeploymentStore {
                 .as_ref()
                 .unwrap_or(&serde_json::Value::Null),
         )
-        .bind(allowed_teams_json(&input.allowed_teams))
-        .bind(visibility_str(input.visibility))
         .bind(input.max_context_tokens)
         .bind(&input.request_defaults)
         .bind(input.inflight_scope.map(|s| s.as_str()))
@@ -1666,6 +1642,7 @@ impl Default for DeploymentStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model_config::allowed_teams_json;
 
     /// UPDATE statements (both dialects) must mention every column in
     /// `DEPLOYMENT_CORE_COLUMNS`. This is the architectural forcing function —
@@ -1890,6 +1867,5 @@ mod tests {
             VisibilityState::Normal
         );
         assert_eq!(visibility_from_db(&None, &None), VisibilityState::Normal);
-        assert_eq!(visibility_str(ModelVisibility::Public), "public");
     }
 }

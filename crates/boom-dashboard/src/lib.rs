@@ -423,6 +423,13 @@ pub fn build_router<S: Clone + Send + Sync + 'static>(state: DashboardState) -> 
             "/dashboard/api/admin/models/rollback-target",
             put(handlers_admin::set_model_rollback_target),
         )
+        // Admin — Model-level config (visibility ACL / quota ratio / cost
+        // template binding, boom_model_config; validated + written by
+        // boom-main through the AdminCommand channel).
+        .route(
+            "/dashboard/api/admin/model-config",
+            put(handlers_admin::set_model_config),
+        )
         // Admin — Cluster scheduling policy group (DB-backed via the
         // boom_router_policy single row; applied by boom-main through the
         // AdminCommand channel — policy/trie rebuild lives there).

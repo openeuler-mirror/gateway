@@ -3,6 +3,7 @@ pub mod cost_template_store;
 pub mod deployment_store;
 pub mod inflight;
 pub mod migrations;
+pub mod model_config;
 pub mod policy;
 pub mod rebalance;
 pub mod request_rate;
@@ -16,6 +17,12 @@ pub use deployment_store::{
     ModelCostRate, VisibilityState, parse_allowed_teams, visibility_from_db,
 };
 pub use inflight::{DeploymentInFlightStat, InFlightGuard, InFlightStat, InFlightTracker};
+pub use model_config::{
+    apply_model_config, cost_rate_from_template_name, get_model_config_db, list_model_configs_db,
+    migrate_model_config_from_deployments, model_config_ddl, model_configs_using_cost_template,
+    delete_model_config_db, seed_model_configs_db, upsert_model_config_db, ModelConfigInput,
+    ModelConfigRow,
+};
 pub use policy::load_helpers;
 pub use policy::SchedulePolicy;
 pub use policy::round_robin::RoundRobinPolicy;

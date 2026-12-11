@@ -73,6 +73,10 @@ async fn process_command(state: &AppState, cmd: AdminCommand) {
             let result = handle_set_rollback_targets(state, &model_name, targets).await;
             let _ = reply.send(result);
         }
+        AdminCommand::SetModelConfig { req, reply } => {
+            let result = handle_set_model_config(state, req).await;
+            let _ = reply.send(result);
+        }
         AdminCommand::ImportModelsFromYaml { reply } => {
             let result = handle_import_models_from_yaml(state).await;
             let _ = reply.send(result);
@@ -384,7 +388,6 @@ async fn handle_create_model(
     boom_core::request_defaults::validate_for_model(&req.litellm_model, &request_defaults)?;
     let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
     let headers_json = serde_json::to_value(&req.headers).unwrap_or(json!({}));
-    let visibility = parse_model_visibility(&req.visibility)?;
     let inflight_scope = parse_inflight_scope(&req.inflight_scope)?;
 
     let input = boom_routing::DeploymentInput {
@@ -406,7 +409,6 @@ async fn handle_create_model(
         max_tokens: req.max_tokens,
         enabled: req.enabled,
         deployment_id: req.deployment_id.clone(),
-        quota_count_ratio: req.quota_count_ratio.unwrap_or(1),
         max_inflight_queue_len: req.max_inflight_queue_len,
         inflight_scope,
         max_context_len: req.max_context_len,
@@ -414,12 +416,6 @@ async fn handle_create_model(
         client_type_header: req.client_type_header,
         serve_not_match: req.serve_not_match,
         model_info: req.model_info.clone(),
-        allowed_teams: if visibility == boom_config::ModelVisibility::Private {
-            req.allowed_teams.clone()
-        } else {
-            None
-        },
-        visibility,
     };
 
     let id = DeploymentStore::create_db(db_pool, &input)
@@ -443,7 +439,6 @@ async fn handle_update_model(
 ) -> Result<Value, String> {
     let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
     let headers_json = serde_json::to_value(&req.headers).unwrap_or(json!({}));
-    let visibility = parse_model_visibility(&req.visibility)?;
     let inflight_scope = parse_inflight_scope(&req.inflight_scope)?;
 
     let mut tx = db_pool
@@ -478,7 +473,6 @@ async fn handle_update_model(
         max_tokens: req.max_tokens,
         enabled: req.enabled,
         deployment_id: req.deployment_id.clone(),
-        quota_count_ratio: req.quota_count_ratio.unwrap_or(1),
         max_inflight_queue_len: req.max_inflight_queue_len,
         inflight_scope,
         max_context_len: req.max_context_len,
@@ -486,12 +480,6 @@ async fn handle_update_model(
         client_type_header: req.client_type_header,
         serve_not_match: req.serve_not_match,
         model_info: req.model_info.clone(),
-        allowed_teams: if visibility == boom_config::ModelVisibility::Private {
-            req.allowed_teams.clone()
-        } else {
-            None
-        },
-        visibility,
     };
 
     let old_model_name = DeploymentStore::update_db(&mut tx, id, &input)
@@ -624,6 +612,16 @@ async fn handle_delete_model(state: &AppState, id: Uuid) -> Result<Value, String
                 "rollback target cascade cleanup failed (continuing): {}", e
             ),
         }
+        // Model-config cascade, same rationale: a dangling boom_model_config
+        // row would silently re-privatize / re-price a same-named model
+        // recreated later.
+        if let Err(e) = boom_routing::delete_model_config_db(db_pool, &model_name).await {
+            tracing::warn!(
+                model = %model_name,
+                "model config cascade delete failed (continuing): {}",
+                e
+            );
+        }
     }
 
     tracing::info!(model = %model_name, "Model deployment deleted");
@@ -686,8 +684,6 @@ async fn handle_batch_commit_models(
         if u.req.model_name.trim().is_empty() {
             return Err(format!("update for deployment {}: model_name is empty", u.id));
         }
-        parse_model_visibility(&u.req.visibility)
-            .map_err(|e| format!("deployment {} ({}): {}", u.id, u.req.model_name, e))?;
         parse_inflight_scope(&u.req.inflight_scope)
             .map_err(|e| format!("deployment {} ({}): {}", u.id, u.req.model_name, e))?;
     }
@@ -703,8 +699,6 @@ async fn handle_batch_commit_models(
         if c.model_name.trim().is_empty() {
             return Err("create entry with empty model_name".into());
         }
-        parse_model_visibility(&c.visibility)
-            .map_err(|e| format!("create for {}: {}", c.model_name, e))?;
         parse_inflight_scope(&c.inflight_scope)
             .map_err(|e| format!("create for {}: {}", c.model_name, e))?;
         let defaults = c.request_defaults.clone().unwrap_or_default();
@@ -770,8 +764,6 @@ async fn handle_batch_commit_models(
 
     let mut updated_count = 0usize;
     for u in &req.updates {
-        let visibility = parse_model_visibility(&u.req.visibility)
-            .map_err(|e| format!("deployment {} ({}): {}", u.id, u.req.model_name, e))?;
         let inflight_scope = parse_inflight_scope(&u.req.inflight_scope)
             .map_err(|e| format!("deployment {} ({}): {}", u.id, u.req.model_name, e))?;
         let request_defaults = match u.req.request_defaults.clone() {
@@ -806,7 +798,6 @@ async fn handle_batch_commit_models(
             max_tokens: u.req.max_tokens,
             enabled: u.req.enabled,
             deployment_id: u.req.deployment_id.clone(),
-            quota_count_ratio: u.req.quota_count_ratio.unwrap_or(1),
             max_inflight_queue_len: u.req.max_inflight_queue_len,
             inflight_scope,
             max_context_len: u.req.max_context_len,
@@ -814,12 +805,6 @@ async fn handle_batch_commit_models(
             client_type_header: u.req.client_type_header,
             serve_not_match: u.req.serve_not_match,
             model_info: u.req.model_info.clone(),
-            allowed_teams: if visibility == boom_config::ModelVisibility::Private {
-                u.req.allowed_teams.clone()
-            } else {
-                None
-            },
-            visibility,
         };
         let old_model_name = DeploymentStore::update_db(&mut tx, u.id, &input)
             .await
@@ -844,7 +829,6 @@ async fn handle_batch_commit_models(
 
     let mut created_ids: Vec<Uuid> = Vec::new();
     for c in &req.creates {
-        let visibility = parse_model_visibility(&c.visibility).map_err(|e| e.to_string())?;
         let inflight_scope = parse_inflight_scope(&c.inflight_scope).map_err(|e| e.to_string())?;
         let headers_json = serde_json::to_value(&c.headers).unwrap_or(json!({}));
         let input = boom_routing::DeploymentInput {
@@ -866,7 +850,6 @@ async fn handle_batch_commit_models(
             max_tokens: c.max_tokens,
             enabled: c.enabled,
             deployment_id: c.deployment_id.clone(),
-            quota_count_ratio: c.quota_count_ratio.unwrap_or(1),
             max_inflight_queue_len: c.max_inflight_queue_len,
             inflight_scope,
             max_context_len: c.max_context_len,
@@ -874,12 +857,6 @@ async fn handle_batch_commit_models(
             client_type_header: c.client_type_header,
             serve_not_match: c.serve_not_match,
             model_info: c.model_info.clone(),
-            allowed_teams: if visibility == boom_config::ModelVisibility::Private {
-                c.allowed_teams.clone()
-            } else {
-                None
-            },
-            visibility,
         };
         let id = DeploymentStore::create_db_tx(&mut tx, &input)
             .await
@@ -939,6 +916,15 @@ async fn handle_batch_commit_models(
                     "rollback target cascade cleanup failed (continuing): {}",
                     e
                 ),
+            }
+            // Model-config cascade — same dangling-reference rationale as
+            // the rollback cleanup above.
+            if let Err(e) = boom_routing::delete_model_config_db(db_pool, model_name).await {
+                tracing::warn!(
+                    model = %model_name,
+                    "model config cascade delete failed (continuing): {}",
+                    e
+                );
             }
         }
     }
@@ -1035,6 +1021,95 @@ async fn handle_set_rollback_targets(
     }))
 }
 
+/// Set a model's LOGICAL-model config (visibility ACL / quota ratio / cost
+/// template binding) in `boom_model_config` — full-replace semantics: the
+/// request carries all four fields, absent/null clears. The model is an
+/// independent entity (its config may exist before any deployment row), so
+/// only the name shape is validated here. The write bumps CATEGORY_ROUTING
+/// (peers reconcile within 5s); the local store applies immediately.
+async fn handle_set_model_config(
+    state: &AppState,
+    req: boom_dashboard::handlers_admin::ModelConfigRequest,
+) -> Result<Value, String> {
+    let pool = state.db_pool.as_ref().ok_or("Database not available")?;
+    let visibility = parse_model_visibility(&Some(req.visibility.clone()))?;
+    if req.model_name.trim().is_empty() || req.model_name == "*" {
+        return Err("model_name must be a real model name (not \"*\")".into());
+    }
+    if let Some(r) = req.quota_count_ratio {
+        if r < 0 {
+            return Err("quota_count_ratio must be >= 0".into());
+        }
+    }
+    if let Some(ref tn) = req.cost_template {
+        if !tn.is_empty() && state.cost_template_store.lookup(tn).is_none() {
+            return Err(format!("cost template '{}' not found", tn));
+        }
+    }
+    // ACL persisted only when private is actually in force; an empty private
+    // ACL hides the model from everyone — reject instead of storing a trap.
+    let teams = match visibility {
+        boom_config::ModelVisibility::Private => {
+            let mut t: Vec<String> = req
+                .allowed_teams
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if t.is_empty() {
+                return Err("visibility 'private' requires at least one allowed team".into());
+            }
+            t.sort();
+            t.dedup();
+            Some(t)
+        }
+        _ => None,
+    };
+
+    let input = boom_routing::ModelConfigInput {
+        model_name: req.model_name.clone(),
+        visibility: match visibility {
+            boom_config::ModelVisibility::Normal => "normal",
+            boom_config::ModelVisibility::Public => "public",
+            boom_config::ModelVisibility::Private => "private",
+        }
+        .to_string(),
+        allowed_teams: teams,
+        quota_count_ratio: req.quota_count_ratio,
+        cost_template: req
+            .cost_template
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string),
+    };
+    boom_routing::upsert_model_config_db(pool, &input)
+        .await
+        .map_err(|e| format!("DB write failed: {e}"))?;
+    boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
+
+    // Immediate local apply: read back the row and push the derived state
+    // (visibility / quota ratio / cost rate) into the live store.
+    let row = boom_routing::get_model_config_db(pool, &req.model_name)
+        .await
+        .map_err(|e| format!("DB read failed: {e}"))?;
+    boom_routing::apply_model_config(
+        &state.deployment_store,
+        &state.cost_template_store,
+        &req.model_name,
+        row.as_ref(),
+    );
+
+    tracing::info!(
+        model = %req.model_name,
+        visibility = %input.visibility,
+        quota_count_ratio = ?input.quota_count_ratio,
+        cost_template = ?input.cost_template,
+        "model config set"
+    );
+    Ok(json!({"ok": true, "model_name": req.model_name}))
+}
+
 /// Split YAML deployment inputs into (missing groups, skipped names) against
 /// the DB model universe. Grouping is by model_name (first-appearance order)
 /// so a model with several YAML entries — replicas — is imported or skipped
@@ -1095,6 +1170,17 @@ async fn handle_import_models_from_yaml(state: &AppState) -> Result<Value, Strin
 
     let (missing, skipped) = partition_import_groups(&inputs, &db_names);
 
+    // Model-level config travels with the import: without this, a model
+    // imported after the one-time materialization would lose its YAML
+    // visibility/quota/cost semantics (deployment rows no longer carry them).
+    let config_inputs: std::collections::HashMap<String, boom_routing::ModelConfigInput> = {
+        let inner = state.inner.load();
+        crate::config_reconcile::model_config_inputs_from_config(&inner.config)
+            .into_iter()
+            .map(|i| (i.model_name.clone(), i))
+            .collect()
+    };
+
     let mut imported: Vec<String> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
     for (name, entries) in &missing {
@@ -1109,6 +1195,15 @@ async fn handle_import_models_from_yaml(state: &AppState) -> Result<Value, Strin
             }
         }
         if inserted > 0 {
+            if let Some(cfg) = config_inputs.get(name) {
+                if let Err(e) = boom_routing::upsert_model_config_db(db_pool, cfg).await {
+                    tracing::warn!(
+                        model = %name,
+                        "model config import failed (continuing): {}",
+                        e
+                    );
+                }
+            }
             imported.push(name.clone());
         }
     }
@@ -1307,7 +1402,7 @@ async fn handle_upsert_cost_template(
     // Re-derive the cost rate of every model bound to this template so the
     // new rates take effect immediately (same primitive the CRUD model path
     // uses).
-    let affected = DeploymentStore::models_using_cost_template(db_pool, &req.name)
+    let affected = boom_routing::model_configs_using_cost_template(db_pool, &req.name)
         .await
         .unwrap_or_default();
     for model in &affected {
@@ -1321,10 +1416,10 @@ async fn handle_upsert_cost_template(
 async fn handle_delete_cost_template(state: &AppState, name: String) -> Result<Value, String> {
     let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
 
-    // Models keep their model_info.cost_template reference; the lookup just
-    // stops resolving (rate clears). Re-rate them so the store drops the
-    // stale rate instead of billing at the old price.
-    let affected = DeploymentStore::models_using_cost_template(db_pool, &name)
+    // Models keep their boom_model_config.cost_template reference; the
+    // lookup just stops resolving (rate clears). Re-rate them so the store
+    // drops the stale rate instead of billing at the old price.
+    let affected = boom_routing::model_configs_using_cost_template(db_pool, &name)
         .await
         .unwrap_or_default();
 

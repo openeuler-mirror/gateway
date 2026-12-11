@@ -58,6 +58,7 @@ impl ConfigViewApi for ConfigView {
     fn config_schema_json(&self) -> Value {
         json!({
             "model_deployments": boom_config::manifest::model_deployment_fields(),
+            "model_config": boom_config::manifest::model_config_fields(),
             "general_settings": boom_config::manifest::general_settings_fields(),
             "router_settings": boom_config::manifest::router_settings_fields(),
             "process_sections": boom_config::manifest::process_section_fields(),

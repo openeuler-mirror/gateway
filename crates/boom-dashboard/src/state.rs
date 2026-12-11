@@ -66,6 +66,14 @@ pub enum AdminCommand {
         targets: Option<Vec<String>>,
         reply: oneshot::Sender<Result<Value, String>>,
     },
+    /// Set a model's LOGICAL-model config (`boom_model_config`: visibility
+    /// ACL / quota ratio / cost template binding — full-replace semantics).
+    /// Validation, DB write, CATEGORY_ROUTING bump, and local apply are
+    /// owned by boom-main.
+    SetModelConfig {
+        req: crate::handlers_admin::ModelConfigRequest,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
     /// Explicit "import from YAML" pass: import model deployments present in
     /// the YAML model_list but missing from the DB (matched by model_name;
     /// existing models are never overwritten). Boom-main owns the YAML

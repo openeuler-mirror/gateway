@@ -94,9 +94,10 @@
   function invalidateCaches() { cachedModelNames = null; cachedPlanNames = null; cachedModelVis = null; }
 
   // ── Model visibility badge ────────────────────────────
-  // model_name → { visibility, allowed_teams } from /admin/models rows,
-  // non-normal models only. Used by the stats and models pages to badge
-  // public (🌐) and private (🔒 + team count) deployments.
+  // model_name → { visibility, allowed_teams } from /admin/models
+  // model_configs (the model-level config table), non-normal models only.
+  // Used by the stats and models pages to badge public (🌐) and private
+  // (🔒 + team count) models.
   let cachedModelVis = null;
 
   async function getModelVisibility() {
@@ -104,11 +105,11 @@
     try {
       const data = await api("/admin/models");
       const map = {};
-      (data.models || []).forEach((m) => {
-        if (m.visibility && m.visibility !== "normal") {
-          map[m.model_name] = {
-            visibility: m.visibility,
-            allowed_teams: Array.isArray(m.allowed_teams) ? m.allowed_teams : [],
+      (data.model_configs || []).forEach((c) => {
+        if (c.visibility && c.visibility !== "normal") {
+          map[c.model_name] = {
+            visibility: c.visibility,
+            allowed_teams: Array.isArray(c.allowed_teams) ? c.allowed_teams : [],
           };
         }
       });
@@ -6348,6 +6349,7 @@
   let modelFilterState = { query: "", vendor: "all", visibility: "all" };
   let lastModelsRows = null;
   let lastAliasesMap = null;
+  let lastModelVisMap = {};
   let modelsFilterBound = false;
 
   async function loadModels() {
@@ -6365,6 +6367,10 @@
       });
       lastModelsRows = modelsResp.models || [];
       lastAliasesMap = aliasesMap;
+      // Visibility lives at the MODEL level now (model_configs rows) — badge
+      // and access filter read this map, not per-deployment fields.
+      lastModelVisMap = {};
+      (modelsResp.model_configs || []).forEach((c) => { lastModelVisMap[c.model_name] = c; });
       renderModelsTable(lastModelsRows, aliasesMap);
     } catch (err) {
       const wrap = document.getElementById("models-table-wrap");
@@ -6420,7 +6426,7 @@
     const q = (f.query || "").trim().toLowerCase();
     return models.filter((m) => {
       if (f.vendor !== "all" && vendorOf(m.model_name) !== f.vendor) return false;
-      if (f.visibility !== "all" && (m.visibility || "normal") !== f.visibility) return false;
+      if (f.visibility !== "all" && (lastModelVisMap[m.model_name]?.visibility || "normal") !== f.visibility) return false;
       if (q) {
         const hay = ((m.model_name || "") + " " + (m.deployment_id || "")).toLowerCase();
         if (hay.indexOf(q) === -1) return false;
@@ -6479,7 +6485,7 @@
         const modelCell = `<td rowspan="${rows.length + warnCount}" class="model-block${zebra}">
           <img class="vendor-logo model-vendor-logo" src="/dashboard/assets/vendor/${vendor}" alt="${vendor}">
           <div class="model-id-block">
-            <span class="model-name">${esc(name)}${visibilityBadgeFor(rows[0])}</span>
+            <span class="model-name">${esc(name)}${visibilityBadgeFor(lastModelVisMap[name])}</span>
             <span class="model-count">${rows.length} ${esc(t("models.pool.instances"))}</span>
           </div>
         </td>`;
@@ -6512,13 +6518,18 @@
             aliasCell = '<button class="btn-small" onclick="window._showModelAliases(\'' + esc(m.model_name) + '\')">'
               + esc(t("models.aliases.view_detail", { n: aliases.length })) + '</button>';
           }
+          // Quota ratio is model-level config now — same value shown on
+          // every instance row of the group.
+          const cfgRatio = (lastModelVisMap[name] || {}).quota_count_ratio;
+          const ratioCell = cfgRatio != null && cfgRatio !== 1
+            ? '<span class="badge badge-plan">x' + cfgRatio + '</span>' : 'x1';
           return `<tr class="pool-dep${zebra} ${rowClass}">
           ${rowIdx === 0 ? modelCell : ""}
           <td><span class="dep-id">${esc(m.deployment_id || "-")}</span></td>
           <td>${aliasCell}</td>
           <td>${costCell}</td>
           <td class="mono cell-url" title="${esc(m.api_base || "")}">${esc(m.api_base || "-")}</td>
-          <td class="num">${m.quota_count_ratio && m.quota_count_ratio !== 1 ? '<span class="badge badge-plan">x' + m.quota_count_ratio + '</span>' : 'x1'}</td>
+          <td class="num">${ratioCell}</td>
           <td class="num">${m.rpm || "-"}</td>
           <td class="num">${m.timeout}s</td>
           <td>${enabledBadge}</td>
@@ -6538,20 +6549,9 @@
 
 
   async function showNewModelModal(prefill) {
-    // Cost templates drive the pricing dropdown — load them lazily so the
-    // modal works even on a fresh page where Config hasn't been visited.
-    if (!_configCache) {
-      try { _configCache = await api("/admin/config"); }
-      catch (_e) { /* dropdown just shows empty — non-fatal */ }
-    }
     const p = prefill || {};
     const headers = p.headers || {};
     const requestDefaults = p.request_defaults || {};
-    const modelInfo = p.model_info || {};
-    // Unified visibility. Legacy rows without the field infer private from
-    // a non-null allowed_teams array.
-    const visVal = p.visibility || (Array.isArray(p.allowed_teams) ? "private" : "normal");
-    const allowedTeams = Array.isArray(p.allowed_teams) ? p.allowed_teams : null;
     const __html = `
       <h3>${p.id ? t("form.model.title_edit") : t("form.model.title_create")}</h3>
       <div class="form-grid">
@@ -6580,17 +6580,7 @@
         <div class="form-card">
           <div class="form-card-title">${t("model_card.access")}</div>
           <div class="form-card-grid">
-            <div class="form-group"><label>${t("form.model.visibility")} ${tip(t("tip.model.visibility"))}</label>
-              <select id="m-model-visibility">
-                <option value="normal" ${visVal === "normal" ? "selected" : ""}>${t("form.model.visibility_normal")}</option>
-                <option value="public" ${visVal === "public" ? "selected" : ""}>${t("form.model.visibility_public")}</option>
-                <option value="private" ${visVal === "private" ? "selected" : ""}>${t("form.model.visibility_private")}</option>
-              </select>
-            </div>
-            <div class="form-group field-full" id="m-model-allowed-teams-wrap" style="display:${visVal === "private" ? "" : "none"}">
-              <label>${t("form.model.allowed_teams")} ${tip(t("tip.model.allowed_teams"))}</label>
-              <div id="m-model-allowed-teams"></div>
-            </div>
+            <div class="form-group field-full"><p class="modal-hint">${t("hint.model.model_level_config")}</p></div>
           </div>
         </div>
         <div class="form-card">
@@ -6606,7 +6596,6 @@
           <div class="form-card-grid">
             <div class="form-group"><label>${t("form.model.rpm")} ${tip(t("tip.model.rpm"))}</label><input id="m-model-rpm" type="number" value="${p.rpm || ""}"></div>
             <div class="form-group"><label>${t("form.model.tpm")} ${tip(t("tip.model.tpm"))}</label><input id="m-model-tpm" type="number" value="${p.tpm || ""}"></div>
-            <div class="form-group"><label>${t("form.model.ratio")} ${tip(t("tip.model.ratio"))}</label><input id="m-model-ratio" type="number" min="1" step="1" value="${p.quota_count_ratio || 1}"></div>
             <div class="form-group"><label>${t("form.model.maxinflight")} ${tip(t("tip.model.maxinflight"))}</label><input id="m-model-maxinflight" type="number" min="0" value="${p.max_inflight_queue_len || ""}"></div>
             <div class="form-group"><label>${t("form.model.inflight_scope")} ${tip(t("tip.model.inflight_scope"))}</label><select id="m-model-inflight-scope"><option value="per_node" ${(p.inflight_scope || "per_node") !== "cluster" ? "selected" : ""}>${t("form.model.inflight_scope.per_node")}</option><option value="cluster" ${p.inflight_scope === "cluster" ? "selected" : ""}>${t("form.model.inflight_scope.cluster")}</option></select></div>
             <div class="form-group"><label>${t("form.model.maxctx")} ${tip(t("tip.model.maxctx"))}</label><input id="m-model-maxctx" type="number" min="0" value="${p.max_context_len || ""}"></div>
@@ -6629,12 +6618,6 @@
           <div class="form-card-grid">
             <div class="form-group field-checkbox"><input id="m-model-serve-not-match" type="checkbox" ${p.serve_not_match ? "checked" : ""}><label for="m-model-serve-not-match">${t("form.model.serve_not_match")} ${tip(t("tip.model.serve_not_match"))}</label></div>
             <div class="form-group field-checkbox"><input id="m-model-client-type" type="checkbox" ${p.client_type_header ? "checked" : ""}><label for="m-model-client-type">${t("form.model.client_type_header")} ${tip(t("tip.model.client_type_header"))}</label></div>
-            <div class="form-group field-full"><label>${t("form.model.cost_template")} ${tip(t("tip.model.cost_template"))}</label>
-              <select id="m-model-cost-template">
-                <option value="">${t("common.none_option")}</option>
-                ${((_configCache && _configCache.cost_templates) || []).map((tpl) => `<option value="${esc(tpl.name)}" ${modelInfo.cost_template === tpl.name ? "selected" : ""}>${esc(tpl.name)}</option>`).join("")}
-              </select>
-            </div>
           </div>
         </div>
         <div class="form-card">
@@ -6660,64 +6643,6 @@
       const prov = p.litellm_model.split("/")[0];
       if (providerSel.querySelector(`option[value="${prov}"]`)) providerSel.value = prov;
     }
-    // Visibility select: show/hide the team ACL multi-select (private only).
-    const visSel = document.getElementById("m-model-visibility");
-    const teamsWrap = document.getElementById("m-model-allowed-teams-wrap");
-    const syncPrivateCard = () => {
-      teamsWrap.style.display = visSel.value === "private" ? "" : "none";
-    };
-    visSel.addEventListener("change", syncPrivateCard);
-    // Populate the team ACL picker. Teams come from the quota-overview
-    // cache — same source as the key form's team dropdown. Collapsed
-    // display box + bounded popup list; inside the popup, selection is
-    // green text (no checkboxes), so the list can never stretch the form.
-    const populateModelTeams = async () => {
-      const container = document.getElementById("m-model-allowed-teams");
-      if (!container) return;
-      let teams = window._teams;
-      if (!teams) {
-        try {
-          const data = await api("/admin/quota/overview");
-          teams = data.teams || [];
-          window._teams = teams;
-        } catch { teams = []; }
-      }
-      const selected = new Set(allowedTeams || []);
-      const labelOf = (v) => {
-        const tm = teams.find((x) => x.team_id === v);
-        return tm ? (tm.team_alias || tm.team_id) : v;
-      };
-      const displayText = () =>
-        Array.from(selected).map(labelOf).join(", ") || t("model_card.teams_none_selected");
-      container.classList.add("team-picker");
-      container.innerHTML = `
-        <div class="tp-display">${esc(displayText())}</div>
-        <div class="tp-list hidden">
-          ${teams.map((tm) => {
-            const label = tm.team_alias || tm.team_id;
-            const showId = label !== tm.team_id ? ` (${esc(tm.team_id)})` : "";
-            return `<span class="team-pick${selected.has(tm.team_id) ? " selected" : ""}" data-value="${esc(tm.team_id)}" title="${esc(tm.team_id)}">${esc(label)}${showId}</span>`;
-          }).join("") || `<span class="muted">${esc(t("model_card.no_teams"))}</span>`}
-        </div>
-      `;
-      const display = container.querySelector(".tp-display");
-      const list = container.querySelector(".tp-list");
-      display.addEventListener("click", (e) => {
-        e.stopPropagation();
-        list.classList.toggle("hidden");
-      });
-      // Outside-click close: document-level singleton (see the install site
-      // near the rollback target picker).
-      container.querySelectorAll(".team-pick").forEach((el) => {
-        el.addEventListener("click", () => {
-          el.classList.toggle("selected");
-          if (el.classList.contains("selected")) selected.add(el.dataset.value);
-          else selected.delete(el.dataset.value);
-          display.textContent = displayText();
-        });
-      });
-    };
-    populateModelTeams();
     // Alias management card: edit mode only (creating a model means the
     // alias target doesn't exist yet). Uses the SAVED model name — if the
     // user renames the model in this form, aliases still target the old
@@ -6806,7 +6731,6 @@
           try { headers = JSON.parse(headersText); }
           catch (e) { throw new Error(t("config.error.invalid_json", { msg: e.message })); }
         }
-        // Build model_info only when cost_template is selected.
         const defaultsText = document.getElementById("m-model-request-defaults").value.trim();
         let requestDefaults = {};
         if (defaultsText) {
@@ -6816,9 +6740,6 @@
             throw new Error(t("error.model.request_defaults_object"));
           }
         }
-        const costTemplate = document.getElementById("m-model-cost-template").value;
-        const modelInfo = {};
-        if (costTemplate) modelInfo.cost_template = costTemplate;
         const body = {
           model_name: document.getElementById("m-model-name").value,
           litellm_model: litellmModel,
@@ -6828,7 +6749,6 @@
           api_base: document.getElementById("m-model-base").value || null,
           rpm: document.getElementById("m-model-rpm").value ? Number(document.getElementById("m-model-rpm").value) : null,
           tpm: document.getElementById("m-model-tpm").value ? Number(document.getElementById("m-model-tpm").value) : null,
-          quota_count_ratio: Number(document.getElementById("m-model-ratio").value) || 1,
           timeout: Number(document.getElementById("m-model-timeout").value) || 1200,
           temperature: document.getElementById("m-model-temp").value ? Number(document.getElementById("m-model-temp").value) : null,
           max_tokens: document.getElementById("m-model-maxtok").value ? Number(document.getElementById("m-model-maxtok").value) : null,
@@ -6839,17 +6759,9 @@
           enabled: document.getElementById("m-model-enabled").checked,
           serve_not_match: document.getElementById("m-model-serve-not-match").checked,
           client_type_header: document.getElementById("m-model-client-type").checked,
-          // Visibility drives the team ACL: only "private" submits a team
-          // array (empty = private but locked for everyone); normal/public
-          // submit null so stale ACLs can't linger.
-          visibility: visSel.value,
-          allowed_teams: visSel.value === "private"
-            ? Array.from(document.querySelectorAll("#m-model-allowed-teams .team-pick.selected")).map((el) => el.dataset.value)
-            : null,
           headers,
           request_defaults: requestDefaults,
         };
-        if (Object.keys(modelInfo).length > 0) body.model_info = modelInfo;
 
         // Guard: browsers autofill saved passwords into credential fields;
         // empty = keep existing (COALESCE), non-empty = replace. Warn on update.
@@ -6930,12 +6842,22 @@
   const MG_PROVIDERS = ["openai", "anthropic", "azure", "gemini", "bedrock"];
   // Fields that live in the expand panel — drives the collapsed "⋯" button's
   // pending-change hint (any of these touched → button colored).
-  const MG_MORE_FIELDS = ["model_name", "rpm", "tpm", "quota_count_ratio", "temperature",
+  // visibility / allowed_teams / quota_count_ratio are model-level config
+  // (boom_model_config), edited via the group-bar gear button — not here.
+  const MG_MORE_FIELDS = ["model_name", "rpm", "tpm", "temperature",
     "max_tokens", "inflight_scope", "max_context_tokens", "client_type_header",
-    "serve_not_match", "headers", "request_defaults", "allowed_teams", "model_info"];
+    "serve_not_match", "headers", "request_defaults", "model_info"];
   let mgState = null;
   let mgBound = false;
   let mgTmpSeq = 0;
+  // Model-level config rows (boom_model_config) keyed by model_name — the
+  // group-bar visibility badge + gear modal read from here. Server state
+  // only: saved via PUT /admin/model-config, not part of the local draft.
+  let mgModelConfigs = {};
+
+  function mgConfigFor(name) {
+    return mgModelConfigs[name] || { model_name: name, visibility: "normal", allowed_teams: null, quota_count_ratio: null, cost_template: null };
+  }
 
   function mgNewState() {
     return { base: [], updates: {}, creates: [], deletes: {}, expanded: {}, more: {}, restored: false };
@@ -7112,15 +7034,16 @@
       const nameCell = name === ""
         ? `<input class="mg-name-input" data-mg-act="name-group" data-mg-group="" placeholder="${esc(t("models.mg.name_ph"))}">`
           + (isNew[name] ? ' <span class="badge badge-plan">' + esc(t("models.mg.new_group")) + "</span>" : "")
-        : `<span class="model-name">${displayName}${isNew[name] ? ' <span class="badge badge-plan">' + esc(t("models.mg.new_group")) + "</span>" : ""}</span>`;
+        : `<span class="model-name">${displayName}${visibilityBadgeFor(mgConfigFor(name))}</span>`;
       // The whole bar row is the toggle target (data-mg-act on the tr): any
       // blank spot expands/collapses; buttons inside carry closer acts.
       body += `<tr class="mg-group${barCls}" data-mg-group="${esc(name)}" data-mg-act="toggle">
-        <td colspan="12">
+        <td colspan="11">
           <img class="vendor-logo mg-model-ic" src="/dashboard/assets/vendor/${esc(vendorOf(name))}" alt="">
           ${nameCell}
           <span class="mg-group-sum">${esc(t("models.mg.online_of", { online: sum.online, total: sum.total }))}${sum.allDeleted ? ' · <span class="mg-danger">' + esc(t("models.mg.group_dying")) + "</span>" : ""}</span>
           ${count ? `<span class="mg-dirty-badge" title="${esc(t("models.mg.pending_changes"))}">${count}</span>` : ""}
+          ${name === "" ? "" : `<button class="btn-small mg-cfg-btn" data-mg-act="model-config" title="${esc(t("models.mg.model_config_tip"))}">⚙ ${esc(t("models.mg.model_config"))}</button>`}
           <button class="btn-small mg-add-inst" data-mg-act="add-inst">${esc(t("models.mg.add_instance"))}</button>
         </td>
       </tr>`;
@@ -7140,7 +7063,6 @@
         <th class="num" style="width:90px">${t("models.mg.col.inflight")}</th>
         <th class="num" style="width:100px">${t("models.mg.col.context")}</th>
         <th class="num" style="width:110px">${t("models.col.timeout")}</th>
-        <th>${t("models.mg.col.visibility")}</th>
         <th style="width:64px"></th>
         <th style="width:56px"></th>
       </tr></thead>
@@ -7232,13 +7154,6 @@
     const zebra = idx % 2 === 1 ? " grp-b" : " grp-a";
     const moreOpen = !!mgState.more[mgRowKey(row)];
 
-    const vis = mgVal(row, "visibility") || "normal";
-    const visSelect = `<select class="${mgCtlCls(row, "visibility").trim()}" data-mg-row="${key}" data-mg-field="visibility"${dis}>
-      <option value="normal"${vis === "normal" ? " selected" : ""}>${t("models.filter.access_normal")}</option>
-      <option value="public"${vis === "public" ? " selected" : ""}>${t("models.badge_public")}</option>
-      <option value="private"${vis === "private" ? " selected" : ""}>${t("models.badge_private")}</option>
-    </select>`;
-
     // Provider select + upstream model id — two controls composing
     // litellm_model ("provider/model"); both colored when it changed.
     const provider = mgProviderOf(mgVal(row, "litellm_model"));
@@ -7271,19 +7186,17 @@
       <td class="mg-cell num${mgTdCls(row, "max_inflight_queue_len")}">${mgInput(row, "max_inflight_queue_len", "number", dis)}</td>
       <td class="mg-cell num${mgTdCls(row, "max_context_len")}">${mgInput(row, "max_context_len", "number", dis)}</td>
       <td class="mg-cell num${mgTdCls(row, "timeout")}">${mgInput(row, "timeout", "number", dis)}</td>
-      <td class="mg-cell${mgTdCls(row, "visibility")}">${visSelect}</td>
       <td class="mg-actions"><button class="btn-small mg-more-btn${MG_MORE_FIELDS.some(f => mgFieldChanged(row, f)) ? " mg-f-changed" : ""}" data-mg-act="more" data-mg-row="${key}" title="${esc(t("models.mg.more_hint"))}">${moreOpen ? "▾" : "⋯"}</button></td>
       <td class="mg-actions">${deleted
         ? `<button class="btn-small" data-mg-act="undelete" data-mg-row="${key}">${t("models.mg.undo_delete")}</button>`
         : `<button class="btn-danger" data-mg-act="delete" data-mg-row="${key}">${t("action.delete")}</button>`}</td>
     </tr>`;
 
-    const more = moreOpen ? `<tr class="mg-more${zebra}${rowCls}"><td colspan="12">
+    const more = moreOpen ? `<tr class="mg-more${zebra}${rowCls}"><td colspan="11">
       <div class="mg-more-grid">
         ${mgMoreField(row, "model_name")}
         ${mgMoreField(row, "rpm", "number")}
         ${mgMoreField(row, "tpm", "number")}
-        ${mgMoreField(row, "quota_count_ratio", "number")}
         ${mgMoreField(row, "temperature", "number")}
         ${mgMoreField(row, "max_tokens", "number")}
         ${mgMoreScope(row)}
@@ -7292,7 +7205,6 @@
         ${mgMoreCheck(row, "serve_not_match")}
         ${mgMoreJson(row, "headers")}
         ${mgMoreJson(row, "request_defaults")}
-        ${mgTeamsPicker(row)}
         ${mgMoreJson(row, "model_info")}
       </div>
     </td></tr>` : "";
@@ -7326,44 +7238,6 @@
   function mgMoreJson(row, field) {
     return `<label class="mg-f mg-f-json${mgTdCls(row, field)}"><span>${esc(mgLabel(field))}</span>
       <textarea class="${mgCtlCls(row, field).trim()}" data-mg-row="${esc(mgRowKey(row))}" data-mg-field="${field}" rows="2"${mgRowDisabled(row)}>${esc(mgJsonText(row, field))}</textarea></label>`;
-  }
-
-  // allowed_teams editor — same team-picker pattern as the instance modal
-  // (tp-display box + tp-list popup; teams from the /admin/quota/overview
-  // cache; outside-click close via the document-level singleton). Selection
-  // writes an ARRAY into the draft (mgParseJsonField passes arrays through).
-  function mgTeamsValue(row) {
-    const v = mgVal(row, "allowed_teams");
-    if (Array.isArray(v)) return v;
-    if (typeof v === "string" && v.trim()) {
-      try { const p = JSON.parse(v); if (Array.isArray(p)) return p; } catch { /* raw text → treat as none */ }
-    }
-    return [];
-  }
-
-  function mgTeamLabelOf(v) {
-    const teams = window._teams || [];
-    const tm = teams.find((x) => x.team_id === v);
-    return tm ? (tm.team_alias || tm.team_id) : v;
-  }
-
-  function mgTeamsPicker(row) {
-    const sel = mgTeamsValue(row);
-    const dis = mgRowDisabled(row);
-    const display = sel.map(mgTeamLabelOf).join(", ") || t("model_card.teams_none_selected");
-    const teams = window._teams || [];
-    return `<label class="mg-f mg-f-json${mgTdCls(row, "allowed_teams")}"><span>${esc(mgLabel("allowed_teams"))}</span>
-      <span class="team-picker mg-teams-wrap" data-mg-row="${esc(mgRowKey(row))}">
-        <span class="tp-display${mgCtlCls(row, "allowed_teams").trim()}" data-mg-act="teams"${dis}>${esc(display)}</span>
-        <span class="tp-list hidden">
-          ${teams.map((tm) => {
-            const label = tm.team_alias || tm.team_id;
-            const showId = label !== tm.team_id ? ` (${esc(tm.team_id)})` : "";
-            return `<span class="team-pick${sel.includes(tm.team_id) ? " selected" : ""}" data-value="${esc(tm.team_id)}" title="${esc(tm.team_id)}">${esc(label)}${showId}</span>`;
-          }).join("") || `<span class="muted">${esc(t("model_card.no_teams"))}</span>`}
-        </span>
-      </span>
-    </label>`;
   }
 
   // ── Lookup by row key (base id or tmp key) ──
@@ -7504,32 +7378,6 @@
       }
     });
     wrap.addEventListener("click", (e) => {
-      // Team picker popup items (manage panel): toggle membership, sync the
-      // draft + display imperatively — no re-render, so the popup stays open.
-      const pick = e.target.closest(".team-pick");
-      if (pick) {
-        const box = pick.closest(".mg-teams-wrap");
-        const row = box ? mgFindRow(box.dataset.mgRow) : null;
-        if (!row || (!row._tmp && mgState.deletes[row.id])) return;
-        pick.classList.toggle("selected");
-        const sel = Array.from(box.querySelectorAll(".team-pick.selected")).map((el) => el.dataset.value);
-        const base = row.allowed_teams;
-        // mgTouch compares by identity — hand back the base value itself when
-        // the selection is content-equal (set-compare, order-free; empty
-        // selection with a non-array base = untouched), so reverting clears
-        // the patch.
-        const norm = (a) => JSON.stringify([...a].sort());
-        const same = Array.isArray(base) ? norm(sel) === norm(base) : sel.length === 0;
-        mgTouch(row, "allowed_teams", same ? base : sel);
-        const disp = box.querySelector(".tp-display");
-        if (disp) disp.textContent = sel.map(mgTeamLabelOf).join(", ") || t("model_card.teams_none_selected");
-        const changed = mgFieldChanged(row, "allowed_teams");
-        if (disp) disp.classList.toggle("mg-f-changed", changed);
-        const label = box.closest("label");
-        if (label) label.classList.toggle("mg-td-changed", changed);
-        mgSyncMoreBtn(row);
-        return;
-      }
       const act = e.target.closest("[data-mg-act]");
       if (!act) return;
       const a = act.dataset.mgAct;
@@ -7539,9 +7387,9 @@
         const g = act.closest("[data-mg-group]").dataset.mgGroup;
         mgState.expanded[g] = !mgState.expanded[g];
         mgRender();
-      } else if (a === "teams") {
-        const list = act.parentElement ? act.parentElement.querySelector(".tp-list") : null;
-        if (list) list.classList.toggle("hidden");
+      } else if (a === "model-config") {
+        const g = act.closest("[data-mg-group]").dataset.mgGroup;
+        mgShowModelConfig(g);
       } else if (a === "toggle-enabled") {
         if (act.disabled) return;
         const row = mgFindRow(act.dataset.mgRow);
@@ -7595,9 +7443,9 @@
         api_version: null, aws_region_name: null, aws_access_key_id: null, aws_secret_access_key: null,
         rpm: null, tpm: null, timeout: 1200, headers: {}, request_defaults: null,
         temperature: null, max_tokens: null, enabled: true, deployment_id: null,
-        quota_count_ratio: 1, max_inflight_queue_len: null, inflight_scope: null,
+        max_inflight_queue_len: null, inflight_scope: null,
         max_context_len: null, max_context_tokens: null, client_type_header: false,
-        serve_not_match: false, model_info: null, allowed_teams: null, visibility: "normal",
+        serve_not_match: false, model_info: null,
       });
       mgState.expanded[""] = true;
       mgAfterMutation();
@@ -7606,7 +7454,8 @@
       document.querySelector("#mg-table-wrap .mg-name-input")?.focus();
     });
     document.getElementById("mg-discard")?.addEventListener("click", () => {
-      if (mgDirty() && !confirm(t("models.mg.confirm_discard"))) return;
+      if (!mgDirty()) { showToast(t("models.mg.no_changes_discard"), 2500); return; }
+      if (!confirm(t("models.mg.confirm_discard"))) return;
       mgClearDraft();
     });
     document.getElementById("mg-banner")?.addEventListener("click", (e) => {
@@ -7614,7 +7463,6 @@
     });
     document.getElementById("mg-preview")?.addEventListener("click", mgShowPreview);
     document.getElementById("mg-commit")?.addEventListener("click", mgShowPreview);
-    document.getElementById("mg-topo")?.addEventListener("click", mgShowTopo);
     document.getElementById("mg-export-csv")?.addEventListener("click", mgExportCsv);
     const csvFile = document.getElementById("mg-import-file");
     document.getElementById("mg-import-csv")?.addEventListener("click", () => csvFile?.click());
@@ -7636,6 +7484,126 @@
     mgRender();
   }
 
+  // ── Group-bar model config modal (boom_model_config) ──
+  // Model-level visibility / team ACL / quota ratio / cost template live
+  // OUTSIDE the deployment draft — this modal PUTs them straight to
+  // /admin/model-config (full-replace: all four fields every time) and
+  // reloads the manage table on success. Empty ratio = default (1).
+  async function mgShowModelConfig(name) {
+    if (!window._teams) {
+      try {
+        const data = await api("/admin/quota/overview");
+        window._teams = data.teams || [];
+      } catch { window._teams = []; }
+    }
+    if (!_configCache) {
+      try { _configCache = await api("/admin/config"); }
+      catch (_e) { /* dropdown just shows empty — non-fatal */ }
+    }
+    const cur = mgConfigFor(name);
+    const visVal = cur.visibility || "normal";
+    const teamsSel = Array.isArray(cur.allowed_teams) ? cur.allowed_teams.slice() : [];
+    const templates = ((_configCache && _configCache.cost_templates) || []);
+    const __html = `
+      <h3>${esc(t("models.mg.model_config_title", { model: name }))}</h3>
+      <p class="modal-hint">${esc(t("models.mg.model_config_hint"))}</p>
+      <div class="form-grid">
+        <div class="form-group"><label>${t("form.model.visibility")} ${tip(t("tip.model.visibility"))}</label>
+          <select id="mg-mc-visibility">
+            <option value="normal" ${visVal === "normal" ? "selected" : ""}>${t("form.model.visibility_normal")}</option>
+            <option value="public" ${visVal === "public" ? "selected" : ""}>${t("form.model.visibility_public")}</option>
+            <option value="private" ${visVal === "private" ? "selected" : ""}>${t("form.model.visibility_private")}</option>
+          </select>
+        </div>
+        <div class="form-group field-full" id="mg-mc-teams-wrap" style="display:${visVal === "private" ? "" : "none"}">
+          <label>${t("form.model.allowed_teams")} ${tip(t("tip.model.allowed_teams"))}</label>
+          <div id="mg-mc-teams"></div>
+        </div>
+        <div class="form-group"><label>${t("form.model.ratio")} ${tip(t("tip.model.ratio"))}</label>
+          <input id="mg-mc-ratio" type="number" min="0" step="1" value="${cur.quota_count_ratio == null ? 1 : cur.quota_count_ratio}">
+        </div>
+        <div class="form-group"><label>${t("form.model.cost_template")} ${tip(t("tip.model.cost_template"))}</label>
+          <select id="mg-mc-cost-template">
+            <option value="">${t("common.none_option")}</option>
+            ${templates.map((tpl) => `<option value="${esc(tpl.name)}" ${cur.cost_template === tpl.name ? "selected" : ""}>${esc(tpl.name)}</option>`).join("")}
+          </select>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn-secondary btn-inline" onclick="hideModal()">${t("action.cancel")}</button>
+        <button class="btn-primary" id="mg-mc-save">${t("action.save")}</button>
+      </div>`;
+    showModal(__html);
+    // Team ACL picker — same tp-display/tp-list pattern as the instance modal.
+    const teamsBox = document.getElementById("mg-mc-teams");
+    const teams = window._teams || [];
+    teamsBox.classList.add("team-picker");
+    const displayText = () =>
+      teamsSel.map(mgMcTeamLabelOf).join(", ") || t("model_card.teams_none_selected");
+    teamsBox.innerHTML = `
+      <div class="tp-display">${esc(displayText())}</div>
+      <div class="tp-list hidden">
+        ${teams.map((tm) => {
+          const label = tm.team_alias || tm.team_id;
+          const showId = label !== tm.team_id ? ` (${esc(tm.team_id)})` : "";
+          return `<span class="team-pick${teamsSel.includes(tm.team_id) ? " selected" : ""}" data-value="${esc(tm.team_id)}" title="${esc(tm.team_id)}">${esc(label)}${showId}</span>`;
+        }).join("") || `<span class="muted">${esc(t("model_card.no_teams"))}</span>`}
+      </div>`;
+    function mgMcTeamLabelOf(v) {
+      const tm = teams.find((x) => x.team_id === v);
+      return tm ? (tm.team_alias || tm.team_id) : v;
+    }
+    const display = teamsBox.querySelector(".tp-display");
+    teamsBox.querySelector(".tp-display").addEventListener("click", (e) => {
+      e.stopPropagation();
+      teamsBox.querySelector(".tp-list").classList.toggle("hidden");
+    });
+    teamsBox.querySelectorAll(".team-pick").forEach((el) => {
+      el.addEventListener("click", () => {
+        el.classList.toggle("selected");
+        const v = el.dataset.value;
+        if (teamsSel.includes(v)) teamsSel.splice(teamsSel.indexOf(v), 1);
+        else teamsSel.push(v);
+        display.textContent = displayText();
+      });
+    });
+    const visSel = document.getElementById("mg-mc-visibility");
+    visSel.addEventListener("change", () => {
+      document.getElementById("mg-mc-teams-wrap").style.display = visSel.value === "private" ? "" : "none";
+    });
+    document.getElementById("mg-mc-save").addEventListener("click", async () => {
+      const visibility = visSel.value;
+      if (visibility === "private" && teamsSel.length === 0) {
+        showToast(t("models.mg.model_config_need_team"), 3000);
+        return;
+      }
+      const ratioRaw = document.getElementById("mg-mc-ratio").value.trim();
+      let quota = null;
+      if (ratioRaw !== "") {
+        quota = Number(ratioRaw);
+        if (!Number.isInteger(quota) || quota < 0) {
+          showToast(t("models.mg.model_config_bad_ratio"), 3000);
+          return;
+        }
+      }
+      const body = {
+        model_name: name,
+        visibility,
+        allowed_teams: visibility === "private" ? teamsSel : null,
+        quota_count_ratio: quota,
+        cost_template: document.getElementById("mg-mc-cost-template").value || null,
+      };
+      try {
+        await api("/admin/model-config", { method: "PUT", body: JSON.stringify(body) });
+        hideModal();
+        showToast(t("models.mg.model_config_saved", { model: name }), 3000);
+        await loadModelManage();
+      } catch (err) {
+        showToast(t("common.error_prefix", { message: err.message }), 5000);
+      }
+    });
+  }
+
   function mgAddInstance(groupName) {
     // Prefill from the group's last row (same-upstream replica is the
     // common case); fall back to a bare row for a brand-new group.
@@ -7644,9 +7612,9 @@
     const src = rows[rows.length - 1];
     const copyFields = ["litellm_model", "api_base", "api_version", "aws_region_name",
       "aws_access_key_id", "aws_secret_access_key", "rpm", "tpm", "timeout", "headers",
-      "request_defaults", "temperature", "max_tokens", "model_info", "visibility",
-      "quota_count_ratio", "max_inflight_queue_len", "inflight_scope", "max_context_len",
-      "max_context_tokens", "client_type_header", "allowed_teams"];
+      "request_defaults", "temperature", "max_tokens", "model_info",
+      "max_inflight_queue_len", "inflight_scope", "max_context_len",
+      "max_context_tokens", "client_type_header"];
     const row = {
       _tmp: "tmp-" + (++mgTmpSeq),
       model_name: groupName === "" ? "" : groupName,
@@ -7654,7 +7622,7 @@
       enabled: true, serve_not_match: false,
     };
     if (src) copyFields.forEach(f => { row[f] = mgVal(src, f); });
-    else { row.timeout = 1200; row.quota_count_ratio = 1; row.headers = {}; row.visibility = "normal"; }
+    else { row.timeout = 1200; row.headers = {}; }
     mgState.creates.push(row);
     mgAfterMutation();
     mgRender();
@@ -7696,7 +7664,6 @@
       max_tokens: mgVal(row, "max_tokens"),
       enabled: mgVal(row, "enabled") !== false,
       deployment_id: mgVal(row, "deployment_id") || null,
-      quota_count_ratio: mgCoalesceNum(mgVal(row, "quota_count_ratio"), 1),
       max_inflight_queue_len: mgVal(row, "max_inflight_queue_len"),
       inflight_scope: mgVal(row, "inflight_scope"),
       max_context_len: mgVal(row, "max_context_len"),
@@ -7704,8 +7671,6 @@
       client_type_header: !!mgVal(row, "client_type_header"),
       serve_not_match: !!mgVal(row, "serve_not_match"),
       model_info: mgParseJsonField(row, "model_info"),
-      allowed_teams: mgParseJsonField(row, "allowed_teams"),
-      visibility: mgVal(row, "visibility") || "normal",
     };
   }
 
@@ -7740,7 +7705,6 @@
         temperature: row.temperature, max_tokens: row.max_tokens,
         enabled: row.enabled !== false,
         deployment_id: row.deployment_id || null,
-        quota_count_ratio: mgCoalesceNum(row.quota_count_ratio, 1),
         max_inflight_queue_len: row.max_inflight_queue_len,
         inflight_scope: row.inflight_scope,
         max_context_len: row.max_context_len,
@@ -7748,8 +7712,6 @@
         client_type_header: !!row.client_type_header,
         serve_not_match: !!row.serve_not_match,
         model_info: mgParseJsonField(row, "model_info"),
-        allowed_teams: mgParseJsonField(row, "allowed_teams"),
-        visibility: row.visibility || "normal",
       };
     });
     const deletes = Object.values(mgState.deletes).map(row => ({
@@ -7777,7 +7739,7 @@
   }
 
   function mgShowPreview() {
-    if (mgDirty() === 0) return;
+    if (mgDirty() === 0) { showToast(t("models.mg.no_changes_preview"), 2500); return; }
     let body;
     try { body = mgBuildCommitBody(); } catch (err) {
       showToast(err.message, 4000);
@@ -7810,7 +7772,7 @@
       <h3>${esc(t("models.mg.preview_title", { n: mgDirty() }))}</h3>
       <div class="mg-diff-list">${sections}</div>
       <div class="mg-overlay-actions">
-        <button class="btn-small" id="mg-overlay-cancel">${esc(t("common.cancel"))}</button>
+        <button class="btn-small" id="mg-overlay-cancel">${esc(t("action.cancel"))}</button>
         <button class="btn-small btn-primary" id="mg-overlay-commit">${esc(t("models.mg.commit_n", { n: mgDirty() }))}</button>
       </div>
     </div>`;
@@ -7885,22 +7847,19 @@
     });
   }
 
-  // ── Deployment topology view (read-only mind map) ──
-  // Rebuilt fresh on every open from the LIVE server state — the draft is
-  // not effective yet, so it is deliberately ignored here. Layout: Gateway
-  // → models → instances (mind-map curves); alias chips on the model node;
-  // cross-model rollback targets as dashed arcs through the channel between
-  // the model and instance columns. Wheel zooms around the cursor, drag
-  // pans, fit/100% buttons reset.
   // ── CSV export / import (deployments fully follow the CSV) ──
+  // Instance-deployment level only. Visibility/allowed_teams/quota_count_ratio
+  // live in the model-level config (boom_model_config) — not expressible here.
+  // `deployment_model` is the canonical upstream-model column; legacy files
+  // using `litellm_model` are accepted on import.
   const MG_CSV_COLUMNS = [
-    "model_name", "deployment_id", "litellm_model", "api_base", "api_key",
-    "enabled", "rpm", "tpm", "quota_count_ratio", "temperature", "max_tokens",
+    "model_name", "deployment_id", "deployment_model", "api_base", "api_key",
+    "enabled", "rpm", "tpm", "temperature", "max_tokens",
     "max_context_tokens", "inflight_scope", "client_type_header", "serve_not_match",
-    "visibility", "allowed_teams", "headers", "request_defaults",
+    "headers", "request_defaults",
   ];
-  const MG_CSV_NUM = ["rpm", "tpm", "quota_count_ratio", "temperature", "max_tokens", "max_context_tokens"];
-  const MG_CSV_INT = ["rpm", "tpm", "quota_count_ratio", "max_tokens", "max_context_tokens"];
+  const MG_CSV_NUM = ["rpm", "tpm", "temperature", "max_tokens", "max_context_tokens"];
+  const MG_CSV_INT = ["rpm", "tpm", "max_tokens", "max_context_tokens"];
   const BOM_STR = "\uFEFF";
 
   function mgCsvEscape(v) {
@@ -7910,10 +7869,10 @@
 
   function mgCsvCell(row, col) {
     if (col === "api_key") return ""; // secrets never leave the gateway in CSV
+    if (col === "deployment_model") return row.litellm_model == null ? "" : String(row.litellm_model);
     if (col === "enabled") return row.enabled === false ? "false" : "true";
     if (col === "client_type_header" || col === "serve_not_match") return String(!!row[col]);
-    if (col === "visibility") return row.visibility || "normal";
-    if (col === "allowed_teams" || col === "headers" || col === "request_defaults") {
+    if (col === "headers" || col === "request_defaults") {
       return row[col] == null ? "" : JSON.stringify(row[col]);
     }
     return row[col] == null ? "" : String(row[col]);
@@ -8005,8 +7964,12 @@
     const header = table[0].map((h) => String(h).trim());
     const idx = {}, unknown = [];
     header.forEach((h, i) => {
-      if (MG_CSV_COLUMNS.includes(h)) idx[h] = i;
-      else if (h) unknown.push(h);
+      // Legacy export column name — recognize it as deployment_model.
+      if (h === "litellm_model") h = "deployment_model";
+      if (MG_CSV_COLUMNS.includes(h)) {
+        if (idx[h] == null) idx[h] = i;
+        else unknown.push(h + " (duplicate)");
+      } else if (h) unknown.push(h);
     });
     if (!("model_name" in idx)) {
       showToast(t("models.mg.import_required_col", { col: "model_name" }), 5000);
@@ -8027,7 +7990,7 @@
 
       const depId = get("deployment_id");
       const isCreate = !depId || !freshRows.some((r) => r.deployment_id === depId);
-      if (isCreate && !get("litellm_model")) errors.push(`[${lineNo}] litellm_model: ${t("models.mg.import_need_litellm")}`);
+      if (isCreate && !get("deployment_model")) errors.push(`[${lineNo}] deployment_model: ${t("models.mg.import_need_litellm")}`);
 
       for (const c of MG_CSV_NUM) {
         const v = get(c);
@@ -8099,14 +8062,12 @@
       const body0 = mgBodyFromRow(base);
       const ov = { model_name: rec.str.model_name };
       for (const c of ["api_base", "inflight_scope"]) if (rec.has(c)) ov[c] = rec.get(c) || null;
-      if (rec.has("litellm_model") && rec.get("litellm_model")) ov.litellm_model = rec.get("litellm_model");
+      if (rec.has("deployment_model") && rec.get("deployment_model")) ov.litellm_model = rec.get("deployment_model");
       for (const c of MG_CSV_NUM) if (rec.has(c)) ov[c] = rec.num[c];
       if (rec.has("enabled")) ov.enabled = rec.bool.enabled;
       for (const c of ["client_type_header", "serve_not_match"]) if (rec.has(c)) ov[c] = rec.bool[c];
-      if (rec.has("visibility")) ov.visibility = rec.get("visibility") || "normal";
       if (rec.has("headers")) ov.headers = rec.json.headers || {};
       if (rec.has("request_defaults")) ov.request_defaults = rec.json.request_defaults || {};
-      if (rec.has("allowed_teams")) ov.allowed_teams = rec.json.allowed_teams;
       if (rec.has("api_key") && rec.get("api_key") !== "") ov.api_key = rec.get("api_key");
       const merged = Object.assign({}, body0, ov);
       if (JSON.stringify(merged) !== JSON.stringify(body0)) {
@@ -8121,7 +8082,7 @@
       if (id && freshRows.some((r) => r.deployment_id === id)) continue;
       creates.push({
         model_name: rec.str.model_name,
-        litellm_model: rec.get("litellm_model"),
+        litellm_model: rec.get("deployment_model"),
         api_key: rec.has("api_key") && rec.get("api_key") !== "" ? rec.get("api_key") : null,
         api_key_env: false,
         api_base: rec.has("api_base") ? (rec.get("api_base") || null) : null,
@@ -8136,7 +8097,6 @@
         max_tokens: rec.has("max_tokens") ? rec.num.max_tokens : null,
         enabled: rec.bool.enabled,
         deployment_id: id || null,
-        quota_count_ratio: rec.has("quota_count_ratio") && rec.num.quota_count_ratio != null ? rec.num.quota_count_ratio : 1,
         max_inflight_queue_len: null,
         inflight_scope: rec.has("inflight_scope") ? (rec.get("inflight_scope") || null) : null,
         max_context_len: null,
@@ -8144,8 +8104,6 @@
         client_type_header: rec.bool.client_type_header,
         serve_not_match: rec.bool.serve_not_match,
         model_info: null,
-        allowed_teams: rec.has("allowed_teams") ? rec.json.allowed_teams : null,
-        visibility: rec.has("visibility") ? (rec.get("visibility") || "normal") : "normal",
       });
     }
 
@@ -8190,16 +8148,90 @@
     });
   }
 
-  async function mgShowTopo() {
-    let models = [], aliases = [];
+  // ── Deployment topology view (read-only mind map) ──
+  // Third Models subtab. Rebuilt fresh on every activation from the LIVE
+  // server state — the draft is not effective yet, so it is deliberately
+  // ignored here. Layout: Gateway → models → instances (mind-map curves);
+  // alias chips on the model node; cross-model rollback targets as dashed
+  // arcs through the channel between the model and instance columns.
+  // Wheel zooms around the cursor, drag pans, fit/100% buttons reset.
+  let mgTopoAbort = null;
+  let mgTopoCtl = null;
+  let mgTopoCanvasBound = false;
+
+  // The canvas is static pane DOM, so wheel/drag/button listeners install
+  // ONCE and route through mgTopoCtl — refreshed on every render with the
+  // current view state (a stale controller is dropped by mgLeaveTopo).
+  function mgBindTopoCanvas() {
+    if (mgTopoCanvasBound) return;
+    mgTopoCanvasBound = true;
+    const canvas = document.getElementById("mg-topo-canvas");
+    if (!canvas) return;
+    canvas.addEventListener("wheel", (e) => {
+      if (!mgTopoCtl) return;
+      e.preventDefault();
+      const r = canvas.getBoundingClientRect();
+      mgTopoCtl.zoomAt(e.clientX - r.left, e.clientY - r.top, e.deltaY < 0 ? 1.15 : 1 / 1.15);
+    }, { passive: false });
+    canvas.addEventListener("mousedown", (e) => {
+      if (!mgTopoCtl) return;
+      mgTopoCtl.startPan(e.clientX, e.clientY);
+      canvas.classList.add("grabbing");
+    });
+    document.addEventListener("mousemove", (e) => { if (mgTopoCtl) mgTopoCtl.movePan(e); });
+    document.addEventListener("mouseup", () => {
+      if (mgTopoCtl) mgTopoCtl.endPan();
+      canvas.classList.remove("grabbing");
+    });
+    const zoomBtn = (id, f) => document.getElementById(id)?.addEventListener("click", () => {
+      if (mgTopoCtl) mgTopoCtl.zoomAt(canvas.clientWidth / 2, canvas.clientHeight / 2, f);
+    });
+    zoomBtn("mg-topo-zin", 1.25);
+    zoomBtn("mg-topo-zout", 0.8);
+    document.getElementById("mg-topo-fit")?.addEventListener("click", () => { if (mgTopoCtl) mgTopoCtl.fit(); });
+    document.getElementById("mg-topo-100")?.addEventListener("click", () => { if (mgTopoCtl) mgTopoCtl.center100(); });
+  }
+
+  // Leaving the topology pane: drop the controller (pan/zoom become no-ops)
+  // and abort any in-flight render (its fetch must not paint a hidden pane).
+  function mgLeaveTopo() {
+    mgTopoCtl = null;
+    if (mgTopoAbort) { mgTopoAbort.abort(); mgTopoAbort = null; }
+  }
+
+  function mgReplaceTopoInner(canvas, inner) {
+    canvas.querySelectorAll(".mg-topo-inner").forEach((el) => el.remove());
+    canvas.insertBefore(inner, canvas.firstChild);
+  }
+
+  async function mgRenderTopo() {
+    const canvas = document.getElementById("mg-topo-canvas");
+    if (!canvas) return;
+    mgBindTopoCanvas();
+    mgLeaveTopo();
+    const ac = new AbortController();
+    mgTopoAbort = ac;
+
+    let models = [], aliases = [], failed = null;
+    let mr = null;
     try {
-      const [mr, ar] = await Promise.all([api("/admin/models"), api("/admin/aliases")]);
+      const [mrRes, ar] = await Promise.all([api("/admin/models"), api("/admin/aliases")]);
+      mr = mrRes;
       models = mr.models || [];
       aliases = ar.aliases || [];
-    } catch (err) {
-      showToast(t("common.error_prefix", { message: err.message }), 4000);
+    } catch (err) { failed = err; }
+    if (ac.signal.aborted) return;
+
+    const inner = document.createElement("div");
+    inner.className = "mg-topo-inner";
+    if (failed) {
+      inner.innerHTML = `<p class="error-msg">${esc(failed.message)}</p>`;
+      mgReplaceTopoInner(canvas, inner);
       return;
     }
+    const cfgMap = {};
+    (mr && mr.model_configs || []).forEach((c) => { cfgMap[c.model_name] = c; });
+
     const order = [], byName = {};
     models.forEach((m) => {
       if (!byName[m.model_name]) { byName[m.model_name] = []; order.push(m.model_name); }
@@ -8232,7 +8264,7 @@
       nodes.push(`<div class="mg-topo-node mg-topo-model" style="left:${MOD.x}px;top:${p.y - MOD.h / 2}px;width:${MOD.w}px;height:${MOD.h}px" title="${esc(p.name)}">
         <img class="vendor-logo" src="/dashboard/assets/vendor/${esc(vendorOf(p.name))}" alt="">
         <div class="mg-topo-mtext">
-          <div class="mg-topo-mname">${esc(p.name)} ${visibilityBadgeFor(p.rows[0])}</div>
+          <div class="mg-topo-mname">${esc(p.name)} ${visibilityBadgeFor(cfgMap[p.name])}</div>
           <div class="mg-topo-msub"${al.length ? ` title="${esc(al.join(", "))}"` : ""}>${esc(t("models.mg.online_of", { online, total: p.rows.length }))}${al.length ? `<span class="mg-topo-alias" title="${esc(al.join(", "))}">@ ${esc(al.join(", "))}</span>` : ""}</div>
         </div>
       </div>`);
@@ -8275,62 +8307,26 @@
       });
     });
 
-    const empty = !order.length;
-    mgCloseOverlay();
-    const overlay = document.createElement("div");
-    overlay.id = "mg-overlay";
-    overlay.className = "mg-overlay";
-    overlay.innerHTML = `<div class="mg-topo-panel">
-      <div class="mg-topo-box">
-      <div class="mg-topo-head">
-        <h3>${esc(t("models.mg.topo_title"))}</h3>
-        <span class="mg-topo-zoomctl">
-          <button class="btn-small" id="mg-topo-zin" title="${esc(t("models.mg.topo_zin"))}">+</button>
-          <button class="btn-small" id="mg-topo-zout" title="${esc(t("models.mg.topo_zout"))}">−</button>
-          <button class="btn-small" id="mg-topo-fit" title="${esc(t("models.mg.topo_fit"))}">${esc(t("models.mg.topo_fit"))}</button>
-          <button class="btn-small" id="mg-topo-100" title="${esc(t("models.mg.topo_orig"))}">100%</button>
-          <span id="mg-topo-pct">100%</span>
-        </span>
-        <button class="btn-small" id="mg-topo-close">✕</button>
-      </div>
-      <div class="mg-topo-canvas" id="mg-topo-canvas">
-        ${empty ? `<p class="loading">${esc(t("models.mg.empty"))}</p>` : `
-        <div class="mg-topo-inner" id="mg-topo-inner">
-          <svg class="mg-topo-edges" width="${contentW}" height="${contentH}">
-            <defs><marker id="mg-topo-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e8a23d"/></marker></defs>
-            ${edges.join("")}
-          </svg>
-          ${nodes.join("")}
-        </div>`}
-        <div class="mg-topo-legend">
-          <span><i class="mg-topo-lg-line"></i>${esc(t("models.mg.topo_l_deploy"))}</span>
-          <span><i class="mg-topo-lg-rb"></i>${esc(t("models.mg.topo_rollback"))}</span>
-          <span><i class="mg-topo-dot ok"></i>${esc(t("models.mg.topo_online"))}</span>
-          <span><i class="mg-topo-dot off"></i>${esc(t("models.mg.topo_disabled"))}</span>
-          <span><i class="mg-topo-dot auto"></i>${esc(t("status.auto_disabled"))}</span>
-        </div>
-      </div>
-      </div>
-    </div>`;
-    document.body.appendChild(overlay);
+    if (!order.length) {
+      inner.innerHTML = `<p class="loading">${esc(t("models.mg.empty"))}</p>`;
+      mgReplaceTopoInner(canvas, inner);
+      return;
+    }
 
-    const canvas = document.getElementById("mg-topo-canvas");
-    const ac = new AbortController();
-    const close = () => {
-      ac.abort();
-      document.getElementById("mg-overlay")?.remove();
-    };
-    overlay.querySelector("#mg-topo-close").addEventListener("click", close);
-    overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); }, { signal: ac.signal });
-    if (empty) return;
+    inner.id = "mg-topo-inner";
+    inner.innerHTML = `
+      <svg class="mg-topo-edges" width="${contentW}" height="${contentH}">
+        <defs><marker id="mg-topo-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e8a23d"/></marker></defs>
+        ${edges.join("")}
+      </svg>
+      ${nodes.join("")}`;
+    mgReplaceTopoInner(canvas, inner);
 
-    const inner = document.getElementById("mg-topo-inner");
     const pct = document.getElementById("mg-topo-pct");
     const view = { x: 0, y: 0, s: 1 };
     const apply = () => {
       inner.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.s})`;
-      pct.textContent = Math.round(view.s * 100) + "%";
+      if (pct) pct.textContent = Math.round(view.s * 100) + "%";
     };
     const clampS = (s) => Math.min(2.5, Math.max(0.12, s));
     const zoomAt = (mx, my, f) => {
@@ -8340,46 +8336,32 @@
       view.s = ns;
       apply();
     };
-    canvas.addEventListener("wheel", (e) => {
-      e.preventDefault();
-      const r = canvas.getBoundingClientRect();
-      zoomAt(e.clientX - r.left, e.clientY - r.top, e.deltaY < 0 ? 1.15 : 1 / 1.15);
-    }, { passive: false });
-
     let pan = null;
-    canvas.addEventListener("mousedown", (e) => {
-      pan = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y };
-      canvas.classList.add("grabbing");
-    });
-    document.addEventListener("mousemove", (e) => {
-      if (!pan) return;
-      view.x = pan.vx + (e.clientX - pan.x);
-      view.y = pan.vy + (e.clientY - pan.y);
-      apply();
-    }, { signal: ac.signal });
-    document.addEventListener("mouseup", () => {
-      pan = null;
-      canvas.classList.remove("grabbing");
-    }, { signal: ac.signal });
-
-    const fit = () => {
-      const s = clampS(Math.min((canvas.clientWidth - 40) / contentW, (canvas.clientHeight - 40) / contentH, 1.2));
-      view.s = s;
-      view.x = (canvas.clientWidth - contentW * s) / 2;
-      view.y = (canvas.clientHeight - contentH * s) / 2;
-      apply();
+    mgTopoCtl = {
+      zoomAt,
+      fit: () => {
+        const s = clampS(Math.min((canvas.clientWidth - 40) / contentW, (canvas.clientHeight - 40) / contentH, 1.2));
+        view.s = s;
+        view.x = (canvas.clientWidth - contentW * s) / 2;
+        view.y = (canvas.clientHeight - contentH * s) / 2;
+        apply();
+      },
+      center100: () => {
+        view.s = 1;
+        view.x = (canvas.clientWidth - contentW) / 2;
+        view.y = (canvas.clientHeight - contentH) / 2;
+        apply();
+      },
+      startPan: (x, y) => { pan = { x, y, vx: view.x, vy: view.y }; },
+      movePan: (e) => {
+        if (!pan) return;
+        view.x = pan.vx + (e.clientX - pan.x);
+        view.y = pan.vy + (e.clientY - pan.y);
+        apply();
+      },
+      endPan: () => { pan = null; },
     };
-    const center100 = () => {
-      view.s = 1;
-      view.x = (canvas.clientWidth - contentW) / 2;
-      view.y = (canvas.clientHeight - contentH) / 2;
-      apply();
-    };
-    document.getElementById("mg-topo-zin").addEventListener("click", () => zoomAt(canvas.clientWidth / 2, canvas.clientHeight / 2, 1.25));
-    document.getElementById("mg-topo-zout").addEventListener("click", () => zoomAt(canvas.clientWidth / 2, canvas.clientHeight / 2, 0.8));
-    document.getElementById("mg-topo-fit").addEventListener("click", fit);
-    document.getElementById("mg-topo-100").addEventListener("click", center100);
-    fit();
+    mgTopoCtl.fit();
   }
 
   // ── Load + tab entry ──
@@ -8398,6 +8380,8 @@
     try {
       const resp = await api("/admin/models");
       const rows = resp.models || [];
+      mgModelConfigs = {};
+      (resp.model_configs || []).forEach((c) => { mgModelConfigs[c.model_name] = c; });
       if (fresh || !mgState) mgState = mgNewState();
       mgState.base = rows;
       mgRestoreDraft();
@@ -8411,15 +8395,18 @@
   function mgSwitchPane(pane) {
     const dep = document.getElementById("models-deployments-pane");
     const mg = document.getElementById("models-manage-pane");
-    if (!dep || !mg) return;
-    const isManage = pane === "manage";
-    dep.hidden = isManage;
-    mg.hidden = !isManage;
+    const topo = document.getElementById("models-topology-pane");
+    if (!dep || !mg || !topo) return;
+    dep.hidden = pane !== "deployments";
+    mg.hidden = pane !== "manage";
+    topo.hidden = pane !== "topology";
     localStorage.setItem(MG_PANE_KEY, pane);
     document.querySelectorAll("#models-subtabs .an-subtab").forEach(b => {
       b.classList.toggle("active", b.dataset.mpage === pane);
     });
-    if (isManage) loadModelManage();
+    if (pane === "manage") loadModelManage();
+    else mgLeaveTopo(); // drop pan/zoom + in-flight render when leaving topology
+    if (pane === "topology") mgRenderTopo();
   }
 
   function mgEnterSection() {
