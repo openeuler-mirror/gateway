@@ -266,16 +266,10 @@ async fn process_command(state: &AppState, cmd: AdminCommand) {
                 let probe_config = boom_core::OtlpConfig {
                     enabled: true,
                     endpoint,
-                    service_name: "boom-gateway".to_string(),
-                    service_version: None,
-                    environment: None,
                     timeout_secs,
-                    batch_size: 512,
-                    flush_interval_secs: 5,
-                    max_attribute_bytes: 4096,
                     headers,
-                    max_queue_size: 10000,
                     max_queue_bytes: 0,
+                    ..Default::default()
                 };
                 let result =
                     boom_otlp::ping_endpoint(&probe_config, boom_otlp::SignalPath::Logs).await;
@@ -302,16 +296,10 @@ async fn process_command(state: &AppState, cmd: AdminCommand) {
                 let probe_config = boom_core::OtlpConfig {
                     enabled: true,
                     endpoint,
-                    service_name: "boom-gateway".to_string(),
-                    service_version: None,
-                    environment: None,
                     timeout_secs,
-                    batch_size: 512,
-                    flush_interval_secs: 5,
-                    max_attribute_bytes: 4096,
                     headers,
-                    max_queue_size: 10000,
                     max_queue_bytes: 0,
+                    ..Default::default()
                 };
                 let result =
                     boom_otlp::ping_endpoint(&probe_config, boom_otlp::SignalPath::Traces).await;

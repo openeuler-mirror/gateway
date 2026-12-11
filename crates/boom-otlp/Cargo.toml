@@ -12,6 +12,7 @@ serde_json = { workspace = true }
 arc-swap = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
+flate2 = { workspace = true }
 reqwest = { workspace = true }
 prost = "0.14"
 # Proto-generated OTLP types. Pinned to the same major.minor as the crates

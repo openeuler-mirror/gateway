@@ -64,6 +64,7 @@ pub struct TraceExporter {
     transport: Arc<OtlpTransport>,
     config: Arc<ArcSwap<OtlpConfig>>,
     batch: std::sync::Mutex<BatchQueue>,
+    flush_notify: tokio::sync::Notify,
 }
 
 /// Pending spans with byte accounting. Push evicts from the front while
@@ -97,11 +98,28 @@ impl BatchQueue {
         evicted
     }
 
-    /// Pop up to `n` spans from the front, keeping `bytes` consistent.
-    fn drain_up_to(&mut self, n: usize) -> VecDeque<RequestSpan> {
-        let take = n.min(self.spans.len());
-        let drained: VecDeque<RequestSpan> = self.spans.drain(..take).collect();
-        self.bytes -= drained.iter().map(|s| s.estimated_bytes()).sum::<usize>();
+    /// Pop up to `max_items` spans from the front while respecting
+    /// `max_bytes` (`0` = unlimited). Always takes at least one span when
+    /// non-empty so a single oversized span cannot wedge the queue (the
+    /// transport's 413 guard handles an individual poison span).
+    fn drain_up_to(&mut self, max_items: usize, max_bytes: usize) -> VecDeque<RequestSpan> {
+        let limit = max_items.max(1);
+        let mut drained = VecDeque::new();
+        let mut taken_bytes: usize = 0;
+        while drained.len() < limit {
+            let Some(front) = self.spans.front() else {
+                break;
+            };
+            let span_bytes = front.estimated_bytes();
+            if max_bytes > 0 && !drained.is_empty() && taken_bytes + span_bytes > max_bytes {
+                break;
+            }
+            if let Some(span) = self.spans.pop_front() {
+                taken_bytes += span_bytes;
+                drained.push_back(span);
+            }
+        }
+        self.bytes = self.bytes.saturating_sub(taken_bytes);
         drained
     }
 
@@ -150,6 +168,7 @@ impl TraceExporter {
                 transport,
                 config: Arc::new(ArcSwap::from_pointee(config)),
                 batch: std::sync::Mutex::new(BatchQueue::default()),
+                flush_notify: tokio::sync::Notify::new(),
             })),
             Err(e) => {
                 tracing::warn!(error = %e, "OTLP traces transport unavailable; export off until restart");
@@ -169,39 +188,52 @@ impl TraceExporter {
     /// Sync enqueue — called directly on the finalize path. Never checks
     /// Online/Offline: offline delays (the flush task probes and drains
     /// on recovery), only queue eviction loses, and that is accounted.
+    /// Wakes the periodic flush task immediately when queued count or bytes
+    /// reach a batch threshold so bursts drain without waiting for the full
+    /// `flush_interval_secs` sleep.
     pub fn enqueue(&self, span: RequestSpan) {
         let cfg = self.config.load();
-        let evicted = {
+        let (evicted, should_wake) = {
             let mut batch = self.batch.lock().unwrap();
-            batch.push(span, cfg.max_queue_size, cfg.max_queue_bytes)
+            let evicted = batch.push(span, cfg.max_queue_size, cfg.max_queue_bytes);
+            let should_wake = batch.spans.len() >= cfg.batch_size.max(1)
+                || (cfg.max_batch_bytes > 0 && batch.bytes >= cfg.max_batch_bytes);
+            (evicted, should_wake)
         };
         if evicted > 0 {
             self.transport.record_dropped(evicted as u64);
         }
+        if should_wake && !self.transport.is_offline() {
+            self.flush_notify.notify_one();
+        }
     }
 
-    /// Flush in `batch_size` chunks until the queue is empty. On send
-    /// failure the drained chunk re-queues at the front and the loop
-    /// stops — the next tick (or a recovered probe) retries.
+    /// Flush in `(batch_size, max_batch_bytes)` chunks until the queue is
+    /// empty. Packs each chunk into a single merged `ResourceSpans` envelope
+    /// via `send_trace_spans` (which handles 413 splitting / single poison
+    /// drops without going Offline). On transport unavailability the drained
+    /// chunk re-queues at the front and the loop stops until recovery.
     pub async fn flush(&self) {
         loop {
+            let cfg = self.config.load();
             let drained: VecDeque<RequestSpan> = {
                 let mut batch = self.batch.lock().unwrap();
                 if batch.spans.is_empty() {
                     return;
                 }
-                let batch_size = self.config.load().batch_size;
-                batch.drain_up_to(batch_size)
+                batch.drain_up_to(cfg.batch_size.max(1), cfg.max_batch_bytes)
             };
-            let cfg = self.config.load();
-            let resource = self.transport.resource();
-            let resource_spans: Vec<ResourceSpans> = drained
+            let spans: Vec<OtlpSpan> = drained
                 .iter()
-                .map(|s| convert_span_to_resource_spans(s, &resource, cfg.max_attribute_bytes))
+                .map(|s| convert_span_to_otlp_span(s, cfg.max_attribute_bytes))
                 .collect();
-            match self.transport.send_traces(resource_spans).await {
+            match self
+                .transport
+                .send_trace_spans("boom-trace", env!("CARGO_PKG_VERSION"), spans)
+                .await
+            {
                 Ok(()) => {}
-                Err(()) => {
+                Err(_) => {
                     let evicted = {
                         let mut batch = self.batch.lock().unwrap();
                         batch.requeue_front(drained, cfg.max_queue_size, cfg.max_queue_bytes)
@@ -233,7 +265,10 @@ impl TraceExporter {
         tokio::spawn(async move {
             loop {
                 let secs = me.config.load().flush_interval_secs.max(1);
-                tokio::time::sleep(Duration::from_secs(secs)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+                    _ = me.flush_notify.notified(), if !me.transport.is_offline() => {}
+                }
                 if me.transport.is_offline() {
                     match me.transport.probe().await {
                         ProbeResult::Ok { latency_ms } => {
@@ -358,6 +393,28 @@ pub fn convert_span_to_resource_spans(
     resource: &Resource,
     max_attribute_bytes: usize,
 ) -> ResourceSpans {
+    let otlp_span = convert_span_to_otlp_span(span, max_attribute_bytes);
+    ResourceSpans {
+        resource: Some(resource.clone()),
+        scope_spans: vec![ScopeSpans {
+            scope: Some(InstrumentationScope {
+                name: "boom-trace".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                ..Default::default()
+            }),
+            spans: vec![otlp_span],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// Convert a finalized `RequestSpan` into a single OTLP `Span` without
+/// duplicating the outer `ResourceSpans` / `ScopeSpans` envelope.
+pub fn convert_span_to_otlp_span(
+    span: &RequestSpan,
+    max_attribute_bytes: usize,
+) -> OtlpSpan {
     let mut otlp_attrs: Vec<OtlpKeyValue> = Vec::with_capacity(span.attributes.len() + 12);
     // Standard semantic-convention fields (legacy key + dual-write).
     otlp_attrs.push(otlp_kv_string("url.path", &span.api_path));
@@ -520,7 +577,7 @@ pub fn convert_span_to_resource_spans(
         }
     }
 
-    let otlp_span = OtlpSpan {
+    OtlpSpan {
         trace_id: span.trace_id.to_vec(),
         span_id: span.span_id.to_vec(),
         trace_state: span.trace_state.clone(),
@@ -544,20 +601,6 @@ pub fn convert_span_to_resource_spans(
             code: status_code,
             message: status_msg,
         }),
-    };
-
-    ResourceSpans {
-        resource: Some(resource.clone()),
-        scope_spans: vec![ScopeSpans {
-            scope: Some(InstrumentationScope {
-                name: "boom-trace".to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                ..Default::default()
-            }),
-            spans: vec![otlp_span],
-            ..Default::default()
-        }],
-        ..Default::default()
     }
 }
 
@@ -989,7 +1032,7 @@ mod tests {
         for i in 0..5 {
             q.push(make_span(&format!("r-{i}")), 100, 0);
         }
-        let first = q.drain_up_to(2);
+        let first = q.drain_up_to(2, 0);
         assert_eq!(first.len(), 2);
         assert_eq!(q.len(), 3);
         assert_eq!(
@@ -997,7 +1040,7 @@ mod tests {
             q.spans.iter().map(|s| s.estimated_bytes()).sum::<usize>()
         );
         // Draining more than what remains takes exactly what's left.
-        let rest = q.drain_up_to(10);
+        let rest = q.drain_up_to(10, 0);
         assert_eq!(rest.len(), 3);
         assert_eq!(q.bytes, 0);
         assert!(q.spans.is_empty());
@@ -1209,5 +1252,83 @@ mod genai_export_tests {
             other => panic!("raw body must stay capped StringValue: {other:?}"),
         };
         assert!(raw.len() <= 64);
+    }
+
+    #[test]
+    fn batch_queue_drain_respects_max_batch_bytes_and_always_makes_progress() {
+        let mut q = BatchQueue::default();
+        for i in 0..4 {
+            let mut s = make_span("/v1/chat/completions", false);
+            s.request_id = format!("r-{i}");
+            s.set_llm_request(
+                Arc::new(serde_json::json!({"msg": "x".repeat(1000)})),
+                0,
+                false,
+            );
+            q.push(s, 100, 10 * 1024 * 1024);
+        }
+        let one_span_bytes = q.spans.front().unwrap().estimated_bytes();
+        // Cap allows 2 spans per batch.
+        let b1 = q.drain_up_to(512, one_span_bytes * 2);
+        assert_eq!(b1.len(), 2);
+        let b2 = q.drain_up_to(512, one_span_bytes * 2);
+        assert_eq!(b2.len(), 2);
+        assert!(q.spans.is_empty());
+        assert_eq!(q.bytes, 0);
+
+        // Even when a single span exceeds max_batch_bytes, drain takes 1 to prevent deadlock.
+        let mut big = make_span("/v1/chat/completions", false);
+        big.set_llm_request(
+            Arc::new(serde_json::json!({"msg": "x".repeat(4000)})),
+            0,
+            false,
+        );
+        q.push(big, 100, 10 * 1024 * 1024);
+        let b3 = q.drain_up_to(512, 100);
+        assert_eq!(b3.len(), 1);
+        assert_eq!(q.bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn flush_task_wakes_immediately_when_batch_threshold_reached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let exp = TraceExporter::new(OtlpConfig {
+            enabled: true,
+            endpoint: format!("http://{addr}"),
+            batch_size: 2,
+            flush_interval_secs: 60, // long sleep — must wake via Notify!
+            ..Default::default()
+        })
+        .unwrap();
+        let handle = exp.spawn_flush_task();
+
+        let started = std::time::Instant::now();
+        exp.enqueue(make_span("/v1/chat/completions", false));
+        exp.enqueue(make_span("/v1/chat/completions", false));
+
+        tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("flush task must wake immediately on batch_size threshold")
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        handle.abort();
     }
 }

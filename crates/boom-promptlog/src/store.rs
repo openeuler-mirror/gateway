@@ -832,19 +832,33 @@ impl SegmentStore {
         cursor: &ExportCursor,
         min_ts_ms: i64,
     ) -> Option<ExportCursor> {
+        self.clamp_cursor_to_window_with_count(cursor, min_ts_ms)
+            .map(|(c, _)| c)
+    }
+
+    /// Same as [`Self::clamp_cursor_to_window`], also returning the total
+    /// `record_count` across the skipped sealed segments so the caller can
+    /// account policy drops accurately to `OtlpTransport::record_dropped`.
+    pub fn clamp_cursor_to_window_with_count(
+        &self,
+        cursor: &ExportCursor,
+        min_ts_ms: i64,
+    ) -> Option<(ExportCursor, u64)> {
         let inner = self.inner.read().unwrap();
         let start_idx = inner
             .sealed
             .iter()
             .position(|m| stem_of(&m.path) == cursor.stem)?;
         let mut i = start_idx;
+        let mut skipped_records = 0u64;
         while i < inner.sealed.len() && inner.sealed[i].last_ts_ms < min_ts_ms {
+            skipped_records += inner.sealed[i].record_count.max(1);
             i += 1;
         }
         if i == start_idx {
             return None;
         }
-        if i < inner.sealed.len() {
+        let target = if i < inner.sealed.len() {
             Some(ExportCursor {
                 stem: stem_of(&inner.sealed[i].path),
                 offset: 0,
@@ -853,16 +867,21 @@ impl SegmentStore {
             // Every sealed segment is older than the window. Resume at the
             // active segment (its old prefix is frame-filtered); with no
             // active segment, hold at the tail — future data is in-window.
-            inner.active.as_ref().map(|a| ExportCursor {
-                stem: stem_of(&a.path),
-                offset: 0,
-            }).or_else(|| {
-                inner.sealed.last().map(|m| ExportCursor {
-                    stem: stem_of(&m.path),
-                    offset: m.uncomp_bytes,
+            inner
+                .active
+                .as_ref()
+                .map(|a| ExportCursor {
+                    stem: stem_of(&a.path),
+                    offset: 0,
                 })
-            })
-        }
+                .or_else(|| {
+                    inner.sealed.last().map(|m| ExportCursor {
+                        stem: stem_of(&m.path),
+                        offset: m.uncomp_bytes,
+                    })
+                })
+        }?;
+        Some((target, skipped_records))
     }
 
     /// Walk one sealed segment in record order via its (LRU-cached) index.
