@@ -2,8 +2,9 @@
 //! boom_request_log 的全部 SQL。Dashboard 的日志/DFX 页通过本模块查询,
 //! 不再手写他人表的 SQL。
 
-use boom_db::{q, qa, qs, DbError, DbPool, DbTransaction, FromRow};
+use boom_db::{q, qa, qs, BiExec, Dialect, DbError, DbPool, DbTransaction, FromRow};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// 上限:有界精确计数的截断值。计数子查询取到该值即止(成本 O(cap)),
@@ -20,6 +21,27 @@ const LOGS_COUNT_MIN_REMAINING: Duration = Duration::from_millis(500);
 const MAX_LOOSE_SCAN_MODELS: usize = 500;
 /// 模型子串反查下推 `rl.model = ANY($N)` 的上限；超出时回退原 ILIKE。
 const MAX_MODEL_PUSHDOWN: usize = 50;
+
+/// 探测失败后是否在后续请求中继续尝试 Loose Index Scan。
+/// statement_timeout 是暂时性负载现象（下次预算可能恢复），不持久禁用；
+/// 其余错误（语法/兼容性，如递归引用在标量子查询中的方言限制）每次必然
+/// 再败，进程级记录一次后永久跳过，直接走 ILIKE 回退。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeFailurePolicy {
+    TransientRetry,
+    DisablePermanently,
+}
+
+fn probe_failure_policy(err: &DbError) -> ProbeFailurePolicy {
+    if is_statement_timeout(err) {
+        ProbeFailurePolicy::TransientRetry
+    } else {
+        ProbeFailurePolicy::DisablePermanently
+    }
+}
+
+/// Loose Index Scan 探测被永久禁用后的进程级标记（warn-once 配套）。
+static LOOSE_SCAN_DISABLED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Default)]
 pub struct LogsQuery {
@@ -296,6 +318,10 @@ fn match_models_against_filter(
 /// 利用存量索引 `idx_request_log_model` / `idx_request_log_model_created` 执行递归
 /// Loose Index Scan（每次迭代仅做一次 Index Only Scan），以毫秒级取出全表（含已下线模型）的
 /// 去重 `model` 列表，避免遗漏历史模型，也无需新增任何索引。
+///
+/// 探测失败纪律：探测语句包在 SAVEPOINT 内（`probe_savepoint_tx!`）——语句失败
+/// 回滚到 savepoint 恢复事务后返回原错误，调用方决定吞掉并回退 ILIKE；事务本身
+/// 不被污染，主查询照常执行。方言门控与失败降级见 `ProbeFailurePolicy`。
 async fn resolve_models_via_loose_index_scan(
     tx: &mut DbTransaction<'static>,
     raw_model: &str,
@@ -304,26 +330,35 @@ async fn resolve_models_via_loose_index_scan(
     if trimmed.is_empty() || trimmed.starts_with('=') {
         return ModelIndexResolution::Fallback;
     }
+    // MySQL 模式：递归引用在标量子查询内会被 MySQL 8 运行期拒绝（ER 3577），
+    // 方言翻译器对 WITH RECURSIVE 仅词法透传，探测必然白跑——直接跳过。
+    // 已被失败标记永久禁用时同理。
+    if LOOSE_SCAN_DISABLED.load(Ordering::Relaxed) || tx.dialect() == Dialect::MySql {
+        return ModelIndexResolution::Fallback;
+    }
     let fetch_limit = (MAX_LOOSE_SCAN_MODELS + 1) as i64;
-    let res: Result<Vec<String>, DbError> = qs::<String>(
-        r#"WITH RECURSIVE dm AS (
-               (SELECT model FROM boom_request_log ORDER BY model ASC LIMIT 1)
-               UNION ALL
-               SELECT (
-                   SELECT rl.model
-                   FROM boom_request_log rl
-                   WHERE rl.model > dm.model
-                   ORDER BY rl.model ASC
-                   LIMIT 1
+    let res: Result<Vec<String>, DbError> = boom_db::probe_savepoint_tx!(
+        tx,
+        qs::<String>(
+            r#"WITH RECURSIVE dm AS (
+                   (SELECT model FROM boom_request_log ORDER BY model ASC LIMIT 1)
+                   UNION ALL
+                   SELECT (
+                       SELECT rl.model
+                       FROM boom_request_log rl
+                       WHERE rl.model > dm.model
+                       ORDER BY rl.model ASC
+                       LIMIT 1
+                   )
+                   FROM dm
+                   WHERE dm.model IS NOT NULL
                )
-               FROM dm
-               WHERE dm.model IS NOT NULL
-           )
-           SELECT model FROM dm WHERE model IS NOT NULL LIMIT $1"#,
-    )
-    .bind(fetch_limit)
-    .fetch_all(&mut *tx)
-    .await;
+               SELECT model FROM dm WHERE model IS NOT NULL LIMIT $1"#,
+        )
+        .bind(fetch_limit)
+        .fetch_all(&mut *tx)
+        .await
+    );
 
     match res {
         Ok(models) => {
@@ -331,10 +366,27 @@ async fn resolve_models_via_loose_index_scan(
             match_models_against_filter(&models, trimmed, exhaustive)
         }
         Err(e) => {
-            tracing::debug!(
-                "boom_audit::list_logs loose index scan for model failed (falling back): {}",
-                e
-            );
+            match probe_failure_policy(&e) {
+                ProbeFailurePolicy::TransientRetry => {
+                    // 超时属暂时负载，不持久禁用——每次发生都要可见。
+                    tracing::warn!(
+                        "boom_audit::list_logs loose index scan timed out (transient, \
+                         retrying on next request — falling back): {}",
+                        e
+                    );
+                }
+                ProbeFailurePolicy::DisablePermanently => {
+                    // 兼容性失败（如 GaussDB 对递归 CTE 标量子查询的限制）必然
+                    // 每次再败：进程级置位跳过后续往返，warn-once 暴露首错。
+                    if !LOOSE_SCAN_DISABLED.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            "boom_audit::list_logs loose index scan unsupported by this \
+                             database — permanently falling back to ILIKE window scan: {}",
+                            e
+                        );
+                    }
+                }
+            }
             ModelIndexResolution::Fallback
         }
     }
@@ -1079,6 +1131,29 @@ mod tests {
         assert_eq!(exact_total_without_count(100, 50, 12), Some(112));
         // Page 3 (offset 100), 0 rows (jumped past last page) -> don't guess 100
         assert_eq!(exact_total_without_count(100, 50, 0), None);
+    }
+
+    #[test]
+    fn probe_failure_policy_times_out_transiently_and_disables_on_other_errors() {
+        assert_eq!(
+            probe_failure_policy(&DbError::Protocol(
+                "canceling statement due to statement timeout".into()
+            )),
+            ProbeFailurePolicy::TransientRetry
+        );
+        assert_eq!(
+            probe_failure_policy(&DbError::Protocol(
+                "syntax error at or near \"dm\"".into()
+            )),
+            ProbeFailurePolicy::DisablePermanently
+        );
+        assert_eq!(
+            probe_failure_policy(&DbError::Protocol(
+                "current transaction is aborted, commands ignored until end of transaction block"
+                    .into()
+            )),
+            ProbeFailurePolicy::DisablePermanently
+        );
     }
 
     #[test]
