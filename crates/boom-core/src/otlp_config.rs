@@ -48,7 +48,8 @@ pub struct OtlpConfig {
     /// oldest entries are dropped (same policy as `max_queue_size`).
     #[serde(default = "default_max_queue_bytes")]
     pub max_queue_bytes: usize,
-    /// Maximum uncompressed payload bytes per OTLP batch push (`0` = unlimited).
+    /// Uncompressed protobuf limit for multi-item requests (`0` = unlimited).
+    /// A larger single item is attempted once and dropped on HTTP 413.
     /// Prevents oversized batches from triggering HTTP 413 Payload Too Large on
     /// collectors/proxies with 4 MiB default body limits.
     #[serde(default = "default_max_batch_bytes")]

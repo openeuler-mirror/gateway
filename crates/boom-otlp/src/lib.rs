@@ -7,7 +7,8 @@
 //!   `application/x-protobuf`, per-request timeout, and the configured
 //!   extra headers on every push. Retryable failures (network errors,
 //!   timeout, 429/502/503/504) back off at 2s→4s (× jitter,
-//!   Retry-After honored); other rejections (auth/routing/payload) fail
+//!   Retry-After honored). 400 is terminal, 413 splits the batch, and
+//!   auth/routing errors fail
 //!   fast to Offline instead of holding the batch through retries.
 //! - **Result-oriented Online/Offline state machine**: three failed
 //!   attempts drive the transport Offline; a successful probe (empty
@@ -39,8 +40,8 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
-use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::collector::logs::v1::{ExportLogsServiceRequest, ExportLogsServiceResponse};
+use opentelemetry_proto::tonic::collector::trace::v1::{ExportTraceServiceRequest, ExportTraceServiceResponse};
 use opentelemetry_proto::tonic::common::v1::{
     any_value::Value as OtlpAnyValue, AnyValue, InstrumentationScope, KeyValue as OtlpKeyValue,
 };
@@ -55,13 +56,27 @@ use boom_core::OtlpConfig;
 /// Outcome of an OTLP HTTP push.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendError {
-    /// Endpoint unreachable or returned an error (excluding 413); transport
+    /// Endpoint unreachable or returned a service/configuration error; transport
     /// has transitioned to Offline.
     Unavailable,
+    /// An ordered prefix has been accepted or permanently rejected.
+    /// Retry only the suffix beginning at this item index.
+    Partial { processed: usize },
+    /// Invalid data (HTTP 400). Retrying the same batch cannot repair it.
+    InvalidData,
     /// Endpoint returned HTTP 413 Payload Too Large. Transport remains Online
     /// so the batch helper can binary-split the batch or drop a single
     /// oversized poison item.
     PayloadTooLarge,
+}
+
+impl SendError {
+    pub fn processed(self) -> usize {
+        match self {
+            Self::Partial { processed } => processed,
+            _ => 0,
+        }
+    }
 }
 
 /// Exact protobuf wire size of a single OTLP `LogRecord`, used by callers to
@@ -383,11 +398,27 @@ impl OtlpTransport {
             return Ok(());
         }
         let mut pending: Vec<&[T]> = vec![items];
+        let limit = self.config.load().max_batch_bytes;
+        let mut processed = 0;
         while let Some(chunk) = pending.pop() {
             let encoded = encode_chunk(chunk);
             let encoded_len = encoded.len();
+            // The queue estimates exclude protobuf envelopes. Check the actual
+            // uncompressed request before sending. An indivisible item gets
+            // one chance at the receiver even when larger than the batch target.
+            if limit > 0 && encoded_len > limit && chunk.len() > 1 {
+                let (left, right) = chunk.split_at(chunk.len() / 2);
+                pending.push(right);
+                pending.push(left);
+                continue;
+            }
             match self.send_body(Bytes::from(encoded)).await {
                 Ok(()) => {}
+                Err(SendError::InvalidData) => {
+                    self.record_dropped(chunk.len() as u64);
+                    tracing::warn!(items = chunk.len(), signal = self.signal.url_segment(),
+                        "OTLP HTTP 400: discarding rejected data without replay");
+                }
                 Err(SendError::PayloadTooLarge) => {
                     if chunk.len() > 1 {
                         let mid = chunk.len() / 2;
@@ -403,6 +434,7 @@ impl OtlpTransport {
                         // LIFO stack: push right first so left is sent first.
                         pending.push(right);
                         pending.push(left);
+                        continue;
                     } else {
                         tracing::warn!(
                             signal = self.signal.url_segment(),
@@ -412,8 +444,10 @@ impl OtlpTransport {
                         self.record_dropped(1);
                     }
                 }
-                Err(SendError::Unavailable) => return Err(SendError::Unavailable),
+                Err(err) if processed == 0 => return Err(err),
+                Err(_) => return Err(SendError::Partial { processed }),
             }
+            processed += chunk.len();
         }
         Ok(())
     }
@@ -476,6 +510,44 @@ impl OtlpTransport {
         (url, timeout, headers, cfg.gzip_enabled())
     }
 
+    // HTTP 200 can contain a partial-success acknowledgement. It does not
+    // identify the rejected records. Replaying it would duplicate accepted data.
+    async fn account_response(&self, mut response: reqwest::Response) {
+        const MAX_ACK_BYTES: usize = 64 * 1024;
+        let mut body = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) if body.len() + chunk.len() <= MAX_ACK_BYTES => {
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                _ => {
+                    tracing::warn!(signal = self.signal.url_segment(), "Unreadable or oversized OTLP acknowledgement");
+                    return;
+                }
+            }
+        }
+        if body.is_empty() {
+            return;
+        }
+        let partial = match self.signal {
+            SignalPath::Logs => ExportLogsServiceResponse::decode(body.as_slice())
+                .map(|r| r.partial_success.map(|p| (p.rejected_log_records, p.error_message))),
+            SignalPath::Traces => ExportTraceServiceResponse::decode(body.as_slice())
+                .map(|r| r.partial_success.map(|p| (p.rejected_spans, p.error_message))),
+        };
+        match partial {
+            Ok(Some((rejected, reason))) => {
+                self.record_dropped(rejected.max(0) as u64);
+                // A collector can echo arbitrary prompt text in error_message.
+                tracing::warn!(signal = self.signal.url_segment(), rejected,
+                    has_message = !reason.is_empty(), "OTLP partial success");
+            }
+            Err(err) => tracing::warn!(signal = self.signal.url_segment(), %err, "Invalid OTLP acknowledgement"),
+            Ok(None) => {}
+        }
+    }
+
     async fn send_body(&self, body: Bytes) -> Result<(), SendError> {
         let (url, timeout, headers, gzip) = self.request_params();
         let (wire_body, compressed) = if gzip && !body.is_empty() {
@@ -508,7 +580,13 @@ impl OtlpTransport {
                 builder = builder.header(k, v);
             }
             let retry_after = match builder.send().await {
-                Ok(resp) if resp.status().is_success() => return Ok(()),
+                Ok(resp) if resp.status().is_success() => {
+                    self.account_response(resp).await;
+                    return Ok(());
+                }
+                Ok(resp) if resp.status() == reqwest::StatusCode::BAD_REQUEST => {
+                    return Err(SendError::InvalidData);
+                }
                 Ok(resp) => {
                     let status = resp.status();
                     if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
@@ -911,6 +989,68 @@ mod tests {
         } else {
             (false, body.to_vec())
         }
+    }
+
+    async fn scripted_receiver(
+        replies: Vec<(u16, &'static [u8])>,
+    ) -> (String, tokio::task::JoinHandle<Vec<usize>>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut sizes = Vec::new();
+            for (status, body) in replies {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (headers, payload) = read_http_request(&mut sock).await.unwrap();
+                sizes.push(maybe_gunzip(&headers, &payload).1.len());
+                let header = format!(
+                    "HTTP/1.1 {status} Reply\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(header.as_bytes()).await.unwrap();
+                sock.write_all(body).await.unwrap();
+            }
+            sizes
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    #[tokio::test]
+    async fn partial_success_and_bad_data_are_counted_without_replay() {
+        for signal in [SignalPath::Traces, SignalPath::Logs] {
+            // Both OTLP responses encode partial_success.rejected_* as field 1.
+            let (endpoint, server) = scripted_receiver(vec![
+                (200, b"\x0a\x02\x08\x01"), (400, b""), (200, b""),
+            ]).await;
+            let t = OtlpTransport::new(OtlpConfig { endpoint, ..Default::default() }, signal).unwrap();
+            for expected in [1, 3, 3] {
+                match signal {
+                    SignalPath::Traces => t.send_trace_spans("t", "1", vec![OtlpSpan::default(); 2]).await.unwrap(),
+                    SignalPath::Logs => t.send_log_records("l", "1", vec![LogRecord::default(); 2]).await.unwrap(),
+                }
+                assert_eq!(t.status_snapshot().dropped_count, expected);
+                assert!(!t.is_offline());
+            }
+            assert_eq!(server.await.unwrap().len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn split_reports_prefix_and_checks_encoded_envelope() {
+        let (endpoint, server) = scripted_receiver(vec![(413, b""), (200, b""), (500, b"")]).await;
+        let t = OtlpTransport::new(OtlpConfig { endpoint, ..Default::default() }, SignalPath::Traces).unwrap();
+        let spans = vec![OtlpSpan { name: "a".repeat(300), ..Default::default() }; 2];
+        let err = t.send_trace_spans("t", "1", spans.clone()).await.unwrap_err();
+        assert_eq!(err.processed(), 1);
+        assert!(t.is_offline());
+        let sizes = server.await.unwrap();
+        let limit = sizes[0] - 1;
+        let (endpoint, server) = scripted_receiver(vec![(200, b""), (200, b"")]).await;
+        let t = OtlpTransport::new(OtlpConfig { endpoint, max_batch_bytes: limit, ..Default::default() }, SignalPath::Traces).unwrap();
+        t.send_trace_spans("t", "1", spans).await.unwrap();
+        let actual = tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
+        assert_eq!(actual, sizes[1..]);
+        assert!(actual.iter().all(|&n| n <= limit));
     }
 
     #[tokio::test]

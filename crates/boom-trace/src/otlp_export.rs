@@ -221,7 +221,7 @@ impl TraceExporter {
     pub async fn flush(&self) {
         loop {
             let cfg = self.config.load();
-            let drained: VecDeque<RequestSpan> = {
+            let mut drained: VecDeque<RequestSpan> = {
                 let mut batch = self.batch.lock().unwrap();
                 if batch.spans.is_empty() {
                     return;
@@ -238,7 +238,8 @@ impl TraceExporter {
                 .await
             {
                 Ok(()) => {}
-                Err(_) => {
+                Err(err) => {
+                    drained.drain(..err.processed());
                     let evicted = {
                         let mut batch = self.batch.lock().unwrap();
                         batch.requeue_front(drained, cfg.max_queue_size, cfg.max_queue_bytes)

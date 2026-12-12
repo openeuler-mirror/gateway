@@ -442,10 +442,11 @@ async fn cursor_loop(
             let max_attribute_bytes = otlp.max_attribute_bytes;
             tokio::task::spawn_blocking(move || {
                 let mut records = Vec::new();
+                let mut positions = Vec::new();
                 let mut batch_bytes: usize = 0;
                 let mut hit_byte_limit = false;
                 let walk: ExportWalk =
-                    store.walk_entries(&cursor, batch_size, Some(cutoff_ms), |entry| {
+                    store.walk_with_positions(&cursor, batch_size, Some(cutoff_ms), |entry, pos| {
                         let rec = convert_entry_to_log_record(entry, max_attribute_bytes);
                         let rec_bytes = boom_otlp::log_record_encoded_len(&rec);
                         if max_batch_bytes > 0
@@ -456,14 +457,15 @@ async fn cursor_loop(
                             return false;
                         }
                         batch_bytes += rec_bytes;
+                        positions.push(pos.clone());
                         records.push(rec);
                         true
                     });
-                (records, walk, hit_byte_limit)
+                (records, positions, walk, hit_byte_limit)
             })
             .await
         };
-        let (records, walk, hit_byte_limit) = match read {
+        let (records, positions, walk, hit_byte_limit) = match read {
             Ok(tuple) => tuple,
             Err(e) => {
                 tracing::warn!(error = %e, "OTLP logs read task panicked; retrying");
@@ -519,9 +521,12 @@ async fn cursor_loop(
                 // Full batch (by count or byte cap) consumed: loop immediately
                 // and keep draining at push throughput until caught up.
             }
-            Err(_) => {
-                // Transport went Offline; the cursor does NOT advance —
-                // sleep one flush interval before probing so a probe-200 /
+            Err(err) => {
+                if err.processed() > 0 {
+                    cursor = positions[err.processed()].clone();
+                    persist_cursor(&cursor_path, &cursor);
+                }
+                // Sleep one flush interval before probing so a probe-200 /
                 // send-error mismatch can never spin in a zero-backoff loop.
                 tokio::time::sleep(Duration::from_secs(otlp.flush_interval_secs.max(1))).await;
             }
@@ -690,7 +695,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cursor_loop_backs_off_on_send_error_when_probe_succeeds() {
+    async fn cursor_loop_advances_after_http_400() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -749,17 +754,16 @@ mod tests {
 
         let transport =
             OtlpTransport::new(cfg.load().otlp.clone(), boom_otlp::SignalPath::Logs).unwrap();
-        let handle = spawn_otlp_cursor(store, cfg, transport);
+        let handle = spawn_otlp_cursor(store, cfg, transport.clone());
 
         tokio::time::sleep(Duration::from_millis(1200)).await;
         handle.abort();
         srv.abort();
 
         let total = req_count.load(Ordering::SeqCst);
-        assert!(
-            (1..=6).contains(&total),
-            "cursor loop must back off on send failure instead of spinning (got {total} requests)"
-        );
+        assert_eq!(total, 1, "invalid payload must not be replayed");
+        assert_eq!(transport.status_snapshot().dropped_count, 1);
+        assert!(!transport.is_offline());
     }
 
     #[tokio::test]
