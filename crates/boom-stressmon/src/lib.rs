@@ -176,6 +176,19 @@ impl StressmonCollector {
         }
     }
 
+    /// Close and return the currently-open partial 10s bucket (e.g. on
+    /// graceful shutdown) so the last <10s of pressure metrics are not lost
+    /// when the process exits. Pushes the point into the local ring buffer as
+    /// well. Returns `None` if no sample has been observed since the last
+    /// flush.
+    pub fn flush_open(&self) -> Option<StressmonSample> {
+        let closed = self.open.lock().unwrap().take()?.max;
+        if let Ok(mut buf) = self.samples.lock() {
+            buf.push(closed);
+        }
+        Some(closed)
+    }
+
     /// Read the most recent `window_secs` of 10s points (rounded up to whole
     /// buckets). Clamped to the ring's 24h capacity.
     pub fn snapshot(&self, window_secs: i64) -> Vec<StressmonSample> {
@@ -426,5 +439,33 @@ mod tests {
     async fn history_without_pool_is_empty() {
         let c = StressmonCollector::new(4, chrono::Utc::now(), None);
         assert!(c.history(0).await.is_empty());
+    }
+
+    #[test]
+    fn flush_open_returns_partial_bucket_max_and_clears_it() {
+        let c = collector();
+        assert_eq!(c.flush_open(), None);
+
+        let mut s1 = sample(3001);
+        s1.cpu_pct = 25.0;
+        s1.inflight = 4;
+        assert_eq!(c.observe(s1), None);
+
+        let mut s2 = sample(3004);
+        s2.cpu_pct = 80.0;
+        s2.inflight = 2;
+        s2.fc_queue = 6;
+        assert_eq!(c.observe(s2), None);
+
+        let flushed = c.flush_open().expect("open bucket must flush");
+        assert_eq!(flushed.ts, 3000);
+        assert_eq!(flushed.cpu_pct, 80.0);
+        assert_eq!(flushed.inflight, 4);
+        assert_eq!(flushed.fc_queue, 6);
+
+        let snap = c.snapshot(60);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0], flushed);
+        assert_eq!(c.flush_open(), None, "second flush_open must be None");
     }
 }
