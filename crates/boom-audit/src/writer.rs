@@ -8,7 +8,7 @@
 //!   - 接收侧（单任务）：排空 channel 进缓冲，每 100ms 或满 2000 行
 //!     flush 一次。批量 INSERT（一条语句 2000 行）把 DB 往返从 N 摊到
 //!     N/2000。
-//!   - 重试：失败重试一次（死锁/瞬时错误），二次失败丢批并计数。
+//!   - 重试：瞬时错误按批退避重试，超过预算后丢批并计数。
 //!
 //! 生命周期：启动 spawn 一次，进程级存活。AppState reload 时写入器
 //! 保留（DB 池本身跨 reload 存活）。
@@ -21,6 +21,7 @@ use boom_core::LogDroppedCounter;
 use boom_core::UserTags;
 use boom_db::{DbError, DbPool};
 use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
 
 /// Channel capacity — sized to absorb ~2s of DB outage at 50K QPS.
 /// Single RequestLog ≈ 850 bytes → 100K slots × 850B ≈ 85 MB peak.
@@ -32,6 +33,9 @@ const LOG_BATCH_SIZE: usize = 2_000;
 const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 /// Per-batch INSERT timeout. 2000-row INSERT can take ~1s under load.
 const LOG_INSERT_TIMEOUT: Duration = Duration::from_secs(10);
+/// One in-flight batch plus the bounded channel. No extra replay queue.
+/// Leave time for reconnection after a short DB failover.
+const RETRY_BUDGET: Duration = Duration::from_secs(60);
 /// Upper bound on waiting for the writer's final drain during shutdown.
 /// Must stay well under the docker stop grace period (default 10s) — the
 /// shutdown sequence still has the prompt-log flush and pool close after us.
@@ -233,72 +237,94 @@ async fn log_writer_task(
     }
 }
 
-/// Drain `buffer` and INSERT all rows in a single batch statement.
-/// One retry on transient failure; second failure drops the batch + counts.
+fn transient(err: &DbError) -> bool {
+    match err {
+        DbError::Io(_) | DbError::PoolTimedOut | DbError::WorkerCrashed => true,
+        DbError::Database(db) => db.code().is_some_and(|code| {
+            code.starts_with("08")
+                || matches!(
+                    code.as_ref(),
+                    "40001" | "40P01" | "55P03" | "57014" | "57P01" | "57P02" | "57P03" | "53300"
+                )
+        }),
+        _ => false,
+    }
+}
+
+/// A timeout may mean a committed INSERT whose response was lost. Reuse
+/// the same primary keys across retries and verify *all* rows on conflict.
+async fn already_committed(pool: &DbPool, ids: &[Uuid]) -> Result<bool, DbError> {
+    let slots = (1..=ids.len())
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut query = boom_db::qs::<i64>(format!(
+        "SELECT COUNT(*) FROM boom_request_log WHERE id IN ({slots})"
+    ));
+    for id in ids {
+        query = query.bind(*id);
+    }
+    Ok(query.fetch_one(pool).await? == ids.len() as i64)
+}
+
 async fn flush_batch(
     pool: &DbPool,
     buffer: &mut Vec<RequestLog>,
     dropped: &AtomicU64,
     instance_id: &str,
 ) {
-    // Drain into an owned Vec — leaves `buffer` empty (capacity preserved)
-    // so the next batch doesn't reallocate.
-    let batch: Vec<RequestLog> = std::mem::take(buffer);
-    let batch_len = batch.len();
-
-    for attempt in 0..=1 {
-        let result =
-            tokio::time::timeout(LOG_INSERT_TIMEOUT, batch_insert(pool, &batch, instance_id)).await;
-
-        match result {
-            Ok(Ok(rows_affected)) => {
-                if (rows_affected as usize) < batch_len {
-                    // PG can report fewer rows affected under rare conditions
-                    // (e.g. trigger-suppressed INSERTs). Surface the gap.
-                    let missing = batch_len - rows_affected as usize;
-                    dropped.fetch_add(missing as u64, Ordering::Relaxed);
-                    tracing::warn!(
-                        batch_len,
-                        rows_affected,
-                        "Batch INSERT partial — {} logs not persisted",
-                        missing,
-                    );
+    let batch_len = buffer.len();
+    let ids: Vec<_> = (0..batch_len).map(|_| Uuid::new_v4()).collect();
+    let deadline = tokio::time::Instant::now() + RETRY_BUDGET;
+    let mut delay = Duration::from_millis(250);
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let write = async {
+            match batch_insert(pool, buffer, instance_id, &ids).await {
+                Err(err) if attempt > 1
+                    && err.as_database_error().is_some_and(|e| e.is_unique_violation()) =>
+                {
+                    if already_committed(pool, &ids).await? {
+                        Ok(batch_len as u64)
+                    } else {
+                        Err(err)
+                    }
                 }
-                return;
+                result => result,
             }
-            Ok(Err(e)) => {
-                if attempt == 0 {
-                    tracing::warn!(batch_len, error = %e, "Batch INSERT failed, retrying once");
-                    continue;
+        };
+        let limit = deadline.min(tokio::time::Instant::now() + LOG_INSERT_TIMEOUT);
+        let retry = match tokio::time::timeout_at(limit, write).await {
+            Ok(Ok(rows)) => {
+                let missing = batch_len.saturating_sub(rows as usize);
+                if missing > 0 {
+                    dropped.fetch_add(missing as u64, Ordering::Relaxed);
+                    tracing::warn!(batch_len, missing, "Partial audit INSERT");
                 }
-                tracing::error!(
-                    batch_len,
-                    error = %e,
-                    "Batch INSERT failed twice, dropping {} logs",
-                    batch_len,
-                );
-                dropped.fetch_add(batch_len as u64, Ordering::Relaxed);
-                return;
+                if attempt > 1 {
+                    tracing::info!(attempt, batch_len, "Audit batch recovered");
+                }
+                break;
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(attempt, batch_len, error = %err, "Audit INSERT failed");
+                transient(&err)
             }
             Err(_) => {
-                if attempt == 0 {
-                    tracing::warn!(
-                        batch_len,
-                        timeout_secs = LOG_INSERT_TIMEOUT.as_secs(),
-                        "Batch INSERT timed out, retrying once"
-                    );
-                    continue;
-                }
-                tracing::error!(
-                    batch_len,
-                    "Batch INSERT timed out twice, dropping {} logs",
-                    batch_len,
-                );
-                dropped.fetch_add(batch_len as u64, Ordering::Relaxed);
-                return;
+                tracing::warn!(attempt, batch_len, "Audit INSERT timed out");
+                true
             }
+        };
+        if !retry || tokio::time::Instant::now() + delay >= deadline {
+            tracing::error!(attempt, batch_len, "Dropping unconfirmed audit batch");
+            dropped.fetch_add(batch_len as u64, Ordering::Relaxed);
+            break;
         }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(3));
     }
+    buffer.clear();
 }
 
 /// Build and execute a multi-row INSERT via `boom_db::BiQueryBuilder`.
@@ -311,18 +337,20 @@ async fn batch_insert(
     pool: &DbPool,
     batch: &[RequestLog],
     instance_id: &str,
+    ids: &[Uuid],
 ) -> Result<u64, DbError> {
     let mut qb = boom_db::BiQueryBuilder::new(
         "INSERT INTO boom_request_log \
-         (request_id, key_hash, key_name, key_alias, team_id, model, model_name, api_path, \
+         (id, request_id, key_hash, key_name, key_alias, team_id, model, model_name, api_path, \
           is_stream, status_code, error_type, error_message, \
           input_tokens, output_tokens, duration_ms, deployment_id, client_ip, ttft_ms, \
           cached_tokens, schedule_policy, kv_hit_blocks, kv_input_blocks, \
           trie_blocks, trie_max_blocks, request_tokens, queue_wait_ms, \
           user_tag1, user_tag2, user_tag3, instance_id) ",
     );
-    qb.push_values(batch.iter(), |b, log| {
-        b.push_bind(log.request_id.clone())
+    qb.push_values(batch.iter().zip(ids), |b, (log, id)| {
+        b.push_bind(*id)
+            .push_bind(log.request_id.clone())
             .push_bind(&log.key_hash)
             .push_bind(log.key_name.clone())
             .push_bind(log.key_alias.clone())
@@ -367,5 +395,20 @@ async fn batch_insert(
 pub fn log_request(writer: Option<&LogWriter>, log: RequestLog) {
     if let Some(w) = writer {
         w.try_enqueue(log);
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn retry_only_transient_failures() {
+        assert!(transient(&DbError::PoolTimedOut));
+        assert!(transient(&DbError::Io(std::io::ErrorKind::ConnectionReset.into())));
+        assert!(!transient(&DbError::PoolClosed));
+        assert!(!transient(&DbError::RowNotFound));
+        assert!(!transient(&DbError::Protocol("bad query".into())));
+        assert!(LOG_BATCH_SIZE * 31 <= 65535);
     }
 }
