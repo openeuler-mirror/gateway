@@ -55,10 +55,10 @@ pub fn dialect_of_url(url: &str) -> Result<Dialect, String> {
     };
     let scheme = scheme.to_ascii_lowercase();
     match scheme.as_str() {
-        "mysql" | "mariadb" => Ok(Dialect::MySql),
+        "mysql" | "mariadb" | "gaussdb-m" => Ok(Dialect::MySql),
         "postgres" | "postgresql" => Ok(Dialect::Pg),
         other => Err(format!(
-            "unsupported database_url scheme '{other}://' — expected postgres:// or mysql://"
+            "unsupported database_url scheme '{other}://' — expected postgres://, mysql:// or gaussdb-m://"
         )),
     }
 }
