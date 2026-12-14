@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-serde = { workspace = true }
+# "rc" 是自身 API 的硬需求：trace.rs 的 SpanAttributeValue::Json 持有
+# Arc<serde_json::Value> 且 derive Serialize——serde 的 Arc<T> impl 由 rc
+# feature 门控。全 workspace 构建时被其他 crate 的特性合并掩盖，单独
+# `cargo build/test -p` boom-core 及其下游（如 boom-config）会编译失败。
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }

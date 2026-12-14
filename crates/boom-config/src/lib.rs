@@ -1775,6 +1775,42 @@ pub fn merge_yaml_path(
     Ok(())
 }
 
+/// 写路径字段改名登记：`(section, canonical, 旧别名列表)`。
+///
+/// 字段改名若带 serde `alias`（如 `schedule_policy` ← `routing_strategy`），
+/// YAML 写路径（点状 patch / 导出合成）只写 canonical 键，存量文件里的
+/// 旧别名键不会被覆盖清除。同一 mapping 里两键并存时，serde 把字段名与
+/// 别名视为同源，直接判 `duplicate field` 拒绝整份文件——patch 校验失败、
+/// 导出/回写产物重启即炸。写路径合并后调用
+/// [`strip_renamed_field_aliases`] 清旧键：canonical 键存在才清（只剩旧
+/// 别名键时保留——值经 alias 仍可解析，清了反而丢值）。
+const FIELD_RENAMES: &[(&str, &str, &[&str])] = &[
+    ("router_settings", "schedule_policy", &["routing_strategy"]),
+    ("router_settings", "rebalance_threshold", &["key_affinity_rebalance_threshold"]),
+];
+
+/// 清掉改名字段的旧别名键（登记表见 [`FIELD_RENAMES`]）。返回被清除的
+/// `section.alias` 列表供调用方打点。幂等：无双键时是 no-op。
+pub fn strip_renamed_field_aliases(root: &mut serde_yaml::Value) -> Vec<String> {
+    let mut stripped = Vec::new();
+    for (section, canonical, aliases) in FIELD_RENAMES {
+        let Some(sec) = root.get_mut(*section).and_then(|s| s.as_mapping_mut()) else {
+            continue;
+        };
+        let canonical_key = serde_yaml::Value::String((*canonical).to_string());
+        if !sec.contains_key(&canonical_key) {
+            continue;
+        }
+        for alias in *aliases {
+            let alias_key = serde_yaml::Value::String(alias.to_string());
+            if sec.remove(&alias_key).is_some() {
+                stripped.push(format!("{}.{}", section, alias));
+            }
+        }
+    }
+    stripped
+}
+
 /// Field names whose values must never be shown to the browser. Case-insensitive.
 ///
 /// Covers litellm secret fields (master_key, database_url, api_key, aws
@@ -2238,6 +2274,90 @@ general_settings:
             .as_str()
             .unwrap();
         assert_eq!(policy, "key_affinity");
+    }
+
+    #[test]
+    fn test_strip_renamed_field_aliases_only_when_canonical_present() {
+        // 双键并存（点状 patch / 导出合并后的形态）→ 清旧别名键、留 canonical。
+        let mut dual: serde_yaml::Value = serde_yaml::from_str(
+            "router_settings:\n  routing_strategy: round_robin\n  schedule_policy: kvc_aware\n",
+        )
+        .unwrap();
+        let stripped = strip_renamed_field_aliases(&mut dual);
+        assert_eq!(stripped, vec!["router_settings.routing_strategy".to_string()]);
+        let rs = dual.get("router_settings").unwrap();
+        assert_eq!(rs.get("schedule_policy").unwrap().as_str(), Some("kvc_aware"));
+        assert!(rs.get("routing_strategy").is_none());
+
+        // 只有旧别名键（本次没写 canonical）→ 不动：值经 serde alias 仍可
+        // 解析，清了反而把用户的策略丢回默认。
+        let mut legacy: serde_yaml::Value =
+            serde_yaml::from_str("router_settings:\n  routing_strategy: round_robin\n").unwrap();
+        assert!(strip_renamed_field_aliases(&mut legacy).is_empty());
+        assert!(
+            legacy
+                .get("router_settings")
+                .unwrap()
+                .get("routing_strategy")
+                .is_some()
+        );
+
+        // 无 router_settings 节 / 节不是 mapping → no-op，不 panic。
+        let mut bare: serde_yaml::Value = serde_yaml::from_str("server:\n  port: 4000\n").unwrap();
+        assert!(strip_renamed_field_aliases(&mut bare).is_empty());
+        let mut not_map: serde_yaml::Value =
+            serde_yaml::from_str("router_settings: oops\n").unwrap();
+        assert!(strip_renamed_field_aliases(&mut not_map).is_empty());
+
+        // 登记表第二个字段 rebalance_threshold ← key_affinity_rebalance_threshold
+        // （同类问题漏网回归钉：双键并存 → 清旧留新；仅旧键 → 保留）。
+        let mut rebalance: serde_yaml::Value = serde_yaml::from_str(
+            "router_settings:\n  key_affinity_rebalance_threshold: 15\n  rebalance_threshold: 35\n",
+        )
+        .unwrap();
+        let stripped = strip_renamed_field_aliases(&mut rebalance);
+        assert_eq!(
+            stripped,
+            vec!["router_settings.key_affinity_rebalance_threshold".to_string()]
+        );
+        let rs = rebalance.get("router_settings").unwrap();
+        assert_eq!(rs.get("rebalance_threshold").unwrap().as_u64(), Some(35));
+        assert!(rs.get("key_affinity_rebalance_threshold").is_none());
+
+        let mut legacy_rebalance: serde_yaml::Value = serde_yaml::from_str(
+            "router_settings:\n  key_affinity_rebalance_threshold: 15\n",
+        )
+        .unwrap();
+        assert!(strip_renamed_field_aliases(&mut legacy_rebalance).is_empty());
+    }
+
+    #[test]
+    fn test_dual_key_document_parses_only_after_alias_strip() {
+        // 回归钉：双键文档 serde 判 duplicate field（字段名与别名同源），
+        // strip 后整份文件可被 Config 正常解析。
+        let mut root: serde_yaml::Value = serde_yaml::from_str(
+            "server:\n  port: 4000\nrouter_settings:\n  routing_strategy: round_robin\n  schedule_policy: kvc_aware\n",
+        )
+        .unwrap();
+        let err = serde_yaml::from_value::<Config>(root.clone()).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate field"),
+            "dual-key doc must fail as duplicate field, got: {}",
+            err
+        );
+        strip_renamed_field_aliases(&mut root);
+        let cfg: Config = serde_yaml::from_value(root).unwrap();
+        assert_eq!(cfg.router_settings.schedule_policy, "kvc_aware");
+
+        // 同款钉 rebalance_threshold：双键文档 strip 后解析出 canonical 值。
+        let mut reb: serde_yaml::Value = serde_yaml::from_str(
+            "server:\n  port: 4000\nrouter_settings:\n  key_affinity_rebalance_threshold: 15\n  rebalance_threshold: 35\n",
+        )
+        .unwrap();
+        assert!(serde_yaml::from_value::<Config>(reb.clone()).is_err());
+        strip_renamed_field_aliases(&mut reb);
+        let cfg: Config = serde_yaml::from_value(reb).unwrap();
+        assert_eq!(cfg.router_settings.rebalance_threshold, 35);
     }
 
     #[test]
