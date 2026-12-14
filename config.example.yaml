@@ -143,7 +143,10 @@ deployment_health_check:
 # ──────────────────────────────────────────────
 router_settings:
   # 路由策略：round_robin（默认）/ shuffle（随机，litellm simple-shuffle）/ key_affinity（L1 会话亲和）/ kvc_aware（L2 前缀缓存亲和，详见下方 kvc_aware 注释块）
-  routing_strategy: round_robin
+  # 字段已改名：旧名 `routing_strategy` 仍是兼容别名（可读），但不要与
+  # `schedule_policy` 同时写——serde 会判 duplicate field 拒绝整个文件；
+  # 点状写/导出路径会自动清旧键，新配置请统一用 `schedule_policy`。
+  schedule_policy: round_robin
 
   # 模型别名（seed-only；运行期经 Dashboard Models 页别名 CRUD 管理）
   model_group_alias:
@@ -155,7 +158,7 @@ router_settings:
       model: "gpt-4o"
       hidden: true
 
-  # key_affinity 策略参数（仅 routing_strategy: key_affinity 时生效）
+  # key_affinity 策略参数（仅 schedule_policy: key_affinity 时生效）
   # key_affinity_context_threshold: 0  # 上下文字符数阈值，低于此值优先最低负载
 
   # 再均衡阈值（百分比，1..=100，默认 20）—— key_affinity 与 kvc_aware 共用同一参数：
@@ -166,14 +169,14 @@ router_settings:
   # 兼容旧配置名 key_affinity_rebalance_threshold（serde alias）。
 
   # ── kvc_aware：自包含前缀亲和路由（零外部依赖）──────────────────────
-  # 启用：routing_strategy: kvc_aware
+  # 启用：schedule_policy: kvc_aware
   # 原理：gateway 把每个请求的前缀（system+tools+messages）序列化成字节，
   #       按 512B 代码常量切块（非配置项）、xxhash 当 trie 边 key；路由选中
   #       worker 后把该前缀记到 worker 名下，下个相同前缀的请求即命中。
   #       不调 vLLM /tokenize、不订阅 ZMQ、不需要 tokenizer 文件。
   #       打分为纯前缀亲和（score = 命中率）；冷请求并列 0 分由 round-robin
   #       摊开，负载干预仅剩 router 级 rebalance_threshold。
-  # routing_strategy: kvc_aware
+  # schedule_policy: kvc_aware
   # kvc_aware:
   #   # trie 容量上限（块数），超出按 LRU 淘汰最久未访问的块。
   #   max_blocks: 500000
