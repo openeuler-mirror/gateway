@@ -34,6 +34,7 @@ use opentelemetry_proto::tonic::trace::v1::{
 use boom_core::trace::SpanAttributeValue;
 use boom_otlp::{OtlpTransport, SignalPath};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,6 +65,8 @@ pub struct TraceExporter {
     transport: Arc<OtlpTransport>,
     config: Arc<ArcSwap<OtlpConfig>>,
     batch: std::sync::Mutex<BatchQueue>,
+    shutdown_requested: AtomicBool,
+    shutdown_notify: tokio::sync::Notify,
     flush_notify: tokio::sync::Notify,
 }
 
@@ -168,6 +171,8 @@ impl TraceExporter {
                 transport,
                 config: Arc::new(ArcSwap::from_pointee(config)),
                 batch: std::sync::Mutex::new(BatchQueue::default()),
+                shutdown_requested: AtomicBool::new(false),
+                shutdown_notify: tokio::sync::Notify::new(),
                 flush_notify: tokio::sync::Notify::new(),
             })),
             Err(e) => {
@@ -216,7 +221,7 @@ impl TraceExporter {
     pub async fn flush(&self) {
         loop {
             let cfg = self.config.load();
-            let drained: VecDeque<RequestSpan> = {
+            let mut drained: VecDeque<RequestSpan> = {
                 let mut batch = self.batch.lock().unwrap();
                 if batch.spans.is_empty() {
                     return;
@@ -233,7 +238,8 @@ impl TraceExporter {
                 .await
             {
                 Ok(()) => {}
-                Err(_) => {
+                Err(err) => {
+                    drained.drain(..err.processed());
                     let evicted = {
                         let mut batch = self.batch.lock().unwrap();
                         batch.requeue_front(drained, cfg.max_queue_size, cfg.max_queue_bytes)
@@ -256,6 +262,14 @@ impl TraceExporter {
         self.transport.probe().await
     }
 
+    /// Signal the periodic flush task to exit cleanly after finishing any
+    /// in-flight batch push (instead of aborting mid-POST and losing a
+    /// drained batch).
+    pub(crate) fn request_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
+    }
+
     /// Periodic flush loop. The interval is re-read from the live config
     /// every iteration — a `flush_interval_secs` change hot-applies without
     /// a task restart. While Offline, the tick probes instead of flushing;
@@ -264,10 +278,17 @@ impl TraceExporter {
         let me = self.clone();
         tokio::spawn(async move {
             loop {
+                if me.shutdown_requested.load(Ordering::Acquire) {
+                    break;
+                }
                 let secs = me.config.load().flush_interval_secs.max(1);
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
                     _ = me.flush_notify.notified(), if !me.transport.is_offline() => {}
+                    _ = me.shutdown_notify.notified() => break,
+                }
+                if me.shutdown_requested.load(Ordering::Acquire) {
+                    break;
                 }
                 if me.transport.is_offline() {
                     match me.transport.probe().await {

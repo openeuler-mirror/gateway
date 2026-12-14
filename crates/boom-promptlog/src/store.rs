@@ -703,6 +703,21 @@ impl SegmentStore {
     where
         F: FnMut(&PromptLogEntry) -> bool,
     {
+        self.walk_with_positions(cursor, max_entries, min_ts_ms, |entry, _| f(entry))
+    }
+
+    /// Include each record's exact start. A partially sent batch can resume
+    /// at its first unsent frame even across segment and backfill boundaries.
+    pub(crate) fn walk_with_positions<F>(
+        &self,
+        cursor: &ExportCursor,
+        max_entries: usize,
+        min_ts_ms: Option<i64>,
+        mut f: F,
+    ) -> ExportWalk
+    where
+        F: FnMut(&PromptLogEntry, &ExportCursor) -> bool,
+    {
         struct ActiveSnap {
             path: PathBuf,
             stem: String,
@@ -896,7 +911,7 @@ impl SegmentStore {
         f: &mut F,
     ) -> io::Result<bool>
     where
-        F: FnMut(&PromptLogEntry) -> bool,
+        F: FnMut(&PromptLogEntry, &ExportCursor) -> bool,
     {
         let idx = self.load_idx(meta)?;
         let file = std::fs::File::open(&meta.path)?;
@@ -1099,7 +1114,7 @@ fn walk_flushed_blocks<F>(
     f: &mut F,
 ) -> bool
 where
-    F: FnMut(&PromptLogEntry) -> bool,
+    F: FnMut(&PromptLogEntry, &ExportCursor) -> bool,
 {
     let Some(file) = file else {
         return false;
@@ -1155,7 +1170,7 @@ where
                     } else {
                         state.budget -= 1;
                         state.consumed += 1;
-                        if !f(&entry) {
+                        if !f(&entry, &state.cursor) {
                             return true; // cursor already at this frame's start
                         }
                     }

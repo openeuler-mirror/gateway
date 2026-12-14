@@ -172,14 +172,14 @@ async fn async_main(
     // depth, blocking pool queue, inflight, flow-control queue depth —
     // folded into 10s MAX points and, with a DB, persisted to
     // boom_stress_sample). See `spawn_stressmon_sampler`.
-    spawn_stressmon_sampler(
+    let stressmon_handle = Some(spawn_stressmon_sampler(
         state.stressmon.clone(),
         state.inflight.clone(),
         state.flow_controller.clone(),
         state.instance_id.clone(),
         state.db_pool.clone(),
         shutdown_tx.subscribe(),
-    );
+    ));
 
     // Build router.
 
@@ -229,10 +229,11 @@ async fn async_main(
             //    Abort is safe at any await point: the watermark protocol
             //    recovers from arbitrary kill points, and a mid-transaction
             //    cancel rolls back.
-            let ((), (), ()) = tokio::join!(
+            let ((), (), (), ()) = tokio::join!(
                 join_or_abort(heartbeat_handle),
                 join_or_abort(telemetry_handle),
                 join_or_abort(quota_sync_handle),
+                join_or_abort(stressmon_handle),
             );
 
             // 3. Remove our liveness row so a replacement process can claim
@@ -304,11 +305,13 @@ async fn async_main(
                 writer.shutdown_flush().await;
             }
 
-            // 6. Best-effort flush of any pending prompt-log/OTLP batch —
-            //    bounded by the writer's SHUTDOWN_TIMEOUT, never longer.
-            //    Local JSONL was already flushed synchronously inside the
-            //    writer task.
-            state.prompt_log_writer.shutdown_flush().await;
+            // 6. Best-effort flush of any pending prompt-log and trace OTLP
+            //    batches concurrently — each bounded to 5s so a wedged
+            //    collector never stalls process exit.
+            let ((), ()) = tokio::join!(
+                state.prompt_log_writer.shutdown_flush(),
+                state.trace.shutdown_flush(std::time::Duration::from_secs(5)),
+            );
 
             // 7. Close the pools AppState owns. close() marks the pool and
             //    waits for checked-out connections to return — it does NOT
@@ -673,8 +676,8 @@ fn spawn_stressmon_sampler(
     instance_id: std::sync::Arc<str>,
     pool: Option<boom_db::DbPool>,
     mut shutdown: tokio::sync::broadcast::Receiver<()>,
-) {
-    tokio::spawn(async move {
+) -> tokio::task::JoinHandle<()> {
+    let handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // 360 closed buckets ≈ 1h — the prune cadence.
@@ -706,13 +709,32 @@ fn spawn_stressmon_sampler(
                     }
                 }
                 _ = shutdown.recv() => {
-                    tracing::debug!("Stressmon sampler shutting down");
+                    tracing::debug!("Stressmon sampler shutting down — flushing open bucket");
+                    if let (Some(point), Some(pool)) = (collector.flush_open(), pool.as_ref()) {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            boom_stressmon::write_sample(pool, &instance_id, &point),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                tracing::debug!(ts = point.ts, "final stress sample flushed");
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!(error = %e, "final stress sample flush failed");
+                            }
+                            Err(_) => {
+                                tracing::warn!("final stress sample flush timed out");
+                            }
+                        }
+                    }
                     return;
                 }
             }
         }
     });
     tracing::info!("System pressure sampler spawned (1 Hz → 10s points)");
+    handle
 }
 
 /// Take one pressure sample. CPU is process-level: sum of utime+stime

@@ -1,0 +1,40 @@
+# Collector Contrib 0.131.0. Isolated canary only. Expose OTLP on loopback
+# unless the test network is explicitly selected. Do not replace live pipelines.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: ${env:OTLP_BIND:-127.0.0.1:4318}
+processors:
+  batch/kafka:
+    send_batch_size: 1
+    send_batch_max_size: 1
+    timeout: 1s
+exporters:
+  kafka:
+    brokers: ["${env:KAFKA_BOOTSTRAP}"]
+    protocol_version: "2.0.0"
+    traces:
+      topic: ${env:KAFKA_TRACE_TOPIC}
+      encoding: otlp_proto
+    logs:
+      topic: ${env:KAFKA_LOG_TOPIC}
+      encoding: otlp_proto
+    producer:
+      max_message_bytes: 1000000
+      compression: none
+    sending_queue:
+      enabled: true
+      queue_size: 1000
+    retry_on_failure:
+      enabled: true
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch/kafka]
+      exporters: [kafka]
+    logs:
+      receivers: [otlp]
+      processors: [batch/kafka]
+      exporters: [kafka]
