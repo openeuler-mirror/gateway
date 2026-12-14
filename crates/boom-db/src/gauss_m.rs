@@ -316,8 +316,102 @@ mod tests {
             .bind(id)
             .fetch_one(&pool)
             .await?;
-        q(&format!("DROP TABLE {name}")).execute(&pool).await?;
+
+        // Verify MySQL-protocol unique-violation classification (1062) and
+        // !215 gaussdb_upsert! semantics against the real GaussDB M listener.
+        let dup_err = q(&insert)
+            .bind(id)
+            .bind(value)
+            .bind(&json)
+            .bind(None::<i32>)
+            .execute(&pool)
+            .await
+            .unwrap_err();
         assert_eq!(row, (id, value.to_owned(), json, None));
+        let dup_db_err = dup_err
+            .as_database_error()
+            .expect("duplicate PK must return a database error");
+        assert!(
+            dup_db_err.is_unique_violation(),
+            "GaussDB M duplicate PK must classify as unique violation (got code={:?}, msg={})",
+            dup_db_err.code(),
+            dup_db_err.message()
+        );
+        q(&format!("DROP TABLE {name}")).execute(&pool).await?;
+
+        let upsert_table = format!("probe_upsert_{}", uuid::Uuid::new_v4().simple());
+        let mut uconn = pool.acquire().await?;
+        run_ddl(
+            &mut uconn,
+            &format!(
+                "CREATE TABLE {upsert_table} (id INT PRIMARY KEY, k INT NOT NULL UNIQUE, v INT NOT NULL)"
+            ),
+        )
+        .await?;
+        drop(uconn);
+
+        let upsert_update = format!("UPDATE {upsert_table} SET k=$2, v=$3 WHERE id=$1");
+        let upsert_miss = format!("UPDATE {upsert_table} SET k=$2, v=$3 WHERE id=$1 AND 1=0");
+        let upsert_insert = format!("INSERT INTO {upsert_table} (id, k, v) VALUES ($1,$2,$3)");
+
+        // 1) Initial insert via gaussdb_upsert! (UPDATE 0 rows -> INSERT succeeds).
+        crate::gaussdb_upsert!(
+            &pool,
+            || q(&upsert_update).bind(1_i32).bind(10_i32).bind(1_i32),
+            || q(&upsert_insert).bind(1_i32).bind(10_i32).bind(1_i32)
+        )?;
+
+        // 2) Non-unique error (NULL into NOT NULL column) must propagate.
+        let null_err = crate::gaussdb_upsert!(
+            &pool,
+            || q(&upsert_update).bind(2_i32).bind(20_i32).bind(None::<i32>),
+            || q(&upsert_insert).bind(2_i32).bind(20_i32).bind(None::<i32>)
+        )
+        .unwrap_err();
+        assert!(
+            !null_err
+                .as_database_error()
+                .is_some_and(|e| e.is_unique_violation()),
+            "NOT NULL violation must not be misclassified as unique violation"
+        );
+
+        // 3) Secondary UNIQUE conflict (k=10 belongs to id=1) must propagate
+        //    because the fallback UPDATE for id=2 matches 0 rows.
+        let sec_err = crate::gaussdb_upsert!(
+            &pool,
+            || q(&upsert_update).bind(2_i32).bind(10_i32).bind(2_i32),
+            || q(&upsert_insert).bind(2_i32).bind(10_i32).bind(2_i32)
+        )
+        .unwrap_err();
+        assert!(
+            sec_err
+                .as_database_error()
+                .is_some_and(|e| e.is_unique_violation()),
+            "secondary unique violation must classify as unique violation and propagate"
+        );
+
+        // 4) Simulated concurrent PK race: first UPDATE matches 0 rows, INSERT
+        //    hits PK unique violation on id=1, fallback UPDATE updates id=1.
+        let first_update = std::sync::atomic::AtomicBool::new(true);
+        crate::gaussdb_upsert!(
+            &pool,
+            || {
+                let sql = if first_update.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    upsert_miss.as_str()
+                } else {
+                    upsert_update.as_str()
+                };
+                q(sql).bind(1_i32).bind(10_i32).bind(99_i32)
+            },
+            || q(&upsert_insert).bind(1_i32).bind(10_i32).bind(99_i32)
+        )?;
+        assert_eq!(
+            qs::<i32>(&format!("SELECT v FROM {upsert_table} WHERE id = 1"))
+                .fetch_one(&pool)
+                .await?,
+            99
+        );
+        q(&format!("DROP TABLE {upsert_table}")).execute(&pool).await?;
         pool.close().await;
         Ok(())
     }

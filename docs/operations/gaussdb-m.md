@@ -23,7 +23,7 @@ general_settings:
 
 ## 回归与切换
 
-使用隔离测试库运行下列命令。测试会创建带随机后缀的表及索引，并在验证完成后删除该表。
+使用隔离测试库运行下列命令。测试会创建带随机后缀的探针表及索引，校验参数编码、事务提交/回滚/异常丢弃、主键唯一冲突识别（`is_unique_violation()`）以及 `gaussdb_upsert!` 冲突回退与非唯一错误传播路径，验证完成后自动删除测试表。
 
 ```sh
 export BOOM_TEST_GAUSS_M_URL='gaussdb-m://gateway:REPLACE_ME@db.example.com:3306/gateway?ssl-ca=/etc/gateway/db-ca.pem'
