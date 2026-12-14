@@ -22,6 +22,7 @@ use boom_routing::DeploymentStore;
 use crate::state::AppState;
 
 pub const OTEL_ALERT_KEY: &str = "otel:exporter";
+pub const OTEL_PROMPT_LOG_ALERT_KEY: &str = "otel:prompt_log_exporter";
 
 pub fn spawn_alert_reconciler(state: AppState, shutdown: tokio::sync::broadcast::Receiver<()>) {
     tokio::spawn(run_alert_reconciler(state, shutdown));
@@ -93,28 +94,55 @@ async fn reconcile_deployments(state: &AppState) {
 }
 
 async fn reconcile_otlp(state: &AppState) {
-    let status: Option<boom_core::trace::ExporterStatusSnapshot> =
+    let trace_status: Option<boom_core::trace::ExporterStatusSnapshot> =
         boom_core::trace::TraceApi::otlp_status(state.trace.as_ref()).await;
+    reconcile_otlp_channel(state, OTEL_ALERT_KEY, "traces", trace_status);
 
+    #[cfg(feature = "otlp")]
+    let prompt_log_status = if state.prompt_log_writer.config().otlp.enabled {
+        state
+            .prompt_log_writer
+            .otlp_handle()
+            .map(|t| t.status_snapshot())
+    } else {
+        None
+    };
+    #[cfg(not(feature = "otlp"))]
+    let prompt_log_status: Option<boom_core::trace::ExporterStatusSnapshot> = None;
+
+    reconcile_otlp_channel(
+        state,
+        OTEL_PROMPT_LOG_ALERT_KEY,
+        "prompt logs",
+        prompt_log_status,
+    );
+}
+
+fn reconcile_otlp_channel(
+    state: &AppState,
+    alert_key: &str,
+    channel: &str,
+    status: Option<boom_core::trace::ExporterStatusSnapshot>,
+) {
     match status {
         // Exporter not configured (or user turned the otlp config off) —
         // an alert here must not survive.
         None => {
-            state.alerts.clear_alert(OTEL_ALERT_KEY);
+            state.alerts.clear_alert(alert_key);
         }
         Some(snapshot) if snapshot.status.eq_ignore_ascii_case("offline") => {
             state.alerts.raise_alert(
                 AlertKind::OtelExporterOffline,
-                OTEL_ALERT_KEY,
+                alert_key,
                 snapshot.endpoint.clone(),
                 format!(
-                    "OTLP traces exporter at '{}' is offline (consecutive probe failures: {}, traces dropped total: {})",
+                    "OTLP {channel} exporter at '{}' is offline (consecutive probe failures: {}, dropped total: {})",
                     snapshot.endpoint, snapshot.consecutive_probe_failures, snapshot.dropped_count
                 ),
             );
         }
         Some(_) => {
-            state.alerts.clear_alert(OTEL_ALERT_KEY);
+            state.alerts.clear_alert(alert_key);
         }
     }
 }

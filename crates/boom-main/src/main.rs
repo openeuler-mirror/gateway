@@ -856,7 +856,7 @@ fn read_proc_rss_only() -> u64 {
             let trimmed = line.trim();
             let rest = trimmed.strip_prefix("VmRSS:")?;
             // "VmRSS:      1234 kB" — value is in kB.
-            let kb: u64 = rest.trim().split_whitespace().next()?.parse().ok()?;
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
             Some(kb * 1024)
         })
         .unwrap_or(0)

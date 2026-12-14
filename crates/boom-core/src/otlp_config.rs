@@ -48,6 +48,22 @@ pub struct OtlpConfig {
     /// oldest entries are dropped (same policy as `max_queue_size`).
     #[serde(default = "default_max_queue_bytes")]
     pub max_queue_bytes: usize,
+    /// Maximum uncompressed payload bytes per OTLP batch push (`0` = unlimited).
+    /// Prevents oversized batches from triggering HTTP 413 Payload Too Large on
+    /// collectors/proxies with 4 MiB default body limits.
+    #[serde(default = "default_max_batch_bytes")]
+    pub max_batch_bytes: usize,
+    /// HTTP Content-Encoding compression for OTLP push bodies (`"gzip"` or
+    /// `"none"`). Defaults to `"gzip"`.
+    #[serde(default = "default_compression")]
+    pub compression: String,
+}
+
+impl OtlpConfig {
+    /// Whether HTTP gzip compression is enabled for non-empty OTLP payloads.
+    pub fn gzip_enabled(&self) -> bool {
+        self.compression.trim().eq_ignore_ascii_case("gzip")
+    }
 }
 
 impl Default for OtlpConfig {
@@ -65,6 +81,8 @@ impl Default for OtlpConfig {
             headers: std::collections::HashMap::new(),
             max_queue_size: default_max_queue_size(),
             max_queue_bytes: default_max_queue_bytes(),
+            max_batch_bytes: default_max_batch_bytes(),
+            compression: default_compression(),
         }
     }
 }
@@ -97,6 +115,14 @@ fn default_max_queue_bytes() -> usize {
     64 * 1024 * 1024
 }
 
+fn default_max_batch_bytes() -> usize {
+    4 * 1024 * 1024
+}
+
+fn default_compression() -> String {
+    "gzip".to_string()
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -112,5 +138,18 @@ mod tests {
 
         let missing = OtlpConfig::default();
         assert_eq!(missing.environment, None);
+    }
+
+    #[test]
+    fn batch_bytes_and_compression_defaults_and_overrides() {
+        let def: OtlpConfig = serde_yaml::from_str("enabled: true").unwrap();
+        assert_eq!(def.max_batch_bytes, 4 * 1024 * 1024);
+        assert_eq!(def.compression, "gzip");
+        assert!(def.gzip_enabled());
+
+        let custom: OtlpConfig =
+            serde_yaml::from_str("max_batch_bytes: 1048576\ncompression: none").unwrap();
+        assert_eq!(custom.max_batch_bytes, 1_048_576);
+        assert!(!custom.gzip_enabled());
     }
 }

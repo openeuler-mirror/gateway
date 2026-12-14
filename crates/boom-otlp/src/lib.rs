@@ -30,22 +30,51 @@
 //! `ExporterStatusSnapshot` / `ProbeResult` (re-exported below), so
 //! boom-dashboard never depends on this crate.
 
+use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
-use opentelemetry_proto::tonic::common::v1::{any_value::Value as OtlpAnyValue, AnyValue, KeyValue as OtlpKeyValue};
-use opentelemetry_proto::tonic::logs::v1::ResourceLogs;
+use opentelemetry_proto::tonic::common::v1::{
+    any_value::Value as OtlpAnyValue, AnyValue, InstrumentationScope, KeyValue as OtlpKeyValue,
+};
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::resource::v1::Resource;
-use opentelemetry_proto::tonic::trace::v1::ResourceSpans;
+use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span as OtlpSpan};
 use prost::Message as ProstMessage;
 
 use boom_core::trace::{ExporterStatusSnapshot, ProbeResult};
 use boom_core::OtlpConfig;
+
+/// Outcome of an OTLP HTTP push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendError {
+    /// Endpoint unreachable or returned an error (excluding 413); transport
+    /// has transitioned to Offline.
+    Unavailable,
+    /// Endpoint returned HTTP 413 Payload Too Large. Transport remains Online
+    /// so the batch helper can binary-split the batch or drop a single
+    /// oversized poison item.
+    PayloadTooLarge,
+}
+
+/// Exact protobuf wire size of a single OTLP `LogRecord`, used by callers to
+/// enforce `OtlpConfig::max_batch_bytes` before encoding a full batch.
+pub fn log_record_encoded_len(record: &LogRecord) -> usize {
+    record.encoded_len()
+}
+
+fn gzip_compress(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(raw)?;
+    encoder.finish()
+}
 
 const STATUS_ONLINE: u8 = 0;
 const STATUS_OFFLINE: u8 = 1;
@@ -244,20 +273,149 @@ impl OtlpTransport {
         }
     }
 
-    /// Push one batch of converted log records. Encodes, then sends with
-    /// retries; all attempts failing drives the transport Offline and
-    /// returns `Err(())` — the caller keeps ownership of the data (the
-    /// logs channel re-reads it from disk on the next cycle).
-    pub async fn send_logs(&self, resource_logs: Vec<ResourceLogs>) -> Result<(), ()> {
-        let req = ExportLogsServiceRequest { resource_logs };
-        self.send_body(Bytes::from(req.encode_to_vec())).await
+    /// Push one batch of converted log records wrapped in `ResourceLogs`.
+    /// On HTTP 413 Payload Too Large, splits the batch in half (or drops a
+    /// single oversized poison record and bumps `dropped_count`) without
+    /// driving the transport Offline.
+    pub async fn send_logs(&self, resource_logs: Vec<ResourceLogs>) -> Result<(), SendError> {
+        self.send_items_with_413_split(&resource_logs, |chunk| {
+            ExportLogsServiceRequest {
+                resource_logs: chunk.to_vec(),
+            }
+            .encode_to_vec()
+        })
+        .await
     }
 
-    /// Push one batch of converted spans. Same contract as
-    /// [`send_logs`].
-    pub async fn send_traces(&self, resource_spans: Vec<ResourceSpans>) -> Result<(), ()> {
-        let req = ExportTraceServiceRequest { resource_spans };
-        self.send_body(Bytes::from(req.encode_to_vec())).await
+    /// Push one batch of OTLP `LogRecord`s packed into a single merged
+    /// `ResourceLogs` / `ScopeLogs` envelope (eliminating per-record
+    /// `Resource` duplication), with automatic 413 binary-splitting and
+    /// single-item poison drop.
+    pub async fn send_log_records(
+        &self,
+        scope_name: &str,
+        scope_version: &str,
+        records: Vec<LogRecord>,
+    ) -> Result<(), SendError> {
+        let resource = self.resource();
+        let scope = InstrumentationScope {
+            name: scope_name.to_string(),
+            version: scope_version.to_string(),
+            ..Default::default()
+        };
+        self.send_items_with_413_split(&records, |chunk| {
+            ExportLogsServiceRequest {
+                resource_logs: vec![ResourceLogs {
+                    resource: Some(resource.clone()),
+                    scope_logs: vec![ScopeLogs {
+                        scope: Some(scope.clone()),
+                        log_records: chunk.to_vec(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            }
+            .encode_to_vec()
+        })
+        .await
+    }
+
+    /// Push one batch of converted spans wrapped in `ResourceSpans`.
+    /// Same 413 split / single-item poison drop contract as [`Self::send_logs`].
+    pub async fn send_traces(&self, resource_spans: Vec<ResourceSpans>) -> Result<(), SendError> {
+        self.send_items_with_413_split(&resource_spans, |chunk| {
+            ExportTraceServiceRequest {
+                resource_spans: chunk.to_vec(),
+            }
+            .encode_to_vec()
+        })
+        .await
+    }
+
+    /// Push one batch of OTLP `Span`s packed into a single merged
+    /// `ResourceSpans` / `ScopeSpans` envelope (eliminating per-span
+    /// `Resource` duplication), with automatic 413 binary-splitting and
+    /// single-item poison drop.
+    pub async fn send_trace_spans(
+        &self,
+        scope_name: &str,
+        scope_version: &str,
+        spans: Vec<OtlpSpan>,
+    ) -> Result<(), SendError> {
+        let resource = self.resource();
+        let scope = InstrumentationScope {
+            name: scope_name.to_string(),
+            version: scope_version.to_string(),
+            ..Default::default()
+        };
+        self.send_items_with_413_split(&spans, |chunk| {
+            ExportTraceServiceRequest {
+                resource_spans: vec![ResourceSpans {
+                    resource: Some(resource.clone()),
+                    scope_spans: vec![ScopeSpans {
+                        scope: Some(scope.clone()),
+                        spans: chunk.to_vec(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            }
+            .encode_to_vec()
+        })
+        .await
+    }
+
+    /// Iterative order-preserving 413 binary splitter shared by both signals.
+    /// When a collector rejects a batch with HTTP 413, splits the slice in
+    /// half and sends left then right without marking the transport Offline.
+    /// If a single item still triggers 413, drops only that poison item,
+    /// accounts it via [`Self::record_dropped`], and continues so the queue
+    /// or disk cursor never deadlocks.
+    async fn send_items_with_413_split<T, F>(
+        &self,
+        items: &[T],
+        encode_chunk: F,
+    ) -> Result<(), SendError>
+    where
+        F: Fn(&[T]) -> Vec<u8>,
+    {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut pending: Vec<&[T]> = vec![items];
+        while let Some(chunk) = pending.pop() {
+            let encoded = encode_chunk(chunk);
+            let encoded_len = encoded.len();
+            match self.send_body(Bytes::from(encoded)).await {
+                Ok(()) => {}
+                Err(SendError::PayloadTooLarge) => {
+                    if chunk.len() > 1 {
+                        let mid = chunk.len() / 2;
+                        let (left, right) = chunk.split_at(mid);
+                        tracing::warn!(
+                            signal = self.signal.url_segment(),
+                            batch_items = chunk.len(),
+                            payload_bytes = encoded_len,
+                            left_items = left.len(),
+                            right_items = right.len(),
+                            "OTLP 413 Payload Too Large — splitting batch in half"
+                        );
+                        // LIFO stack: push right first so left is sent first.
+                        pending.push(right);
+                        pending.push(left);
+                    } else {
+                        tracing::warn!(
+                            signal = self.signal.url_segment(),
+                            payload_bytes = encoded_len,
+                            "OTLP 413 Payload Too Large on single item — dropping oversized poison record"
+                        );
+                        self.record_dropped(1);
+                    }
+                }
+                Err(SendError::Unavailable) => return Err(SendError::Unavailable),
+            }
+        }
+        Ok(())
     }
 
     /// Probe with the transport's own client and the live config: an empty
@@ -281,7 +439,7 @@ impl OtlpTransport {
     }
 
     async fn probe_once(&self) -> Result<u64, String> {
-        let (url, timeout, headers) = self.request_params();
+        let (url, timeout, headers, _gzip) = self.request_params();
         let mut builder = self
             .client
             .post(&url)
@@ -302,7 +460,7 @@ impl OtlpTransport {
     /// Endpoint URL, per-request timeout and extra headers off the LIVE
     /// config — a reload that changes any of them applies to the very
     /// next push, and the headers ride on real pushes (not just probes).
-    fn request_params(&self) -> (String, Duration, Vec<(String, String)>) {
+    fn request_params(&self) -> (String, Duration, Vec<(String, String)>, bool) {
         let cfg = self.config.load();
         let url = format!(
             "{}/v1/{}",
@@ -315,11 +473,26 @@ impl OtlpTransport {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        (url, timeout, headers)
+        (url, timeout, headers, cfg.gzip_enabled())
     }
 
-    async fn send_body(&self, body: Bytes) -> Result<(), ()> {
-        let (url, timeout, headers) = self.request_params();
+    async fn send_body(&self, body: Bytes) -> Result<(), SendError> {
+        let (url, timeout, headers, gzip) = self.request_params();
+        let (wire_body, compressed) = if gzip && !body.is_empty() {
+            match gzip_compress(&body) {
+                Ok(gz) => (Bytes::from(gz), true),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        signal = self.signal.url_segment(),
+                        "OTLP gzip compression failed; falling back to uncompressed body"
+                    );
+                    (body, false)
+                }
+            }
+        } else {
+            (body, false)
+        };
         let mut attempt = 0u32;
         loop {
             let mut builder = self
@@ -327,7 +500,10 @@ impl OtlpTransport {
                 .post(&url)
                 .header("Content-Type", "application/x-protobuf")
                 .timeout(timeout)
-                .body(body.clone());
+                .body(wire_body.clone());
+            if compressed {
+                builder = builder.header("Content-Encoding", "gzip");
+            }
             for (k, v) in &headers {
                 builder = builder.header(k, v);
             }
@@ -335,6 +511,16 @@ impl OtlpTransport {
                 Ok(resp) if resp.status().is_success() => return Ok(()),
                 Ok(resp) => {
                     let status = resp.status();
+                    if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+                        tracing::warn!(
+                            status = %status,
+                            signal = self.signal.url_segment(),
+                            wire_bytes = wire_body.len(),
+                            compressed,
+                            "OTLP push rejected with 413 Payload Too Large"
+                        );
+                        return Err(SendError::PayloadTooLarge);
+                    }
                     let retry_after = parse_retry_after(
                         resp.headers()
                             .get(reqwest::header::RETRY_AFTER)
@@ -348,7 +534,7 @@ impl OtlpTransport {
                     );
                     if !is_retryable_status(status) {
                         self.transition_to_offline();
-                        return Err(());
+                        return Err(SendError::Unavailable);
                     }
                     retry_after
                 }
@@ -365,7 +551,7 @@ impl OtlpTransport {
             attempt += 1;
             if attempt >= MAX_SEND_ATTEMPTS {
                 self.transition_to_offline();
-                return Err(());
+                return Err(SendError::Unavailable);
             }
             tokio::time::sleep(Duration::from_secs(backoff_secs(attempt - 1, retry_after))).await;
         }
@@ -668,5 +854,284 @@ mod tests {
         // Server-provided Retry-After overrides the doubling entirely.
         assert_eq!(backoff_secs(0, Some(7)), 7);
         assert_eq!(backoff_secs(1, Some(7)), 7);
+    }
+
+    async fn read_http_request(
+        sock: &mut tokio::net::TcpStream,
+    ) -> Option<(String, Vec<u8>)> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_len = headers
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = buf[header_end..header_end + content_len.min(buf.len() - header_end)].to_vec();
+        Some((headers, body))
+    }
+
+    fn maybe_gunzip(headers: &str, body: &[u8]) -> (bool, Vec<u8>) {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+        let is_gzip = headers.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.eq_ignore_ascii_case("content-encoding") && v.trim().eq_ignore_ascii_case("gzip")
+            })
+        });
+        if is_gzip {
+            let mut dec = GzDecoder::new(body);
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out).expect("valid gzip payload");
+            (true, out)
+        } else {
+            (false, body.to_vec())
+        }
+    }
+
+    #[tokio::test]
+    async fn send_trace_spans_merges_single_resource_and_gzips() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<(bool, ExportTraceServiceRequest)>::new()));
+        let captured_srv = captured.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (headers, body) = read_http_request(&mut sock).await.unwrap();
+                let (is_gzip, raw) = maybe_gunzip(&headers, &body);
+                let req = ExportTraceServiceRequest::decode(raw.as_ref()).unwrap();
+                captured_srv.lock().unwrap().push((is_gzip, req));
+                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let t = OtlpTransport::new(
+            OtlpConfig {
+                endpoint: format!("http://{addr}"),
+                compression: "gzip".into(),
+                ..Default::default()
+            },
+            SignalPath::Traces,
+        )
+        .unwrap();
+        let spans: Vec<OtlpSpan> = (0..3)
+            .map(|i| OtlpSpan {
+                name: format!("span-{i}"),
+                attributes: vec![kv_string("payload", &"a".repeat(2048))],
+                ..Default::default()
+            })
+            .collect();
+        t.send_trace_spans("boom-trace", "1.0.0", spans.clone())
+            .await
+            .unwrap();
+
+        // Hot-switch compression to "none" and send again.
+        t.update_config(OtlpConfig {
+            endpoint: format!("http://{addr}"),
+            compression: "none".into(),
+            ..Default::default()
+        });
+        t.send_trace_spans("boom-trace", "1.0.0", spans)
+            .await
+            .unwrap();
+
+        srv.await.unwrap();
+        let items = captured.lock().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items[0].0, "default gzip mode must set Content-Encoding: gzip");
+        assert_eq!(items[0].1.resource_spans.len(), 1, "merged into one ResourceSpans");
+        assert_eq!(items[0].1.resource_spans[0].scope_spans.len(), 1);
+        assert_eq!(items[0].1.resource_spans[0].scope_spans[0].spans.len(), 3);
+        assert!(!items[1].0, "compression=none must send raw protobuf");
+        assert_eq!(items[1].1.resource_spans.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn send_trace_spans_413_splits_batch_without_going_offline() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delivered = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let delivered_srv = delivered.clone();
+
+        // Reject any batch with > 2 spans (HTTP 413), accept <= 2 spans (200).
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((headers, body)) = read_http_request(&mut sock).await else {
+                    continue;
+                };
+                let (_, raw) = maybe_gunzip(&headers, &body);
+                let req = ExportTraceServiceRequest::decode(raw.as_ref()).unwrap();
+                let names: Vec<String> = req
+                    .resource_spans
+                    .into_iter()
+                    .flat_map(|rs| rs.scope_spans)
+                    .flat_map(|ss| ss.spans)
+                    .map(|s| s.name)
+                    .collect();
+                if names.len() > 2 {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                } else {
+                    delivered_srv.lock().unwrap().extend(names);
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    if delivered_srv.lock().unwrap().len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let t = OtlpTransport::new(
+            OtlpConfig {
+                endpoint: format!("http://{addr}"),
+                compression: "none".into(),
+                ..Default::default()
+            },
+            SignalPath::Traces,
+        )
+        .unwrap();
+        let spans: Vec<OtlpSpan> = (0..4)
+            .map(|i| OtlpSpan {
+                name: format!("s-{i}"),
+                ..Default::default()
+            })
+            .collect();
+        t.send_trace_spans("boom-trace", "1.0.0", spans)
+            .await
+            .unwrap();
+        srv.await.unwrap();
+
+        assert_eq!(*delivered.lock().unwrap(), vec!["s-0", "s-1", "s-2", "s-3"]);
+        let snap = t.status_snapshot();
+        assert_eq!(snap.status, "online");
+        assert_eq!(snap.total_offline_episodes, 0);
+        assert_eq!(snap.dropped_count, 0);
+    }
+
+    #[tokio::test]
+    async fn send_log_records_413_skips_single_poison_item_and_delivers_rest() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delivered = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let delivered_srv = delivered.clone();
+
+        // Reject any uncompressed payload > 1024 bytes with 413.
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((headers, body)) = read_http_request(&mut sock).await else {
+                    continue;
+                };
+                let (_, raw) = maybe_gunzip(&headers, &body);
+                if raw.len() > 1024 {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    continue;
+                }
+                let req = ExportLogsServiceRequest::decode(raw.as_ref()).unwrap();
+                for rl in req.resource_logs {
+                    for sl in rl.scope_logs {
+                        for lr in sl.log_records {
+                            if let Some(AnyValue {
+                                value: Some(OtlpAnyValue::StringValue(s)),
+                            }) = lr.body
+                            {
+                                delivered_srv.lock().unwrap().push(s);
+                            }
+                        }
+                    }
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                if delivered_srv.lock().unwrap().len() >= 2 {
+                    break;
+                }
+            }
+        });
+
+        let t = OtlpTransport::new(
+            OtlpConfig {
+                endpoint: format!("http://{addr}"),
+                compression: "none".into(),
+                ..Default::default()
+            },
+            SignalPath::Logs,
+        )
+        .unwrap();
+
+        let mk_rec = |body: &str, attr_len: usize| LogRecord {
+            body: Some(AnyValue {
+                value: Some(OtlpAnyValue::StringValue(body.to_string())),
+            }),
+            attributes: if attr_len > 0 {
+                vec![kv_string("big", &"x".repeat(attr_len))]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        };
+        let records = vec![
+            mk_rec("ok-1", 10),
+            mk_rec("poison-2", 4096),
+            mk_rec("ok-3", 10),
+        ];
+        t.send_log_records("boom-promptlog", "1.0.0", records)
+            .await
+            .unwrap();
+        srv.await.unwrap();
+
+        assert_eq!(*delivered.lock().unwrap(), vec!["ok-1", "ok-3"]);
+        let snap = t.status_snapshot();
+        assert_eq!(snap.status, "online");
+        assert_eq!(snap.total_offline_episodes, 0);
+        assert_eq!(snap.dropped_count, 1, "only the single poison item is dropped");
     }
 }
