@@ -1,7 +1,7 @@
 /// GaussDB-compatible upsert pattern.
 ///
 /// GaussDB does not support `ON CONFLICT DO UPDATE`, so we emulate it with:
-/// UPDATE → if no rows affected → INSERT → if INSERT fails (concurrent race) → UPDATE again.
+/// UPDATE → if no rows affected → INSERT → on unique-key conflict → UPDATE again.
 ///
 /// **Autocommit only.** The INSERT-failure fallback relies on the failed
 /// statement not poisoning anything else, which holds when executing on a
@@ -22,13 +22,23 @@
 macro_rules! gaussdb_upsert {
     ($pool:expr, $update_fn:expr, $insert_fn:expr) => {{
         let updated = ($update_fn)().execute($pool).await?;
-        if updated.rows_affected() == 0 {
-            if ($insert_fn)().execute($pool).await.is_err() {
-                // Concurrent insert race — retry update.
-                ($update_fn)().execute($pool).await?;
+        if updated.rows_affected() != 0 {
+            Ok::<(), $crate::DbError>(())
+        } else {
+            match ($insert_fn)().execute($pool).await {
+                Ok(_) => Ok(()),
+                Err(err) if err.as_database_error().is_some_and(|e| e.is_unique_violation()) => {
+                    // A different unique constraint may have failed. The retry must
+                    // actually find the intended key before we report success.
+                    if ($update_fn)().execute($pool).await?.rows_affected() == 0 {
+                        Err(err)
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(err) => Err(err),
             }
         }
-        Ok::<(), $crate::DbError>(())
     }};
 }
 
