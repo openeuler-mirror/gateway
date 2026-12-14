@@ -143,14 +143,8 @@ impl TraceRegistry {
                 }
             }
         } else {
-            if let Some(h) = self.flush_handle.lock().unwrap().take() {
-                h.abort();
-            }
-            let g = self.otlp.load();
-            if let Some(old) = g.as_ref() {
-                let bound = std::time::Duration::from_secs(config.timeout_secs.max(1) + 2);
-                let _ = tokio::time::timeout(bound, old.flush()).await;
-            }
+            let bound = std::time::Duration::from_secs(config.timeout_secs.max(1) + 2);
+            self.stop_and_flush_otlp(bound).await;
             self.otlp.store(Arc::new(None));
         }
         self.enabled.store(enabled, Ordering::Relaxed);
@@ -170,6 +164,47 @@ impl TraceRegistry {
             "Trace exporter config applied"
         );
     }
+
+    /// Stop the periodic OTLP flush task cleanly and drain remaining buffered
+    /// spans within `timeout`. Shared by the `enabled -> disabled` config edge
+    /// and process-exit [`Self::shutdown_flush`].
+    #[cfg(feature = "otlp")]
+    async fn stop_and_flush_otlp(&self, timeout: std::time::Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let exporter = self.otlp.load().as_ref().clone();
+        if let Some(exp) = exporter.as_ref() {
+            exp.request_shutdown();
+        }
+        let handle = self.flush_handle.lock().unwrap().take();
+        if let Some(mut h) = handle {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if tokio::time::timeout(remaining, &mut h).await.is_err() {
+                h.abort();
+                let _ = h.await;
+            }
+        }
+        if let Some(exp) = exporter.as_ref() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, exp.flush()).await.is_err() {
+                tracing::warn!(
+                    timeout_ms = timeout.as_millis() as u64,
+                    "OTLP traces shutdown flush timed out — remaining buffered spans dropped"
+                );
+            }
+        }
+    }
+
+    /// Best-effort graceful shutdown flush of buffered OTLP trace spans.
+    /// Stops the periodic flush task (letting any in-flight batch finish)
+    /// and drains remaining spans, all bounded by `timeout`.
+    #[cfg(feature = "otlp")]
+    pub async fn shutdown_flush(&self, timeout: std::time::Duration) {
+        self.stop_and_flush_otlp(timeout).await;
+        self.otlp.store(Arc::new(None));
+    }
+
+    #[cfg(not(feature = "otlp"))]
+    pub async fn shutdown_flush(&self, _timeout: std::time::Duration) {}
 
     /// Toggle the metrics channel switch (DB-backed via `boom_config` KV
     /// `trace_metrics_enabled`; YAML value is seed-only). The effective
@@ -649,5 +684,59 @@ mod tests {
         reg.finalize_ok("r-0", 2_000);
         reg.finalize_ok("r-1", 2_000);
         assert_eq!(reg.active.len(), 998);
+    }
+
+    #[cfg(feature = "otlp")]
+    #[tokio::test]
+    async fn shutdown_flush_delivers_buffered_spans_before_periodic_tick() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received = Arc::new(AtomicU64::new(0));
+        let received_srv = received.clone();
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n > 0 {
+                    received_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let reg = TraceRegistry::new();
+        let cfg = boom_core::OtlpConfig {
+            enabled: true,
+            endpoint: format!("http://{addr}"),
+            flush_interval_secs: 60, // long enough that periodic tick will not fire
+            timeout_secs: 2,
+            ..Default::default()
+        };
+        reg.replace_otlp(&cfg, true).await;
+
+        let w3c = make_w3c();
+        let _ = reg.start_request(
+            "req-shutdown-1".to_string(),
+            &w3c,
+            "demo_model".to_string(),
+            "/v1/chat/completions".to_string(),
+            false,
+            1_000_000_000,
+            true,
+        );
+        reg.finalize_ok("req-shutdown-1", 2_000_000_000);
+
+        reg.shutdown_flush(std::time::Duration::from_secs(3)).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), srv).await;
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            1,
+            "shutdown_flush must flush buffered spans without waiting for flush_interval_secs"
+        );
     }
 }

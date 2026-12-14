@@ -189,6 +189,29 @@ pub fn convert_entry_to_log_records(
     resource: &Resource,
     max_attribute_bytes: usize,
 ) -> ResourceLogs {
+    let record = convert_entry_to_log_record(entry, max_attribute_bytes);
+    ResourceLogs {
+        resource: Some(resource.clone()),
+        scope_logs: vec![ScopeLogs {
+            scope: Some(InstrumentationScope {
+                name: "boom-promptlog".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                ..Default::default()
+            }),
+            log_records: vec![record],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// Convert one prompt log entry into a single OTLP `LogRecord` without
+/// duplicating the outer `ResourceLogs` / `ScopeLogs` envelope.
+#[allow(clippy::too_many_lines)]
+pub fn convert_entry_to_log_record(
+    entry: &PromptLogEntry,
+    max_attribute_bytes: usize,
+) -> LogRecord {
     let trace_id = entry
         .trace_id
         .as_deref()
@@ -304,7 +327,7 @@ pub fn convert_entry_to_log_records(
         attrs.push(otlp_kv_kvlist("prompt_log.headers", pairs));
     }
 
-    let record = LogRecord {
+    LogRecord {
         time_unix_nano,
         observed_time_unix_nano: time_unix_nano,
         severity_number: severity_for(entry.status_code, entry.phase),
@@ -317,20 +340,6 @@ pub fn convert_entry_to_log_records(
         flags: 1, // trace flags: sampled
         trace_id: trace_id.to_vec(),
         span_id: span_id.to_vec(),
-        ..Default::default()
-    };
-
-    ResourceLogs {
-        resource: Some(resource.clone()),
-        scope_logs: vec![ScopeLogs {
-            scope: Some(InstrumentationScope {
-                name: "boom-promptlog".to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                ..Default::default()
-            }),
-            log_records: vec![record],
-            ..Default::default()
-        }],
         ..Default::default()
     }
 }
@@ -406,10 +415,14 @@ async fn cursor_loop(
         // walk below.
         let cutoff_ms =
             chrono::Utc::now().timestamp_millis() - (BUILTIN_BACKFILL_WINDOW_SECS as i64) * 1000;
-        if let Some(jumped_to) = store.clamp_cursor_to_window(&cursor, cutoff_ms) {
+        if let Some((jumped_to, skipped_records)) =
+            store.clamp_cursor_to_window_with_count(&cursor, cutoff_ms)
+        {
+            transport.record_dropped(skipped_records);
             tracing::warn!(
                 from_segment = %cursor.stem,
                 to_segment = %jumped_to.stem,
+                skipped_records,
                 window_secs = BUILTIN_BACKFILL_WINDOW_SECS,
                 "OTLP logs backfill window clamp — skipping backlog older than the window"
             );
@@ -419,30 +432,41 @@ async fn cursor_loop(
 
         // Read + convert off the async runtime. Peak memory = one decoded
         // entry (walk decodes frame-by-frame and drops each entry after
-        // conversion) + the bounded converted batch.
+        // conversion) + the bounded converted batch (bounded by both
+        // `batch_size` and `max_batch_bytes`).
         let read = {
             let store = store.clone();
             let cursor = cursor.clone();
-            let resource = transport.resource();
             let batch_size = otlp.batch_size.max(1);
+            let max_batch_bytes = otlp.max_batch_bytes;
             let max_attribute_bytes = otlp.max_attribute_bytes;
             tokio::task::spawn_blocking(move || {
                 let mut records = Vec::new();
+                let mut positions = Vec::new();
+                let mut batch_bytes: usize = 0;
+                let mut hit_byte_limit = false;
                 let walk: ExportWalk =
-                    store.walk_entries(&cursor, batch_size, Some(cutoff_ms), |entry| {
-                        records.push(convert_entry_to_log_records(
-                            entry,
-                            &resource,
-                            max_attribute_bytes,
-                        ));
+                    store.walk_with_positions(&cursor, batch_size, Some(cutoff_ms), |entry, pos| {
+                        let rec = convert_entry_to_log_record(entry, max_attribute_bytes);
+                        let rec_bytes = boom_otlp::log_record_encoded_len(&rec);
+                        if max_batch_bytes > 0
+                            && !records.is_empty()
+                            && batch_bytes + rec_bytes > max_batch_bytes
+                        {
+                            hit_byte_limit = true;
+                            return false;
+                        }
+                        batch_bytes += rec_bytes;
+                        positions.push(pos.clone());
+                        records.push(rec);
                         true
                     });
-                (records, walk)
+                (records, positions, walk, hit_byte_limit)
             })
             .await
         };
-        let (records, walk) = match read {
-            Ok(pair) => pair,
+        let (records, positions, walk, hit_byte_limit) = match read {
+            Ok(tuple) => tuple,
             Err(e) => {
                 tracing::warn!(error = %e, "OTLP logs read task panicked; retrying");
                 tokio::time::sleep(Duration::from_secs(otlp.flush_interval_secs.max(1))).await;
@@ -451,11 +475,20 @@ async fn cursor_loop(
         };
 
         if walk.skipped_old > 0 {
+            transport.record_dropped(walk.skipped_old as u64);
             tracing::info!(
                 skipped = walk.skipped_old,
                 window_secs = BUILTIN_BACKFILL_WINDOW_SECS,
                 "OTLP logs backfill window: skipped records older than the window"
             );
+        }
+
+        if let Some(from) = &walk.jumped_from {
+            // Retention deleted the cursor's segment (and possibly older
+            // ones) before export reached them — account at least one drop
+            // so `dropped_count` surfaces the retention gap to operators.
+            transport.record_dropped(1);
+            let _ = from;
         }
 
         if records.is_empty() {
@@ -473,29 +506,29 @@ async fn cursor_loop(
             continue;
         }
 
-        if let Some(from) = &walk.jumped_from {
-            // Retention deleted the cursor's segment (and possibly older
-            // ones) before export reached them — the one true loss bound
-            // of this design. The walk already warned with positions.
-            let _ = from;
-        }
-
-        match transport.send_logs(records).await {
+        match transport
+            .send_log_records("boom-promptlog", env!("CARGO_PKG_VERSION"), records)
+            .await
+        {
             Ok(()) => {
                 cursor = walk.cursor;
                 persist_cursor(&cursor_path, &cursor);
-                if walk.consumed < otlp.batch_size.max(1) {
+                if !hit_byte_limit && walk.consumed < otlp.batch_size.max(1) {
                     // Drained the available backlog — fall through to the
                     // empty-batch pacing next iteration.
                     tokio::time::sleep(Duration::from_secs(otlp.flush_interval_secs.max(1))).await;
                 }
-                // Full batch consumed: loop immediately and keep draining
-                // at push throughput until caught up.
+                // Full batch (by count or byte cap) consumed: loop immediately
+                // and keep draining at push throughput until caught up.
             }
-            Err(()) => {
-                // Transport went Offline; the cursor does NOT advance —
-                // the same entries are re-read (from disk, zero memory
-                // cost) after recovery.
+            Err(err) => {
+                if err.processed() > 0 {
+                    cursor = positions[err.processed()].clone();
+                    persist_cursor(&cursor_path, &cursor);
+                }
+                // Sleep one flush interval before probing so a probe-200 /
+                // send-error mismatch can never spin in a zero-backoff loop.
+                tokio::time::sleep(Duration::from_secs(otlp.flush_interval_secs.max(1))).await;
             }
         }
     }
@@ -659,5 +692,143 @@ mod tests {
         // Invalid JSON → None (caller re-inits at origin).
         std::fs::write(&path, b"not json").unwrap();
         assert_eq!(load_cursor(&path), None);
+    }
+
+    #[tokio::test]
+    async fn cursor_loop_advances_after_http_400() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = req_count.clone();
+
+        // Empty probe returns 200 OK; non-empty batch returns 400 Bad Request
+        // (previously triggered a zero-backoff CPU spin loop).
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                req_count_srv.fetch_add(1, Ordering::SeqCst);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let is_empty = head.lines().any(|l| {
+                    l.split_once(':').is_some_and(|(k, v)| {
+                        k.eq_ignore_ascii_case("content-length") && v.trim() == "0"
+                    })
+                });
+                let resp = if is_empty {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
+                } else {
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .as_slice()
+                };
+                let _ = sock.write_all(resp).await;
+            }
+        });
+
+        let cfg = Arc::new(ArcSwap::from_pointee(PromptLogConfig {
+            dir: dir.path().to_string_lossy().into_owned(),
+            otlp: OtlpConfig {
+                enabled: true,
+                endpoint: format!("http://{addr}"),
+                flush_interval_secs: 1,
+                timeout_secs: 2,
+                compression: "none".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let store = SegmentStore::open_sync(cfg.clone(), "gw-spin").unwrap();
+        let origin = store.export_origin();
+        persist_cursor(&store.current_dir().join("otlp_cursor.json"), &origin);
+        store.append_entry(&make_request_entry("spin-1", None)).unwrap();
+        store.flush_active_block().await.unwrap();
+
+        let transport =
+            OtlpTransport::new(cfg.load().otlp.clone(), boom_otlp::SignalPath::Logs).unwrap();
+        let handle = spawn_otlp_cursor(store, cfg, transport.clone());
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        handle.abort();
+        srv.abort();
+
+        let total = req_count.load(Ordering::SeqCst);
+        assert_eq!(total, 1, "invalid payload must not be replayed");
+        assert_eq!(transport.status_snapshot().dropped_count, 1);
+        assert!(!transport.is_offline());
+    }
+
+    #[tokio::test]
+    async fn cursor_loop_splits_batches_by_max_batch_bytes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let posts = Arc::new(AtomicUsize::new(0));
+        let posts_srv = posts.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n > 0 {
+                    posts_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                if posts_srv.load(Ordering::SeqCst) >= 3 {
+                    break;
+                }
+            }
+        });
+
+        let cfg = Arc::new(ArcSwap::from_pointee(PromptLogConfig {
+            dir: dir.path().to_string_lossy().into_owned(),
+            otlp: OtlpConfig {
+                enabled: true,
+                endpoint: format!("http://{addr}"),
+                batch_size: 512,
+                max_batch_bytes: 500, // small enough to force 1 record per POST
+                flush_interval_secs: 1,
+                timeout_secs: 2,
+                compression: "none".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let store = SegmentStore::open_sync(cfg.clone(), "gw-bytes").unwrap();
+        let origin = store.export_origin();
+        persist_cursor(&store.current_dir().join("otlp_cursor.json"), &origin);
+        for i in 0..3 {
+            let mut e = make_request_entry(&format!("b-{i}"), None);
+            e.request = Some(Arc::new(serde_json::json!({"msg": "x".repeat(400)})));
+            store.append_entry(&e).unwrap();
+        }
+        store.flush_active_block().await.unwrap();
+
+        let transport =
+            OtlpTransport::new(cfg.load().otlp.clone(), boom_otlp::SignalPath::Logs).unwrap();
+        let handle = spawn_otlp_cursor(store, cfg, transport);
+
+        tokio::time::timeout(Duration::from_secs(4), srv)
+            .await
+            .expect("all 3 byte-capped batches must be delivered")
+            .unwrap();
+        handle.abort();
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
     }
 }

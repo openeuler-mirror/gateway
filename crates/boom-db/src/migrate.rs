@@ -254,10 +254,25 @@ pub async fn ensure_db_meta(conn: &mut DbConnection) -> Result<(), sqlx::Error> 
     };
     q(ddl).execute(&mut *conn).await?;
 
-    let existing: Option<(String, i64)> =
-        qa::<(String, i64)>("SELECT dialect, schema_version FROM boom_db_meta WHERE id = 1")
-            .fetch_optional(&mut *conn)
-            .await?;
+    // The marker is immutable. A concurrent initializer may have a different
+    // binary version. Never UPDATE its row, even after a duplicate-key error.
+    const READ: &str = "SELECT dialect, schema_version FROM boom_db_meta WHERE id = 1";
+    let mut existing = qa::<(String, i64)>(READ).fetch_optional(&mut *conn).await?;
+    if existing.is_none() {
+        if let Err(err) = q(
+            "INSERT INTO boom_db_meta (id, dialect, schema_version) VALUES (1, $1, $2)",
+        )
+            .bind(dialect_str)
+            .bind(SCHEMA_VERSION)
+            .execute(&mut *conn)
+            .await
+        {
+            if !err.as_database_error().is_some_and(|e| e.is_unique_violation()) {
+                return Err(err);
+            }
+        }
+        existing = qa::<(String, i64)>(READ).fetch_optional(&mut *conn).await?;
+    }
 
     match existing {
         Some((found, version)) if found == dialect_str => {
@@ -282,22 +297,7 @@ pub async fn ensure_db_meta(conn: &mut DbConnection) -> Result<(), sqlx::Error> 
                 .into(),
             ));
         }
-        None => {
-            crate::gaussdb_upsert!(
-                &mut *conn,
-                || q(
-                    "UPDATE boom_db_meta SET dialect = $1, schema_version = $2, \
-                     updated_at = NOW() WHERE id = 1"
-                )
-                .bind(dialect_str)
-                .bind(SCHEMA_VERSION),
-                || q(
-                    "INSERT INTO boom_db_meta (id, dialect, schema_version) VALUES (1, $1, $2)"
-                )
-                .bind(dialect_str)
-                .bind(SCHEMA_VERSION)
-            )?;
-        }
+        None => return Err(sqlx::Error::RowNotFound),
     }
     Ok(())
 }

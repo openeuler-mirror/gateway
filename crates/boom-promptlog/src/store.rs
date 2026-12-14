@@ -703,6 +703,21 @@ impl SegmentStore {
     where
         F: FnMut(&PromptLogEntry) -> bool,
     {
+        self.walk_with_positions(cursor, max_entries, min_ts_ms, |entry, _| f(entry))
+    }
+
+    /// Include each record's exact start. A partially sent batch can resume
+    /// at its first unsent frame even across segment and backfill boundaries.
+    pub(crate) fn walk_with_positions<F>(
+        &self,
+        cursor: &ExportCursor,
+        max_entries: usize,
+        min_ts_ms: Option<i64>,
+        mut f: F,
+    ) -> ExportWalk
+    where
+        F: FnMut(&PromptLogEntry, &ExportCursor) -> bool,
+    {
         struct ActiveSnap {
             path: PathBuf,
             stem: String,
@@ -832,19 +847,33 @@ impl SegmentStore {
         cursor: &ExportCursor,
         min_ts_ms: i64,
     ) -> Option<ExportCursor> {
+        self.clamp_cursor_to_window_with_count(cursor, min_ts_ms)
+            .map(|(c, _)| c)
+    }
+
+    /// Same as [`Self::clamp_cursor_to_window`], also returning the total
+    /// `record_count` across the skipped sealed segments so the caller can
+    /// account policy drops accurately to `OtlpTransport::record_dropped`.
+    pub fn clamp_cursor_to_window_with_count(
+        &self,
+        cursor: &ExportCursor,
+        min_ts_ms: i64,
+    ) -> Option<(ExportCursor, u64)> {
         let inner = self.inner.read().unwrap();
         let start_idx = inner
             .sealed
             .iter()
             .position(|m| stem_of(&m.path) == cursor.stem)?;
         let mut i = start_idx;
+        let mut skipped_records = 0u64;
         while i < inner.sealed.len() && inner.sealed[i].last_ts_ms < min_ts_ms {
+            skipped_records += inner.sealed[i].record_count.max(1);
             i += 1;
         }
         if i == start_idx {
             return None;
         }
-        if i < inner.sealed.len() {
+        let target = if i < inner.sealed.len() {
             Some(ExportCursor {
                 stem: stem_of(&inner.sealed[i].path),
                 offset: 0,
@@ -853,16 +882,21 @@ impl SegmentStore {
             // Every sealed segment is older than the window. Resume at the
             // active segment (its old prefix is frame-filtered); with no
             // active segment, hold at the tail — future data is in-window.
-            inner.active.as_ref().map(|a| ExportCursor {
-                stem: stem_of(&a.path),
-                offset: 0,
-            }).or_else(|| {
-                inner.sealed.last().map(|m| ExportCursor {
-                    stem: stem_of(&m.path),
-                    offset: m.uncomp_bytes,
+            inner
+                .active
+                .as_ref()
+                .map(|a| ExportCursor {
+                    stem: stem_of(&a.path),
+                    offset: 0,
                 })
-            })
-        }
+                .or_else(|| {
+                    inner.sealed.last().map(|m| ExportCursor {
+                        stem: stem_of(&m.path),
+                        offset: m.uncomp_bytes,
+                    })
+                })
+        }?;
+        Some((target, skipped_records))
     }
 
     /// Walk one sealed segment in record order via its (LRU-cached) index.
@@ -877,7 +911,7 @@ impl SegmentStore {
         f: &mut F,
     ) -> io::Result<bool>
     where
-        F: FnMut(&PromptLogEntry) -> bool,
+        F: FnMut(&PromptLogEntry, &ExportCursor) -> bool,
     {
         let idx = self.load_idx(meta)?;
         let file = std::fs::File::open(&meta.path)?;
@@ -1080,7 +1114,7 @@ fn walk_flushed_blocks<F>(
     f: &mut F,
 ) -> bool
 where
-    F: FnMut(&PromptLogEntry) -> bool,
+    F: FnMut(&PromptLogEntry, &ExportCursor) -> bool,
 {
     let Some(file) = file else {
         return false;
@@ -1136,7 +1170,7 @@ where
                     } else {
                         state.budget -= 1;
                         state.consumed += 1;
-                        if !f(&entry) {
+                        if !f(&entry, &state.cursor) {
                             return true; // cursor already at this frame's start
                         }
                     }

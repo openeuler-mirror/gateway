@@ -1625,6 +1625,18 @@ impl AppState {
                 .map_err(|e| format!("Failed to set path: {}", e))?;
         }
 
+        // 字段改名自愈：patch 写入 canonical 键后清掉同节旧别名键。serde
+        // alias 双键并存 = duplicate field，校验必炸且每次保存都炸直到手改
+        // 文件（boom_config::strip_renamed_field_aliases 登记表）。清键写盘
+        // 即自愈——一次成功保存后旧键永久消失。
+        let stripped_aliases = boom_config::strip_renamed_field_aliases(&mut root);
+        if !stripped_aliases.is_empty() {
+            tracing::info!(
+                keys = ?stripped_aliases,
+                "Stripped legacy alias keys from config.yaml (renamed field)"
+            );
+        }
+
         // Validate the merged YAML document (including prompt_log pass-through)
         // in memory BEFORE rolling .bak or overwriting config.yaml.
         let (rendered, validated) = boom_config::serialize_and_validate_raw_yaml(&root)
@@ -1911,6 +1923,20 @@ fn merge_runtime_sections(
                 "Stripped deprecated general_settings.public_models from YAML (superseded by per-model visibility)"
             );
         }
+    }
+
+    // Renamed-field alias cleanup (same contract as update_config_sections):
+    // the router_policy arm above writes `schedule_policy`; a legacy
+    // `routing_strategy` key still in the operator's file would coexist with
+    // it, and serde rejects the dual-key mapping as `duplicate field` — the
+    // export/write-back product would then fail to boot on restart. Stripping
+    // here is a one-way migration: canonical key present → legacy key gone.
+    let stripped = boom_config::strip_renamed_field_aliases(root);
+    if !stripped.is_empty() {
+        tracing::info!(
+            keys = ?stripped,
+            "Stripped legacy alias keys from exported YAML (renamed field)"
+        );
     }
 
     Ok(())
@@ -2938,6 +2964,84 @@ mod merge_runtime_sections_tests {
 
     fn parse(yaml: &str) -> serde_yaml::Value {
         serde_yaml::from_str(yaml).expect("parse yaml")
+    }
+
+    #[test]
+    fn router_policy_merge_strips_legacy_routing_strategy_key() {
+        // 回归钉：存量 YAML 用旧字段名 `routing_strategy`，DB 快照 merge 写
+        // 入 `schedule_policy` 后两键并存——serde alias 判 duplicate field，
+        // 导出/回写产物重启即炸。merge 后必须清掉旧键。
+        let mut root = parse("router_settings:\n  routing_strategy: round_robin\n");
+        merge_runtime_sections(
+            &mut root,
+            &serde_json::json!({}),
+            false,
+            &[],
+            false,
+            &serde_json::json!({}),
+            &serde_json::json!({
+                "schedule_policy": "kvc_aware",
+                "key_affinity_context_threshold": 0,
+                "key_affinity_ttl_secs": null,
+                "rebalance_threshold": 20,
+                "kvc_router_ttl_secs": 1200.0,
+                "kvc_max_blocks": 500000
+            }),
+            &serde_json::json!({}),
+        )
+        .expect("merge");
+        let rs = root.get("router_settings").expect("section kept");
+        assert_eq!(
+            rs.get("schedule_policy").and_then(|v| v.as_str()),
+            Some("kvc_aware")
+        );
+        assert!(
+            rs.get("routing_strategy").is_none(),
+            "legacy alias key must be stripped alongside the canonical key"
+        );
+        // 产物必须是可启动的：整份文档能被 Config 解析。
+        let cfg: boom_config::Config = serde_yaml::from_value(root).expect("parseable export");
+        assert_eq!(cfg.router_settings.schedule_policy, "kvc_aware");
+    }
+
+    #[test]
+    fn router_policy_merge_strips_legacy_rebalance_key() {
+        // 同类回归钉的第二字段：存量 YAML 用旧字段名
+        // `key_affinity_rebalance_threshold`，router_policy 快照 merge 写入
+        // canonical `rebalance_threshold` 后双键并存——导出/回写产物重启
+        // 即炸。merge 后必须清掉旧键且产物可被 Config 解析。
+        let mut root = parse(
+            "router_settings:\n  key_affinity_rebalance_threshold: 15\n",
+        );
+        merge_runtime_sections(
+            &mut root,
+            &serde_json::json!({}),
+            false,
+            &[],
+            false,
+            &serde_json::json!({}),
+            &serde_json::json!({
+                "schedule_policy": "round_robin",
+                "key_affinity_context_threshold": 0,
+                "key_affinity_ttl_secs": null,
+                "rebalance_threshold": 35,
+                "kvc_router_ttl_secs": 1200.0,
+                "kvc_max_blocks": 500000
+            }),
+            &serde_json::json!({}),
+        )
+        .expect("merge");
+        let rs = root.get("router_settings").expect("section kept");
+        assert_eq!(
+            rs.get("rebalance_threshold").and_then(|v| v.as_u64()),
+            Some(35)
+        );
+        assert!(
+            rs.get("key_affinity_rebalance_threshold").is_none(),
+            "legacy alias key must be stripped alongside the canonical key"
+        );
+        let cfg: boom_config::Config = serde_yaml::from_value(root).expect("parseable export");
+        assert_eq!(cfg.router_settings.rebalance_threshold, 35);
     }
 
     #[test]
