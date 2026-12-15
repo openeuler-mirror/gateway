@@ -556,6 +556,14 @@ async fn dispatch(category: &str, state: &AppState, pool: &DbPool) -> anyhow::Re
                 }
             }
         }
+        boom_state::CATEGORY_REQUESTLOG_RETENTION => {
+            // Peer retention PUT: the policy lives in the shared KV and is
+            // re-read by the retention reconciler on every cycle — the bump
+            // only wakes it so a peer's change takes effect within seconds
+            // instead of at the next tick. Nothing to adopt in memory.
+            state.retention_notify.notify_one();
+            tracing::info!("request-log retention change — reconciler notified (revision bump)");
+        }
         other => {
             // warn, not debug: a bumped category without a dispatch arm means
             // someone added a write-side bump but forgot the reconcile —

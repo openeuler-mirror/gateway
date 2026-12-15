@@ -93,6 +93,11 @@ pub struct AppState {
     pub debug_store: Arc<DebugErrorStore>,
     /// Prompt log writer — captures full request/response for audit.
     pub prompt_log_writer: PromptLogWriter,
+    /// Audit-log retention reconciler wake signal — the revision watcher
+    /// (CATEGORY_REQUESTLOG_RETENTION) pokes it so a peer's retention PUT
+    /// takes effect within seconds instead of at the next 60s tick. Notify
+    /// permit semantics coalesce rapid bumps.
+    pub retention_notify: Arc<tokio::sync::Notify>,
     /// Read-only prompt-log query API (entry lookup + config snapshot),
     /// shared with the dashboard. Wraps the same `Arc<ArcSwap<_>>` config
     /// the writer mutates, so hot-reloads are visible without re-binding.
@@ -681,6 +686,7 @@ impl AppState {
             flow_controller: flow_controller.clone(),
             debug_store,
             prompt_log_writer,
+            retention_notify: Arc::new(tokio::sync::Notify::new()),
             prompt_log_query,
             rebalance_move_tracker,
             kvc_stats,
@@ -2642,7 +2648,10 @@ pub(crate) async fn build_config_snapshot_value(
             }
             if let Some(cfg) = model_configs.get(&r.model_name) {
                 if let Some(ct) = cfg.cost_template.as_deref().filter(|s| !s.is_empty()) {
-                    mi.insert("cost_template".into(), serde_json::Value::String(ct.to_string()));
+                    mi.insert(
+                        "cost_template".into(),
+                        serde_json::Value::String(ct.to_string()),
+                    );
                 }
                 // Emit only when != 1 (default) to match how a hand-written
                 // YAML would look.
@@ -2838,18 +2847,16 @@ pub(crate) async fn build_config_snapshot_value(
             }
         })
         .collect();
-    let blocklist_enabled: Option<bool> = qs::<bool>(
-        r#"SELECT enabled FROM boom_client_blocklist_state WHERE id = 1"#,
-    )
-    .fetch_optional(pool)
-    .await?;
+    let blocklist_enabled: Option<bool> =
+        qs::<bool>(r#"SELECT enabled FROM boom_client_blocklist_state WHERE id = 1"#)
+            .fetch_optional(pool)
+            .await?;
 
     // ── User tag headers (boom-audit, single-row config) ──
-    let user_tag_headers: Option<serde_json::Value> = qs::<serde_json::Value>(
-        r#"SELECT headers FROM boom_user_tag_config WHERE id = 1"#,
-    )
-    .fetch_optional(pool)
-    .await?;
+    let user_tag_headers: Option<serde_json::Value> =
+        qs::<serde_json::Value>(r#"SELECT headers FROM boom_user_tag_config WHERE id = 1"#)
+            .fetch_optional(pool)
+            .await?;
 
     // ── Trace metrics switch (boom-dashboard boom_config KV row) ──
     let trace_metrics_enabled: Option<bool> =
@@ -3010,9 +3017,7 @@ mod merge_runtime_sections_tests {
         // `key_affinity_rebalance_threshold`，router_policy 快照 merge 写入
         // canonical `rebalance_threshold` 后双键并存——导出/回写产物重启
         // 即炸。merge 后必须清掉旧键且产物可被 Config 解析。
-        let mut root = parse(
-            "router_settings:\n  key_affinity_rebalance_threshold: 15\n",
-        );
+        let mut root = parse("router_settings:\n  key_affinity_rebalance_threshold: 15\n");
         merge_runtime_sections(
             &mut root,
             &serde_json::json!({}),

@@ -48,6 +48,16 @@ pub const ROUTER_BEHAVIOR: &str = "router_behavior";
 /// operator opts in.
 pub const PROMPT_LOG_RETENTION: &str = "prompt_log_retention";
 
+/// Audit-log retention/partitioning policy (`boom_request_log`): `enabled` /
+/// `max_age_days` — parsed back into `boom_audit::RetentionConfig` by the
+/// callers. CATEGORY_REQUESTLOG_RETENTION broadcast: the policy is an
+/// operator business decision applied uniformly (partitioning the shared
+/// audit table is cluster-wide); each instance's reconciler probes the same
+/// schema and advisory locks make migration/aging single-writer. `enabled`
+/// defaults to false — the plain table is never touched until the operator
+/// opts in.
+pub const REQUEST_LOG_RETENTION: &str = "request_log_retention";
+
 fn value_to_bool(v: serde_json::Value) -> Option<bool> {
     match v {
         serde_json::Value::Bool(b) => Some(b),

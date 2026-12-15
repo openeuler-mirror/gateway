@@ -352,9 +352,7 @@ fn parse_model_visibility(s: &Option<String>) -> Result<boom_config::ModelVisibi
 /// scope via `COALESCE` (legacy PUT clients omitting the field won't reset
 /// `cluster` back to `per_node`), while inserts default to `per_node`.
 /// Unknown non-empty values are rejected at the boundary.
-fn parse_inflight_scope(
-    s: &Option<String>,
-) -> Result<Option<boom_core::InflightScope>, String> {
+fn parse_inflight_scope(s: &Option<String>) -> Result<Option<boom_core::InflightScope>, String> {
     match s.as_deref() {
         None | Some("") => Ok(None),
         Some(raw) => boom_core::InflightScope::parse_strict(raw)
@@ -670,7 +668,10 @@ async fn handle_batch_commit_models(
             ));
         }
         if u.req.model_name.trim().is_empty() {
-            return Err(format!("update for deployment {}: model_name is empty", u.id));
+            return Err(format!(
+                "update for deployment {}: model_name is empty",
+                u.id
+            ));
         }
         parse_inflight_scope(&u.req.inflight_scope)
             .map_err(|e| format!("deployment {} ({}): {}", u.id, u.req.model_name, e))?;
@@ -764,8 +765,13 @@ async fn handle_batch_commit_models(
                 Value::Object(stored)
             }
         };
-        boom_core::request_defaults::validate_for_model(&u.req.litellm_model, request_defaults.as_object().ok_or("request_defaults must be an object")?)
-            .map_err(|e| format!("deployment {} ({}): {}", u.id, u.req.model_name, e))?;
+        boom_core::request_defaults::validate_for_model(
+            &u.req.litellm_model,
+            request_defaults
+                .as_object()
+                .ok_or("request_defaults must be an object")?,
+        )
+        .map_err(|e| format!("deployment {} ({}): {}", u.id, u.req.model_name, e))?;
         let headers_json = serde_json::to_value(&u.req.headers).unwrap_or(json!({}));
         let input = boom_routing::DeploymentInput {
             model_name: u.req.model_name.clone(),
@@ -879,10 +885,9 @@ async fn handle_batch_commit_models(
         if let Some(did) = deployment_id.as_deref() {
             state.request_rate.remove(did);
         }
-        let group_gone =
-            !DeploymentStore::model_group_exists_db(db_pool, model_name)
-                .await
-                .unwrap_or(true);
+        let group_gone = !DeploymentStore::model_group_exists_db(db_pool, model_name)
+            .await
+            .unwrap_or(true);
         if group_gone {
             match state
                 .deployment_store

@@ -132,8 +132,11 @@ async fn async_main(
     // Spawn background sync task (persist rate limit state + cleanup memory).
     // The handle is the delta-sync half only — the in-memory cleanup sweep
     // below it needs no join.
-    let quota_sync_handle =
-        spawn_sync_task(state.clone(), shutdown_tx.subscribe(), shutdown_tx.subscribe());
+    let quota_sync_handle = spawn_sync_task(
+        state.clone(),
+        shutdown_tx.subscribe(),
+        shutdown_tx.subscribe(),
+    );
 
     // Cross-instance mechanisms: liveness heartbeat + telemetry snapshot
     // (in-flight counters for peer dashboards) + config revision watcher
@@ -156,6 +159,10 @@ async fn async_main(
 
     // Spawn periodic FC dispatch (every 1s — prevents idle capacity).
     spawn_periodic_fc_dispatch(state.flow_controller.clone(), shutdown_tx.subscribe());
+
+    // Audit-log partition/retention reconciler (probe → migrate/ensure/drop;
+    // policy from the shared KV, kicked by the revision watcher on peer PUTs).
+    spawn_retention_task(state.clone(), shutdown_tx.subscribe());
 
     // Spawn the KV TTL prune task (if kvc_aware enabled).
     spawn_kv_prune(&state);
@@ -936,6 +943,84 @@ fn spawn_periodic_fc_dispatch(
         }
     });
     tracing::info!("Periodic FC dispatch task spawned (every 1s)");
+}
+
+/// Background task: audit-log partition/retention reconciler. Each cycle
+/// re-reads the shared KV policy and reconciles schema state on
+/// `boom_request_log` (probe → one-shot migration / ensure future partitions /
+/// drop expired — see `boom_audit::retention`). Multi-instance safety is
+/// advisory-lock + idempotent-DDL inside boom-audit; this task only needs to
+/// wake promptly (watcher notify) and retry (60s tick).
+fn spawn_retention_task(state: AppState, mut shutdown: tokio::sync::broadcast::Receiver<()>) {
+    let Some(pool) = state.db_pool.clone() else {
+        return; // no DB → no audit table to reconcile
+    };
+    let notify = state.retention_notify.clone();
+    tokio::spawn(async move {
+        // Initial delay: let startup migrations settle before probing.
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+            _ = shutdown.recv() => return,
+        }
+        loop {
+            let config = boom_audit::RetentionConfig::from_kv(
+                boom_dashboard::config_kv::get_value(
+                    &pool,
+                    boom_dashboard::config_kv::REQUEST_LOG_RETENTION,
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("retention policy KV read failed: {e}");
+                    None
+                }),
+            );
+            // reconcile 走 spawn_blocking + block_on：其内部经由 run_ddl
+            // （raw_sql simple-query，future 生命周期参数繁多）落在 spawn
+            // generator 里会触发 rustc auto-trait 推断误报（"Send is not
+            // general enough"，rust#102211 一族）；block_on 对 future 无
+            // Send 要求，彻底绕开。阻塞线程占用可接受——对账本身低频
+            // （60s tick / 广播唤醒），单轮内含 10s 语句超时上界。
+            let rt = tokio::runtime::Handle::current();
+            let (cycle_pool, cycle_config) = (pool.clone(), config.clone());
+            let outcome = tokio::task::spawn_blocking(move || {
+                rt.block_on(boom_audit::retention::reconcile(cycle_pool, cycle_config))
+            })
+            .await;
+            match outcome {
+                Ok(Ok(out)) => match out {
+                    boom_audit::ReconcileOutcome::Migrated => {
+                        tracing::info!("{}", out.describe());
+                    }
+                    boom_audit::ReconcileOutcome::Maintained { dropped } if dropped > 0 => {
+                        tracing::info!("{}", out.describe());
+                    }
+                    boom_audit::ReconcileOutcome::Unsupported if config.enabled => {
+                        tracing::warn!(
+                            "{} — enable request ignored until the backend supports it",
+                            out.describe()
+                        );
+                    }
+                    _ => {
+                        tracing::debug!(outcome = %out.describe(), "retention reconcile cycle");
+                    }
+                },
+                Ok(Err(e)) => {
+                    tracing::warn!("retention reconcile failed (will retry): {}", e);
+                }
+                Err(e) => {
+                    tracing::warn!("retention reconcile task panicked/cancelled: {}", e);
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+                _ = notify.notified() => {}
+                _ = shutdown.recv() => {
+                    tracing::debug!("Retention reconciler task shutting down");
+                    return;
+                }
+            }
+        }
+    });
 }
 
 /// Background task: run the limiter's incremental delta sync cycle

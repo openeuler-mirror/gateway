@@ -81,12 +81,11 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
         );
     }
 
-    let marker: Option<serde_json::Value> =
-        qs("SELECT value FROM boom_config_meta WHERE key = $1")
-            .bind(SEED_MARKER_KEY)
-            .fetch_optional(&mut tx)
-            .await
-            .map_err(|e| anyhow::anyhow!("seed: read marker: {}", e))?;
+    let marker: Option<serde_json::Value> = qs("SELECT value FROM boom_config_meta WHERE key = $1")
+        .bind(SEED_MARKER_KEY)
+        .fetch_optional(&mut tx)
+        .await
+        .map_err(|e| anyhow::anyhow!("seed: read marker: {}", e))?;
     if marker.is_some() {
         tx.commit()
             .await
@@ -277,12 +276,11 @@ const MODEL_CONFIG_MIGRATED_KEY: &str = "model_config_migrated";
 /// DB both derive identical rows (deterministic aggregation), and the loser
 /// of the marker race must not fail its boot.
 pub async fn migrate_model_config_if_needed(pool: &DbPool) -> anyhow::Result<()> {
-    let marker: Option<serde_json::Value> =
-        qs("SELECT value FROM boom_config_meta WHERE key = $1")
-            .bind(MODEL_CONFIG_MIGRATED_KEY)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| anyhow::anyhow!("model_config migrate: read marker: {}", e))?;
+    let marker: Option<serde_json::Value> = qs("SELECT value FROM boom_config_meta WHERE key = $1")
+        .bind(MODEL_CONFIG_MIGRATED_KEY)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("model_config migrate: read marker: {}", e))?;
     if marker.is_some() {
         return Ok(());
     }
@@ -778,7 +776,9 @@ pub(crate) fn model_config_inputs_from_config(
         let (vis_str, teams) = match vis {
             boom_config::ModelVisibility::Normal => ("normal".to_string(), None),
             boom_config::ModelVisibility::Public => ("public".to_string(), None),
-            boom_config::ModelVisibility::Private => ("private".to_string(), entry.allowed_teams.clone()),
+            boom_config::ModelVisibility::Private => {
+                ("private".to_string(), entry.allowed_teams.clone())
+            }
         };
         let ratio = entry
             .model_info
@@ -914,10 +914,7 @@ impl RouterBehavior {
 /// from the YAML fields on first contact (fresh DB). After that the row is
 /// authoritative — the YAML fields are seed-only. A malformed row falls back
 /// to the seed value wholesale (the next dashboard PUT heals the row).
-pub async fn adopt_router_behavior_db(
-    pool: &DbPool,
-    config: &mut Config,
-) -> Result<(), DbError> {
+pub async fn adopt_router_behavior_db(pool: &DbPool, config: &mut Config) -> Result<(), DbError> {
     let seed = RouterBehavior::from_settings(&config.router_settings);
     let seed_json = serde_json::to_value(&seed).unwrap_or(serde_json::json!({}));
     let value = boom_dashboard::config_kv::adopt_value(
@@ -1250,10 +1247,7 @@ model_list:
 
         let real_acl = by_name("m-real-acl");
         assert_eq!(real_acl.visibility, "private");
-        assert_eq!(
-            real_acl.allowed_teams,
-            Some(vec!["team-1".to_string()])
-        );
+        assert_eq!(real_acl.allowed_teams, Some(vec!["team-1".to_string()]));
         assert_eq!(real_acl.quota_count_ratio, Some(3));
         assert_eq!(real_acl.cost_template.as_deref(), Some("t-default"));
 

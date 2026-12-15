@@ -52,6 +52,15 @@ pub async fn prepare_migration_conn(pool: &Db) -> Result<DbConnection, sqlx::Err
 /// `DO $$ ... $$` 块作为整体下发而不被客户端拆开。早先的
 /// `split(';')` 方案破坏了 dollar quoting——`DO $$ BEGIN ... ; ...
 /// END $$` 会被切成未闭合的片段。
+///
+/// 注意：raw_sql 的 future 类型生命周期参数繁多，以具体类型出现在
+/// `tokio::spawn` 边界可达的 generator 里会触发 rustc auto-trait 推断
+/// 误报（"Send is not general enough"，rust#102211 一族）——Box::pin
+/// 压不住，因为 Send 证明在任何借用形状下都同样过不去 HRTB。唯一可靠
+/// 的规避是让该调用不落入 Send 要求内：在后台任务中经
+/// `spawn_blocking` + `Handle::block_on` 执行包含本函数的调用链（见
+/// boom-main 的 retention reconciler 任务）。启动期迁移（block_on 上下
+/// 文，无 Send 要求）不受影响。
 pub async fn run_ddl(conn: &mut DbConnection, ddl: &str) -> Result<(), sqlx::Error> {
     match conn {
         DbConnection::Pg(c) => {

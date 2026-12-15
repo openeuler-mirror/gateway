@@ -5796,8 +5796,7 @@ fn prepare_edge_request<T: serde::Serialize>(
 
     let capture_raw = (prompt_log_should && state.prompt_log_writer.config().capture_raw_upstream)
         || trace_should_raw;
-    let pl_wants_raw =
-        prompt_log_should && state.prompt_log_writer.config().capture_raw_upstream;
+    let pl_wants_raw = prompt_log_should && state.prompt_log_writer.config().capture_raw_upstream;
     let pl_req_body = if prompt_log_should {
         req_body_value.clone()
     } else {

@@ -8731,7 +8731,13 @@
         const st = await api("/admin/prompt-log/status");
         liveRetention = (st && st.retention) || null;
       } catch (e) { /* fall back to YAML value */ }
-      wrap.innerHTML = renderConfigPage(cfg, liveRetention);
+      // Audit-log retention + partition status (DB-authoritative, KV-only —
+      // no YAML home). Best-effort: on failure the card renders defaults.
+      let liveReqLog = null;
+      try {
+        liveReqLog = await api("/admin/request-log/retention");
+      } catch (e) { /* card falls back to defaults */ }
+      wrap.innerHTML = renderConfigPage(cfg, liveRetention, liveReqLog);
       wireConfigPage(cfg);
     } catch (err) {
       // Fail visibly with a retry path — the old plain-error markup offered
@@ -8753,7 +8759,7 @@
   // a head (title + description), content body, and a draft footer.
   // Clicking a tab is pure DOM toggle (no HTTP); the active section is
   // persisted in sessionStorage so a refresh keeps you on the same card.
-  function renderConfigPage(cfg, liveRetention) {
+  function renderConfigPage(cfg, liveRetention, liveReqLog) {
     // kind maps a panel to its save dispatch in saveConfigSectionKind —
     // panels without a kind (cost templates / model list) are CRUD or
     // jump-only and get no draft footer. desc is the i18n key for the
@@ -8764,6 +8770,7 @@
       { group: "runtime", section: "runtime-health",       kind: "health_check",    desc: "health",          label: t("config.section.deployment_health_check"),  html: renderCardHealthCheck(cfg.deployment_health_check || {}) },
       { group: "runtime", section: "runtime-prompt-log",   kind: "prompt_log",      desc: "prompt_log",      label: t("config.section.prompt_log"),                html: renderCardPromptLog(cfg.prompt_log || {}, liveRetention) },
       { group: "runtime", section: "runtime-trace",        kind: "trace",           desc: "trace",           label: t("config.section.trace"),                     html: renderCardTrace(cfg.trace || {}) },
+      { group: "runtime", section: "runtime-request-log",  kind: "request_log",     desc: "request_log",     label: t("config.section.request_log"),               html: renderCardRequestLogRetention(liveReqLog) },
       { group: "traffic", section: "traffic-rate-limit",   kind: "rate_limit",      desc: "rate_limit",      label: t("config.section.rate_limit"),                html: renderCardRateLimit(cfg.rate_limit || {}) },
       { group: "traffic", section: "traffic-blockrules",  kind: "client_blocklist", desc: "blockrules",      label: t("config.section.client_blocklist"),          html: renderCardBlockRules(cfg.client_blocklist || {}) },
       { group: "traffic", section: "traffic-plans",       kind: "plan_defaults",   desc: "plans",           label: t("config.section.plan_settings"),             html: renderCardPlanSettings(cfg.plan_settings || {}, cfg) },
@@ -8997,6 +9004,27 @@
           ${fieldTextarea("cfg-pl-otlp-headers", t("config.field.otlp_headers"), o.headers || {}, { rows: 3, tip: t("config.tip.otlp_headers") })}
         </div>
       </details>
+    </div>`;
+  }
+
+  // liveReqLog: GET /admin/request-log/retention — the DB-adopted audit-log
+  // retention policy plus live partition status. Null (no-DB / fetch fail)
+  // → defaults with an unsupported hint.
+  function renderCardRequestLogRetention(s) {
+    const st = s || {};
+    const parts = Array.isArray(st.partitions) ? st.partitions : [];
+    let statusKey;
+    if (st.supported === false) statusKey = "config.tip.reqlog_unsupported";
+    else if (st.partitioned) statusKey = "config.tip.reqlog_partitioned";
+    else statusKey = "config.tip.reqlog_plain";
+    const status = t(statusKey, { count: parts.length });
+    return `<div class="form-card" data-section="request_log">
+      <div class="form-card-title">${t("config.section.request_log")}</div>
+      <div class="form-card-grid">
+        ${fieldCheckbox("cfg-rl-ret-enabled", t("config.field.reqlog_enabled"), !!st.enabled, { tip: t("config.tip.reqlog_enabled") })}
+        ${fieldNum("cfg-rl-ret-max-age", t("config.field.reqlog_max_age"), st.max_age_days ?? 30, { min: 1, tip: t("config.tip.reqlog_max_age"), unit: "config.unit.days" })}
+      </div>
+      <p class="modal-hint">${esc(status)}</p>
     </div>`;
   }
 
@@ -9877,6 +9905,22 @@
           ["prompt_log.otlp.max_queue_size", numOr($("cfg-pl-otlp-max-queue-size"), 10000)],
           ["prompt_log.otlp.max_queue_bytes", numOr($("cfg-pl-otlp-max-queue-bytes"), 67108864)],
         ], { skipConfirm: true });
+      } else if (kind === "request_log") {
+        // Audit-log retention is DB-authoritative (boom_config KV +
+        // CATEGORY_REQUESTLOG_RETENTION broadcast). Schema changes (one-shot
+        // partition migration / aging) are reconciled by each instance's
+        // background task, advisory-locked inside boom-audit — no YAML home
+        // for this policy, so no YAML write here.
+        if (!opts.skipConfirm && !confirm(t("common.confirm_write"))) throw new Error(t("common.canceled"));
+        await api("/admin/request-log/retention", {
+          method: "PUT", skipConfirm: true,
+          body: JSON.stringify({
+            enabled: $("cfg-rl-ret-enabled").checked,
+            max_age_days: numOr($("cfg-rl-ret-max-age"), 30),
+          }),
+        });
+        showToast(t("config.saved"));
+        await loadConfigPage();
       } else if (kind === "trace") {
         // metrics.enabled is DB-authoritative (boom_config KV) — direct PUT
         // to the dedicated endpoint, immediate effect. The rest of the trace

@@ -6103,6 +6103,117 @@ pub async fn set_prompt_log_retention(
     }
 }
 
+/// GET `/admin/request-log/retention` — the DB-authoritative audit-log
+/// retention/partitioning policy plus the live partition status probed from
+/// the shared schema (`boom_audit::retention::partition_status`). Rendered
+/// by the analytics board's audit-retention card.
+pub async fn get_request_log_retention(
+    _session: AdminSession,
+    Extension(state): Extension<std::sync::Arc<DashboardState>>,
+) -> Response {
+    let Some(db_pool) = &state.db_pool else {
+        return Json(json!({
+            "enabled": false,
+            "max_age_days": 30,
+            "supported": false,
+            "partitioned": false,
+            "partitions": [],
+        }))
+        .into_response();
+    };
+    let config = boom_audit::RetentionConfig::from_kv(
+        crate::config_kv::get_value(db_pool, crate::config_kv::REQUEST_LOG_RETENTION)
+            .await
+            .unwrap_or(None),
+    );
+    let (supported, partitioned, partitions) =
+        match boom_audit::partition_status(db_pool).await {
+            Ok(s) => (s.supported, s.partitioned, s.partitions),
+            Err(e) => {
+                tracing::warn!("request-log partition status probe failed: {}", e);
+                (true, false, Vec::new())
+            }
+        };
+    Json(json!({
+        "enabled": config.enabled,
+        "max_age_days": config.max_age_days,
+        "supported": supported,
+        "partitioned": partitioned,
+        "partitions": partitions,
+    }))
+    .into_response()
+}
+
+/// PUT `/admin/request-log/retention` — replace the DB-authoritative
+/// audit-log retention/partitioning policy (`boom_config` KV
+/// `request_log_retention`). Straight KV write + CATEGORY_REQUESTLOG_RETENTION
+/// bump: there is no per-instance in-memory policy to swap (each instance's
+/// reconciler re-reads the KV every cycle and on the bump), so no
+/// AdminCommand round-trip is needed — the `decision_base` precedent.
+/// Schema changes (partition migration / aging) are advisory-lock coordinated
+/// inside boom-audit, so peers need only re-read promptly. No-DB mode
+/// rejects: the plain table has nothing to age.
+#[derive(Debug, Deserialize)]
+pub struct SetRequestLogRetentionRequest {
+    /// Master switch: false = leave the plain table alone (the default).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Partitioned visibility window in days (clamped 1..=3650 by
+    /// `RetentionConfig::from_kv` on every reader).
+    pub max_age_days: i64,
+}
+
+pub async fn set_request_log_retention(
+    _session: AdminSession,
+    Extension(state): Extension<std::sync::Arc<DashboardState>>,
+    Json(req): Json<SetRequestLogRetentionRequest>,
+) -> Response {
+    let db_pool = match &state.db_pool {
+        Some(pool) => pool,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "Database not available — the retention policy is DB-backed"
+                })),
+            )
+                .into_response()
+        }
+    };
+    let max_age_days = req.max_age_days.clamp(1, 3650);
+    match crate::config_kv::set_value(
+        db_pool,
+        crate::config_kv::REQUEST_LOG_RETENTION,
+        serde_json::json!({"enabled": req.enabled, "max_age_days": max_age_days}),
+    )
+    .await
+    {
+        Ok(()) => {
+            boom_state::revision::bump_best_effort(db_pool, boom_state::CATEGORY_REQUESTLOG_RETENTION)
+                .await;
+            tracing::info!(
+                enabled = req.enabled,
+                max_age_days,
+                "Request-log retention policy updated"
+            );
+            Json(json!({
+                "ok": true,
+                "enabled": req.enabled,
+                "max_age_days": max_age_days,
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            tracing::error!("set_request_log_retention failed: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "Internal error"})),
+            )
+                .into_response()
+        }
+    }
+}
+
 /// POST `/admin/prompt-log/otlp-ping` — probe a remote OTLP collector.
 /// Body: `{ "endpoint": "...", "headers": {...}, "timeout_secs": 10 }`.
 /// Sends an empty `ExportLogsServiceRequest` and returns `{ok, latency_ms}`

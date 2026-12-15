@@ -65,8 +65,9 @@ CREATE TABLE IF NOT EXISTS boom_request_log (
 /// migration sequence. All `boom_request_log` DDL lives here, the sole owner
 /// of that table per the architecture rules.
 ///
-/// Dialect dispatch: PG arm 保持原编排逐字节不变（逐条 q/execute_alter +
-/// CONCURRENTLY+fallback）；MySql arm 以 `existing_columns`/`index_missing`
+/// Dialect dispatch: PG arm 保持原编排逐语句等价（逐条 q/execute_alter +
+/// CONCURRENTLY+fallback；表已分区时只做加列对齐，索引归 retention 模块）；
+/// MySql arm 以 `existing_columns`/`index_missing`
 /// 探针先行——错误同样吞掉（execute_alter 的历史语义：列添加非致命），
 /// InnoDB online DDL 建索引不阻塞写入（CONCURRENTLY 的等价物）。
 pub async fn run_request_log_migration(conn: &mut DbConnection) -> Result<(), DbError> {
@@ -76,8 +77,19 @@ pub async fn run_request_log_migration(conn: &mut DbConnection) -> Result<(), Db
     }
 }
 
-/// PG arm：与 boom-audit 历史编排逐字节一致（勿动——PG 无损硬约束）。
+/// PG arm：与 boom-audit 历史编排逐语句等价（勿动——PG 无损硬约束）。
+///
+/// 已分区（relkind 'p'）时走精简路径：只做加列对齐，跳过表/索引 DDL——
+/// 父表索引归 retention 模块（`idx_request_log_p_` 前缀）；在此对分区父表
+/// CREATE INDEX 会自动传播到全部既有分区，等于对大 legacy 分区做索引重建。
+/// 分区父表上的 ALTER ADD COLUMN 自动传播到全部分区，加列演进无需感知分区化。
 async fn run_request_log_migration_pg(conn: &mut DbConnection) -> Result<(), DbError> {
+    if super::retention::request_log_partitioned(conn).await {
+        for sql in REQUEST_LOG_PG_ALTERS {
+            execute_alter(conn, sql).await;
+        }
+        return Ok(());
+    }
     // CREATE TABLE + base indexes.
     for stmt in request_log_ddl(Dialect::Pg).split(';') {
         let trimmed = stmt.trim();
@@ -85,40 +97,13 @@ async fn run_request_log_migration_pg(conn: &mut DbConnection) -> Result<(), DbE
             q(trimmed).execute(&mut *conn).await?;
         }
     }
-    // key_alias: litellm-compatible alias for display.
-    execute_alter(
-        conn,
-        r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS key_alias TEXT"#,
-    )
-    .await;
-    // deployment_id: resolved deployment id at request time.
-    execute_alter(
-        conn,
-        r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS deployment_id TEXT"#,
-    )
-    .await;
-    // model_name: resolved deployment model name (may differ from requested model).
-    execute_alter(
-        conn,
-        r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS model_name TEXT"#,
-    )
-    .await;
-    // client_ip: tracking the originating client IP.
-    execute_alter(
-        conn,
-        r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS client_ip TEXT"#,
-    )
-    .await;
+    for sql in REQUEST_LOG_PG_ALTERS {
+        execute_alter(conn, sql).await;
+    }
     let _ = q(
         r#"CREATE INDEX IF NOT EXISTS idx_request_log_model_name ON boom_request_log(model_name)"#,
     )
     .execute(&mut *conn)
-    .await;
-    // ttft_ms: streaming Time-To-First-Token.
-    execute_alter(
-        conn,
-        r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS ttft_ms INTEGER"#,
-    )
     .await;
     // Composite index for dashboard time-window aggregations filtering by api_path.
     let _ = q(
@@ -127,47 +112,56 @@ async fn run_request_log_migration_pg(conn: &mut DbConnection) -> Result<(), DbE
     )
     .execute(&mut *conn)
     .await;
-    // cached_tokens: vLLM-reported real KV-cache hit (prompt_tokens_details.cached_tokens).
-    execute_alter(
-        conn,
-        r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS cached_tokens BIGINT"#,
-    )
-    .await;
-    // DFX scheduling observability — columns on boom_request_log (one INSERT,
-    // no JOIN needed for dashboard). Raw counts; ratios derived on read.
-    execute_alter(conn, r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS schedule_policy TEXT"#).await;
-    execute_alter(conn, r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS kv_hit_blocks BIGINT"#).await;
-    execute_alter(conn, r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS kv_input_blocks BIGINT"#).await;
-    execute_alter(conn, r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS trie_blocks BIGINT"#).await;
-    execute_alter(conn, r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS trie_max_blocks BIGINT"#).await;
-    execute_alter(conn, r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS request_tokens BIGINT"#).await;
-    // queue_wait_ms: time the request spent waiting in the gateway's
-    // per-deployment flow control queue before being dispatched to
-    // upstream. Pairs with ttft_ms / duration_ms to decompose total
-    // latency into queue + upstream + gateway overhead. NULL when the
-    // deployment has no flow control slot (pass-through) or on the
-    // error paths that fire before acquire() returns.
-    execute_alter(conn, r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS queue_wait_ms INTEGER"#).await;
-    // user_tag1/2/3: values of the configured user_tag_headers (up to 3),
-    // one independent column per configured header in list order — identifies
-    // which end user made the request when a key is shared by multiple users.
-    // NULL slot = header unconfigured or absent on the request. The legacy
-    // ';' joined `user_tag` column predating these is NOT created, read, or
-    // migrated — leftover columns/data in existing databases are the
-    // operator's to drop manually (a per-boot backfill scan of the whole
-    // table cost more than the data was worth).
-    execute_alter(conn, r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS user_tag1 TEXT"#).await;
-    execute_alter(conn, r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS user_tag2 TEXT"#).await;
-    execute_alter(conn, r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS user_tag3 TEXT"#).await;
-    // instance_id: stable id (server.instance_id or derived host:port) of
-    // the gateway instance that recorded the row — per-instance attribution
-    // on the analytics board. NULL on rows written by older binaries.
-    execute_alter(conn, r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS instance_id TEXT"#).await;
     for &(index_name, index_def) in REQUEST_LOG_INDEXES {
         create_index_concurrently(conn, index_name, index_def).await;
     }
     Ok(())
 }
+
+/// 既有加列序列（PG 形状，历史顺序保留）。列语义注释随语句：
+///   - key_alias: litellm-compatible alias for display。
+///   - deployment_id: resolved deployment id at request time。
+///   - model_name: resolved deployment model name (may differ from requested model)。
+///   - client_ip: tracking the originating client IP。
+///   - ttft_ms: streaming Time-To-First-Token。
+///   - cached_tokens: vLLM-reported real KV-cache hit (prompt_tokens_details.cached_tokens)。
+///   - schedule_policy / kv_*_blocks / trie_* / request_tokens: DFX scheduling
+///     observability — columns on boom_request_log (one INSERT, no JOIN needed
+///     for dashboard). Raw counts; ratios derived on read。
+///   - queue_wait_ms: time the request spent waiting in the gateway's
+///     per-deployment flow control queue before being dispatched to upstream.
+///     NULL when the deployment has no flow control slot (pass-through) or on
+///     the error paths that fire before acquire() returns。
+///   - user_tag1/2/3: values of the configured user_tag_headers (up to 3), one
+///     independent column per configured header in list order — identifies
+///     which end user made the request when a key is shared by multiple users.
+///     NULL slot = header unconfigured or absent on the request。The legacy
+///     ';' joined `user_tag` column predating these is NOT created, read, or
+///     migrated — leftover columns/data in existing databases are the
+///     operator's to drop manually (a per-boot backfill scan of the whole
+///     table cost more than the data was worth)。
+///   - instance_id: stable id (server.instance_id or derived host:port) of
+///     the gateway instance that recorded the row — per-instance attribution
+///     on the analytics board。NULL on rows written by older binaries。
+const REQUEST_LOG_PG_ALTERS: &[&str] = &[
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS key_alias TEXT"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS deployment_id TEXT"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS model_name TEXT"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS client_ip TEXT"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS ttft_ms INTEGER"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS cached_tokens BIGINT"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS schedule_policy TEXT"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS kv_hit_blocks BIGINT"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS kv_input_blocks BIGINT"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS trie_blocks BIGINT"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS trie_max_blocks BIGINT"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS request_tokens BIGINT"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS queue_wait_ms INTEGER"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS user_tag1 TEXT"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS user_tag2 TEXT"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS user_tag3 TEXT"#,
+    r#"ALTER TABLE boom_request_log ADD COLUMN IF NOT EXISTS instance_id TEXT"#,
+];
 
 /// 既有复合索引（仅保留存量索引，不向千万级大表追加新索引；统一走 CONCURRENTLY + 暖重启探测）。
 const REQUEST_LOG_INDEXES: &[(&str, &str)] = &[
@@ -364,6 +358,17 @@ async fn execute_alter(conn: &mut DbConnection, sql: &str) {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn pg_alters_are_column_only_no_indexes() {
+        // 共享常量同时服务量表与分区父表两条路径：父表上 CREATE INDEX 会
+        // 传播到全部既有分区（大 legacy 分区重建），索引严禁进本列表。
+        assert!(!REQUEST_LOG_PG_ALTERS.is_empty());
+        for sql in REQUEST_LOG_PG_ALTERS {
+            assert!(sql.contains("ADD COLUMN IF NOT EXISTS"), "non-add-column alter: {sql}");
+            assert!(!sql.to_lowercase().contains("create index"), "index in ALTER list: {sql}");
+        }
+    }
 
     #[test]
     fn request_log_indexes_have_unique_names_and_valid_target() {
