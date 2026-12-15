@@ -14,19 +14,30 @@
 //! 中间态。约束的 NOT VALID 语义保证加约束当刻起新写入即受检——而边界
 //! 取次日北京时间午夜，任何"今天"写入天然满足，写入方全程无感。
 //!
+//! 后端形状（shape）：上述 PG 形状并非处处可用——openGauss/GaussDB 内核
+//! 禁止裸 `PARTITION BY`（CREATE 时必须内联分区定义列表），且没有
+//! ATTACH。能力探测先试 PG 形状，失败则对后端完整演练 openGauss 形状
+//! 的每条生产语法（内联首分区建表 + ADD/DROP PARTITION + EXCHANGE +
+//! pg_partition 清单），全过才宣称支持；演练结论（形状、ADD 括号形式、
+//! 清单来源）进程级缓存。GaussDB 形状迁移：RENAME legacy → 对齐 EXCHANGE
+//! 严格匹配（DROP 主键与旧索引）→ 建父表（内联 `[MINVALUE, t0)` 分区）
+//! → EXCHANGE 零拷贝换入 legacy 数据 → 丢空壳 → 父表索引 → ANALYZE。
+//! 两形状语义一致：北京日界、7 天预建、advisory 锁、单事务原子翻转。
+//!
 //! 老化语义：分区覆盖 `[day, day+1)`，上界 ≤ now−max_age 即整区 DROP
 //! （DETACH+DROP 单事务）。可见性硬保证——任何 age < max_age 的行必落
 //! 在未回收分区；可见窗口 ∈ [max_age, max_age+1 天)，只多不少。
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Days, FixedOffset, NaiveDate, Utc};
+use chrono::{DateTime, Days, FixedOffset, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use boom_db::{
-    q, qs, prepare_migration_conn, run_ddl, Db, DbConnection, DbError, DbPool, Dialect,
+    prepare_migration_conn, q, qa, qs, run_ddl, Db, DbConnection, DbError, DbPool, Dialect,
 };
 
 /// 策略 KV 的 JSON 形状。缺失/损坏 → Default（disabled 零动作，前向兼容：
@@ -104,9 +115,15 @@ const PARENT_INDEXES: &[(&str, &str)] = &[
         "idx_request_log_p_created",
         "ON boom_request_log (created_at DESC)",
     ),
-    ("idx_request_log_p_key_hash", "ON boom_request_log (key_hash)"),
+    (
+        "idx_request_log_p_key_hash",
+        "ON boom_request_log (key_hash)",
+    ),
     ("idx_request_log_p_model", "ON boom_request_log (model)"),
-    ("idx_request_log_p_model_name", "ON boom_request_log (model_name)"),
+    (
+        "idx_request_log_p_model_name",
+        "ON boom_request_log (model_name)",
+    ),
     (
         "idx_request_log_p_created_apipath",
         "ON boom_request_log (created_at DESC, api_path)",
@@ -121,8 +138,13 @@ const PARENT_INDEXES: &[(&str, &str)] = &[
     ),
 ];
 
-/// 量表改名后的落分区名（迁移后成为 `[MINVALUE, t0)` 分区）。
+/// 量表改名后的落分区名（迁移后成为 `[MINVALUE, t0)` 分区）。PG 形状下
+/// 该表本体 ATTACH 为分区、保留此名；GaussDB 形状下仅作 RENAME 中转名。
 const LEGACY_TABLE: &str = "boom_request_log_legacy";
+/// GaussDB 形状迁移时内联首分区的名字：覆盖 `[MINVALUE, t0)`，承载 legacy
+/// 全部存量数据（EXCHANGE 换入）。无日期后缀 → [`partition_day`] 返回
+/// None，老化按 MAX(created_at) 等效判定。
+const LEGACY_PARTITION: &str = "boom_request_log_p_legacy";
 /// 日分区名前缀，后缀 `yyyymmdd` = 分区起始日（北京日历日——自有契约，
 /// 用名字而非解析 pg_get_expr 拿边界）。
 const PARTITION_NAME_PREFIX: &str = "boom_request_log_p_";
@@ -137,9 +159,44 @@ const AGING_LOCK_KEY: i64 = 7_243_104_221;
 /// 迁移 CHECK 约束名（ATTACH 免扫描的证明约束，随事务原子生灭）。
 const PRE_PARTITION_CHECK: &str = "boom_request_log_pre_partition";
 
-/// 能力探测缓存：0=未探测 1=支持 2=不支持。进程级一次——语法不支持是
-/// 永久事实，不重试；重启进程重新探测。
+/// 能力探测缓存：0=未探测 1=PG 形状 2=GaussDB 形状 3=不支持。进程级
+/// 一次——语法不支持是永久事实，不重试；重启进程重新探测。
 static CAPABILITY: AtomicU8 = AtomicU8::new(0);
+
+/// 后端 DDL 形状。探测按 PG → GaussDB 顺序实测，首个全序列通过的胜出。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// PostgreSQL 原生：裸 `PARTITION BY` 空父表 + `ATTACH PARTITION`。
+    Pg,
+    /// openGauss/GaussDB 内核：CREATE 时内联分区定义列表 + ADD/DROP
+    /// PARTITION + EXCHANGE，分区清单走 pg_partition。
+    GaussDb,
+}
+
+/// 探测沉淀的形状细节。`add_paren`：ADD PARTITION 分区项是否括号包裹
+/// （openGauss 语法图两种形式并存，实测择一缓存）；`listing_pg_partition`：
+/// 分区清单来源（openGauss 内核的分区登记在 pg_partition，PG 系在
+/// pg_inherits——探测以真实可查询为准，不做内核版本白名单）。
+#[derive(Debug, Clone, Copy)]
+struct ShapeProfile {
+    shape: Shape,
+    add_paren: bool,
+    listing_pg_partition: bool,
+}
+
+const PG_PROFILE: ShapeProfile = ShapeProfile {
+    shape: Shape::Pg,
+    add_paren: false,
+    listing_pg_partition: false,
+};
+
+static SHAPE: OnceLock<ShapeProfile> = OnceLock::new();
+
+/// 探测结论（调用方保证 [`capability_verified`] 先行；未缓存时回退 PG
+/// 形状——真 PG 上永远成立）。
+fn shape_profile() -> ShapeProfile {
+    SHAPE.get().copied().unwrap_or(PG_PROFILE)
+}
 
 /// 分区与老化的日历基准：固定北京时间（UTC+8）。分区日边界、分区名
 /// 后缀、老化 cutoff 全部取北京日历日——运维的"昨天"与分区一一对应。
@@ -209,26 +266,51 @@ pub async fn partition_status(pool: &Db) -> Result<PartitionStatus, DbError> {
     })
 }
 
-/// catalog 探测：boom_request_log 是否已是分区父表（relkind 'p'）。
+/// catalog 探测：boom_request_log 是否已是分区父表。PG 形状查 relkind 'p'；
+/// GaussDB 形状查 pg_partition（openGauss 分区父表登记 parttype 'r'）。
 /// 表不存在 / 探测出错 → false（迁移路径上幂等 DDL 兜底，语义与
 /// `boom_db` 探针一致：探测绝不把本可成功的启动变成失败）。
 pub(crate) async fn request_log_partitioned(conn: &mut DbConnection) -> bool {
-    let sql = r#"SELECT c.relkind FROM pg_class c
-         WHERE c.oid = to_regclass($1) AND pg_table_is_visible(c.oid)"#;
-    qs::<String>(sql)
+    if !capability_verified(conn).await {
+        return false;
+    }
+    match shape_profile().shape {
+        Shape::Pg => {
+            let sql = r#"SELECT c.relkind FROM pg_class c
+                 WHERE c.oid = to_regclass($1) AND pg_table_is_visible(c.oid)"#;
+            qs::<String>(sql)
+                .bind("boom_request_log")
+                .fetch_optional(&mut *conn)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|k| k == "p")
+        }
+        Shape::GaussDb => qs::<bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_partition \
+             WHERE relname = $1 AND parttype = 'r')",
+        )
         .bind("boom_request_log")
-        .fetch_optional(&mut *conn)
+        .fetch_one(&mut *conn)
         .await
-        .ok()
-        .flatten()
-        .is_some_and(|k| k == "p")
+        .unwrap_or(false),
+    }
 }
 
 /// catalog 快照：父表的全部子分区名（含 legacy 落分区，按名排序）。
+/// 清单来源按探测结论分派（pg_partition / pg_inherits）。
 async fn child_partitions(conn: &mut DbConnection) -> Result<Vec<String>, DbError> {
-    let sql = r#"SELECT c.relname FROM pg_inherits i
-         JOIN pg_class c ON c.oid = i.inhrelid
-         WHERE i.inhparent = to_regclass($1) ORDER BY c.relname"#;
+    if !capability_verified(conn).await {
+        return Ok(Vec::new());
+    }
+    let sql = if shape_profile().listing_pg_partition {
+        "SELECT relname FROM pg_partition \
+         WHERE parentid = to_regclass($1) AND parttype = 'p' ORDER BY relname"
+    } else {
+        "SELECT c.relname FROM pg_inherits i \
+         JOIN pg_class c ON c.oid = i.inhrelid \
+         WHERE i.inhparent = to_regclass($1) ORDER BY c.relname"
+    };
     Ok(qs::<String>(sql)
         .bind("boom_request_log")
         .fetch_all(&mut *conn)
@@ -236,77 +318,219 @@ async fn child_partitions(conn: &mut DbConnection) -> Result<Vec<String>, DbErro
         .unwrap_or_default())
 }
 
-/// 补齐未来分区：对 `today .. today+CREATE_AHEAD_DAYS` 逐日
-/// `CREATE TABLE IF NOT EXISTS ... PARTITION OF`，竞态 / 与 legacy 边界
-/// 重叠的 already-exists / overlap 报错吞掉（debug），其余错误上报。
-/// 无锁并发安全：幂等 DDL 即正确性保证。CREATE PARTITION OF 对父表取
-/// ACCESS EXCLUSIVE——走 migration 连接（lock_timeout 10s）防排队长查询
-/// 时把 LogWriter 的写入无限期堵在锁队列后面。
+/// 补齐未来分区：对 `today .. today+CREATE_AHEAD_DAYS` 逐日建分区。PG 形状
+/// `CREATE TABLE IF NOT EXISTS ... PARTITION OF`，already-exists / overlap
+/// 报错吞掉（debug）；GaussDB 形状 `ADD PARTITION`（只能尾部追加，按天
+/// 升序补齐即保持连续）。无锁并发安全：幂等 DDL 即正确性保证。建分区对
+/// 父表取排他锁——走 migration 连接（lock_timeout 10s）防排队长查询时把
+/// LogWriter 的写入无限期堵在锁队列后面。
 async fn ensure_future_partitions(pool: &Db, now: DateTime<Utc>) -> Result<(), DbError> {
     let mut conn = prepare_migration_conn(pool).await?;
-    ensure_future_partitions_by_conn(&mut conn, now).await
+    ensure_future_partitions_by_conn(&mut conn, now, None).await
 }
 
 async fn ensure_future_partitions_by_conn(
     conn: &mut DbConnection,
     now: DateTime<Utc>,
+    skip_before: Option<NaiveDate>,
 ) -> Result<(), DbError> {
-    let existing: HashSet<NaiveDate> = child_partitions(conn)
-        .await?
-        .iter()
-        .filter_map(|n| partition_day(n))
-        .collect();
+    let names = child_partitions(conn).await?;
+    let existing: HashSet<NaiveDate> = names.iter().filter_map(|n| partition_day(n)).collect();
     // 日序列按北京日历日推进——与分区名后缀、迁移边界同一基准。
     let today = now.with_timezone(&policy_offset()).date_naive();
+    match shape_profile().shape {
+        Shape::Pg => {
+            for offset in 0..CREATE_AHEAD_DAYS {
+                let Some(day) = today.checked_add_days(Days::new(offset as u64)) else {
+                    break;
+                };
+                if existing.contains(&day) {
+                    continue;
+                }
+                let Some(upper) = day.checked_add_days(Days::new(1)) else {
+                    break;
+                };
+                let name = day_partition_name(day);
+                let sql = format!(
+                    "CREATE TABLE IF NOT EXISTS {name} PARTITION OF boom_request_log \
+                     FOR VALUES FROM ('{day} 00:00:00+00') TO ('{upper} 00:00:00+00')"
+                );
+                if let Err(e) = q(&sql).execute(&mut *conn).await {
+                    let msg = e.to_string();
+                    if msg.contains("already exists") || msg.contains("overlaps") {
+                        tracing::debug!(partition = %name, "partition create raced/overlapped: {msg}");
+                    } else {
+                        tracing::warn!(partition = %name, error = %msg, "partition create failed");
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Shape::GaussDb => {
+            // skip 基准 = legacy 落分区上界的北京日：ADD 只能尾部追加，上界
+            // 不大于既有末分区上界的分区无法创建（迁移刚完成时"今天"被
+            // legacy 覆盖，正是此情形）。显式传入（迁移路径）优先；稳态从
+            // 既有日分区推导（范围分区连续 → 首个日分区的起始日即 legacy
+            // 上界日）；只有 legacy 分区时回读 pg_partition.boundaries。
+            let skip = match skip_before {
+                Some(d) => Some(d),
+                None => legacy_covered_day(conn, &names).await?,
+            };
+            let missing = gaussdb_missing_days(&existing, today, skip);
+            for day in missing {
+                let Some(upper) = day.checked_add_days(Days::new(1)) else {
+                    break;
+                };
+                let name = day_partition_name(day);
+                let item = format!("PARTITION {name} VALUES LESS THAN ('{upper} 00:00:00+00')");
+                let sql = gaussdb_add_sql(&item, shape_profile().add_paren);
+                if let Err(e) = q(&sql).execute(&mut *conn).await {
+                    // 竞态复核：清单里已出现即吞掉（另一实例抢先建成）；
+                    // 否则如实上报。
+                    let now_exists = child_partitions(conn).await?.contains(&name);
+                    if now_exists {
+                        tracing::debug!(partition = %name, "partition add raced: {}", e);
+                    } else {
+                        tracing::warn!(partition = %name, error = %e, "partition add failed");
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// GaussDB 形状 ADD PARTITION 语句（分区项是否括号包裹由探测实测决定）。
+fn gaussdb_add_sql(item: &str, add_paren: bool) -> String {
+    if add_paren {
+        format!("ALTER TABLE boom_request_log ADD PARTITION ({item})")
+    } else {
+        format!("ALTER TABLE boom_request_log ADD {item}")
+    }
+}
+
+/// GaussDB 形状的待建日序列：预建窗口 `today .. today+CREATE_AHEAD_DAYS`
+/// 内缺的日，升序输出（ADD 只能尾部追加，升序补齐即保持连续）。跳过
+/// legacy 覆盖到的日（上界不大于既有末分区上界，无法追加创建）。
+fn gaussdb_missing_days(
+    existing: &HashSet<NaiveDate>,
+    today: NaiveDate,
+    skip_before: Option<NaiveDate>,
+) -> Vec<NaiveDate> {
+    let mut missing = Vec::new();
     for offset in 0..CREATE_AHEAD_DAYS {
         let Some(day) = today.checked_add_days(Days::new(offset as u64)) else {
             break;
         };
-        if existing.contains(&day) {
+        if existing.contains(&day) || skip_before.is_some_and(|s| day < s) {
             continue;
         }
-        let Some(upper) = day.checked_add_days(Days::new(1)) else {
-            break;
-        };
-        let name = day_partition_name(day);
-        let sql = format!(
-            "CREATE TABLE IF NOT EXISTS {name} PARTITION OF boom_request_log \
-             FOR VALUES FROM ('{day} 00:00:00+00') TO ('{upper} 00:00:00+00')"
-        );
-        if let Err(e) = q(&sql).execute(&mut *conn).await {
-            let msg = e.to_string();
-            if msg.contains("already exists") || msg.contains("overlaps") {
-                tracing::debug!(partition = %name, "partition create raced/overlapped: {msg}");
-            } else {
-                tracing::warn!(partition = %name, error = %msg, "partition create failed");
-                return Err(e);
-            }
-        }
+        missing.push(day);
     }
-    Ok(())
+    missing
 }
 
-/// 老化回收：上界过期的日分区与 legacy 分区逐个 DETACH+DROP（单事务，
-/// statement_timeout 10s——DETACH 对父表取 ACCESS EXCLUSIVE，超时上限
-/// 把 LogWriter 的写入停顿限制在可感知的量级）。每个回收事务内抢事务级
-/// advisory 锁——多实例同一时刻只有一个实例执行。另一实例抢先回收导致
-/// 的 "is not a partition / does not exist" 吞掉。
+/// legacy 落分区覆盖到的北京日（= 首个日分区的起始日）。无日分区时回读
+/// pg_partition.boundaries（openGauss：范围分区上边界，unnest 摊平规避
+/// 数组类型解码）；解析失败如实报错——静默跳过会让分区缺口无人补齐。
+async fn legacy_covered_day(
+    conn: &mut DbConnection,
+    names: &[String],
+) -> Result<Option<NaiveDate>, DbError> {
+    if let Some(min) = names.iter().filter_map(|n| partition_day(n)).min() {
+        return Ok(Some(min));
+    }
+    if !names.iter().any(|n| partition_day(n).is_none()) {
+        return Ok(None); // 无 legacy 落分区，无需跳过
+    }
+    let rows: Vec<(String, String)> = qa("SELECT relname, unnest(boundaries) FROM pg_partition \
+         WHERE parentid = to_regclass($1) AND parttype = 'p'")
+    .bind("boom_request_log")
+    .fetch_all(&mut *conn)
+    .await?;
+    for (relname, bound) in rows {
+        if partition_day(&relname).is_some() {
+            continue;
+        }
+        if let Some(day) = parse_bound_day(&bound) {
+            return Ok(Some(day));
+        }
+    }
+    Err(DbError::Configuration(
+        "legacy partition upper bound unparseable from pg_partition.boundaries".into(),
+    ))
+}
+
+/// 分区上界串 → 北京日。上界恒为某日午夜（带时区），其北京日历日即该
+/// 分区"起始日"语义下的覆盖基准。时区后缀手工定位（openGauss 归一化形态
+/// 不定：`+08` / `+08:00` / `+0800`、可带分数秒），只认带时区形态——
+/// 无时区的串语义不明，宁可报错不做含糊假设。
+fn parse_bound_day(s: &str) -> Option<NaiveDate> {
+    let s = s.trim().trim_matches('"');
+    // 日期部分恒为首 10 字符；时区符号只出现在其后的时间部分。
+    let sign_idx = 10 + s.get(10..)?.find(['+', '-'])?;
+    let (naive, tz) = s.split_at(sign_idx);
+    let (h, m) = parse_tz_offset(tz)?;
+    let offset = FixedOffset::east_opt(h * 3600 + m * 60)?;
+    let naive = NaiveDateTime::parse_from_str(naive.trim_end(), "%Y-%m-%d %H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(naive, "%Y-%m-%d %H:%M:%S"))
+        .ok()?;
+    let utc_naive = naive - chrono::Duration::seconds(offset.local_minus_utc() as i64);
+    Some(
+        DateTime::<FixedOffset>::from_naive_utc_and_offset(utc_naive, offset)
+            .with_timezone(&policy_offset())
+            .date_naive(),
+    )
+}
+
+/// 时区后缀 → (时, 分)。`+08` / `+08:00` / `+0800` 三形态。
+fn parse_tz_offset(tz: &str) -> Option<(i32, i32)> {
+    let (sign, rest) = match tz.as_bytes().first()? {
+        b'+' => (1, &tz[1..]),
+        b'-' => (-1, &tz[1..]),
+        _ => return None,
+    };
+    let (h, m) = if let Some((h, m)) = rest.split_once(':') {
+        (h, m)
+    } else if rest.len() == 2 {
+        (rest, "00")
+    } else {
+        (&rest[..2], &rest[2..])
+    };
+    let h: i32 = h.parse().ok()?;
+    let m: i32 = m.parse().ok()?;
+    Some((sign * h, sign * m))
+}
+
+/// 老化回收：上界过期的分区逐个回收（单事务，statement_timeout 10s——
+/// 回收对父表取 ACCESS EXCLUSIVE，超时上限把 LogWriter 的写入停顿限制在
+/// 可感知的量级）。PG 形状 DETACH+DROP 两步；GaussDB 形状 `DROP PARTITION`
+/// 单语句直删。每个回收事务内抢事务级 advisory 锁——多实例同一时刻只有
+/// 一个实例执行。另一实例抢先回收导致的 "is not a partition / does not
+/// exist" 吞掉。
 async fn drop_expired(pool: &Db, max_age_days: i64) -> Result<usize, DbError> {
     let mut conn = pool.acquire().await?;
     let now = Utc::now();
+    let shape = shape_profile().shape;
     let names = child_partitions(&mut conn).await?;
     let mut dropped = 0usize;
 
     for name in names {
         let expired = match partition_day(&name) {
             Some(day) => partition_expired(day, now, max_age_days),
-            // legacy 落分区：上界未知，用 MAX(created_at)（索引 O(1)）等效判定。
+            // legacy 落分区：上界未知，用 MAX(created_at)（索引 O(1)）等效
+            // 判定。openGauss 内核分区不能按 relname 直查，走 PARTITION()
+            // 限定语法。
             None => {
-                let sql = format!("SELECT MAX(created_at) FROM {LEGACY_TABLE}");
-                let max: Option<DateTime<Utc>> = qs(sql)
-                    .fetch_optional(&mut conn)
-                    .await?
-                    .flatten();
+                let sql = match shape {
+                    Shape::Pg => format!("SELECT MAX(created_at) FROM {name}"),
+                    Shape::GaussDb => {
+                        format!("SELECT MAX(created_at) FROM boom_request_log PARTITION ({name})")
+                    }
+                };
+                let max: Option<DateTime<Utc>> = qs(sql).fetch_optional(&mut conn).await?.flatten();
                 match max {
                     Some(m) => m <= now - chrono::Duration::days(max_age_days),
                     None => continue, // 空分区留着无害
@@ -326,12 +550,21 @@ async fn drop_expired(pool: &Db, max_age_days: i64) -> Result<usize, DbError> {
             tx.rollback().await?;
             return Ok(dropped); // 另一实例在回收，本轮收工
         }
-        let detach = format!("ALTER TABLE boom_request_log DETACH PARTITION {name}");
-        let drop = format!("DROP TABLE {name}");
-        let outcome = q(&detach).execute(&mut tx).await;
-        let outcome = match outcome {
-            Ok(_) => q(&drop).execute(&mut tx).await,
-            Err(e) => Err(e),
+        let outcome = match shape {
+            Shape::Pg => {
+                let detach = format!("ALTER TABLE boom_request_log DETACH PARTITION {name}");
+                match q(&detach).execute(&mut tx).await {
+                    Ok(_) => q(format!("DROP TABLE {name}")).execute(&mut tx).await,
+                    Err(e) => Err(e),
+                }
+            }
+            Shape::GaussDb => {
+                q(format!(
+                    "ALTER TABLE boom_request_log DROP PARTITION {name}"
+                ))
+                .execute(&mut tx)
+                .await
+            }
         };
         match outcome {
             Ok(_) => {
@@ -392,11 +625,22 @@ async fn migrate_locked(conn: &mut DbConnection) -> Result<ReconcileOutcome, DbE
     // 迁移边界 = 明日北京时间午夜：约束生效当刻起新写入受检，而"今天"
     // （北京日）的 created_at 天然 < 明日——写入方全程无感；迁移期间持续
     // 写入的行全部落进 legacy 分区（< t0），无丢行窗口。
-    let t0 = format!(
-        "{} 00:00:00+08:00",
-        next_policy_midnight(Utc::now()).format("%Y-%m-%d")
-    );
+    let t0_day = next_policy_midnight(Utc::now());
+    let t0 = format!("{} 00:00:00+08:00", t0_day.format("%Y-%m-%d"));
 
+    match shape_profile().shape {
+        Shape::Pg => migrate_pg(conn, &t0).await?,
+        Shape::GaussDb => migrate_gaussdb(conn, &t0).await?,
+    }
+    tracing::info!(boundary = %t0, "boom_request_log migrated to partitioned table");
+
+    ensure_future_partitions_by_conn(conn, Utc::now(), Some(t0_day)).await?;
+    Ok(ReconcileOutcome::Migrated)
+}
+
+/// PG 形状迁移：CHECK 证明约束 → RENAME → 建空父表 → 父表索引 → ATTACH
+/// 零拷贝挂入 legacy。单事务原子翻转。
+async fn migrate_pg(conn: &mut DbConnection, t0: &str) -> Result<(), DbError> {
     let mut ddl = format!(
         "ALTER TABLE boom_request_log RENAME TO {LEGACY_TABLE};
          ALTER TABLE {LEGACY_TABLE} ADD CONSTRAINT {PRE_PARTITION_CHECK}
@@ -414,27 +658,102 @@ async fn migrate_locked(conn: &mut DbConnection) -> Result<ReconcileOutcome, DbE
         "ALTER TABLE boom_request_log ATTACH PARTITION {LEGACY_TABLE} \
          FOR VALUES FROM (MINVALUE) TO ('{t0}');"
     ));
-
     // run_ddl 走 simple-query 协议：多语句隐式包裹为单事务，任一步失败
     // 整批回滚，量表原样保留。VALIDATE 在大表上可能耗时数分钟——SHARE
     // UPDATE EXCLUSIVE 不阻塞写入；迁移连接刻意只设 lock_timeout（不设
-    // 语句超时）。
-    Box::pin(run_ddl(conn, &ddl)).await?;
-    tracing::info!(boundary = %t0, "boom_request_log migrated to partitioned table");
-
-    ensure_future_partitions_by_conn(conn, Utc::now()).await?;
-    Ok(ReconcileOutcome::Migrated)
+    // 语句超时）。GaussDB 形状同走 run_ddl 单事务（EXCHANGE 等分区 DDL
+    // 均事务性；若个别版本在事务块内拒绝，失败即整批回滚，可观测）。
+    run_ddl(conn, &ddl).await
 }
 
-/// 能力探测：用与迁移**完全相同的语法形状**建临时分区表再丢弃——
-/// 直接对目标后端（含 GaussDB M 模式等 PG 兼容库）做诚实测试，
-/// 不做版本号白名单。探测名带随机后缀避免多实例并发撞名。
+/// GaussDB 形状迁移：openGauss 内核禁止裸 `PARTITION BY` 与 ATTACH——
+/// 内联首分区承载 `[MINVALUE, t0)`，legacy 数据经 EXCHANGE 零拷贝换入。
+/// EXCHANGE 要求列/索引/表约束**个数与定义严格一致**（openGauss 文档
+/// 条款）：主键与旧索引先 DROP 对齐，交换后再以父表索引重建。单事务
+/// 原子翻转，catalog 读取驱动 DROP 清单（不赌 IF EXISTS 语法面）。
+async fn migrate_gaussdb(conn: &mut DbConnection, t0: &str) -> Result<(), DbError> {
+    let pk: Option<String> = qs::<String>(
+        "SELECT conname FROM pg_constraint \
+         WHERE conrelid = to_regclass($1) AND contype = 'p'",
+    )
+    .bind("boom_request_log")
+    .fetch_optional(&mut *conn)
+    .await?;
+    let legacy_indexes: Vec<String> = qs::<String>(
+        "SELECT indexname FROM pg_indexes \
+         WHERE schemaname = current_schema() AND tablename = $1 ORDER BY indexname",
+    )
+    .bind("boom_request_log")
+    .fetch_all(&mut *conn)
+    .await?;
+    run_ddl(
+        conn,
+        &gaussdb_migration_ddl(t0, pk.as_deref(), &legacy_indexes),
+    )
+    .await
+}
+
+/// GaussDB 形状迁移 DDL 构造（纯函数，单测覆盖语句顺序）。
+fn gaussdb_migration_ddl(t0: &str, pk: Option<&str>, legacy_indexes: &[String]) -> String {
+    let mut ddl = format!("ALTER TABLE boom_request_log RENAME TO {LEGACY_TABLE};\n");
+    if let Some(pk) = pk {
+        ddl.push_str(&format!(
+            "ALTER TABLE {LEGACY_TABLE} DROP CONSTRAINT {pk};\n"
+        ));
+    }
+    for idx in legacy_indexes {
+        ddl.push_str(&format!("DROP INDEX {idx};\n"));
+    }
+    ddl.push_str(&format!(
+        "CREATE TABLE boom_request_log (LIKE {LEGACY_TABLE} INCLUDING DEFAULTS) \
+         PARTITION BY RANGE (created_at) \
+         (PARTITION {LEGACY_PARTITION} VALUES LESS THAN ('{t0}'));\n\
+         ALTER TABLE boom_request_log EXCHANGE PARTITION ({LEGACY_PARTITION}) \
+         WITH TABLE {LEGACY_TABLE};\n\
+         DROP TABLE {LEGACY_TABLE};\n"
+    ));
+    for (index_name, index_def) in PARENT_INDEXES {
+        ddl.push_str(&format!("CREATE INDEX {index_name} {index_def};\n"));
+    }
+    ddl.push_str("ANALYZE boom_request_log;");
+    ddl
+}
+
+/// 能力探测：先试 PG 形状（与迁移完全相同的语法形状建临时分区表再丢弃），
+/// 失败则对 openGauss/GaussDB 内核跑完整演练序列——生产路径要用到的每条
+/// 语法（内联首分区建表、ADD/DROP PARTITION、EXCHANGE、pg_partition 清单）
+/// 逐一实测，全过才缓存 GaussDB 形状。直接对目标后端做诚实测试，不做
+/// 版本号白名单。探测名带随机后缀避免多实例并发撞名。
 async fn capability_verified(conn: &mut DbConnection) -> bool {
     match CAPABILITY.load(Ordering::Relaxed) {
-        1 => return true,
-        2 => return false,
+        1 | 2 => return true,
+        3 => return false,
         _ => {}
     }
+    let profile = probe_shape(conn).await;
+    let code = match profile {
+        Some(p) => {
+            let _ = SHAPE.set(p); // 并发探测竞态：后来者静默让位，结论等价
+            match p.shape {
+                Shape::Pg => 1,
+                Shape::GaussDb => 2,
+            }
+        }
+        None => 3,
+    };
+    CAPABILITY.store(code, Ordering::Relaxed);
+    code != 3
+}
+
+async fn probe_shape(conn: &mut DbConnection) -> Option<ShapeProfile> {
+    if probe_pg_shape(conn).await {
+        return Some(PG_PROFILE);
+    }
+    probe_gaussdb_shape(conn).await
+}
+
+/// PG 形状探针：裸 `PARTITION BY` 建空分区父表（迁移同形状）。
+async fn probe_pg_shape(conn: &mut DbConnection) -> bool {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -452,22 +771,142 @@ async fn capability_verified(conn: &mut DbConnection) -> bool {
         Err(e) => {
             tracing::warn!(
                 error = %e,
-                "declarative partitioning probe failed — retention refused on this backend"
+                "declarative partitioning probe failed — trying GaussDB shape"
             );
             false
         }
     };
-    CAPABILITY.store(if verified { 1 } else { 2 }, Ordering::Relaxed);
     verified
+}
+
+/// openGauss/GaussDB 形状探针：全序列演练。任一步失败 → best-effort 清理
+/// 后返回 None（落到"不支持"）。两侧 scratch 列严格一致、无索引无约束，
+/// 满足 EXCHANGE 的严格匹配条款。
+async fn probe_gaussdb_shape(conn: &mut DbConnection) -> Option<ShapeProfile> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let parent = format!("boom_request_log_cap_g_{nanos}");
+    let child = format!("boom_request_log_cap_c_{nanos}");
+
+    let result = probe_gaussdb_steps(conn, &parent, &child).await;
+    // 失败路径同样清理 scratch；均 best-effort。
+    let _ = q(format!("DROP TABLE IF EXISTS {parent}"))
+        .execute(&mut *conn)
+        .await;
+    let _ = q(format!("DROP TABLE IF EXISTS {child}"))
+        .execute(&mut *conn)
+        .await;
+    if result.is_none() {
+        tracing::warn!(
+            "GaussDB-shaped partitioning probe failed — retention refused on this backend"
+        );
+    }
+    result
+}
+
+async fn probe_gaussdb_steps(
+    conn: &mut DbConnection,
+    parent: &str,
+    child: &str,
+) -> Option<ShapeProfile> {
+    // 1) 建分区表：内联分区定义列表（openGauss 语法要求），LIKE 与迁移同形状。
+    if let Err(e) = q(format!(
+        "CREATE TABLE {parent} (LIKE boom_request_log INCLUDING DEFAULTS) \
+         PARTITION BY RANGE (created_at) \
+         (PARTITION pp0 VALUES LESS THAN ('2030-01-01 00:00:00+08'))"
+    ))
+    .execute(&mut *conn)
+    .await
+    {
+        tracing::warn!(error = %e, "gaussdb probe: create partitioned table failed");
+        return None;
+    }
+    // 2) ADD PARTITION：语法图两种形式并存，实测择一缓存。
+    let item = "PARTITION pp1 VALUES LESS THAN ('2031-01-01 00:00:00+08')";
+    let add_paren = if q(format!("ALTER TABLE {parent} ADD {item}"))
+        .execute(&mut *conn)
+        .await
+        .is_ok()
+    {
+        false
+    } else if q(format!("ALTER TABLE {parent} ADD PARTITION ({item})"))
+        .execute(&mut *conn)
+        .await
+        .is_ok()
+    {
+        true
+    } else {
+        tracing::warn!("gaussdb probe: ADD PARTITION rejected in both forms");
+        return None;
+    };
+    // 3) 分区清单来源：pg_partition（openGauss）或 pg_inherits（PG 系），
+    //    以真实可查到 2 个分区为准。
+    let listing_pg_partition = if qs::<String>(
+        "SELECT relname FROM pg_partition \
+         WHERE parentid = to_regclass($1) AND parttype = 'p' ORDER BY relname",
+    )
+    .bind(parent)
+    .fetch_all(&mut *conn)
+    .await
+    .map(|v| v.len() == 2)
+    .unwrap_or(false)
+    {
+        true
+    } else if qs::<String>(
+        "SELECT c.relname FROM pg_inherits i \
+         JOIN pg_class c ON c.oid = i.inhrelid \
+         WHERE i.inhparent = to_regclass($1) ORDER BY c.relname",
+    )
+    .bind(parent)
+    .fetch_all(&mut *conn)
+    .await
+    .map(|v| v.len() == 2)
+    .unwrap_or(false)
+    {
+        false
+    } else {
+        tracing::warn!("gaussdb probe: partition listing visible in neither catalog");
+        return None;
+    };
+    // 4) DROP PARTITION。
+    if let Err(e) = q(format!("ALTER TABLE {parent} DROP PARTITION pp1"))
+        .execute(&mut *conn)
+        .await
+    {
+        tracing::warn!(error = %e, "gaussdb probe: DROP PARTITION failed");
+        return None;
+    }
+    // 5) EXCHANGE：普通表与分区身份互换（迁移的 legacy 零拷贝换入路径）。
+    if let Err(e) = q(format!(
+        "CREATE TABLE {child} (LIKE boom_request_log INCLUDING DEFAULTS)"
+    ))
+    .execute(&mut *conn)
+    .await
+    {
+        tracing::warn!(error = %e, "gaussdb probe: create exchange table failed");
+        return None;
+    }
+    if let Err(e) = q(format!(
+        "ALTER TABLE {parent} EXCHANGE PARTITION (pp0) WITH TABLE {child}"
+    ))
+    .execute(&mut *conn)
+    .await
+    {
+        tracing::warn!(error = %e, "gaussdb probe: EXCHANGE PARTITION failed");
+        return None;
+    }
+    Some(ShapeProfile {
+        shape: Shape::GaussDb,
+        add_paren,
+        listing_pg_partition,
+    })
 }
 
 /// 分区起始日 ← 分区名（legacy 分区无日期后缀 → None）。
 fn partition_day(name: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(
-        name.strip_prefix(PARTITION_NAME_PREFIX)?,
-        "%Y%m%d",
-    )
-    .ok()
+    NaiveDate::parse_from_str(name.strip_prefix(PARTITION_NAME_PREFIX)?, "%Y%m%d").ok()
 }
 
 fn day_partition_name(day: NaiveDate) -> String {
@@ -569,7 +1008,11 @@ mod tests {
             assert!(name.starts_with("idx_request_log_p_"), "bad prefix: {name}");
             assert!(def.starts_with("ON boom_request_log ("), "bad def: {def}");
         }
-        assert_eq!(names.len(), 7, "parent must carry all 7 legacy index shapes");
+        assert_eq!(
+            names.len(),
+            7,
+            "parent must carry all 7 legacy index shapes"
+        );
         // 定义列清单必须与 legacy 既有索引逐列一致（ATTACH 自动挂载的前提）。
         let expected_defs: HashSet<&str> = [
             "ON boom_request_log (created_at DESC)",
@@ -625,5 +1068,114 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
         assert!(!partition_expired(d20, now, 1));
         assert!(!partition_expired(d19, now, 1));
+    }
+
+    #[test]
+    fn gaussdb_migration_ddl_orders_exchange_sequence() {
+        let ddl = gaussdb_migration_ddl(
+            "2026-12-16 00:00:00+08:00",
+            Some("boom_request_log_pkey"),
+            &[
+                "idx_request_log_created".into(),
+                "idx_request_log_key_hash".into(),
+                "idx_request_log_model".into(),
+            ],
+        );
+        let pos = |needle: &str| {
+            ddl.find(needle)
+                .unwrap_or_else(|| panic!("missing: {needle}"))
+        };
+        // 顺序：RENAME → 主键/索引对齐（EXCHANGE 严格匹配）→ 内联首分区
+        // CREATE → EXCHANGE 零拷贝换入 → 空壳 DROP → 父表索引 → ANALYZE。
+        assert!(
+            pos("RENAME TO boom_request_log_legacy") < pos("DROP CONSTRAINT boom_request_log_pkey")
+        );
+        assert!(pos("DROP CONSTRAINT") < pos("DROP INDEX idx_request_log_created"));
+        assert!(
+            pos("DROP INDEX idx_request_log_model") < pos("(PARTITION boom_request_log_p_legacy")
+        );
+        assert!(
+            pos("(PARTITION boom_request_log_p_legacy VALUES LESS THAN ('2026-12-16 00:00:00+08:00'))")
+                < pos("EXCHANGE PARTITION")
+        );
+        assert!(
+            pos(
+                "EXCHANGE PARTITION (boom_request_log_p_legacy) WITH TABLE boom_request_log_legacy"
+            ) < pos("DROP TABLE boom_request_log_legacy")
+        );
+        assert!(
+            pos("DROP TABLE boom_request_log_legacy")
+                < pos("CREATE INDEX idx_request_log_p_created")
+        );
+        assert!(pos("CREATE INDEX idx_request_log_p_model_created") < pos("ANALYZE"));
+        assert_eq!(ddl.matches("CREATE INDEX").count(), 7);
+        assert_eq!(ddl.matches("EXCHANGE PARTITION").count(), 1);
+        assert!(ddl.contains("PARTITION BY RANGE (created_at)"));
+        // 无主键的量表：不产生 DROP CONSTRAINT 语句。
+        let ddl = gaussdb_migration_ddl("2026-12-16 00:00:00+08:00", None, &[]);
+        assert!(!ddl.contains("DROP CONSTRAINT"));
+    }
+
+    #[test]
+    fn gaussdb_add_partition_statement_forms() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let name = day_partition_name(day);
+        let upper = day.checked_add_days(Days::new(1)).unwrap();
+        let item = format!("PARTITION {name} VALUES LESS THAN ('{upper} 00:00:00+00')");
+        assert_eq!(
+            gaussdb_add_sql(&item, false),
+            "ALTER TABLE boom_request_log ADD PARTITION boom_request_log_p_20261216 \
+             VALUES LESS THAN ('2026-12-17 00:00:00+00')"
+        );
+        assert_eq!(
+            gaussdb_add_sql(&item, true),
+            "ALTER TABLE boom_request_log ADD PARTITION \
+             (PARTITION boom_request_log_p_20261216 VALUES LESS THAN ('2026-12-17 00:00:00+00'))"
+        );
+    }
+
+    #[test]
+    fn gaussdb_missing_days_ascending_and_skip_covered() {
+        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let today = day(19);
+        let mut existing = HashSet::new();
+        existing.insert(day(15)); // 仅存的日分区 = legacy 上界日
+        existing.insert(day(19));
+        // skip_before=12-15：15 之前的日不可追加创建；19 已存在跳过；
+        // 20..=25 升序补齐。
+        let missing = gaussdb_missing_days(&existing, today, Some(day(15)));
+        assert_eq!(
+            missing,
+            vec![day(20), day(21), day(22), day(23), day(24), day(25)]
+        );
+        // 无既有日分区 + skip=None（调用方兜底推导失败不该发生；None 视为不跳过）。
+        let missing = gaussdb_missing_days(&HashSet::new(), today, None);
+        assert_eq!(
+            missing,
+            vec![
+                day(19),
+                day(20),
+                day(21),
+                day(22),
+                day(23),
+                day(24),
+                day(25)
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_bound_day_accepts_tz_forms_only() {
+        // 上界串来自 pg_partition.boundaries（时区归一化形态不定），
+        // 带时区的按北京日历日解析。
+        let d = parse_bound_day("2026-12-15 16:00:00+00").unwrap(); // = 北京 12-16
+        assert_eq!(d, NaiveDate::from_ymd_opt(2026, 12, 16).unwrap());
+        let d = parse_bound_day("2026-12-16 00:00:00+08").unwrap();
+        assert_eq!(d, NaiveDate::from_ymd_opt(2026, 12, 16).unwrap());
+        let d = parse_bound_day("\"2026-12-16 00:00:00.5+08\"").unwrap();
+        assert_eq!(d, NaiveDate::from_ymd_opt(2026, 12, 16).unwrap());
+        // 无时区语义不明 → 拒绝（宁可报错不假设）。
+        assert_eq!(parse_bound_day("2026-12-16 00:00:00"), None);
+        assert_eq!(parse_bound_day("garbage"), None);
     }
 }
