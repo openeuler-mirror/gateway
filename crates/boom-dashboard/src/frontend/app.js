@@ -8770,7 +8770,7 @@
       { group: "runtime", section: "runtime-health",       kind: "health_check",    desc: "health",          label: t("config.section.deployment_health_check"),  html: renderCardHealthCheck(cfg.deployment_health_check || {}) },
       { group: "runtime", section: "runtime-prompt-log",   kind: "prompt_log",      desc: "prompt_log",      label: t("config.section.prompt_log"),                html: renderCardPromptLog(cfg.prompt_log || {}, liveRetention) },
       { group: "runtime", section: "runtime-trace",        kind: "trace",           desc: "trace",           label: t("config.section.trace"),                     html: renderCardTrace(cfg.trace || {}) },
-      { group: "runtime", section: "runtime-request-log",  kind: "request_log",     desc: "request_log",     label: t("config.section.request_log"),               html: renderCardRequestLogRetention(liveReqLog) },
+      { group: "runtime", section: "runtime-request-log",  kind: "request_log",     desc: "request_log",     label: t("config.tab.request_log"),                   html: renderCardRequestLogRetention(liveReqLog) },
       { group: "traffic", section: "traffic-rate-limit",   kind: "rate_limit",      desc: "rate_limit",      label: t("config.section.rate_limit"),                html: renderCardRateLimit(cfg.rate_limit || {}) },
       { group: "traffic", section: "traffic-blockrules",  kind: "client_blocklist", desc: "blockrules",      label: t("config.section.client_blocklist"),          html: renderCardBlockRules(cfg.client_blocklist || {}) },
       { group: "traffic", section: "traffic-plans",       kind: "plan_defaults",   desc: "plans",           label: t("config.section.plan_settings"),             html: renderCardPlanSettings(cfg.plan_settings || {}, cfg) },
