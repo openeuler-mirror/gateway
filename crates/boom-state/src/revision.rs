@@ -56,6 +56,12 @@ pub const CATEGORY_TRACE: &str = "trace";
 /// is a plain retention overlay on the writer's live config; the rest of
 /// prompt_log stays YAML-private (instance-local).
 pub const CATEGORY_PROMPTLOG: &str = "promptlog";
+/// Audit-log retention/partitioning policy changed (`boom_config` KV
+/// `request_log_retention`). The policy is an operator business decision
+/// that must be uniform fleet-wide: the reconciler on each instance probes
+/// the shared schema and only one instance performs the one-shot migration /
+/// aging (advisory locks), so peers just need to re-read the policy promptly.
+pub const CATEGORY_REQUESTLOG_RETENTION: &str = "requestlog_retention";
 
 /// Atomically increment a category's revision counter.
 ///

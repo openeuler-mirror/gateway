@@ -365,6 +365,11 @@ pub fn build_router<S: Clone + Send + Sync + 'static>(state: DashboardState) -> 
             put(handlers_admin::set_prompt_log_retention),
         )
         .route(
+            "/dashboard/api/admin/request-log/retention",
+            get(handlers_admin::get_request_log_retention)
+                .put(handlers_admin::set_request_log_retention),
+        )
+        .route(
             "/dashboard/api/admin/prompt-log/otlp-ping",
             post(handlers_admin::ping_otlp_endpoint),
         )

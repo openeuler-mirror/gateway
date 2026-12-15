@@ -134,11 +134,7 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
     .await?;
     tracing::info!("Migration 4/13: done");
     tracing::info!("Migration 5/13: assignment...");
-    boom_db::run_ddl(
-        &mut conn,
-        boom_limiter::migrations::assignment_ddl(dialect),
-    )
-    .await?;
+    boom_db::run_ddl(&mut conn, boom_limiter::migrations::assignment_ddl(dialect)).await?;
     // Idempotent: relax plan_name to NULL so "explicit no-plan" is distinct
     // from "never configured". See assignment_alter_ddl doc. Probe-first: the
     // ALTER takes an AccessExclusiveLock even as a no-op, and other
@@ -171,11 +167,7 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
     // queue; DDLs run only when the shape check says they are actually
     // needed (fresh DB / upgrade / drift repair).
     if boom_db::table_missing(&mut conn, "boom_rate_limit_cumulative").await {
-        boom_db::run_ddl(
-            &mut conn,
-            boom_limiter::migrations::cumulative_ddl(dialect),
-        )
-        .await?;
+        boom_db::run_ddl(&mut conn, boom_limiter::migrations::cumulative_ddl(dialect)).await?;
     }
     // Add tokens + costs_micros columns to pre-refactor databases (fresh
     // tables from Migration 4's base DDL already include them).
@@ -272,7 +264,11 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
 
     // 10. Cost templates (boom-routing).
     tracing::info!("Migration 14: cost_template...");
-    boom_db::run_ddl(&mut conn, boom_routing::migrations::cost_template_ddl(dialect)).await?;
+    boom_db::run_ddl(
+        &mut conn,
+        boom_routing::migrations::cost_template_ddl(dialect),
+    )
+    .await?;
     tracing::info!("Migration 14: done");
 
     // 11. User tag header config (boom-audit, single row).
@@ -286,7 +282,11 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
 
     // 12. Cluster scheduling policy group (boom-routing, single row).
     tracing::info!("Migration 16: router_policy...");
-    boom_db::run_ddl(&mut conn, boom_routing::migrations::router_policy_ddl(dialect)).await?;
+    boom_db::run_ddl(
+        &mut conn,
+        boom_routing::migrations::router_policy_ddl(dialect),
+    )
+    .await?;
     tracing::info!("Migration 16: done");
 
     // 13. kvc_max_blocks column for pre-existing router_policy tables.
@@ -339,16 +339,20 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
 /// 统一反引号）。
 pub async fn ensure_config_meta_table(pool: &DbPool) -> Result<(), DbError> {
     let sql = match pool.dialect() {
-        Dialect::Pg => r#"CREATE TABLE IF NOT EXISTS boom_config_meta (
+        Dialect::Pg => {
+            r#"CREATE TABLE IF NOT EXISTS boom_config_meta (
         key        TEXT PRIMARY KEY,
         value      JSONB NOT NULL,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )"#,
-        Dialect::MySql => r#"CREATE TABLE IF NOT EXISTS boom_config_meta (
+    )"#
+        }
+        Dialect::MySql => {
+            r#"CREATE TABLE IF NOT EXISTS boom_config_meta (
         `key`      VARCHAR(255) PRIMARY KEY,
         value      JSON NOT NULL,
         updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
-    )"#,
+    )"#
+        }
     };
     q(sql).execute(pool).await?;
     Ok(())
