@@ -152,6 +152,9 @@ async fn connect_mysql_pool(url: &str, profile: PoolProfile) -> Result<Db, sqlx:
         .acquire_timeout(std::time::Duration::from_secs(profile.acquire_timeout_secs()))
         .idle_timeout(std::time::Duration::from_secs(600))
         .max_lifetime(std::time::Duration::from_secs(1800));
+    if url.trim().split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("gaussdb-m")) {
+        return crate::gauss_m::connect(opts, url.trim(), stmt_timeout_ms).await;
+    }
     let opts = mysql_pool_with_guards(opts, stmt_timeout_ms);
     let pool: MySqlPool = opts.connect(url).await?;
     Ok(Db::MySql {

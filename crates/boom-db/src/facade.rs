@@ -45,11 +45,12 @@ impl<T> BiFromRow for T where
 {
 }
 
-/// DB 句柄门面（双 arm）。方言是 bootstrap 配置（URL scheme 决定），
+/// DB 句柄门面。方言是 bootstrap 配置（URL scheme 决定），
 /// 生命周期内不切换。
 #[derive(Clone, Debug)]
 pub enum Db {
     Pg(sqlx::PgPool),
+    GaussM(MySqlPool),
     MySql {
         pool: MySqlPool,
         /// 池级默认语句超时（ms）——[`crate::tx::begin_with_timeout`]
@@ -63,14 +64,14 @@ impl Db {
     pub fn pg(&self) -> &sqlx::PgPool {
         match self {
             Db::Pg(pool) => pool,
-            Db::MySql { .. } => panic!("pg() called on a MySql-backed Db"),
+            Db::GaussM(_) | Db::MySql { .. } => panic!("pg() called on a MySql-backed Db"),
         }
     }
 
     pub fn dialect(&self) -> Dialect {
         match self {
             Db::Pg(_) => Dialect::Pg,
-            Db::MySql { .. } => Dialect::MySql,
+            Db::GaussM(_) | Db::MySql { .. } => Dialect::MySql,
         }
     }
 
@@ -79,6 +80,7 @@ impl Db {
     pub async fn begin(&self) -> Result<DbTransaction<'static>, sqlx::Error> {
         match self {
             Db::Pg(pool) => Ok(DbTransaction::Pg(pool.begin().await?)),
+            Db::GaussM(pool) => Ok(DbTransaction::GaussM(crate::gauss_m::Transaction::begin(pool).await?)),
             Db::MySql { pool, .. } => Ok(DbTransaction::MySql {
                 tx: pool.begin().await?,
                 restore_ms: None,
@@ -90,7 +92,7 @@ impl Db {
     pub async fn close(&self) {
         match self {
             Db::Pg(pool) => pool.close().await,
-            Db::MySql { pool, .. } => pool.close().await,
+            Db::GaussM(pool) | Db::MySql { pool, .. } => pool.close().await,
         }
     }
 
@@ -99,6 +101,7 @@ impl Db {
     pub async fn acquire(&self) -> Result<DbConnection, sqlx::Error> {
         match self {
             Db::Pg(pool) => Ok(DbConnection::Pg(pool.acquire().await?)),
+            Db::GaussM(pool) => Ok(DbConnection::GaussM(pool.acquire().await?)),
             Db::MySql { pool, .. } => Ok(DbConnection::MySql(pool.acquire().await?)),
         }
     }
@@ -109,6 +112,7 @@ impl Db {
 #[derive(Debug)]
 pub enum DbConnection {
     Pg(sqlx::pool::PoolConnection<Postgres>),
+    GaussM(sqlx::pool::PoolConnection<MySql>),
     MySql(sqlx::pool::PoolConnection<MySql>),
 }
 
@@ -116,7 +120,7 @@ impl DbConnection {
     pub fn dialect(&self) -> Dialect {
         match self {
             DbConnection::Pg(_) => Dialect::Pg,
-            DbConnection::MySql(_) => Dialect::MySql,
+            DbConnection::GaussM(_) | DbConnection::MySql(_) => Dialect::MySql,
         }
     }
 }
@@ -131,6 +135,7 @@ impl DbConnection {
 #[derive(Debug)]
 pub enum DbTransaction<'c> {
     Pg(sqlx::Transaction<'c, Postgres>),
+    GaussM(crate::gauss_m::Transaction),
     MySql {
         tx: sqlx::Transaction<'c, MySql>,
         restore_ms: Option<u32>,
@@ -141,6 +146,7 @@ impl DbTransaction<'_> {
     pub async fn commit(self) -> Result<(), sqlx::Error> {
         match self {
             DbTransaction::Pg(tx) => tx.commit().await,
+            DbTransaction::GaussM(tx) => tx.finish("COMMIT").await,
             DbTransaction::MySql { mut tx, restore_ms } => {
                 if let Some(ms) = restore_ms {
                     let _ = sqlx::query(&format!("SET SESSION max_execution_time = {ms}"))
@@ -155,6 +161,7 @@ impl DbTransaction<'_> {
     pub async fn rollback(self) -> Result<(), sqlx::Error> {
         match self {
             DbTransaction::Pg(tx) => tx.rollback().await,
+            DbTransaction::GaussM(tx) => tx.finish("ROLLBACK").await,
             DbTransaction::MySql { mut tx, restore_ms } => {
                 if let Some(ms) = restore_ms {
                     let _ = sqlx::query(&format!("SET SESSION max_execution_time = {ms}"))
@@ -254,6 +261,10 @@ impl BiExec for &Db {
                         sqlx::query_with(&msql, margs).execute(pool).await?,
                     ))
                 }
+                Db::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    Ok(DbQueryResult::MySql(sqlx::Executor::execute(&*c, text.as_str()).await?))
+                }
             }
         })
     }
@@ -278,6 +289,10 @@ impl BiExec for &Db {
                     Ok(sqlx::query_as_with::<MySql, T, MySqlArguments>(&msql, margs)
                         .fetch_all(pool)
                         .await?)
+                }
+                Db::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    sqlx::Executor::fetch_all(&*c, text.as_str()).await?.iter().map(T::from_row).collect()
                 }
             }
         })
@@ -304,6 +319,10 @@ impl BiExec for &Db {
                         .fetch_one(pool)
                         .await
                 }
+                Db::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    T::from_row(&sqlx::Executor::fetch_one(&*c, text.as_str()).await?)
+                }
             }
         })
     }
@@ -328,6 +347,10 @@ impl BiExec for &Db {
                     sqlx::query_as_with::<MySql, T, MySqlArguments>(&msql, margs)
                         .fetch_optional(pool)
                         .await
+                }
+                Db::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    sqlx::Executor::fetch_optional(&*c, text.as_str()).await?.as_ref().map(T::from_row).transpose()
                 }
             }
         })
@@ -358,6 +381,10 @@ impl BiExec for DbConnection {
                         sqlx::query_with(&msql, margs).execute(&mut **c).await?,
                     ))
                 }
+                DbConnection::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    Ok(DbQueryResult::MySql(sqlx::Executor::execute(&mut **c, text.as_str()).await?))
+                }
             }
         })
     }
@@ -382,6 +409,10 @@ impl BiExec for DbConnection {
                     sqlx::query_as_with::<MySql, T, MySqlArguments>(&msql, margs)
                         .fetch_all(&mut **c)
                         .await
+                }
+                DbConnection::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    sqlx::Executor::fetch_all(&mut **c, text.as_str()).await?.iter().map(T::from_row).collect()
                 }
             }
         })
@@ -408,6 +439,10 @@ impl BiExec for DbConnection {
                         .fetch_one(&mut **c)
                         .await
                 }
+                DbConnection::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    T::from_row(&sqlx::Executor::fetch_one(&mut **c, text.as_str()).await?)
+                }
             }
         })
     }
@@ -433,6 +468,10 @@ impl BiExec for DbConnection {
                         .fetch_optional(&mut **c)
                         .await
                 }
+                DbConnection::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    sqlx::Executor::fetch_optional(&mut **c, text.as_str()).await?.as_ref().map(T::from_row).transpose()
+                }
             }
         })
     }
@@ -443,7 +482,7 @@ impl<'c> BiExec for DbTransaction<'c> {
     fn dialect(&self) -> Dialect {
         match self {
             DbTransaction::Pg(_) => Dialect::Pg,
-            DbTransaction::MySql { .. } => Dialect::MySql,
+            DbTransaction::GaussM(_) | DbTransaction::MySql { .. } => Dialect::MySql,
         }
     }
 
@@ -465,6 +504,10 @@ impl<'c> BiExec for DbTransaction<'c> {
                         sqlx::query_with(&msql, margs).execute(&mut **tx).await?,
                     ))
                 }
+                DbTransaction::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    Ok(DbQueryResult::MySql(sqlx::Executor::execute(&mut *c.conn, text.as_str()).await?))
+                }
             }
         })
     }
@@ -489,6 +532,10 @@ impl<'c> BiExec for DbTransaction<'c> {
                     sqlx::query_as_with::<MySql, T, MySqlArguments>(&msql, margs)
                         .fetch_all(&mut **tx)
                         .await
+                }
+                DbTransaction::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    sqlx::Executor::fetch_all(&mut *c.conn, text.as_str()).await?.iter().map(T::from_row).collect()
                 }
             }
         })
@@ -515,6 +562,10 @@ impl<'c> BiExec for DbTransaction<'c> {
                         .fetch_one(&mut **tx)
                         .await
                 }
+                DbTransaction::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    T::from_row(&sqlx::Executor::fetch_one(&mut *c.conn, text.as_str()).await?)
+                }
             }
         })
     }
@@ -539,6 +590,10 @@ impl<'c> BiExec for DbTransaction<'c> {
                     sqlx::query_as_with::<MySql, T, MySqlArguments>(&msql, margs)
                         .fetch_optional(&mut **tx)
                         .await
+                }
+                DbTransaction::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    sqlx::Executor::fetch_optional(&mut *c.conn, text.as_str()).await?.as_ref().map(T::from_row).transpose()
                 }
             }
         })

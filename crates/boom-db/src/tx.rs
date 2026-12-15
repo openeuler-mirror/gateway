@@ -19,6 +19,7 @@ pub async fn begin_with_timeout(pool: &Db) -> Result<DbTransaction<'_>, sqlx::Er
                 .await?;
             Ok(DbTransaction::Pg(tx))
         }
+        Db::GaussM(_) => Ok(begin_with_budget(pool, std::time::Duration::from_secs(10)).await?.0),
         Db::MySql {
             pool,
             stmt_timeout_ms,
@@ -66,6 +67,11 @@ pub async fn begin_with_budget(
             .await?;
             Ok((DbTransaction::Pg(tx), pid as i32))
         }
+        Db::GaussM(_) => {
+            let mut tx = pool.begin().await?;
+            set_tx_statement_timeout(&mut tx, timeout).await?;
+            Ok((tx, 0))
+        }
         Db::MySql {
             pool,
             stmt_timeout_ms,
@@ -102,6 +108,10 @@ pub async fn set_tx_statement_timeout(
                 .bind(format!("{ms}ms"))
                 .execute(&mut **t)
                 .await?;
+        }
+        DbTransaction::GaussM(t) => {
+            let sql = format!("SET LOCAL statement_timeout = {ms}");
+            sqlx::Executor::execute(&mut *t.conn, sql.as_str()).await?;
         }
         DbTransaction::MySql { tx: t, .. } => {
             sqlx::query(&format!("SET SESSION max_execution_time = {ms}"))

@@ -7,7 +7,7 @@
 //! `StrVec`），不直接感知驱动。
 //!
 //! 方言选择是 bootstrap 配置：`database_url` 的 URL scheme（`mysql://`
-//! → MySql；`postgres://` / 缺省 → PG，行为与既有完全一致）。同一时刻
+//! → MySql；`gaussdb-m://` → 高斯 M 文本协议；`postgres://` / 缺省 → PG，行为与既有完全一致）。同一时刻
 //! 只跑一种数据库模式；`boom_db_meta.dialect` 运行时校验多实例一致。
 //!
 //! 非职责：SQL 语句内容与表 schema 归各业务 crate（§3 表所有权的延伸）；
@@ -22,6 +22,7 @@ pub mod args;
 pub mod db_util;
 pub mod dialect;
 pub mod facade;
+mod gauss_m;
 pub mod migrate;
 pub mod pool;
 pub mod tx;

@@ -28,6 +28,7 @@ pub async fn prepare_migration_conn(pool: &Db) -> Result<DbConnection, sqlx::Err
             }
             Ok(DbConnection::Pg(conn))
         }
+        Db::GaussM(_) => pool.acquire().await,
         Db::MySql { pool, .. } => {
             let mut conn = pool.acquire().await?;
             if let Err(e) = sqlx::query("SET SESSION innodb_lock_wait_timeout = 10")
@@ -56,6 +57,12 @@ pub async fn run_ddl(conn: &mut DbConnection, ddl: &str) -> Result<(), sqlx::Err
     match conn {
         DbConnection::Pg(c) => {
             sqlx::raw_sql(ddl).execute(&mut **c).await?;
+        }
+        DbConnection::GaussM(c) => {
+            let ddl = crate::gauss_m::ddl(ddl);
+            for stmt in crate::gauss_m::statements(&ddl)? {
+                sqlx::Executor::execute(&mut **c, stmt).await?;
+            }
         }
         DbConnection::MySql(c) => {
             sqlx::raw_sql(ddl).execute(&mut **c).await?;
@@ -229,7 +236,7 @@ pub async fn pgxc_class_state(conn: &mut DbConnection) -> PgxcClass {
 /// gaussdb upsert（UPDATE→INSERT→重试）安全收敛。
 pub async fn ensure_db_meta(conn: &mut DbConnection) -> Result<(), sqlx::Error> {
     let dialect = conn.dialect();
-    let dialect_str = dialect.as_str();
+    let dialect_str = if matches!(conn, DbConnection::GaussM(_)) { "gaussdb-m" } else { dialect.as_str() };
 
     // 探针先行：暖库上不发 CREATE TABLE IF NOT EXISTS，避免不必要的元数据锁。
     if table_missing(conn, "boom_db_meta").await {
