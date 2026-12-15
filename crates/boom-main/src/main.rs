@@ -979,7 +979,10 @@ fn spawn_retention_task(state: AppState, mut shutdown: tokio::sync::broadcast::R
             // generator 里会触发 rustc auto-trait 推断误报（"Send is not
             // general enough"，rust#102211 一族）；block_on 对 future 无
             // Send 要求，彻底绕开。阻塞线程占用可接受——对账本身低频
-            // （60s tick / 广播唤醒），单轮内含 10s 语句超时上界。
+            // （60s tick / 广播唤醒）。语句超时轮廓：迁移连接显式
+            // SET statement_timeout=0（大表 VALIDATE 分钟级，主池 15s
+            // 会话守卫会杀掉它）+ lock_timeout 10s；回收事务 SET LOCAL
+            // statement_timeout 10s。
             let rt = tokio::runtime::Handle::current();
             let (cycle_pool, cycle_config) = (pool.clone(), config.clone());
             let outcome = tokio::task::spawn_blocking(move || {

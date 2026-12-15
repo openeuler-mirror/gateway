@@ -100,6 +100,17 @@ async fn run_request_log_migration_pg(conn: &mut DbConnection) -> Result<(), DbE
     for sql in REQUEST_LOG_PG_ALTERS {
         execute_alter(conn, sql).await;
     }
+    // 探针"出错即 false"（能力结论还会进程级缓存为不支持）：已分区的
+    // 父表可能被误判为 legacy——下面的旧名 CREATE INDEX 会在分区父表上
+    // 传播重建（阻塞，且与 retention 管理的 idx_request_log_p_* 重复）。
+    // 索引 DDL 前直查 catalog 复核，命中即跳过索引段并告警。
+    if super::retention::partitioned_parent_direct(conn).await {
+        tracing::warn!(
+            "boom_request_log is a partitioned parent but the partition probe \
+             returned false — skipping legacy index DDL (indexes owned by retention)"
+        );
+        return Ok(());
+    }
     let _ = q(
         r#"CREATE INDEX IF NOT EXISTS idx_request_log_model_name ON boom_request_log(model_name)"#,
     )

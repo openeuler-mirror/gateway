@@ -297,6 +297,35 @@ pub(crate) async fn request_log_partitioned(conn: &mut DbConnection) -> bool {
     }
 }
 
+/// 直查 catalog 的分区父表复核——不经能力缓存（探针"出错即 false"且能力
+/// 结论进程级缓存，已分区父表可能被误判为 legacy，把阻塞索引构建打到
+/// 分区父表上）。双形状并查：PG 原生 relkind 'p'；openGauss 内核分区
+/// 父表 relkind 是 'r'，登记在 pg_partition（parttype='r'）。任一命中即
+/// 分区父表；查询失败一律 false 走原路径（探测绝不把启动变成失败）。
+pub(crate) async fn partitioned_parent_direct(conn: &mut DbConnection) -> bool {
+    let pg_native = qs::<String>(
+        r#"SELECT c.relkind FROM pg_class c
+         WHERE c.oid = to_regclass($1) AND pg_table_is_visible(c.oid)"#,
+    )
+    .bind("boom_request_log")
+    .fetch_optional(&mut *conn)
+    .await
+    .ok()
+    .flatten()
+    .is_some_and(|k| k == "p");
+    if pg_native {
+        return true;
+    }
+    qs::<bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_partition \
+         WHERE relname = $1 AND parttype = 'r')",
+    )
+    .bind("boom_request_log")
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap_or(false)
+}
+
 /// catalog 快照：父表的全部子分区名（含 legacy 落分区，按名排序）。
 /// 清单来源按探测结论分派（pg_partition / pg_inherits）。
 async fn child_partitions(conn: &mut DbConnection) -> Result<Vec<String>, DbError> {
@@ -340,11 +369,22 @@ async fn ensure_future_partitions_by_conn(
     let today = now.with_timezone(&policy_offset()).date_naive();
     match shape_profile().shape {
         Shape::Pg => {
+            // skip = legacy 上界日（首个日分区的起始日）：迁移路径显式传入；
+            // 稳态从既有日分区名纯内存推导（pg_partition.boundaries 兜底仅
+            // GaussDb 形状可达——PG 形状 legacy-only 边角由下方 overlap 吞错
+            // 兜底，无源可推时"今天"必然与 legacy 包含重叠报错被吞、次日
+            // 分区正常建成）。边界字面量必须 +08:00——与迁移边界 t0、
+            // partition_expired 的北京日契约同一基准（+00 会造成 8 小时
+            // 分区缺口与提前删除，两种都破坏可见窗口硬保证）。
+            let skip = match skip_before {
+                Some(d) => Some(d),
+                None => names.iter().filter_map(|n| partition_day(n)).min(),
+            };
             for offset in 0..CREATE_AHEAD_DAYS {
                 let Some(day) = today.checked_add_days(Days::new(offset as u64)) else {
                     break;
                 };
-                if existing.contains(&day) {
+                if existing.contains(&day) || skip.is_some_and(|s| day < s) {
                     continue;
                 }
                 let Some(upper) = day.checked_add_days(Days::new(1)) else {
@@ -353,11 +393,14 @@ async fn ensure_future_partitions_by_conn(
                 let name = day_partition_name(day);
                 let sql = format!(
                     "CREATE TABLE IF NOT EXISTS {name} PARTITION OF boom_request_log \
-                     FOR VALUES FROM ('{day} 00:00:00+00') TO ('{upper} 00:00:00+00')"
+                     FOR VALUES FROM ('{day} 00:00:00+08:00') TO ('{upper} 00:00:00+08:00')"
                 );
                 if let Err(e) = q(&sql).execute(&mut *conn).await {
                     let msg = e.to_string();
-                    if msg.contains("already exists") || msg.contains("overlaps") {
+                    // "overlap" 子串同时覆盖 PG 的 "would overlap" 与他处
+                    // "overlaps"；可吞场景：另一实例抢先建成，或 legacy-only
+                    // 边角下"今天"与 legacy 包含重叠。
+                    if msg.contains("already exists") || msg.contains("overlap") {
                         tracing::debug!(partition = %name, "partition create raced/overlapped: {msg}");
                     } else {
                         tracing::warn!(partition = %name, error = %msg, "partition create failed");
@@ -383,7 +426,7 @@ async fn ensure_future_partitions_by_conn(
                     break;
                 };
                 let name = day_partition_name(day);
-                let item = format!("PARTITION {name} VALUES LESS THAN ('{upper} 00:00:00+00')");
+                let item = format!("PARTITION {name} VALUES LESS THAN ('{upper} 00:00:00+08:00')");
                 let sql = gaussdb_add_sql(&item, shape_profile().add_paren);
                 if let Err(e) = q(&sql).execute(&mut *conn).await {
                     // 竞态复核：清单里已出现即吞掉（另一实例抢先建成）；
@@ -595,6 +638,17 @@ fn droppable_race(msg: &str) -> bool {
 /// 能力探测 → 单事务原子翻转（隐式事务：simple-query 多语句全有全无）。
 async fn migrate(pool: &Db) -> Result<ReconcileOutcome, DbError> {
     let mut conn = prepare_migration_conn(pool).await?;
+    // 主池连接建立时已带 session 级 statement_timeout=15s（boom-db pool
+    // 守卫，after_connect set_config）——会杀掉大表 VALIDATE CONSTRAINT
+    //（分钟级，见 migrate_pg 注释）。迁移连接显式解除语句超时；个别
+    // 兼容库拒 SET 时仅告警退化为池默认。仅本连接生效——归还池后该
+    // 连接保留 0 超时直至生命周期回收，与 lock_timeout SET 同款模式。
+    if let Err(e) = q("SET statement_timeout = 0").execute(&mut conn).await {
+        tracing::warn!(
+            "SET statement_timeout=0 failed on migration connection: {}",
+            e
+        );
+    }
 
     let locked: bool = qs("SELECT pg_try_advisory_lock($1)")
         .bind(MIGRATION_LOCK_KEY)
@@ -660,9 +714,10 @@ async fn migrate_pg(conn: &mut DbConnection, t0: &str) -> Result<(), DbError> {
     ));
     // run_ddl 走 simple-query 协议：多语句隐式包裹为单事务，任一步失败
     // 整批回滚，量表原样保留。VALIDATE 在大表上可能耗时数分钟——SHARE
-    // UPDATE EXCLUSIVE 不阻塞写入；迁移连接刻意只设 lock_timeout（不设
-    // 语句超时）。GaussDB 形状同走 run_ddl 单事务（EXCHANGE 等分区 DDL
-    // 均事务性；若个别版本在事务块内拒绝，失败即整批回滚，可观测）。
+    // UPDATE EXCLUSIVE 不阻塞写入；迁移连接显式 SET statement_timeout=0
+    // 抵消主池的 15s 会话守卫（仅 lock_timeout 限锁等待）。GaussDB 形状
+    // 同走 run_ddl 单事务（EXCHANGE 等分区 DDL 均事务性；若个别版本在
+    // 事务块内拒绝，失败即整批回滚，可观测）。
     run_ddl(conn, &ddl).await
 }
 
@@ -1141,16 +1196,16 @@ mod tests {
         let day = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
         let name = day_partition_name(day);
         let upper = day.checked_add_days(Days::new(1)).unwrap();
-        let item = format!("PARTITION {name} VALUES LESS THAN ('{upper} 00:00:00+00')");
+        let item = format!("PARTITION {name} VALUES LESS THAN ('{upper} 00:00:00+08:00')");
         assert_eq!(
             gaussdb_add_sql(&item, false),
             "ALTER TABLE boom_request_log ADD PARTITION boom_request_log_p_20261216 \
-             VALUES LESS THAN ('2026-12-17 00:00:00+00')"
+             VALUES LESS THAN ('2026-12-17 00:00:00+08:00')"
         );
         assert_eq!(
             gaussdb_add_sql(&item, true),
             "ALTER TABLE boom_request_log ADD PARTITION \
-             (PARTITION boom_request_log_p_20261216 VALUES LESS THAN ('2026-12-17 00:00:00+00'))"
+             (PARTITION boom_request_log_p_20261216 VALUES LESS THAN ('2026-12-17 00:00:00+08:00'))"
         );
     }
 

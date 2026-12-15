@@ -8833,14 +8833,15 @@
   }
   function fieldNum(id, label, value, opts = {}) {
     const v = value === null || value === undefined ? "" : String(value);
-    const input = `<input id="${id}" type="number" value="${esc(v)}" ${opts.min !== undefined ? `min="${opts.min}"` : ""} ${opts.step ? `step="${opts.step}"` : ""}>`;
+    const input = `<input id="${id}" type="number" value="${esc(v)}" ${opts.min !== undefined ? `min="${opts.min}"` : ""} ${opts.step ? `step="${opts.step}"` : ""}${opts.disabled ? " disabled" : ""}>`;
     // Unit suffix chip (seconds / MB / …) — opts.unit is an i18n key.
     const unit = opts.unit ? `<div class="cfg-input-unit">${input}<span class="cfg-unit">${esc(t(opts.unit))}</span></div>` : input;
     return `<div class="form-group${opts.full ? " field-full" : ""}"><label for="${id}">${esc(label)}${fieldTipHTML(opts)}</label>${unit}</div>`;
   }
   function fieldCheckbox(id, label, checked, opts = {}) {
     const note = opts.note ? `<div class="field-note-danger">${esc(opts.note)}</div>` : "";
-    return `<div class="form-group field-checkbox"><input id="${id}" type="checkbox" ${checked ? "checked" : ""}><label for="${id}">${esc(label)}${fieldTipHTML(opts)}</label>${note}</div>`;
+    const dis = opts.disabled ? " disabled" : "";
+    return `<div class="form-group field-checkbox"><input id="${id}" type="checkbox" ${checked ? "checked" : ""}${dis}><label for="${id}">${esc(label)}${fieldTipHTML(opts)}</label>${note}</div>`;
   }
   function fieldSelect(id, label, options, selected, opts = {}) {
     const opts2 = options.map((o) => {
@@ -9008,21 +9009,25 @@
   }
 
   // liveReqLog: GET /admin/request-log/retention — the DB-adopted audit-log
-  // retention policy plus live partition status. Null (no-DB / fetch fail)
-  // → defaults with an unsupported hint.
+  // retention policy plus live partition status. Null (fetch fail) → unknown
+  // state: fields disabled so the rendered defaults can never be saved over
+  // the DB-authoritative policy (no-DB mode returns an object with
+  // supported:false, which renders the unsupported hint instead).
   function renderCardRequestLogRetention(s) {
+    const unknown = s == null;
     const st = s || {};
     const parts = Array.isArray(st.partitions) ? st.partitions : [];
     let statusKey;
-    if (st.supported === false) statusKey = "config.tip.reqlog_unsupported";
+    if (unknown) statusKey = "config.tip.reqlog_unknown";
+    else if (st.supported === false) statusKey = "config.tip.reqlog_unsupported";
     else if (st.partitioned) statusKey = "config.tip.reqlog_partitioned";
     else statusKey = "config.tip.reqlog_plain";
     const status = t(statusKey, { count: parts.length });
     return `<div class="form-card" data-section="request_log">
       <div class="form-card-title">${t("config.section.request_log")}</div>
       <div class="form-card-grid">
-        ${fieldCheckbox("cfg-rl-ret-enabled", t("config.field.reqlog_enabled"), !!st.enabled, { tip: t("config.tip.reqlog_enabled") })}
-        ${fieldNum("cfg-rl-ret-max-age", t("config.field.reqlog_max_age"), st.max_age_days ?? 30, { min: 1, tip: t("config.tip.reqlog_max_age"), unit: "config.unit.days" })}
+        ${fieldCheckbox("cfg-rl-ret-enabled", t("config.field.reqlog_enabled"), !!st.enabled, { tip: t("config.tip.reqlog_enabled"), disabled: unknown })}
+        ${fieldNum("cfg-rl-ret-max-age", t("config.field.reqlog_max_age"), st.max_age_days ?? 30, { min: 1, tip: t("config.tip.reqlog_max_age"), unit: "config.unit.days", disabled: unknown })}
       </div>
       <p class="modal-hint">${esc(status)}</p>
     </div>`;
