@@ -22,6 +22,7 @@
 
 use std::borrow::Cow;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use sqlx::mysql::{MySql, MySqlArguments, MySqlPool, MySqlQueryResult, MySqlRow};
 use sqlx::postgres::{PgArguments, PgQueryResult, PgRow, Postgres};
@@ -44,11 +45,12 @@ impl<T> BiFromRow for T where
 {
 }
 
-/// DB 句柄门面（双 arm）。方言是 bootstrap 配置（URL scheme 决定），
+/// DB 句柄门面。方言是 bootstrap 配置（URL scheme 决定），
 /// 生命周期内不切换。
 #[derive(Clone, Debug)]
 pub enum Db {
     Pg(sqlx::PgPool),
+    GaussM(MySqlPool),
     MySql {
         pool: MySqlPool,
         /// 池级默认语句超时（ms）——[`crate::tx::begin_with_timeout`]
@@ -62,14 +64,14 @@ impl Db {
     pub fn pg(&self) -> &sqlx::PgPool {
         match self {
             Db::Pg(pool) => pool,
-            Db::MySql { .. } => panic!("pg() called on a MySql-backed Db"),
+            Db::GaussM(_) | Db::MySql { .. } => panic!("pg() called on a MySql-backed Db"),
         }
     }
 
     pub fn dialect(&self) -> Dialect {
         match self {
             Db::Pg(_) => Dialect::Pg,
-            Db::MySql { .. } => Dialect::MySql,
+            Db::GaussM(_) | Db::MySql { .. } => Dialect::MySql,
         }
     }
 
@@ -78,6 +80,7 @@ impl Db {
     pub async fn begin(&self) -> Result<DbTransaction<'static>, sqlx::Error> {
         match self {
             Db::Pg(pool) => Ok(DbTransaction::Pg(pool.begin().await?)),
+            Db::GaussM(pool) => Ok(DbTransaction::GaussM(crate::gauss_m::Transaction::begin(pool).await?)),
             Db::MySql { pool, .. } => Ok(DbTransaction::MySql {
                 tx: pool.begin().await?,
                 restore_ms: None,
@@ -89,7 +92,7 @@ impl Db {
     pub async fn close(&self) {
         match self {
             Db::Pg(pool) => pool.close().await,
-            Db::MySql { pool, .. } => pool.close().await,
+            Db::GaussM(pool) | Db::MySql { pool, .. } => pool.close().await,
         }
     }
 
@@ -98,6 +101,7 @@ impl Db {
     pub async fn acquire(&self) -> Result<DbConnection, sqlx::Error> {
         match self {
             Db::Pg(pool) => Ok(DbConnection::Pg(pool.acquire().await?)),
+            Db::GaussM(pool) => Ok(DbConnection::GaussM(pool.acquire().await?)),
             Db::MySql { pool, .. } => Ok(DbConnection::MySql(pool.acquire().await?)),
         }
     }
@@ -108,6 +112,7 @@ impl Db {
 #[derive(Debug)]
 pub enum DbConnection {
     Pg(sqlx::pool::PoolConnection<Postgres>),
+    GaussM(sqlx::pool::PoolConnection<MySql>),
     MySql(sqlx::pool::PoolConnection<MySql>),
 }
 
@@ -115,7 +120,7 @@ impl DbConnection {
     pub fn dialect(&self) -> Dialect {
         match self {
             DbConnection::Pg(_) => Dialect::Pg,
-            DbConnection::MySql(_) => Dialect::MySql,
+            DbConnection::GaussM(_) | DbConnection::MySql(_) => Dialect::MySql,
         }
     }
 }
@@ -130,6 +135,7 @@ impl DbConnection {
 #[derive(Debug)]
 pub enum DbTransaction<'c> {
     Pg(sqlx::Transaction<'c, Postgres>),
+    GaussM(crate::gauss_m::Transaction),
     MySql {
         tx: sqlx::Transaction<'c, MySql>,
         restore_ms: Option<u32>,
@@ -140,6 +146,7 @@ impl DbTransaction<'_> {
     pub async fn commit(self) -> Result<(), sqlx::Error> {
         match self {
             DbTransaction::Pg(tx) => tx.commit().await,
+            DbTransaction::GaussM(tx) => tx.finish("COMMIT").await,
             DbTransaction::MySql { mut tx, restore_ms } => {
                 if let Some(ms) = restore_ms {
                     let _ = sqlx::query(&format!("SET SESSION max_execution_time = {ms}"))
@@ -154,6 +161,7 @@ impl DbTransaction<'_> {
     pub async fn rollback(self) -> Result<(), sqlx::Error> {
         match self {
             DbTransaction::Pg(tx) => tx.rollback().await,
+            DbTransaction::GaussM(tx) => tx.finish("ROLLBACK").await,
             DbTransaction::MySql { mut tx, restore_ms } => {
                 if let Some(ms) = restore_ms {
                     let _ = sqlx::query(&format!("SET SESSION max_execution_time = {ms}"))
@@ -248,10 +256,14 @@ impl BiExec for &Db {
                         .await?,
                 )),
                 Db::MySql { pool, .. } => {
-                    let (msql, margs) = dialect::mysql_render(sql, &args.erased)?;
+                    let (msql, margs) = dialect::mysql_render(sql, args.mysql_erased()?)?;
                     Ok(DbQueryResult::MySql(
                         sqlx::query_with(&msql, margs).execute(pool).await?,
                     ))
+                }
+                Db::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    Ok(DbQueryResult::MySql(sqlx::Executor::execute(&*c, text.as_str()).await?))
                 }
             }
         })
@@ -273,10 +285,14 @@ impl BiExec for &Db {
                         .await?,
                 ),
                 Db::MySql { pool, .. } => {
-                    let (msql, margs) = dialect::mysql_render(sql, &args.erased)?;
+                    let (msql, margs) = dialect::mysql_render(sql, args.mysql_erased()?)?;
                     Ok(sqlx::query_as_with::<MySql, T, MySqlArguments>(&msql, margs)
                         .fetch_all(pool)
                         .await?)
+                }
+                Db::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    sqlx::Executor::fetch_all(&*c, text.as_str()).await?.iter().map(T::from_row).collect()
                 }
             }
         })
@@ -298,10 +314,14 @@ impl BiExec for &Db {
                         .await
                 }
                 Db::MySql { pool, .. } => {
-                    let (msql, margs) = dialect::mysql_render(sql, &args.erased)?;
+                    let (msql, margs) = dialect::mysql_render(sql, args.mysql_erased()?)?;
                     sqlx::query_as_with::<MySql, T, MySqlArguments>(&msql, margs)
                         .fetch_one(pool)
                         .await
+                }
+                Db::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    T::from_row(&sqlx::Executor::fetch_one(&*c, text.as_str()).await?)
                 }
             }
         })
@@ -323,10 +343,14 @@ impl BiExec for &Db {
                         .await
                 }
                 Db::MySql { pool, .. } => {
-                    let (msql, margs) = dialect::mysql_render(sql, &args.erased)?;
+                    let (msql, margs) = dialect::mysql_render(sql, args.mysql_erased()?)?;
                     sqlx::query_as_with::<MySql, T, MySqlArguments>(&msql, margs)
                         .fetch_optional(pool)
                         .await
+                }
+                Db::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    sqlx::Executor::fetch_optional(&*c, text.as_str()).await?.as_ref().map(T::from_row).transpose()
                 }
             }
         })
@@ -352,10 +376,14 @@ impl BiExec for DbConnection {
                         .await?,
                 )),
                 DbConnection::MySql(c) => {
-                    let (msql, margs) = dialect::mysql_render(sql, &args.erased)?;
+                    let (msql, margs) = dialect::mysql_render(sql, args.mysql_erased()?)?;
                     Ok(DbQueryResult::MySql(
                         sqlx::query_with(&msql, margs).execute(&mut **c).await?,
                     ))
+                }
+                DbConnection::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    Ok(DbQueryResult::MySql(sqlx::Executor::execute(&mut **c, text.as_str()).await?))
                 }
             }
         })
@@ -377,10 +405,14 @@ impl BiExec for DbConnection {
                         .await
                 }
                 DbConnection::MySql(c) => {
-                    let (msql, margs) = dialect::mysql_render(sql, &args.erased)?;
+                    let (msql, margs) = dialect::mysql_render(sql, args.mysql_erased()?)?;
                     sqlx::query_as_with::<MySql, T, MySqlArguments>(&msql, margs)
                         .fetch_all(&mut **c)
                         .await
+                }
+                DbConnection::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    sqlx::Executor::fetch_all(&mut **c, text.as_str()).await?.iter().map(T::from_row).collect()
                 }
             }
         })
@@ -402,10 +434,14 @@ impl BiExec for DbConnection {
                         .await
                 }
                 DbConnection::MySql(c) => {
-                    let (msql, margs) = dialect::mysql_render(sql, &args.erased)?;
+                    let (msql, margs) = dialect::mysql_render(sql, args.mysql_erased()?)?;
                     sqlx::query_as_with::<MySql, T, MySqlArguments>(&msql, margs)
                         .fetch_one(&mut **c)
                         .await
+                }
+                DbConnection::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    T::from_row(&sqlx::Executor::fetch_one(&mut **c, text.as_str()).await?)
                 }
             }
         })
@@ -427,10 +463,14 @@ impl BiExec for DbConnection {
                         .await
                 }
                 DbConnection::MySql(c) => {
-                    let (msql, margs) = dialect::mysql_render(sql, &args.erased)?;
+                    let (msql, margs) = dialect::mysql_render(sql, args.mysql_erased()?)?;
                     sqlx::query_as_with::<MySql, T, MySqlArguments>(&msql, margs)
                         .fetch_optional(&mut **c)
                         .await
+                }
+                DbConnection::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    sqlx::Executor::fetch_optional(&mut **c, text.as_str()).await?.as_ref().map(T::from_row).transpose()
                 }
             }
         })
@@ -442,7 +482,7 @@ impl<'c> BiExec for DbTransaction<'c> {
     fn dialect(&self) -> Dialect {
         match self {
             DbTransaction::Pg(_) => Dialect::Pg,
-            DbTransaction::MySql { .. } => Dialect::MySql,
+            DbTransaction::GaussM(_) | DbTransaction::MySql { .. } => Dialect::MySql,
         }
     }
 
@@ -459,10 +499,14 @@ impl<'c> BiExec for DbTransaction<'c> {
                         .await?,
                 )),
                 DbTransaction::MySql { tx, .. } => {
-                    let (msql, margs) = dialect::mysql_render(sql, &args.erased)?;
+                    let (msql, margs) = dialect::mysql_render(sql, args.mysql_erased()?)?;
                     Ok(DbQueryResult::MySql(
                         sqlx::query_with(&msql, margs).execute(&mut **tx).await?,
                     ))
+                }
+                DbTransaction::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    Ok(DbQueryResult::MySql(sqlx::Executor::execute(&mut *c.conn, text.as_str()).await?))
                 }
             }
         })
@@ -484,10 +528,14 @@ impl<'c> BiExec for DbTransaction<'c> {
                         .await
                 }
                 DbTransaction::MySql { tx, .. } => {
-                    let (msql, margs) = dialect::mysql_render(sql, &args.erased)?;
+                    let (msql, margs) = dialect::mysql_render(sql, args.mysql_erased()?)?;
                     sqlx::query_as_with::<MySql, T, MySqlArguments>(&msql, margs)
                         .fetch_all(&mut **tx)
                         .await
+                }
+                DbTransaction::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    sqlx::Executor::fetch_all(&mut *c.conn, text.as_str()).await?.iter().map(T::from_row).collect()
                 }
             }
         })
@@ -509,10 +557,14 @@ impl<'c> BiExec for DbTransaction<'c> {
                         .await
                 }
                 DbTransaction::MySql { tx, .. } => {
-                    let (msql, margs) = dialect::mysql_render(sql, &args.erased)?;
+                    let (msql, margs) = dialect::mysql_render(sql, args.mysql_erased()?)?;
                     sqlx::query_as_with::<MySql, T, MySqlArguments>(&msql, margs)
                         .fetch_one(&mut **tx)
                         .await
+                }
+                DbTransaction::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    T::from_row(&sqlx::Executor::fetch_one(&mut *c.conn, text.as_str()).await?)
                 }
             }
         })
@@ -534,10 +586,14 @@ impl<'c> BiExec for DbTransaction<'c> {
                         .await
                 }
                 DbTransaction::MySql { tx, .. } => {
-                    let (msql, margs) = dialect::mysql_render(sql, &args.erased)?;
+                    let (msql, margs) = dialect::mysql_render(sql, args.mysql_erased()?)?;
                     sqlx::query_as_with::<MySql, T, MySqlArguments>(&msql, margs)
                         .fetch_optional(&mut **tx)
                         .await
+                }
+                DbTransaction::GaussM(c) => {
+                    let text = crate::gauss_m::render(sql, &args.erased)?;
+                    sqlx::Executor::fetch_optional(&mut *c.conn, text.as_str()).await?.as_ref().map(T::from_row).transpose()
                 }
             }
         })
@@ -594,10 +650,42 @@ impl<T: BiExec + ?Sized> BiExec for &mut T {
 
 // ── 绑定参数累积器（双容器） ──
 
-/// bind 双记录：原值急编码进 `PgArguments`（PG arm 字节直通，NULL
-/// 保留原类型 OID）；擦除副本 `erased` 供 MySql arm 惰性渲染。
-/// boom-db 内部机制类型（[`BiExec`] 方法签名所需才公开），业务代码
-/// 不直接接触。
+/// `BiArgs::bind` 的 MySQL 参数捕获门控：
+/// - `0`（未初始化，单测/未建池场景）：默认同时捕获，保持单测与未建池构造行为不变；
+/// - `1`（纯 PG 进程）：跳过 `value.capture()`，消除 PG 路径（尤其审计 6 万参数批写）的冗余堆克隆；
+/// - `2`（MySQL 活跃）：始终捕获；单调升级不回退（多库混测进程安全）。
+const CAPTURE_UNSET: u8 = 0;
+const CAPTURE_PG_ONLY: u8 = 1;
+const CAPTURE_MYSQL_ACTIVE: u8 = 2;
+
+static ARG_CAPTURE_MODE: AtomicU8 = AtomicU8::new(CAPTURE_UNSET);
+
+/// 由连接池构建入口在 bootstrap 期调用，通知 `BiArgs` 当前活跃方言。
+pub(crate) fn note_connected_dialect(dialect: Dialect) {
+    match dialect {
+        Dialect::Pg => {
+            let _ = ARG_CAPTURE_MODE.compare_exchange(
+                CAPTURE_UNSET,
+                CAPTURE_PG_ONLY,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        Dialect::MySql => {
+            ARG_CAPTURE_MODE.store(CAPTURE_MYSQL_ACTIVE, Ordering::Relaxed);
+        }
+    }
+}
+
+#[inline]
+fn should_capture_mysql_args() -> bool {
+    ARG_CAPTURE_MODE.load(Ordering::Relaxed) != CAPTURE_PG_ONLY
+}
+
+/// 绑定参数累积器（双容器）。
+///
+/// PG 进程下跳过 `erased` 捕获，避免把所有字符串/JSON/数组参数额外克隆一份再丢弃；
+/// MySQL 或未建池单测环境下同时保留 `erased` 供方言翻译器惰性渲染。
 #[derive(Default)]
 pub struct BiArgs {
     pg: PgArguments,
@@ -611,8 +699,17 @@ impl BiArgs {
     where
         T: 'q + Encode<'q, Postgres> + Type<Postgres> + BiArgCapture,
     {
+        self.bind_with_capture(value, should_capture_mysql_args());
+    }
+
+    fn bind_with_capture<'q, T>(&mut self, value: T, capture_mysql: bool)
+    where
+        T: 'q + Encode<'q, Postgres> + Type<Postgres> + BiArgCapture,
+    {
         let argument_number = self.pg.len() + 1;
-        self.erased.push(value.capture());
+        if capture_mysql {
+            self.erased.push(value.capture());
+        }
         if let Err(error) = self.pg.add(value) {
             self.error =
                 Some(format!("Encoding argument ${argument_number} failed: {error}").into());
@@ -624,6 +721,15 @@ impl BiArgs {
             Some(e) => Err(sqlx::Error::Encode(e)),
             None => Ok(self.pg),
         }
+    }
+
+    fn mysql_erased(&self) -> Result<&[LazyArg], sqlx::Error> {
+        if self.pg.len() > 0 && self.erased.len() != self.pg.len() {
+            return Err(sqlx::Error::Encode(
+                "MySQL query executed with arguments bound under PG-only capture mode".into(),
+            ));
+        }
+        Ok(&self.erased)
     }
 }
 
@@ -898,5 +1004,23 @@ mod tests {
         });
         let built = qb.build();
         assert_eq!(built.sql, "INSERT INTO t (a) VALUES ");
+    }
+
+    #[test]
+    fn pg_only_mode_skips_mysql_erased_capture() {
+        let mut args = BiArgs::default();
+        args.bind_with_capture(1_i32, false);
+        args.bind_with_capture("heavy-string".to_string(), false);
+
+        assert_eq!(args.pg.len(), 2);
+        assert_eq!(
+            args.erased.len(),
+            0,
+            "PG-only mode must skip LazyArg cloning"
+        );
+        assert!(
+            args.mysql_erased().is_err(),
+            "MySQL execution must reject arguments captured in PG-only mode"
+        );
     }
 }

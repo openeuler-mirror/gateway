@@ -669,56 +669,16 @@ impl Provider for OpenAIProvider {
                         if data.is_empty() || data == "[DONE]" {
                             continue;
                         }
-                        // In-stream error event ({"error": {...}}, no choices):
-                        // the lenient chunk parse would swallow it as an empty
-                        // chunk and the failure would surface only as a
-                        // marker-less stream end (prompt-log 499 mislabel).
-                        // Surface it as a stream error instead — every path
-                        // downstream already knows how to render Err.
-                        if data.starts_with('{') {
-                            // Single parse shared by the error check and the
-                            // chunk derivation (see the live-loop comment).
-                            match serde_json::from_str::<serde_json::Value>(data) {
-                                Ok(v) => {
-                                    let parsed_error = v
-                                        .get("error")
-                                        .filter(|e| e.is_object())
-                                        .and_then(|e| e.get("message").and_then(|m| m.as_str()))
-                                        .map(String::from);
-                                    if let Some(msg) = parsed_error {
-                                        // Upstream error frame: surface as stream error (see comment above).
-                                        let _ = tx
-                                            .send(Err(GatewayError::ProviderError(format!(
-                                                "Upstream in-stream error: {msg}"
-                                            ))))
-                                            .await;
-                                        return;
-                                    }
-                                    match serde_json::from_value::<ChatStreamChunk>(v) {
-                                        Ok(chunk) => {
-                                            if tx.send(Ok(Some(chunk))).await.is_err() {
-                                                return;
-                                            }
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!("Failed to parse SSE chunk: {}", e)
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Failed to parse SSE chunk: {}", e)
+                        match parse_openai_sse_data(data) {
+                            Ok(Some(chunk)) => {
+                                if tx.send(Ok(Some(chunk))).await.is_err() {
+                                    return;
                                 }
                             }
-                        } else {
-                            match serde_json::from_str::<ChatStreamChunk>(data) {
-                                Ok(chunk) => {
-                                    if tx.send(Ok(Some(chunk))).await.is_err() {
-                                        return;
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Failed to parse SSE chunk: {}", e)
-                                }
+                            Ok(None) => {}
+                            Err(err) => {
+                                let _ = tx.send(Err(err)).await;
+                                return;
                             }
                         }
                     }
@@ -746,53 +706,16 @@ impl Provider for OpenAIProvider {
                                 let _ = tx.send(Ok(None)).await;
                                 return;
                             }
-                            // One parse serves both consumers: the Value tree
-                            // feeds the in-stream error check, then (error-free)
-                            // derives the ChatStreamChunk via from_value —
-                            // previously this was two full from_str passes
-                            // over every chunk.
-                            if data.starts_with('{') {
-                                match serde_json::from_str::<serde_json::Value>(data) {
-                                    Ok(v) => {
-                                        let parsed_error = v
-                                            .get("error")
-                                            .filter(|e| e.is_object())
-                                            .and_then(|e| e.get("message").and_then(|m| m.as_str()))
-                                            .map(String::from);
-                                        if let Some(msg) = parsed_error {
-                                            // Upstream error frame: surface as stream error (see comment above).
-                                            let _ = tx
-                                                .send(Err(GatewayError::ProviderError(format!(
-                                                    "Upstream in-stream error: {msg}"
-                                                ))))
-                                                .await;
-                                            return;
-                                        }
-                                        match serde_json::from_value::<ChatStreamChunk>(v) {
-                                            Ok(chunk) => {
-                                                if tx.send(Ok(Some(chunk))).await.is_err() {
-                                                    return;
-                                                }
-                                            }
-                                            Err(e) => {
-                                                tracing::warn!("Failed to parse SSE chunk: {}", e);
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!("Failed to parse SSE chunk: {}", e);
+                            match parse_openai_sse_data(data) {
+                                Ok(Some(chunk)) => {
+                                    if tx.send(Ok(Some(chunk))).await.is_err() {
+                                        return;
                                     }
                                 }
-                            } else {
-                                match serde_json::from_str::<ChatStreamChunk>(data) {
-                                    Ok(chunk) => {
-                                        if tx.send(Ok(Some(chunk))).await.is_err() {
-                                            return;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!("Failed to parse SSE chunk: {}", e);
-                                    }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    let _ = tx.send(Err(err)).await;
+                                    return;
                                 }
                             }
                         }
@@ -855,6 +778,51 @@ impl Provider for OpenAIProvider {
 
     fn custom_headers(&self) -> &[(String, String)] {
         &self.custom_headers
+    }
+}
+
+/// Parse one OpenAI SSE `data:` JSON payload without constructing an
+/// intermediate `serde_json::Value` AST on normal chunks.
+///
+/// Only payloads that start with `{` and contain the byte sequence `"error"`
+/// inspect a `Value` tree for the rare in-stream error sentinel
+/// `{"error": {"message": ...}}` (otherwise lenient `ChatStreamChunk`
+/// deserialization would swallow it as an empty chunk). All normal chunks
+/// deserialize directly into `ChatStreamChunk` in one allocation-light pass.
+fn parse_openai_sse_data(data: &str) -> Result<Option<ChatStreamChunk>, GatewayError> {
+    if data.trim_start().starts_with('{') && data.contains("\"error\"") {
+        match serde_json::from_str::<serde_json::Value>(data) {
+            Ok(v) => {
+                if let Some(msg) = v
+                    .get("error")
+                    .filter(|e| e.is_object())
+                    .and_then(|e| e.get("message").and_then(|m| m.as_str()))
+                {
+                    return Err(GatewayError::ProviderError(format!(
+                        "Upstream in-stream error: {msg}"
+                    )));
+                }
+                match serde_json::from_value::<ChatStreamChunk>(v) {
+                    Ok(chunk) => Ok(Some(chunk)),
+                    Err(e) => {
+                        tracing::warn!("Failed to parse SSE chunk: {}", e);
+                        Ok(None)
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Failed to parse SSE chunk: {}", e);
+                Ok(None)
+            }
+        }
+    } else {
+        match serde_json::from_str::<ChatStreamChunk>(data) {
+            Ok(chunk) => Ok(Some(chunk)),
+            Err(e) => {
+                tracing::warn!("Failed to parse SSE chunk: {}", e);
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -1716,5 +1684,33 @@ mod tests {
             panic!("second part must be Unknown, got {:?}", parts[1]);
         };
         assert_eq!(*raw, audio_part, "unknown part must round-trip verbatim");
+    }
+
+    #[test]
+    fn parse_openai_sse_data_fast_path_and_error_sentinel() {
+        // Normal chunk without `"error"` takes direct typed deserialization (no Value tree).
+        let normal = r#"{"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#;
+        let chunk = parse_openai_sse_data(normal)
+            .expect("normal chunk must not error")
+            .expect("normal chunk must parse");
+        assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("hi"));
+
+        // Assistant text mentioning `"error"` must still parse as a normal chunk (top-level error absent).
+        let mentions_error = r#"{"id":"c2","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"saw \"error\" in log"},"finish_reason":null}]}"#;
+        let chunk2 = parse_openai_sse_data(mentions_error)
+            .expect("content mentioning error must not trigger error sentinel")
+            .expect("chunk2 must parse");
+        assert_eq!(
+            chunk2.choices[0].delta.content.as_deref(),
+            Some("saw \"error\" in log")
+        );
+
+        // Real in-stream error object must surface as ProviderError.
+        let err_frame = r#"{"error":{"message":"upstream exploded","type":"server_error"}}"#;
+        let err = parse_openai_sse_data(err_frame).expect_err("error frame must return Err");
+        assert!(
+            err.to_string().contains("upstream exploded"),
+            "unexpected error: {err}"
+        );
     }
 }

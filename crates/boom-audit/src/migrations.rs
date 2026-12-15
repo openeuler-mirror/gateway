@@ -224,7 +224,7 @@ async fn create_index_concurrently(
     };
 
     let msg = e.to_string();
-    if msg.contains("statement timeout") || msg.contains("canceling statement") {
+    if boom_db::is_statement_timeout(&e) {
         tracing::warn!(
             index = index_name,
             error = %msg,

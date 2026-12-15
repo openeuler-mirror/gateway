@@ -780,8 +780,7 @@ async fn begin_log_tx(pool: &DbPool) -> Result<(DbTransaction<'static>, PgCancel
 }
 
 fn is_statement_timeout(err: &DbError) -> bool {
-    let msg = err.to_string();
-    msg.contains("statement timeout") || msg.contains("canceling statement")
+    boom_db::is_statement_timeout(err)
 }
 
 /// 能否直接由主查询行数推导精确 total，从而完全跳过第二条 COUNT(*) 查询。

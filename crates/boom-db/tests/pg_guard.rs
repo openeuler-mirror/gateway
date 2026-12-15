@@ -1,5 +1,7 @@
 //! Uses connection-local temporary tables only.
-use boom_db::{ensure_db_meta, gaussdb_upsert, q, qs, DbConnection, DbError};
+use boom_db::{
+    ensure_db_meta, gaussdb_upsert, gaussdb_upsert_insert_first, q, qs, DbConnection, DbError,
+};
 
 #[tokio::test]
 #[ignore = "requires BOOM_TEST_PG_URL"]
@@ -31,6 +33,50 @@ async fn postgres_rejects_missing_writes_and_mismatched_markers() -> Result<(), 
             Some(code)
         );
     }
+    // Insert-first macro shares the exact same non-unique and secondary-unique
+    // error propagation semantics, including when the target PK already exists.
+    for (id, n, code) in [(1, -1, "23514"), (2, 2, "23505")] {
+        let err = gaussdb_upsert_insert_first!(
+            &mut conn,
+            || q("INSERT INTO upsert_test VALUES ($1, $2)")
+                .bind(id)
+                .bind(n),
+            || q("UPDATE upsert_test SET n = $1 WHERE id = $2")
+                .bind(n)
+                .bind(id)
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.as_database_error().unwrap().code().as_deref(),
+            Some(code)
+        );
+    }
+    gaussdb_upsert_insert_first!(
+        &mut conn,
+        || q("INSERT INTO upsert_test VALUES ($1, $2)").bind(1).bind(3),
+        || q("UPDATE upsert_test SET n = $1 WHERE id = $2")
+            .bind(3)
+            .bind(1)
+    )?;
+    assert_eq!(
+        qs::<i32>("SELECT n FROM upsert_test WHERE id = 1")
+            .fetch_one(&mut conn)
+            .await?,
+        3
+    );
+    gaussdb_upsert_insert_first!(
+        &mut conn,
+        || q("INSERT INTO upsert_test VALUES ($1, $2)").bind(3).bind(4),
+        || q("UPDATE upsert_test SET n = $1 WHERE id = $2")
+            .bind(4)
+            .bind(3)
+    )?;
+    assert_eq!(
+        qs::<i32>("SELECT n FROM upsert_test WHERE id = 3")
+            .fetch_one(&mut conn)
+            .await?,
+        4
+    );
     q("CREATE TEMP TABLE boom_db_meta (id INT PRIMARY KEY CHECK (id <> 1), dialect TEXT, schema_version BIGINT)")
         .execute(&mut conn).await?;
     let err = ensure_db_meta(&mut conn).await.unwrap_err();

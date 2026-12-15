@@ -55,9 +55,9 @@ enum Cmd {
         /// 负载持续时间（如 10m）；结束后保留环境看板直到 Ctrl+C
         #[arg(long, default_value = "10m")]
         duration: String,
-        /// 回退链场景矩阵模式：自动 seed rb-a→rb-b 跨模型目标后，依次跑
-        /// 五相位（基线 / stage1 救回 / stage2 救回 / 同池全灭 / 两级全灭），
-        /// 每相位注塑→压测→清注→快照回退计数器，出 markdown 报告。
+        /// 回退链场景矩阵模式：自动 seed rb-a/rb-a2→rb-b 跨模型目标后，依次跑
+        /// 八相位（错误型 S1–S5 + 下线/挂死/鉴权型 S6–S8），
+        /// 每相位注入→压测→清注→快照回退计数器，出 markdown 报告。
         #[arg(long, default_value_t = false)]
         rollback_matrix: bool,
         /// 矩阵模式单相位时长（默认 75s：8 相位合计约 10 分钟）
@@ -204,7 +204,9 @@ fn scan_ledger(cases_dir: &Path) -> anyhow::Result<Vec<CaseMeta>> {
 }
 
 fn frontmatter(text: &str) -> Option<String> {
-    let rest = text.strip_prefix("---\n")?;
+    // 兼容 Windows CRLF 与 Unix LF 检出，避免 `autocrlf=true` 下扫描出 0 条台账。
+    let normalized = text.replace("\r\n", "\n");
+    let rest = normalized.strip_prefix("---\n")?;
     let end = rest.find("\n---")?;
     Some(rest[..end].to_string())
 }
@@ -1027,6 +1029,22 @@ struct RbPhase {
     expect: &'static str,
 }
 
+/// 默认单相位基准时长（秒），用于短 `--phase-duration` 下按比例缩放时间线偏移。
+const DEFAULT_PHASE_SECS: u64 = 75;
+
+/// 按当前单相位时长缩放时间线偏移：>= 默认 75s 时原样保留；更短时按比例缩放并
+/// 钳制在 `[1, phase_secs - 1]`，避免压测结束后仍在等待超时或动作倒挂。
+fn scale_timeline_offset(off_secs: u64, phase_secs: u64) -> u64 {
+    if phase_secs == 0 {
+        return 0;
+    }
+    if phase_secs >= DEFAULT_PHASE_SECS {
+        return off_secs.min(phase_secs.saturating_sub(1));
+    }
+    let scaled = (off_secs.saturating_mul(phase_secs) + DEFAULT_PHASE_SECS / 2) / DEFAULT_PHASE_SECS;
+    scaled.clamp(1, phase_secs.saturating_sub(1).max(1))
+}
+
 /// 8 相位 × 75s ≈ 10 分钟：错误型（S1-S5，实例活着报错）+ 下线型（S6-S8）。
 const RB_PHASES: &[RbPhase] = &[
     RbPhase { name: "S1-baseline", model: "kvc-model", inject: &[], timeline: &[], expect: "零触发全 200" },
@@ -1035,9 +1053,9 @@ const RB_PHASES: &[RbPhase] = &[
     RbPhase { name: "S4-pool-dead", model: "kvc-model", inject: &["a", "b"], timeline: &[], expect: "stage1 重试亦失败，无 s2 目标 → 全 5xx" },
     RbPhase { name: "S5-all-dead", model: "rb-a", inject: &["c", "d"], timeline: &[], expect: "两级全灭 → 全 5xx（s2_error）" },
     // ── 下线型故障 ──
-    RbPhase { name: "S6-offline-rescue-recover", model: "rb-a", inject: &[], timeline: &[(15, "kill_mock", "c"), (50, "start_mock", "c")], expect: "15s kill 专用 mock：连接拒绝 s2 救回；50s 重启：探测恢复流量回归" },
-    RbPhase { name: "S7-hung-timeout-offline", model: "rb-a2", inject: &[], timeline: &[], expect: "常挂 mock：先 3s 超时救回（p50 台阶），健康摘除后直连目标零触发" },
-    RbPhase { name: "S8-auth-offline-sawtooth", model: "kvc-model", inject: &[], timeline: &[(15, "inject401", "a"), (50, "clear", "a")], expect: "401 注入（鉴权故障）：救回→3 连败摘除静默→探测恢复→再摘除 锯齿；清注后稳定（500 不触发请求失败摘除——产品语义只认连接错/401/403）" },
+    RbPhase { name: "S6-offline-rescue-recover", model: "rb-a", inject: &[], timeline: &[(15, "kill_mock", "c"), (50, "start_mock", "c")], expect: "15s kill 专用 mock：连接拒绝 s2 救回+探测摘除；50s 重启：探测恢复流量回归" },
+    RbPhase { name: "S7-hung-timeout-offline", model: "rb-a2", inject: &[], timeline: &[], expect: "常挂 mock：每次等满 3s 超时后由 s2 跨模型救回（p50 ~3s 台阶；/models 探测仍 200 且救回不计请求失败，见 RB-013/014）" },
+    RbPhase { name: "S8-auth-offline-sawtooth", model: "kvc-model", inject: &[], timeline: &[(15, "inject401", "a"), (50, "clear", "a")], expect: "401 注入（鉴权故障）：15s 注入→stage1 救回全 200，50s 清注（救回路径当前不计请求失败摘除，见 RB-013）" },
 ];
 
 #[derive(Default, Clone, Copy)]
@@ -1087,29 +1105,80 @@ fn mock_base_for(inst: &str, main: &str, mock_c: &str, hung: &str) -> String {
     }
 }
 
-/// 重启专用 mock（同端口重绑，带重试：kill 后 socket 释放有竞态）
+/// 等待专用 mock 真正监听端口且进程存活（捕获 `EADDRINUSE` 导致 spawn 后秒退的假启动）。
+async fn wait_mock_ready(
+    child: &mut e2e_tools::ManagedChild,
+    bind: &str,
+    timeout: std::time::Duration,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(code) = child.try_wait().await? {
+            anyhow::bail!("mock exited early with code {code} on {bind}");
+        }
+        if tokio::net::TcpStream::connect(bind).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    anyhow::bail!("mock did not become ready on {bind} within {timeout:?}")
+}
+
+/// 重启专用 mock（同端口重绑，带真实就绪校验重试：kill 后 socket 释放有竞态，
+/// 仅判 `spawn()` 错误无法捕获子进程启动后 `EADDRINUSE` 退出）。
 async fn restart_mock(
     child: &std::sync::Arc<tokio::sync::Mutex<e2e_tools::ManagedChild>>,
     log: &Path,
     bind: &str,
     mock_bin: &str,
+    extra_args: &[&str],
 ) -> anyhow::Result<()> {
     let mut guard = child.lock().await;
     let _ = guard.kill9();
     let _ = guard.try_wait().await;
+    let mut args = vec!["--bind", bind, "--min-chars", "64", "--max-chars", "64"];
+    args.extend_from_slice(extra_args);
     for attempt in 0..5 {
-        match e2e_tools::ManagedChild::spawn("mock-restart", mock_bin, &["--bind", bind, "--min-chars", "64", "--max-chars", "64"], log, &[]) {
-            Ok(c) => {
-                *guard = c;
-                return Ok(());
+        match e2e_tools::ManagedChild::spawn("mock-restart", mock_bin, &args, log, &[]) {
+            Ok(mut c) => {
+                match wait_mock_ready(&mut c, bind, std::time::Duration::from_secs(3)).await {
+                    Ok(()) => {
+                        *guard = c;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let _ = c.kill9();
+                        let _ = c.try_wait().await;
+                        eprintln!(
+                            "[rb-matrix] mock rebind not ready (attempt {attempt}): {e}, retry in 1s"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
             }
-            Err(_) => {
-                eprintln!("[rb-matrix] mock rebind busy (attempt {attempt}), retry in 1s");
+            Err(e) => {
+                eprintln!("[rb-matrix] mock spawn failed (attempt {attempt}): {e}, retry in 1s");
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         }
     }
     anyhow::bail!("mock rebind failed after retries: {bind}")
+}
+
+/// 清理矩阵 seed 写入的部署与回退目标并 bump routing（成功/失败退出均调用）。
+fn cleanup_rb_seed(pg: &e2e_envs::postgres::PostgresInstance, run_root: &Path) {
+    let cleanup_sql = r#"DELETE FROM boom_model_rollback_target WHERE model_name IN ('rb-a','rb-a2');
+DELETE FROM boom_model_deployment WHERE model_name IN ('rb-a','rb-b','rb-a2');
+INSERT INTO boom_config_revision (category, revision) VALUES ('routing', 1) ON CONFLICT (category) DO UPDATE SET revision = boom_config_revision.revision + 1;"#;
+    let cleanup_path = run_root.join("configs").join("rb-cleanup.sql");
+    if let Err(e) = std::fs::write(&cleanup_path, cleanup_sql)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| pg.psql_file(&cleanup_path))
+    {
+        eprintln!("[rb-matrix] cleanup_rb_seed 失败: {e}");
+    } else {
+        println!("[rb-matrix] rb seed 已清理（部署/目标行删除 + routing bump）");
+    }
 }
 
 async fn run_rollback_matrix(
@@ -1128,22 +1197,45 @@ async fn run_rollback_matrix(
     //    mock-hung（常挂 60s TTFT，rb-a2 的后端）。
     let mc_port = e2e_envs::ports::alloc_tcp();
     let mh_port = e2e_envs::ports::alloc_tcp();
+    let mc_bind = format!("127.0.0.1:{mc_port}");
+    let mh_bind = format!("127.0.0.1:{mh_port}");
     let mc_log = run_root.join("logs").join("mock-c.log");
     let mh_log = run_root.join("logs").join("mock-hung.log");
-    let mock_c: std::sync::Arc<tokio::sync::Mutex<e2e_tools::ManagedChild>> = std::sync::Arc::new(
-        tokio::sync::Mutex::new(
-            e2e_tools::ManagedChild::spawn("mock-c", mock_bin_str, &["--bind", &format!("127.0.0.1:{mc_port}"), "--min-chars", "64", "--max-chars", "64"], &mc_log, &[])?,
-        ),
-    );
-    let mut mock_hung = e2e_tools::ManagedChild::spawn(
+    let mut mc_child = e2e_tools::ManagedChild::spawn(
+        "mock-c",
+        mock_bin_str,
+        &["--bind", &mc_bind, "--min-chars", "64", "--max-chars", "64"],
+        &mc_log,
+        &[],
+    )?;
+    wait_mock_ready(&mut mc_child, &mc_bind, std::time::Duration::from_secs(5)).await?;
+    let mock_c: std::sync::Arc<tokio::sync::Mutex<e2e_tools::ManagedChild>> =
+        std::sync::Arc::new(tokio::sync::Mutex::new(mc_child));
+
+    let mut mh_child = e2e_tools::ManagedChild::spawn(
         "mock-hung",
         mock_bin_str,
-        &["--bind", &format!("127.0.0.1:{mh_port}"), "--min-chars", "64", "--max-chars", "64", "--ttft-ms", "60000", "--response-delay-ms", "60000"],
+        &[
+            "--bind",
+            &mh_bind,
+            "--min-chars",
+            "64",
+            "--max-chars",
+            "64",
+            "--ttft-ms",
+            "60000",
+            "--response-delay-ms",
+            "60000",
+        ],
         &mh_log,
         &[],
     )?;
-    let mock_c_base = format!("http://127.0.0.1:{mc_port}");
-    let hung_base = format!("http://127.0.0.1:{mh_port}");
+    wait_mock_ready(&mut mh_child, &mh_bind, std::time::Duration::from_secs(5)).await?;
+    let mock_hung: std::sync::Arc<tokio::sync::Mutex<e2e_tools::ManagedChild>> =
+        std::sync::Arc::new(tokio::sync::Mutex::new(mh_child));
+
+    let mock_c_base = format!("http://{mc_bind}");
+    let hung_base = format!("http://{mh_bind}");
     println!("[rb-matrix] 专用 mock：mock-c={mock_c_base}（rb-a 后端，可 kill）、mock-hung={hung_base}（常挂 60s）");
 
     // 1. seed：rb-a→mock-c(实例c)、rb-b→主mock(实例d)、rb-a2→mock-hung(实例e, timeout=3s)
@@ -1167,6 +1259,53 @@ INSERT INTO boom_config_revision (category, revision) VALUES ('routing', 1) ON C
     pg.psql_file(&seed_path)?;
     println!("[rb-matrix] rb-a/rb-b/rb-a2 + 回退目标已 seed，routing 已 bump");
 
+    let run_res = run_rollback_matrix_phases(
+        cmd,
+        run_root,
+        gw_port,
+        master_key,
+        mock_bin_str,
+        &main_mock,
+        &mock_c_base,
+        &hung_base,
+        &mc_log,
+        &mh_log,
+        &mock_c,
+        &mock_hung,
+    )
+    .await;
+
+    // 无论矩阵成功或中途出错均清理专用 mock 与 rb seed 行，防止保留环境中健康探测对死端口持续告警。
+    {
+        let mut g = mock_hung.lock().await;
+        let _ = g.kill9();
+        let _ = g.try_wait().await;
+    }
+    {
+        let mut g = mock_c.lock().await;
+        let _ = g.kill9();
+        let _ = g.try_wait().await;
+    }
+    cleanup_rb_seed(pg, run_root);
+
+    run_res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_rollback_matrix_phases(
+    cmd: &StressArgs,
+    run_root: &Path,
+    gw_port: u16,
+    master_key: &str,
+    mock_bin_str: &str,
+    main_mock: &str,
+    mock_c_base: &str,
+    hung_base: &str,
+    mc_log: &Path,
+    mh_log: &Path,
+    mock_c: &std::sync::Arc<tokio::sync::Mutex<e2e_tools::ManagedChild>>,
+    mock_hung: &std::sync::Arc<tokio::sync::Mutex<e2e_tools::ManagedChild>>,
+) -> anyhow::Result<()> {
     let admin = e2e_tools::AdminClient::login(&format!("http://127.0.0.1:{gw_port}"), master_key).await?;
     // 红线 3：poll 对账直到三个模型在网关的模型列表可见（watcher 5s 轮询
     // + 对账耗时；超时 = 3×interval + 余量 = 20s），不做固定 sleep 赌 SLA。
@@ -1200,7 +1339,6 @@ INSERT INTO boom_config_revision (category, revision) VALUES ('routing', 1) ON C
     println!("[rb-matrix] 模型对账完成（rb-a/rb-b/rb-a2 已在路由视图）");
     let phase_secs = parse_stress_duration(&cmd.phase_duration)?;
     let bench_bin = cmd.bench.to_str().unwrap_or("bench-client");
-    let mc_log_arc = mc_log.clone();
 
     let mut report = String::from("| 相位 | 模型 | sent | ok | 5xx | QPS | p50ms | p99ms | Δtrig | Δs1ok | Δs2ok | Δs1err | Δs2err | 预期 |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     println!("[rb-matrix] 开始：{} 相位 × {}（合计 ~{} 分钟）", RB_PHASES.len(), cmd.phase_duration, (RB_PHASES.len() as u64) * phase_secs / 60);
@@ -1209,19 +1347,21 @@ INSERT INTO boom_config_revision (category, revision) VALUES ('routing', 1) ON C
         let pre = rb_stats(&admin).await?;
         // 相位全程注入
         for inst in phase.inject {
-            let base = mock_base_for(inst, &main_mock, &mock_c_base, &hung_base);
+            let base = mock_base_for(inst, main_mock, mock_c_base, hung_base);
             e2e_tools::AdminClient::inject_fail(&base, inst, 1_000_000, 500, "rb-matrix-500").await?;
         }
-        // 时间线动作执行器
+        // 时间线动作执行器（短 phase_duration 自动按比例缩放；按 arg 精确路由 mock_c / mock_hung）
         let timeline_handles: Vec<_> = phase.timeline.iter().map(|(off, action, arg)| {
-            let off = *off;
+            let off = scale_timeline_offset(*off, phase_secs);
             let action = *action;
             let arg = *arg;
-            let main_mock = main_mock.clone();
-            let mock_c_base = mock_c_base.clone();
-            let hung_base = hung_base.clone();
-            let mc_log = mc_log_arc.clone();
+            let main_mock = main_mock.to_string();
+            let mock_c_base = mock_c_base.to_string();
+            let hung_base = hung_base.to_string();
+            let mc_log = mc_log.to_path_buf();
+            let mh_log = mh_log.to_path_buf();
             let mock_c_ref = mock_c.clone();
+            let mock_hung_ref = mock_hung.clone();
             let mock_bin_str = mock_bin_str.to_string();
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(off)).await;
@@ -1239,13 +1379,19 @@ INSERT INTO boom_config_revision (category, revision) VALUES ('routing', 1) ON C
                         let _ = e2e_tools::AdminClient::inject_fail(&base, arg, 0, 500, "").await;
                     }
                     "kill_mock" => {
-                        let mut g = mock_c_ref.lock().await;
+                        let target = if arg == "hung" { &mock_hung_ref } else { &mock_c_ref };
+                        let mut g = target.lock().await;
                         let _ = g.kill9();
                         let _ = g.try_wait().await;
                     }
                     "start_mock" => {
-                        let bind = format!("127.0.0.1:{}", mock_c_base.rsplit(':').next().unwrap_or("0"));
-                        let _ = restart_mock(&mock_c_ref, &mc_log, &bind, &mock_bin_str).await;
+                        if arg == "hung" {
+                            let bind = format!("127.0.0.1:{}", hung_base.rsplit(':').next().unwrap_or("0"));
+                            let _ = restart_mock(&mock_hung_ref, &mh_log, &bind, &mock_bin_str, &["--ttft-ms", "60000", "--response-delay-ms", "60000"]).await;
+                        } else {
+                            let bind = format!("127.0.0.1:{}", mock_c_base.rsplit(':').next().unwrap_or("0"));
+                            let _ = restart_mock(&mock_c_ref, &mc_log, &bind, &mock_bin_str, &[]).await;
+                        }
                     }
                     _ => {}
                 }
@@ -1269,15 +1415,22 @@ INSERT INTO boom_config_revision (category, revision) VALUES ('routing', 1) ON C
         let arg_refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
         let log = run_root.join("logs").join(format!("bench-{}.log", phase.name));
         let mut child = e2e_tools::ManagedChild::spawn(phase.name, bench_bin, &arg_refs, &log, &[])?;
-        wait_bench(&mut child, phase_secs).await?;
+        let bench_res = wait_bench(&mut child, phase_secs).await;
         for h in timeline_handles {
             let _ = h.await;
         }
-        // 相位收尾清注
+        // 相位收尾清注：覆盖静态 inject 与 timeline 内注入过的全部实例。
         for inst in phase.inject {
-            let base = mock_base_for(inst, &main_mock, &mock_c_base, &hung_base);
+            let base = mock_base_for(inst, main_mock, mock_c_base, hung_base);
             let _ = e2e_tools::AdminClient::inject_fail(&base, inst, 0, 500, "").await;
         }
+        for &(_, action, arg) in phase.timeline {
+            if matches!(action, "inject" | "inject401") {
+                let base = mock_base_for(arg, main_mock, mock_c_base, hung_base);
+                let _ = e2e_tools::AdminClient::inject_fail(&base, arg, 0, 500, "").await;
+            }
+        }
+        bench_res?;
         let post = rb_stats(&admin).await?;
         let d = |a: i64, b: i64| b - a;
 
@@ -1310,22 +1463,42 @@ INSERT INTO boom_config_revision (category, revision) VALUES ('routing', 1) ON C
         );
     }
 
-    let _ = mock_hung.kill9();
-    let _ = mock_hung.try_wait().await;
-    let _ = mock_c.lock().await.kill9();
-    // 现场清理：删除 rb seed 行（部署 + 回退目标）。专用 mock 已杀，若留着
-    // rb-a/rb-a2 行，网关健康探测（本模式注入的 5s 检查节仍开着）会对死
-    // 端口连败 → auto-disable 告警噪音 + auto_disabled 脏状态。
-    let cleanup_sql = r#"DELETE FROM boom_model_rollback_target WHERE model_name IN ('rb-a','rb-a2');
-DELETE FROM boom_model_deployment WHERE model_name IN ('rb-a','rb-b','rb-a2');
-INSERT INTO boom_config_revision (category, revision) VALUES ('routing', 1) ON CONFLICT (category) DO UPDATE SET revision = boom_config_revision.revision + 1;"#;
-    let cleanup_path = run_root.join("configs").join("rb-cleanup.sql");
-    std::fs::write(&cleanup_path, cleanup_sql)?;
-    pg.psql_file(&cleanup_path)?;
-    println!("[rb-matrix] rb seed 已清理（部署/目标行删除 + routing bump）");
-
     let report_path = run_root.join("report-rb-matrix.md");
     std::fs::write(&report_path, format!("# 回退链场景矩阵压测\n\n负载：concurrent={} × {}B × {} × {} 相位\n\n{report}\n", cmd.concurrency, cmd.prompt_bytes, cmd.phase_duration, RB_PHASES.len()))?;
     println!("[rb-matrix] 报告: {}", report_path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontmatter_accepts_lf_and_crlf() {
+        let lf = "---\nid: RB-001\nstatus: automated\n---\nbody\n";
+        let crlf = "---\r\nid: RB-001\r\nstatus: automated\r\n---\r\nbody\r\n";
+        let fm_lf = frontmatter(lf).expect("LF frontmatter");
+        let fm_crlf = frontmatter(crlf).expect("CRLF frontmatter");
+        assert_eq!(fm_lf, fm_crlf);
+        assert_eq!(yaml_str(&fm_crlf, "id").as_deref(), Some("RB-001"));
+        assert_eq!(yaml_str(&fm_crlf, "status").as_deref(), Some("automated"));
+    }
+
+    #[test]
+    fn scale_timeline_offset_preserves_default_and_scales_short_phase() {
+        assert_eq!(scale_timeline_offset(15, 75), 15);
+        assert_eq!(scale_timeline_offset(50, 75), 50);
+        // 30s 短相位：15s -> 6s, 50s -> 20s，均落在相位窗口内
+        assert_eq!(scale_timeline_offset(15, 30), 6);
+        assert_eq!(scale_timeline_offset(50, 30), 20);
+        assert!(scale_timeline_offset(50, 10) < 10);
+    }
+
+    #[test]
+    fn parse_stress_duration_units() {
+        assert_eq!(parse_stress_duration("75s").unwrap(), 75);
+        assert_eq!(parse_stress_duration("2m").unwrap(), 120);
+        assert_eq!(parse_stress_duration("1h").unwrap(), 3600);
+        assert!(parse_stress_duration("10d").is_err());
+    }
 }
