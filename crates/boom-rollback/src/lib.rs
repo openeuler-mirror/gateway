@@ -1,43 +1,51 @@
-//! Rollback — standalone crate (docs/rollback-design.md §4).
+//! Rollback — standalone crate (docs/rollback-design.md §4; refactored
+//! 2026-12-14 "attempt unified entry").
 //!
 //! Submodules:
 //! - [`decision`]: error-class dispatch, per-class candidate sets, unified
 //!   best-first selection, stage2 context capability gate. Pure — no side
-//!   effects.
-//! - [`attempt`]: two-hop retry orchestration (stage1 same-model → stage2
-//!   cross-model target; guard swap + verbatim re-call per hop, outcome
-//!   packaging). Takes a [`attempt::RollbackCtx`] for router, flow control,
-//!   stats, and patterns — no boom-main dependency.
+//!   effects. (Unchanged by the refactor.)
+//! - [`plan`]: the PLANNER — pure "what next" decision after a failed hop
+//!   (stage1 candidate construction, stage2 target/permission/capability
+//!   gates). Emits observable events via callback; no async, no provider
+//!   calls, no flow control, no health calls.
 //! - [`finalize`]: 502→400 passthrough conversion.
+//!
+//! The retry LOOP (guard swap, header rebind, verbatim re-call, outcome
+//! packaging) moved to boom-main's `dispatch::attempt()` — the single
+//! execution entry that calls a provider, reports health at the
+//! call-result moment (Err → report the hop's deployment, Ok → reset
+//! the serving deployment), and asks [`plan::decide`] for the next hop.
+//! stage1/stage2 are now data produced by the planner, not code paths
+//! in this crate. This crate holds no `boom-flowcontrol` dependency.
 //!
 //! The identifier and the `RollbackStats` counters live in
 //! `boom-core/src/context_error.rs` — the leaf crate, so boom-dashboard
-//! can read them without depending on this crate or boom-main. The handler
-//! glue (rb_fail! macros, setup, bookkeeping) stays in boom-main's
-//! `routes.rs` where it has access to handler-local state.
+//! can read them without depending on this crate or boom-main. The
+//! handler glue stays in boom-main (`routes.rs` / `dispatch.rs`) where
+//! it has access to handler-local state.
 //!
-//! Retry semantics (design U3): at most TWO sequential hops, no recursion.
-//! Each hop re-sends the request VERBATIM. Client-transparent (admission
+//! Retry semantics (design U3, preserved by construction): at most TWO
+//! sequential hops — `plan::decide` never answers Next at hop 2. Each
+//! hop re-sends the request VERBATIM. Client-transparent (admission
 //! errors precede any SSE byte).
 
-pub mod attempt;
 pub mod decision;
 pub mod finalize;
+pub mod plan;
 
-pub use attempt::{
-    attempt_rollback_call, attempt_rollback_stream, RollbackCtx, RollbackHop, RollbackOutcome,
-};
 pub use decision::{
     chain_capable, select_best, stage2_gate, stage_candidates, ErrorClass, ErrorDispatch,
     FallbackStage, RollbackRoute, Stage2Gate,
 };
 pub use finalize::finalize_error;
+pub use plan::{decide, Hop, HopRoute, Plan, PlanCtx, PlanEvent};
 
 // Re-export for callers that reference the stats via this crate.
 pub use boom_core::context_error::RollbackStats;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use async_trait::async_trait;
     use boom_core::error::GatewayError;
@@ -47,10 +55,11 @@ mod tests {
     use boom_routing::Router;
     use std::sync::Arc;
 
-    /// Identity-only provider with rollback surface fields.
-    struct FakeProvider {
-        dep: &'static str,
-        max_ctx: Option<u64>,
+    /// Identity-only provider with rollback surface fields. pub(crate) so
+    /// submodule tests (plan.rs) can build planner inputs.
+    pub(crate) struct FakeProvider {
+        pub dep: &'static str,
+        pub max_ctx: Option<u64>,
     }
 
     #[async_trait]

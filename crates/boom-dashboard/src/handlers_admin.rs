@@ -3102,6 +3102,19 @@ pub struct CreateDeploymentRequest {
     /// Cost metadata (input/cached/output cost per million tokens).
     #[serde(default)]
     pub model_info: Option<serde_json::Value>,
+    /// Model-level visibility (`boom_model_config`): "normal" (default) |
+    /// "public" | "private". Sent by the create form's visibility
+    /// selector; persists ONLY when non-normal — absent/normal keeps the
+    /// "no config row = default" contract for existing models (RB-010
+    /// fix 2026-12-15: the field used to be silently dropped by serde,
+    /// so a model created as private was actually Normal — the stage2
+    /// permission gate could never fire).
+    #[serde(default)]
+    pub visibility: Option<String>,
+    /// Team ACL — meaningful (and required) only for
+    /// visibility="private".
+    #[serde(default)]
+    pub allowed_teams: Option<Vec<String>>,
 }
 
 /// One row-level update in a batch commit. The deployment fields arrive
@@ -3937,9 +3950,15 @@ pub async fn list_logs(
         .into_iter()
         .take(per_page as usize)
         .map(|r| {
+            // Fix A (2026-12-14): the Model column follows the SERVING
+            // model — `model_name` carries the rollback target on a stage2
+            // rescue (previously the column kept the source model while the
+            // deployment half already pointed at the target pool, a
+            // self-contradictory cell). Fall back to `model` for pre-fix rows.
+            let base_model = r.model_name.clone().unwrap_or_else(|| r.model.clone());
             let display_model = match &r.deployment_id {
-                Some(did) if !did.is_empty() => format!("{}:{}", r.model, did),
-                _ => r.model.clone(),
+                Some(did) if !did.is_empty() => format!("{}:{}", base_model, did),
+                _ => base_model,
             };
             json!({
                 "request_id": r.request_id,

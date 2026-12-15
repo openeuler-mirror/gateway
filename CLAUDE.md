@@ -42,7 +42,7 @@ boom-core ← boom-auth, boom-provider, boom-config, boom-limiter, boom-audit, b
 boom-db ← boom-auth, boom-limiter, boom-audit, boom-routing, boom-state, boom-stressmon, boom-gatekeeper, boom-responses, boom-dashboard, boom-main（DB 对接层）
 boom-state ← boom-gatekeeper, boom-dashboard, boom-limiter, boom-routing, boom-audit, boom-main（第二机制叶子）
 boom-otlp ← boom-promptlog, boom-trace, boom-main（第三机制叶子）
-boom-routing → boom-core, boom-config（ctxaware/flowcontrol 的接线归 boom-main/boom-rollback/boom-dashboard）
+boom-routing → boom-core, boom-config（ctxaware/flowcontrol 的接线归 boom-main/boom-dashboard；boom-rollback 2026-12-14 起为纯决策库，无 flowcontrol 接线）
 boom-main → 依赖所有 boom-* 模块（组装层）
 boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依赖 boom-provider, boom-config）
 ```
@@ -51,7 +51,7 @@ boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依
 - **boom-core 是唯一的业务/机制叶子之外的存在**——所有功能模块只依赖 boom-core，不互相依赖。
 - **boom-state 是第二机制叶子**（只依赖 boom-db）：跨实例机制原语——实例心跳注册表 + 配置 revision 广播。机制 only、无业务语义；功能 crate 可依赖它收发信号，业务反应归各模块（见 §12）。
 - **boom-otlp 是第三机制叶子**（只依赖 boom-core）：OTLP/HTTP 共享传输——reqwest 客户端 + 重试（3 次指数退避驱动 Offline）+ Online/Offline 状态机 + 配置热更（ArcSwap，无客户端重建）+ 统一 Resource（service.instance.id）+ ping。两渠道各持一个 transport（状态机独立老化）；**丢数据语义归调用方**——traces 渠道失败 requeue、logs 渠道从段存储重读，transport 本身不缓存。信号语义（Span/LogRecord 转换、攒批、游标）归各信号 crate。
-- **boom-main 是唯一的根**。它负责组装所有模块、管理生命周期、处理路由。其他模块之间不直接通信。
+- **boom-main 是唯一的根**。它负责组装所有模块、管理生命周期、处理路由。其他模块之间不直接通信。boom-main 为 lib+bin 双 target（lib 暴露 dispatch/state/routes 等模块——dt-test 经 lib 驱动统一入口做覆盖率；bin 仍是 boom-gateway）。
 - **boom-dashboard 不依赖 boom-provider 和 boom-config**。Dashboard 需要操作模型/配置时，通过 AdminCommand channel 异步通知 boom-main 处理。
 - **boom-trace 是 leaf crate**（与 boom-stressmon 同款），只依赖 boom-core + boom-otlp（otlp feature，机制叶子不算横向依赖）。`TraceApi` trait 定义在 boom-core（§5 trait-over-concrete-type 模式），让 boom-dashboard 用 `Arc<dyn TraceApi>` 消费而不依赖本 crate。
 
@@ -66,7 +66,7 @@ boom-dashboard → boom-core, boom-limiter, boom-routing, boom-audit（禁止依
 | boom-provider | 构建 Provider 实例（OpenAI/Anthropic/Bedrock 等） | 不做密钥校验、不做计费 |
 | boom-limiter | 滑动窗口限流、并发控制、PlanStore、配额增量同步协议（§12） | 不感知 Provider |
 | boom-routing | DeploymentStore、AliasStore、调度策略 | 不实现上游 HTTP 协议；只调用 `Provider` trait |
-| boom-rollback | 两级回退链执行（stage1 同模型 → stage2 跨模型；候选分桶/能力门/记忆跟随衔接），依赖 boom-core/routing/flowcontrol | 不持有 AppState；handler 胶水（rb_fail!/rb_rebind! 宏）留在 boom-main |
+| boom-rollback | 回退 PLANNER（纯决策：池能力门/错误分类/候选分桶/stage1 无候选落穿 stage2/stage2 能力门/权限门），事件经回调外发；执行编排（流控/调用/健康入账/递归）在 boom-main dispatch.rs 的 attempt 统一入口 | 无 async、无 provider 调用、无流控（不依赖 boom-flowcontrol）、无健康调用；不持有 AppState；handler 侧只剩 rb_terminal! 纯上报宏（零健康调用）|
 | boom-gatekeeper | 客户端拦截（client blocklist 规则匹配 + enabled 开关，DB 权威） | 不做密钥校验、不做路由 |
 | boom-audit | 请求日志读写 + 分区/老化对账器（boom_request_log 表，`retention.rs`：探测→迁移→补齐→回收，北京时间日历日基准；双形状 DDL——PostgreSQL 原生（ATTACH）与 openGauss/GaussDB 内核（内联首分区+EXCHANGE+pg_partition），能力探测实测择路） | 不做路由决策 |
 | boom-trace | 请求级 trace 链路 + 延迟分布（in-memory 直方图、慢请求 ring buffer、OTLP traces 导出） | 不写 DB 表（持久化归 boom-audit）、不记 prompt 内容（归 boom-promptlog）、不做路由决策 |

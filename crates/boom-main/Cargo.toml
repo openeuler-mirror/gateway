@@ -3,6 +3,10 @@ name = "boom-main"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+name = "boom_main"
+path = "src/lib.rs"
+
 [[bin]]
 name = "boom-gateway"
 path = "src/main.rs"

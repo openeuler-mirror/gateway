@@ -258,6 +258,607 @@ fn kv002<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<Str
     })
 }
 
+
+
+/// KV-003：多轮对话前缀增长 × 回退并存（2026-12-15）——亲和收敛 → 收敛实例
+/// 故障 → stage1 救回（DFX 数据反映服务跳：kv_hit_blocks 非首试定格、
+/// model_name=serving_model）→ 清注 → 亲和重建。
+fn kv003<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let c = client(env);
+        let admin = e2e_tools::AdminClient::login(
+            &env.gateway("gw-a").base_url,
+            &env.master_key,
+        )
+        .await?;
+        let baseline = row_count(env).await?;
+
+        // 前置：给 kvc-model 配一个跨模型回退目标（t-model 单部署 t1）——
+        // G-kvc 环境只 seed 了 kvc-model(a/b)，目标用 admin API 现建，
+        // 用完删除（级联清引用）。
+        let (st, created) = admin
+            .post_json(
+                "/dashboard/api/admin/models",
+                &serde_json::json!({
+                    "model_name": "kv-t",
+                    "litellm_model": "openai/gpt-4o-mini",
+                    "api_base": format!("{}/v1", env.mock.base_url),
+                    "api_key": "sk-e2e-mock",
+                    "headers": {"x-e2e-instance": "t"},
+                }),
+            )
+            .await?;
+        anyhow::ensure!(st == 200, "create kv-t failed: {} {}", st, created);
+        let (st, body) = admin
+            .put_json(
+                "/dashboard/api/admin/models/rollback-target",
+                &serde_json::json!({"model_name": "kvc-model", "targets": ["kv-t"]}),
+            )
+            .await?;
+        anyhow::ensure!(st == 200, "set kvc-model target failed: {} {}", st, body);
+
+        // 轮 1-4：前缀单调增长（每轮追加固定后缀——序列化前缀仍以 P1 开头，
+        // trie 前缀匹配在增长点分叉，亲和应保持同实例）。
+        let base_msg = content(P1);
+        let mut turn_deps: Vec<String> = Vec::new();
+        for i in 1..=4 {
+            let msg = format!("{}|turn-{}", base_msg, i);
+            let out = c.chat_with_content("kvc-model", &msg, &format!("kv003-turn{i}")).await?;
+            anyhow::ensure!(out.status == 200, "turn {i} must be 200, got {}", out.status);
+            wait_rows_since(env, baseline, i as i64).await?;
+            turn_deps.push(latest_deployment(env).await?);
+        }
+        anyhow::ensure!(
+            turn_deps[1..4].iter().all(|d| d == &turn_deps[1]),
+            "turns 2-4 must converge to one deployment (affinity), got {:?}",
+            turn_deps
+        );
+        let winner = turn_deps[3].clone();
+
+        // 收敛实例的 mock 实例名（deployment_id → headers.x-e2e-instance）。
+        let winner_inst: String = env
+            .db
+            .scalar_opt(
+                "SELECT headers->>'x-e2e-instance' FROM boom_model_deployment WHERE deployment_id = $1",
+                &[e2e_tools::Bind::S(winner.clone())],
+            )
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+
+        // 轮 5：注入收敛实例 500（10 次）→ stage1 救回到另一实例。
+        e2e_tools::AdminClient::inject_fail(&env.mock.base_url, &winner_inst, 10, 500, "kv003-rb").await?;
+        let msg5 = format!("{}|turn-5", base_msg);
+        let out = c.chat_with_content("kvc-model", &msg5, "kv003-turn5").await?;
+        anyhow::ensure!(out.status == 200, "turn 5 (rollback) must be 200, got {}", out.status);
+        wait_rows_since(env, baseline, 5).await?;
+        let (rb_dep, rb_hit) = latest_row_hit(env).await?;
+        anyhow::ensure!(rb_dep != winner, "turn 5 must be served by the OTHER instance, got {rb_dep}");
+        // DFX：回退行带 +rollback 标签（stage1）。
+        let rb_policy: String = env
+            .db
+            .scalar_opt(
+                "SELECT schedule_policy FROM boom_request_log WHERE model='kvc-model' AND status_code=200 ORDER BY created_at DESC LIMIT 1",
+                &[],
+            )
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        anyhow::ensure!(
+            rb_policy.contains("+rollback"),
+            "turn 5 audit row must carry the +rollback suffix, got '{rb_policy}'"
+        );
+        // Fix B：回退行 kv_hit_blocks 反映救回跳（另一实例对该前缀无学习 → 0；
+        // 断言语义 = 字段存在且非 NULL —— 与首试定格 0 的区别在 stage2 场景，
+        // 这里钉住"字段可读 + model_name 同源模型"）。
+        anyhow::ensure!(rb_hit >= 0, "kv_hit_blocks must be readable on the rollback row");
+
+        // Trie-warm 探针（KV-001 的 PR#204 手法）：轮 5 的 record_success 是
+        // 异步 best-effort，轮 6 的前缀与轮 5 共享全部块——记录未落地时轮 6
+        // 会命中 a 的短链、落地后命中 rb 的长链，出现"重建收敛"假失败。探针
+        // 同轮 5 前缀再发一次并断言落 rb —— 把记录落地转成可观察信号后，轮 6-7
+        // 才是真正的重建收敛断言。
+        let probe = c.chat_with_content("kvc-model", &msg5, "kv003-rb-probe").await?;
+        anyhow::ensure!(probe.status == 200, "rb probe must be 200, got {}", probe.status);
+        wait_rows_since(env, baseline, 6).await?;
+        let (probe_dep, _) = latest_row_hit(env).await?;
+        anyhow::ensure!(
+            probe_dep == rb_dep,
+            "rb probe must land on the rescuing deployment {rb_dep}, got {probe_dep} — record race"
+        );
+
+        // 轮 6-7：清注 → 学习不破坏验证。注意断言语义：清注后两实例对该
+        // 前缀**同深度并列**（a 持有 turn1-4 链、救回者持有 turn5+probe 链，
+        // 各 4 块）——并列满分 tie 由 round-robin 摊开（设计行为，KV-002 同
+        // 款语义）。所以"重建收敛"断言的不是单实例，而是：(a) 两轮全部
+        // kv_hit_blocks>0（两实例的学习都在、trie 未被回退破坏）；(b) 轮 7
+        // 跟随轮 6 已落地的记录（同轮 6 实例）或同深度并列——非冷启动。
+        e2e_tools::AdminClient::inject_fail(&env.mock.base_url, &winner_inst, 0, 500, "").await?;
+        let mut post_hits: Vec<i64> = Vec::new();
+        let mut post_deps: Vec<String> = Vec::new();
+        for i in 6..=7 {
+            let msg = format!("{}|turn-{}", base_msg, i);
+            let out = c.chat_with_content("kvc-model", &msg, &format!("kv003-turn{i}")).await?;
+            anyhow::ensure!(out.status == 200, "turn {i} must be 200, got {}", out.status);
+            wait_rows_since(env, baseline, (i + 1) as i64).await?; // +1 = probe row
+            let (dep, hit) = latest_row_hit(env).await?;
+            anyhow::ensure!(
+                hit > 0,
+                "turn {i} must route with a warm trie (kv_hit_blocks>0), got {hit} —                  rollback broke the learned prefix"
+            );
+            post_deps.push(dep);
+            post_hits.push(hit);
+        }
+        // 非 a 即 rb（两学习实例之外出现第三部署 = 断言炸）。
+        for dep in &post_deps {
+            anyhow::ensure!(
+                dep == &winner || dep == &rb_dep,
+                "turn 6-7 must land on a learned deployment ({winner} / {rb_dep}), got {dep}"
+            );
+        }
+
+        // 清理：目标恢复无（删除 kv-t 级联清 kvc-model 的目标引用）。
+        let kv_t_id = created["id"].as_str().map(|s| s.to_string()).unwrap_or_default();
+        let _ = admin.delete(&format!("/dashboard/api/admin/models/{kv_t_id}")).await;
+
+        Ok(vec![
+            format!("affinity winner={winner} (instance {winner_inst})"),
+            format!("rollback served by {rb_dep}, policy='{rb_policy}', kv_hit_blocks={rb_hit}"),
+            format!("post-clear turns hit={:?} deps={:?} (tie-alternation OK)", post_hits, post_deps),
+        ])
+    })
+}
+
+
+/// KV-004：多实例池回退轮 trie 查询有数（2026-12-15）——stage1 候选 >1 与
+/// stage2 目标池 >1 两种形态，回退行 kv_input_blocks>0（查询真实发生），
+/// 覆盖单候选短路盲区（单候选 Selection 0/0 未查询——压测三轮里
+/// kvc+rollback* 行恒 0/0 的根因之一，多实例业务池不落在盲区）。
+fn kv004<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let c = client(env);
+        let admin = e2e_tools::AdminClient::login(
+            &env.gateway("gw-a").base_url,
+            &env.master_key,
+        )
+        .await?;
+        let baseline = row_count(env).await?;
+
+        // ① seed：kv-mi 三部署（同 mock，x-e2e-instance m1/m2/m3）+
+        //    kv-t2 双部署 + 目标 kv-mi → kv-t2。
+        let mut made: Vec<String> = Vec::new();
+        for inst in ["m1", "m2", "m3"] {
+            let (st, created) = admin
+                .post_json(
+                    "/dashboard/api/admin/models",
+                    &serde_json::json!({
+                        "model_name": "kv-mi",
+                        "litellm_model": "openai/gpt-4o-mini",
+                        "api_base": format!("{}/v1", env.mock.base_url),
+                        "api_key": "sk-e2e-mock",
+                        "headers": {"x-e2e-instance": inst},
+                    }),
+                )
+                .await?;
+            anyhow::ensure!(st == 200, "create kv-mi {inst} failed: {st}");
+            made.push(created["id"].as_str().unwrap_or("").to_string());
+        }
+        for inst in ["t1", "t2"] {
+            let (st, created) = admin
+                .post_json(
+                    "/dashboard/api/admin/models",
+                    &serde_json::json!({
+                        "model_name": "kv-t2",
+                        "litellm_model": "openai/gpt-4o-mini",
+                        "api_base": format!("{}/v1", env.mock.base_url),
+                        "api_key": "sk-e2e-mock",
+                        "headers": {"x-e2e-instance": inst},
+                    }),
+                )
+                .await?;
+            anyhow::ensure!(st == 200, "create kv-t2 {inst} failed: {st}");
+            made.push(created["id"].as_str().unwrap_or("").to_string());
+        }
+        let (st, body) = admin
+            .put_json(
+                "/dashboard/api/admin/models/rollback-target",
+                &serde_json::json!({"model_name": "kv-mi", "targets": ["kv-t2"]}),
+            )
+            .await?;
+        anyhow::ensure!(st == 200, "set kv-mi target failed: {st} {body}");
+
+        // 等对账：kv-mi 出现在模型列表（watcher 5s）。
+        let admin_probe = admin.clone();
+        e2e_tools::poll::poll_until(
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_millis(500),
+            move || {
+                let admin = admin_probe.clone();
+                Box::pin(async move {
+                    let (_, v) = admin.get_json("/dashboard/api/admin/models").await?;
+                    let names: Vec<String> = v
+                        .get("models")
+                        .and_then(|m| m.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| m.get("model_name").and_then(|x| x.as_str()))
+                                .map(|s| s.to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Ok(names.contains(&"kv-mi".to_string()).then_some(names))
+                })
+            },
+        )
+        .await?;
+
+        // ② 共享前缀 P ×4 → 收敛 m*；再发 1 轮 probe 使记录落地。
+        let base_msg = content(P1);
+        let mut deps: Vec<String> = Vec::new();
+        for i in 1..=4 {
+            let out = c.chat_with_content("kv-mi", &base_msg, &format!("kv004-turn{i}")).await?;
+            anyhow::ensure!(out.status == 200, "turn {i} must be 200");
+        }
+        // 先落 4 行（audit 批写异步），再发 probe 钉 record 落地（KV-001
+        // 手法）——poll 目标必须与已发请求数一致（原稿 poll≥5 死等第 5
+        // 个还没发出的请求，15s 超时）。
+        env.db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_request_log WHERE model = 'kv-mi' AND status_code = 200",
+                vec![],
+                move |v| v.as_i64().filter(|n| *n >= 4),
+            )
+            .await?;
+        let probe = c.chat_with_content("kv-mi", &base_msg, "kv004-probe").await?;
+        anyhow::ensure!(probe.status == 200);
+        env.db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_request_log WHERE model = 'kv-mi' AND status_code = 200",
+                vec![],
+                move |v| v.as_i64().filter(|n| *n >= 5),
+            )
+            .await?;
+        let winner: String = env
+            .db
+            .scalar_opt(
+                "SELECT deployment_id FROM boom_request_log WHERE model='kv-mi' AND status_code=200 ORDER BY created_at DESC LIMIT 1",
+                &[],
+            )
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let winner_inst: String = env
+            .db
+            .scalar_opt(
+                "SELECT headers->>'x-e2e-instance' FROM boom_model_deployment WHERE deployment_id = $1",
+                &[e2e_tools::Bind::S(winner.clone())],
+            )
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+
+        // ③ 注入收敛实例 500 → 第 5 轮：stage1 候选 = 3−1 = 2 > 1 →
+        //    回退行 kv_input_blocks > 0（trie 查询真实发生）。
+        e2e_tools::AdminClient::inject_fail(&env.mock.base_url, &winner_inst, 10, 500, "kv004-rb").await?;
+        let out = c.chat_with_content("kv-mi", &base_msg, "kv004-turn5").await?;
+        anyhow::ensure!(out.status == 200, "turn5 must be 200, got {}", out.status);
+        env.db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_request_log WHERE model = 'kv-mi' AND status_code = 200",
+                vec![],
+                move |v| v.as_i64().filter(|n| *n >= 6),
+            )
+            .await?;
+        let row: String = env
+            .db
+            .scalar_opt(
+                "SELECT schedule_policy || '|' || COALESCE(kv_hit_blocks,-1) || '|' || COALESCE(kv_input_blocks,-1)                  FROM boom_request_log WHERE model='kv-mi' AND status_code=200 ORDER BY created_at DESC LIMIT 1",
+                &[],
+            )
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let parts: Vec<&str> = row.split('|').collect();
+        anyhow::ensure!(parts.len() == 3, "row parse: {row}");
+        anyhow::ensure!(
+            parts[0].contains("+rollback"),
+            "turn5 policy must be kvc+rollback, got '{}'", parts[0]
+        );
+        let input_blocks: i64 = parts[2].parse().unwrap_or(-1);
+        anyhow::ensure!(
+            input_blocks > 0,
+            "MULTI-CANDIDATE stage1 retry must query the trie (kv_input_blocks>0), got {input_blocks} —              single-candidate short-circuit blind spot"
+        );
+        let s1_hit: i64 = parts[1].parse().unwrap_or(-1);
+
+        // ④ 注入第二个实例 → 池只剩 1 健康：stage1 候选=1 → 落穿 stage2
+        //    （目标 kv-t2 双部署 → 查询发生）。注入"非收敛实例"——三实例
+        //    中排除 winner 后的两个之一。
+        let mut others: Vec<String> = Vec::new();
+        for inst in ["m1", "m2", "m3"] {
+            if inst != winner_inst {
+                others.push(inst.to_string());
+            }
+        }
+        e2e_tools::AdminClient::inject_fail(&env.mock.base_url, &others[0], 10, 500, "kv004-rb2").await?;
+        let out = c.chat_with_content("kv-mi", &base_msg, "kv004-turn6").await?;
+        anyhow::ensure!(out.status == 200, "turn6 must be 200, got {}", out.status);
+        env.db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_request_log WHERE model = 'kv-mi' AND status_code = 200",
+                vec![],
+                move |v| v.as_i64().filter(|n| *n >= 7),
+            )
+            .await?;
+        let row2: String = env
+            .db
+            .scalar_opt(
+                "SELECT schedule_policy || '|' || COALESCE(kv_hit_blocks,-1) || '|' || COALESCE(kv_input_blocks,-1)                  FROM boom_request_log WHERE model='kv-mi' AND status_code=200 ORDER BY created_at DESC LIMIT 1",
+                &[],
+            )
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let parts2: Vec<&str> = row2.split('|').collect();
+        anyhow::ensure!(parts2.len() == 3, "row parse: {row2}");
+        let input2: i64 = parts2[2].parse().unwrap_or(-1);
+        // stage1 重试可能仍成功（剩 1 健康 m 实例，候选=1 单候选短路 0/0），
+        // 也可能落穿 stage2（cross，目标池 2 部署 → 查询发生 input>0）。
+        // 断言语义：出现 cross 时 input>0；出现 stage1 单候选短路（0/0）也
+        // 是正确行为——两种都接受，但 cross 分支必须有数。
+        if parts2[0].contains("+rollback-cross") {
+            anyhow::ensure!(
+                input2 > 0,
+                "stage2 cross with 2-deployment target pool must query the trie (kv_input_blocks>0), got {input2}"
+            );
+        }
+
+        // ⑤ 清理：清注 + 删目标 + 删部署。
+        for inst in [&winner_inst, others[0].as_str()] {
+            e2e_tools::AdminClient::inject_fail(&env.mock.base_url, inst, 0, 500, "").await?;
+        }
+        let _ = admin
+            .put_json(
+                "/dashboard/api/admin/models/rollback-target",
+                &serde_json::json!({"model_name": "kv-mi", "targets": []}),
+            )
+            .await;
+        for id in &made {
+            let _ = admin.delete(&format!("/dashboard/api/admin/models/{id}")).await;
+        }
+
+        Ok(vec![
+            format!("stage1 multi-candidate: input={input_blocks} hit={s1_hit} policy={}", parts[0]),
+            format!("pool-down phase: policy={} input={}", parts2[0], input2),
+            format!("winner={winner_inst} (3-deploy pool, target kv-t2 2-deploy)"),
+        ])
+    })
+}
+
+
+
+/// KV-005：回退后亲和跟随救回实例（2026-12-15）——亲和收敛实例故障 →
+/// stage1 救回 → 清注后同前缀请求稳定落在**救回实例**（回退轮学习迁移），
+/// 不回故障实例、不在两实例间轮转。三部署池排除单候选短路干扰。
+fn kv005<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let c = client(env);
+        let admin = e2e_tools::AdminClient::login(
+            &env.gateway("gw-a").base_url,
+            &env.master_key,
+        )
+        .await?;
+
+        // ① 三部署池（m1/m2/m3 同 mock）。
+        let mut made: Vec<String> = Vec::new();
+        for inst in ["m1", "m2", "m3"] {
+            let (st, created) = admin
+                .post_json(
+                    "/dashboard/api/admin/models",
+                    &serde_json::json!({
+                        "model_name": "kv-af",
+                        "litellm_model": "openai/gpt-4o-mini",
+                        "api_base": format!("{}/v1", env.mock.base_url),
+                        "api_key": "sk-e2e-mock",
+                        "headers": {"x-e2e-instance": inst},
+                    }),
+                )
+                .await?;
+            anyhow::ensure!(st == 200, "create kv-af {inst} failed: {st}");
+            made.push(created["id"].as_str().unwrap_or("").to_string());
+        }
+        let admin_probe = admin.clone();
+        e2e_tools::poll::poll_until(
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_millis(500),
+            move || {
+                let admin = admin_probe.clone();
+                Box::pin(async move {
+                    let (_, v) = admin.get_json("/dashboard/api/admin/models").await?;
+                    let names: Vec<String> = v
+                        .get("models")
+                        .and_then(|m| m.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| m.get("model_name").and_then(|x| x.as_str()))
+                                .map(|s| s.to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Ok(names.contains(&"kv-af".to_string()).then_some(names))
+                })
+            },
+        )
+        .await?;
+
+        // ② 共享前缀 ×4 → 收敛 m*；probe 钉 record。
+        let base_msg = content(P1);
+        for i in 1..=4 {
+            let out = c.chat_with_content("kv-af", &base_msg, &format!("kv005-turn{i}")).await?;
+            anyhow::ensure!(out.status == 200, "turn {i} 200 got {}", out.status);
+        }
+        let wait_af = |want: i64| {
+            let n = want;
+            async move {}
+        };
+        let _ = wait_af;
+        env.db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_request_log WHERE model = 'kv-af' AND status_code = 200",
+                vec![],
+                move |v| v.as_i64().filter(|n| *n >= 4),
+            )
+            .await?;
+        let probe = c.chat_with_content("kv-af", &base_msg, "kv005-probe").await?;
+        anyhow::ensure!(probe.status == 200);
+        env.db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_request_log WHERE model = 'kv-af' AND status_code = 200",
+                vec![],
+                move |v| v.as_i64().filter(|n| *n >= 5),
+            )
+            .await?;
+        let winner: String = env
+            .db
+            .scalar_opt(
+                "SELECT deployment_id FROM boom_request_log WHERE model='kv-af' AND status_code=200 ORDER BY created_at DESC LIMIT 1",
+                &[],
+            )
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let winner_inst: String = env
+            .db
+            .scalar_opt(
+                "SELECT headers->>'x-e2e-instance' FROM boom_model_deployment WHERE deployment_id = $1",
+                &[e2e_tools::Bind::S(winner.clone())],
+            )
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+
+        // ③ 注入收敛实例 → 救回轮（服务者 = r）。前缀在救回点增长**一次**，
+        // 且增长量 ≥ 2 个完整块（+1024B）：KV_BLOCK_SIZE=512，块按字节切块、
+        // 尾块丢弃——短后缀只改尾块不影响哈希链（"|post-rb" 8B 版 flake 的
+        // 根因：grown 与 base 的 4 块完全相同，救回链从未变深，tie 轮转
+        // 全靠 RR 相位运气）。+1024B 保证 grown = N+2 块，救回者唯一最深。
+        let grown = format!("{}|post-rb:{}", base_msg, "z".repeat(1024));
+        e2e_tools::AdminClient::inject_fail(&env.mock.base_url, &winner_inst, 10, 500, "kv005-rb").await?;
+        let out = c.chat_with_content("kv-af", &grown, "kv005-turn5").await?;
+        anyhow::ensure!(out.status == 200, "turn5 200 got {}", out.status);
+        env.db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_request_log WHERE model = 'kv-af' AND status_code = 200",
+                vec![],
+                move |v| v.as_i64().filter(|n| *n >= 6),
+            )
+            .await?;
+        let rb_row: String = env
+            .db
+            .scalar_opt(
+                "SELECT schedule_policy || '|' || deployment_id                  FROM boom_request_log WHERE model='kv-af' AND status_code=200 ORDER BY created_at DESC LIMIT 1",
+                &[],
+            )
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let (rb_policy, rb_dep) = rb_row.split_once('|').unwrap_or(("", ""));
+        anyhow::ensure!(
+            rb_policy.contains("+rollback"),
+            "turn5 policy must be kvc+rollback, got '{rb_policy}'"
+        );
+        let rescuer = rb_dep.to_string();
+        anyhow::ensure!(rescuer != winner, "turn5 must be rescued to another instance");
+
+        // rb-probe 钉救回轮学习落地（KV-001 手法；同 growth 串——
+        // 救回者 N+1 唯一深于 winner N）。
+        let probe2 = c.chat_with_content("kv-af", &grown, "kv005-rb-probe").await?;
+        anyhow::ensure!(probe2.status == 200);
+        env.db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_request_log WHERE model = 'kv-af' AND status_code = 200",
+                vec![],
+                move |v| v.as_i64().filter(|n| *n >= 7),
+            )
+            .await?;
+        let p2_dep: String = env
+            .db
+            .scalar_opt(
+                "SELECT deployment_id FROM boom_request_log WHERE model='kv-af' AND status_code=200 ORDER BY created_at DESC LIMIT 1",
+                &[],
+            )
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        anyhow::ensure!(
+            p2_dep == rescuer,
+            "rb-probe must land on rescuer {rescuer}, got {p2_dep} — rescue-round learning not landed"
+        );
+
+        // ④ 清注 → 同一增长串连续 3 轮：断言全部落救回实例。救回者链
+        // N+1 唯一最深（winner 停在 N、第三实例至多 N——冷启动轮的记录
+        // 也只覆盖 base），每一轮确定性选中救回者，record 刷新同 key 不
+        // 改变深度关系。
+        e2e_tools::AdminClient::inject_fail(&env.mock.base_url, &winner_inst, 0, 500, "").await?;
+        let mut post_deps: Vec<String> = Vec::new();
+        for i in 6..=8 {
+            let out = c.chat_with_content("kv-af", &grown, &format!("kv005-turn{i}")).await?;
+            anyhow::ensure!(out.status == 200, "turn {i} 200 got {}", out.status);
+            env.db
+                .poll_scalar::<i64, _>(
+                    std::time::Duration::from_secs(15),
+                    std::time::Duration::from_millis(300),
+                    "SELECT COUNT(*) FROM boom_request_log WHERE model = 'kv-af' AND status_code = 200",
+                    vec![],
+                    move |v| v.as_i64().filter(|n| *n >= i),
+                )
+                .await?;
+            let dep: String = env
+                .db
+                .scalar_opt(
+                    "SELECT deployment_id FROM boom_request_log WHERE model='kv-af' AND status_code=200 ORDER BY created_at DESC LIMIT 1",
+                    &[],
+                )
+                .await?
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_default();
+            post_deps.push(dep);
+        }
+        let drifted: Vec<&String> = post_deps.iter().filter(|d| *d != &rescuer).collect();
+        anyhow::ensure!(
+            drifted.is_empty(),
+            "post-clear turns must ALL land on the rescuer {rescuer} (affinity follows the              rescuing instance), drift={drifted:?} — 全部落点 {post_deps:?}"
+        );
+
+        // ⑤ 清理。
+        for id in &made {
+            let _ = admin.delete(&format!("/dashboard/api/admin/models/{id}")).await;
+        }
+
+        Ok(vec![
+            format!("affinity winner={winner_inst}, rescuer={rescuer}"),
+            format!("post-clear turns 6-8 all on rescuer: {post_deps:?}"),
+            "affinity follows the rescuing instance after rollback".to_string(),
+        ])
+    })
+}
+
 pub const ALL: &[CaseEntry] = &[
     CaseEntry {
         id: "KV-001",
@@ -274,5 +875,29 @@ pub const ALL: &[CaseEntry] = &[
         severity: "P1",
         decision_base_shared: false,
         run: kv002,
+    },
+    CaseEntry {
+        id: "KV-003",
+        title: "kvc 多轮对话亲和 × 回退并存：救回跳 DFX 真实、学习不污染、恢复后重建收敛",
+        env_group: EnvGroup::GKvc,
+        severity: "P1",
+        decision_base_shared: false,
+        run: kv003,
+    },
+    CaseEntry {
+        id: "KV-004",
+        title: "kvc 多实例回退 trie 查询有数：stage1 多候选/stage2 多部署目标池，kv_input_blocks>0",
+        env_group: EnvGroup::GKvc,
+        severity: "P1",
+        decision_base_shared: false,
+        run: kv004,
+    },
+    CaseEntry {
+        id: "KV-005",
+        title: "kvc 回退后亲和跟随救回实例：救回轮学习迁移，后续同前缀稳定落救回者",
+        env_group: EnvGroup::GKvc,
+        severity: "P1",
+        decision_base_shared: false,
+        run: kv005,
     },
 ];

@@ -1,6 +1,6 @@
 use crate::extractor::{CachedJson, RequiredAuth};
 use crate::request_log::{
-    log_error, log_error_with_queue_wait, log_error_with_usage, log_request, RequestLog,
+    log_error, log_error_with_usage, log_request, RequestLog,
 };
 use crate::state::AppState;
 use axum::extract::{ConnectInfo, Path, State};
@@ -20,7 +20,7 @@ use boom_core::responses::{
 use boom_core::types::*;
 use boom_core::GatewayError;
 use boom_ctxaware::AgentStatsTracker;
-use boom_flowcontrol::{FlowControlError, FlowControlledStream};
+use boom_flowcontrol::FlowControlledStream;
 use boom_limiter::{
     decimal_to_micros, micros_to_decimal, ConcurrencyGuard, CumulativeKind, GuardedStream,
     PlanStore, QuotaScope, RateLimitPlan,
@@ -363,119 +363,6 @@ pub(crate) fn extract_user_tags(
         tags[slot] = Some(joined);
     }
     tags
-}
-
-/// Acquire flow control guard for a deployment.
-/// Returns Ok(Some(guard)) if acquired, Ok(None) if no slot (pass-through),
-/// or Err with appropriate error reply.
-///
-/// `out_queue_wait_ms` receives the queue wait duration on every path:
-/// `Some(ms)` for the Timeout error branch (the only path where the
-/// request actually queued and waited), `None` for pass-through and
-/// ContextExceeded (request never entered the queue). The caller
-/// inspects this to populate `RequestLog.queue_wait_ms` on the success
-/// path — `Err(Timeout)` returns before `out_queue_wait_ms` is read, but
-/// the value is written here so the audit log on the timeout error path
-/// captures the actual wait instead of dropping it.
-async fn acquire_fc_guard<E>(
-    state: &AppState,
-    deployment_id: &str,
-    context_chars: u64,
-    timeout: std::time::Duration,
-    is_vip: bool,
-    key_alias: Option<String>,
-    fc_key_hash: Option<String>,
-    fc_model: Option<String>,
-    api_path: &str,
-    identity: &boom_core::types::AuthIdentity,
-    model: &str,
-    is_stream: bool,
-    start: Instant,
-    request_id: &str,
-    client_ip: Option<String>,
-    user_tags: UserTags,
-    trace_guard: &mut Option<TraceGuard>,
-    err_wrap: impl Fn(GatewayError, bool) -> E,
-) -> Result<Option<boom_flowcontrol::FlowControlGuard>, E> {
-    match state
-        .flow_controller
-        .acquire(
-            deployment_id,
-            context_chars,
-            timeout,
-            is_vip,
-            key_alias,
-            fc_key_hash,
-            fc_model,
-        )
-        .await
-    {
-        Ok(g) => Ok(Some(g)),
-        Err(FlowControlError::Timeout {
-            waiters, waited, ..
-        }) => {
-            let queue_wait_ms = Some(waited.as_millis().min(i32::MAX as u128) as i32);
-            let e = GatewayError::FlowControlQueueTimeout {
-                deployment_id: deployment_id.to_string(),
-                waiters,
-                message: format!(
-                    "Deployment '{}' flow control queue timeout — too many concurrent requests",
-                    deployment_id
-                ),
-            };
-            mark_trace_error(trace_guard, &e);
-            log_error_with_queue_wait(
-                state,
-                identity,
-                model,
-                api_path,
-                is_stream,
-                start,
-                &e,
-                Some(request_id.to_string()),
-                Some(deployment_id.to_string()),
-                None,
-                client_ip,
-                user_tags,
-                queue_wait_ms,
-            );
-            Err(err_wrap(e, is_stream))
-        }
-        Err(FlowControlError::NoSlot) => Ok(None),
-        Err(FlowControlError::ContextExceeded {
-            deployment_id: _,
-            context_chars,
-            max_context,
-        }) => {
-            let e = GatewayError::RateLimitExceeded {
-                retry_after_secs: None,
-                message: format!(
-                    "Request context ({} chars) exceeds deployment max_context limit ({} chars)",
-                    context_chars, max_context
-                ),
-                limit_type: "flow_control_context",
-                scope: None,
-                scope_id: None,
-                plan_name: None,
-            };
-            mark_trace_error(trace_guard, &e);
-            log_error(
-                state,
-                identity,
-                model,
-                api_path,
-                is_stream,
-                start,
-                &e,
-                Some(request_id.to_string()),
-                Some(deployment_id.to_string()),
-                None,
-                client_ip,
-                user_tags,
-            );
-            Err(err_wrap(e, is_stream))
-        }
-    }
 }
 
 fn new_request_id() -> String {
@@ -1159,7 +1046,7 @@ fn rb_success_bookkeeping(
     schedule_policy: &mut Option<String>,
     rollback_from: &Option<String>,
     rollback_stage: Option<&boom_rollback::FallbackStage>,
-    rollback_hops: &[boom_rollback::RollbackHop],
+    rollback_hops: &[crate::dispatch::ExecutedHop],
     rb_capable: bool,
     kv_hit_blocks: Option<i64>,
     trace_guard: Option<&boom_trace::TraceGuard>,
@@ -1195,10 +1082,11 @@ fn rb_success_bookkeeping(
                 .iter()
                 .map(|h| {
                     format!(
-                        "{}:{}→{}",
+                        "{}:{}→{} ({}ms)",
                         h.stage.label(),
                         h.from.as_deref().unwrap_or("-"),
-                        h.to.as_deref().unwrap_or("-")
+                        h.to.as_deref().unwrap_or("-"),
+                        h.ms
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1449,13 +1337,15 @@ async fn chat_completions_inner(
         )
         .await;
 
+    // inflight_model / kv_hit_blocks / kv_input_blocks are rebound to the
+    // SERVING hop on a successful retry (Fix A + Fix B, 2026-12-14).
     let (
         provider,
         deployment_id,
-        inflight_model,
+        mut inflight_model,
         schedule_policy,
-        kv_hit_blocks,
-        kv_input_blocks,
+        mut kv_hit_blocks,
+        mut kv_input_blocks,
         trie_blocks,
         trie_max_blocks,
         request_bytes,
@@ -1524,44 +1414,12 @@ async fn chat_completions_inner(
     };
     let routing_ms = route_start.elapsed().as_millis() as u64;
 
-    // 3.5. Flow control — queue if per-deployment limits exceeded.
+    // 3.5. Flow control — the acquire moved INTO dispatch::attempt (the
+    // unified entry owns the whole call lifecycle). Queue-wait DFX now
+    // comes back on the outcome (`ok.queue_wait_ms`), bound after the
+    // call; `None` = deployment had no flow control slot (pass-through).
     let is_vip = is_vip_key(&identity.metadata);
-    let fc_guard = if let Some(ref did) = deployment_id {
-        acquire_fc_guard(
-            &state,
-            did,
-            input_chars as u64,
-            std::time::Duration::from_secs(
-                inner
-                    .config
-                    .router_settings
-                    .flow_control_queue_timeout_secs(),
-            ),
-            is_vip,
-            identity.key_alias.clone(),
-            Some(identity.key_hash.clone()),
-            Some(inflight_model.clone()),
-            api_path,
-            identity,
-            &model,
-            is_stream,
-            start,
-            &request_id,
-            Some(client_ip.clone()),
-            user_tags.clone(),
-            &mut trace_guard,
-            GatewayErrorReply,
-        )
-        .await?
-    } else {
-        None
-    };
-    // Snapshot queue wait by reference before the guard moves into a
-    // stream wrapper (or gets dropped at handler return on the non-stream
-    // path). `None` = deployment had no flow control slot (pass-through).
-    let queue_wait_ms: Option<i32> = fc_guard
-        .as_ref()
-        .map(|g| g.wait_duration().as_millis().min(i32::MAX as u128) as i32);
+    let mut queue_wait_ms: Option<i32> = None;
 
     // Stamp trace attributes that the issue requires: request.id (always),
     // time_in_queue (from fc_guard), user.id (extracted from tracestate
@@ -1581,13 +1439,8 @@ async fn chat_completions_inner(
             &inflight_model,
         );
         g.set_routing_duration_ms(routing_ms);
-        if let Some(qw) = queue_wait_ms {
-            g.set_attribute(
-                "boom-gateway.time_in_queue",
-                SpanAttributeValue::Int(qw as i64),
-            );
-            g.set_queue_wait_ms(qw as u64);
-        }
+        // time_in_queue is stamped after attempt() returns — the acquire
+        // lives inside the unified entry (post-outcome block below).
         if let Some(w3c) = w3c_ctx.as_ref() {
             if let Some(uid) = w3c.tracestate_value("opencode_user_id") {
                 g.set_attribute("boom-gateway.user.id", SpanAttributeValue::String(uid));
@@ -1673,47 +1526,89 @@ async fn chat_completions_inner(
     // site; never serialized).
     req.raw_capture = prompt_log_raw_capture.clone();
 
-    // 4. Route to provider (streaming or non-streaming).
-    // ── Rollback setup (docs/rollback-design.md §4): identities rebind on
-    // a successful retry. The success path pays two cheap lookups
-    // (rollback_targets_of + capability arithmetic) and ZERO body copies —
-    // the request is passed by reference to the first call and the chain
-    // borrows it again on the error path (PR #184 review: the old
-    // per-request clone was the feature's only steady-state cost).
-    // Permission filtering moved INTO the chain (stage2, at trigger time). ──
+    // 4. Route to provider — the dispatch::attempt unified entry.
+    // ── docs/rollback-design.md §4 (refactor 2026-12-14): attempt()
+    // owns the whole call lifecycle for every hop — flow-control acquire
+    // (first + swaps), provider call (verbatim / header-rebound clone),
+    // HEALTH AT THE CALL-RESULT MOMENT (Err → report the hop's
+    // deployment BEFORE any recovery decision; Ok → reset the serving
+    // deployment), stats terminals, and the planner consult
+    // (boom-rollback is now a PURE decision library — no provider
+    // calls, no flow control, no health). The handler's success path
+    // carries zero body copies; each fired retry pays one clone for the
+    // header rebind inside the entry. Inert pools are NOT branched here:
+    // the planner answers Stop with zero events, matching the old
+    // never-entered-chain semantics. ──
     let rb_patterns = inner.config.router_settings.rollback.effective_patterns();
-    let rb_route = boom_rollback::RollbackRoute {
-        model: &resolved_model,
-        key_hash: Some(&identity.key_hash),
-        input_chars: input_chars as u64,
-        prepared: &prepared,
-        candidates: candidates.as_deref().unwrap_or(&[]),
-    };
     let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
-    let rb_capable =
-        boom_rollback::chain_capable(rb_route.candidates.len(), !rb_targets_all.is_empty());
+    let rb_capable = boom_rollback::chain_capable(
+        candidates.as_deref().unwrap_or(&[]).len(),
+        !rb_targets_all.is_empty(),
+    );
+    let rb_perm_gate = rb_permission_gate(&state, identity, &resolved_model);
+    let dispatch_args = crate::dispatch::AttemptArgs {
+        state: &state,
+        first: boom_rollback::Hop {
+            provider: provider.clone(),
+            deployment_id: deployment_id.clone(),
+            model: resolved_model.clone(),
+            stage: boom_rollback::FallbackStage::Same,
+        },
+        first_kv_hit_blocks: kv_hit_blocks.unwrap_or_default() as u64,
+        first_kv_input_blocks: kv_input_blocks.unwrap_or_default() as u64,
+        candidates: candidates.as_deref().unwrap_or(&[]),
+        patterns: &rb_patterns,
+        target_models: &rb_targets_all,
+        perm_gate: Some(&rb_perm_gate),
+        prepared: &prepared,
+        fc_timeout: std::time::Duration::from_secs(
+            inner
+                .config
+                .router_settings
+                .flow_control_queue_timeout_secs(),
+        ),
+        is_vip,
+        key_alias: identity.key_alias.clone(),
+        key_hash: Some(identity.key_hash.clone()),
+        input_chars: input_chars as u64,
+        call: if is_stream {
+            crate::dispatch::call_stream
+        } else {
+            crate::dispatch::call_chat
+        },
+        req: &req,
+        call_ctx: Some(provider_context.clone()),
+        on_upstream_start: Some(std::sync::Arc::new({
+            // nit #8: stamp AFTER the FC acquire (inside dispatch), so
+            // upstream duration excludes the queue wait. Direct registry
+            // call (TraceGuard is not Clone; the registry IS shared).
+            let trace = state.trace.clone();
+            let rid = request_id.clone();
+            move || {
+                trace.note_upstream_started(
+                    &rid,
+                    chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64,
+                );
+            }
+        })),
+    };
+    // Identity locals, rebound to the SERVING hop on a successful retry.
     let mut provider = provider;
     let mut deployment_id = deployment_id;
-    let mut fc_guard = fc_guard;
+    let mut fc_guard: Option<boom_flowcontrol::FlowControlGuard> = None;
     let mut schedule_policy = schedule_policy;
     let mut rollback_from: Option<String> = None;
     let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
-    let mut rollback_hops: Vec<boom_rollback::RollbackHop> = Vec::new();
+    let mut rollback_hops: Vec<crate::dispatch::ExecutedHop> = Vec::new();
     let mut rollback_serving_model: String = resolved_model.clone();
-    let rb_perm_gate = rb_permission_gate(&state, identity, &resolved_model);
-    let rb_ctx = boom_rollback::RollbackCtx {
-        router: &state.router,
-        flow_controller: &state.flow_controller,
-        stats: &state.rollback_stats,
-        patterns: rb_patterns,
-        fc_queue_timeout_secs: inner
-            .config
-            .router_settings
-            .flow_control_queue_timeout_secs(),
-        perm_gate: Some(&rb_perm_gate),
-    };
-    macro_rules! rb_fail {
-        ($err:expr, $stream:expr, $inert:expr) => {{
+    // Err terminal — PURE reporting: finalize (400 passthrough),
+    // partial-usage settle, audit + prompt-log writes. NO health call:
+    // every failed hop was already reported inside attempt() at its
+    // call-result moment (the old rb_fail! macro's health call is
+    // deliberately gone — the absorbed-failure blind spot it left on
+    // rescued requests was the refactor's reason to exist).
+    macro_rules! rb_terminal {
+        ($err:expr, $stream:expr) => {{
             // Finalize FIRST so the audit row records the client-visible status
             // (400 passthrough for context errors), not the masked 502.
             let rb_final = boom_rollback::finalize_error(
@@ -1722,7 +1617,7 @@ async fn chat_completions_inner(
                 Some(&state.rollback_stats),
                 Some(&resolved_model),
                 deployment_id.as_deref(),
-                $inert,
+                !rb_capable,
             );
             let partial_usage = provider_billing.actual_usage();
             settle_partial_provider_accounting(&mut plan_charge, &provider_billing);
@@ -1740,7 +1635,7 @@ async fn chat_completions_inner(
                 Some(client_ip.clone()),
                 user_tags.clone(),
                 partial_usage.as_ref(),
-                None,
+                queue_wait_ms,
                 schedule_policy.clone(),
             );
             write_prompt_log_error(
@@ -1761,90 +1656,61 @@ async fn chat_completions_inner(
                 start,
                 trace_guard.as_mut(),
             );
-            crate::health_monitor::record_request_failure(&state, &deployment_id, &rb_final);
             return Err(GatewayErrorReply(rb_final, $stream));
-        }};
-    }
-    // Retried/NoRetry 重绑定(流/非流两路共用):回退成功 → 身份重绑到
-    // 实际服务的部署;任何失败走 rb_fail!(宏卫生:定义于 handler 内,
-    // 引用的都是此时已声明的局部)。
-    macro_rules! rb_rebind {
-        ($outcome:expr, $orig:expr, $stream:expr) => {{
-            match ($outcome) {
-                boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream, false),
-                boom_rollback::RollbackOutcome::Retried {
-                    result,
-                    provider: p2,
-                    deployment_id: d2,
-                    fc_guard: g2,
-                    from_deployment_id,
-                    stage: rb_hop_stage,
-                    hops: rb_hop_list,
-                    serving_model: rb_serving_model,
-                } => {
-                    provider = p2;
-                    deployment_id = d2;
-                    fc_guard = g2;
-                    rollback_from = from_deployment_id;
-                    rollback_stage = Some(rb_hop_stage);
-                    rollback_hops = rb_hop_list;
-                    rollback_serving_model = rb_serving_model;
-                    match result {
-                        Ok(s) => s,
-                        Err(e2) => rb_fail!(e2, $stream, false),
-                    }
-                }
-            }
         }};
     }
 
     if is_stream {
-        if let Some(g) = trace_guard.as_ref() {
-            g.note_upstream_start();
-        }
-        let stream = if rb_capable {
-            // Capable pool: first call rides a clone; the original request is
-            // reserved verbatim for the potential retry (the feature's only
-            // steady-state cost — paid per request on rollback-capable
-            // pools, never on inert pools).
-            match provider
-                .chat_stream_with_context(&req, provider_context.clone())
-                .await
-            {
-                Ok(s) => s,
-                Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_stream(
-                        &rb_ctx,
-                        &e,
-                        &req,
-                        Some(provider_context),
-                        provider.clone(),
-                        deployment_id.clone(),
-                        fc_guard.take(),
-                        is_vip,
-                        identity.key_alias.clone(),
-                        &rb_route,
-                        &rb_targets_all
-                    )
-                    .await,
-                    e,
-                    true
-                ),
-            }
-        } else {
-            // Inert pool (single instance, no target): zero rollback cost,
-            // zero counters — the chain never runs (design §3.3).
-            match provider
-                .chat_stream_with_context(&req, provider_context)
-                .await
-            {
-                Ok(s) => s,
-                Err(e) => rb_fail!(e, true, true),
+        // note_upstream_start fires inside dispatch (post-FC-acquire —
+        // nit #8: keep the queue wait OUT of upstream duration).
+        // The unified entry: first attempt + any retry hops (health /
+        // stats / planner inside). One Box<AttemptValue> per request —
+        // downcast back to the concrete stream here.
+        let outcome = crate::dispatch::attempt(&dispatch_args).await;
+        let ok = match outcome {
+            Ok(ok) => ok,
+            Err(err) => {
+                queue_wait_ms = err.queue_wait_ms.map(|v| v.min(i32::MAX as u32) as i32);
+                // Error-row attribution (review nit #7): bind the LAST
+                // failed hop's deployment — the old rb_rebind! rebound
+                // identity before the terminal logged, so the row pointed
+                // at the hop that produced the final error. hops[0] is the
+                // deepest executed hop here (timeline is ordered).
+                deployment_id = err.hops.last().and_then(|h| h.to.clone()).or(deployment_id);
+                rb_terminal!(err.error, true)
             }
         };
+        let stream = match ok.value.0.downcast::<boom_core::types::ChatStream>() {
+            Ok(boxed) => *boxed,
+            Err(_) => unreachable!("stream flavor boxes a ChatStream"),
+        };
+        // Rebind the handler's identity locals to the SERVING hop.
+        provider = ok.provider;
+        deployment_id = ok.deployment_id;
+        fc_guard = ok.fc_guard;
+        rollback_from = ok.hops.first().and_then(|h| h.from.clone());
+        rollback_stage = if ok.retried { Some(ok.stage) } else { None };
+        rollback_hops = ok.hops;
+        rollback_serving_model = ok.serving_model.clone();
+        // Fix A (2026-12-14): model_name / inflight / request-rate follow
+        // the SERVING model — stage2 rows used to keep the source model.
+        inflight_model = ok.serving_model.clone();
+        kv_hit_blocks = Some(ok.kv_hit_blocks as i64);
+        kv_input_blocks = Some(ok.kv_input_blocks as i64);
+        queue_wait_ms = ok.queue_wait_ms.map(|v| v.min(i32::MAX as u32) as i32);
+        if let Some(g) = trace_guard.as_ref() {
+            use boom_core::trace::SpanAttributeValue;
+            if let Some(qw) = queue_wait_ms {
+                g.set_attribute("boom-gateway.time_in_queue", SpanAttributeValue::Int(qw as i64));
+                g.set_queue_wait_ms(qw as u64);
+            }
+        }
+        // The args borrow `prepared`; release before moving it into the
+        // trie record below.
+        drop(dispatch_args);
         // Provider accepted the request — commit the plan charge now.
         let _decision = plan_charge.commit();
-        crate::health_monitor::reset_request_failure(&state, &deployment_id);
+        // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
         state.kvc_orchestrator.record_success(
@@ -2055,6 +1921,12 @@ async fn chat_completions_inner(
         let response = Sse::new(sse_item_to_event(logged)).keep_alive(KeepAlive::default());
         Ok(response.into_response())
     } else {
+        // In-flight guard covers the UPSTREAM CALL window — created before
+        // attempt() per the old placement (review #2: post-attempt placement
+        // left the tracker at zero for the whole call, degrading
+        // lowest-load scheduling and the Concurrency card). It binds the
+        // FIRST deployment; a rescued request rebinds identity but the guard
+        // stays (old chain semantics — non-stream rebind kept the guard too).
         let _inflight = if let Some(ref did) = deployment_id {
             InFlightGuard::new_for_deployment(
                 state.inflight.clone(),
@@ -2065,51 +1937,57 @@ async fn chat_completions_inner(
         } else {
             InFlightGuard::new(state.inflight.clone(), &inflight_model, input_chars as u64)
         };
-        if let Some(g) = trace_guard.as_ref() {
-            g.note_upstream_start();
-        }
-        let response = if rb_capable {
-            match provider
-                .chat_with_context(&req, provider_context.clone())
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_call(
-                        &rb_ctx,
-                        &e,
-                        &req,
-                        Some(provider_context),
-                        provider.clone(),
-                        deployment_id.clone(),
-                        fc_guard.take(),
-                        is_vip,
-                        identity.key_alias.clone(),
-                        &rb_route,
-                        &rb_targets_all
-                    )
-                    .await,
-                    e,
-                    false
-                ),
-            }
-        } else {
-            // Inert pool (single instance, no target): zero rollback cost,
-            // zero counters — the chain never runs (design §3.3).
-            match provider.chat_with_context(&req, provider_context).await {
-                Ok(r) => r,
-                Err(e) => rb_fail!(e, false, true),
+        // note_upstream_start moved INTO dispatch (after the FC acquire,
+        // before the provider call — review nit #8: stamping here would
+        // have counted the FC queue wait into upstream duration).
+        // The unified entry (non-stream flavor). One Box<AttemptValue>
+        // per request — downcast back to the concrete response here.
+        let outcome = crate::dispatch::attempt(&dispatch_args).await;
+        let ok = match outcome {
+            Ok(ok) => ok,
+            Err(err) => {
+                queue_wait_ms = err.queue_wait_ms.map(|v| v.min(i32::MAX as u32) as i32);
+                deployment_id = err.hops.last().and_then(|h| h.to.clone()).or(deployment_id);
+                rb_terminal!(err.error, false)
             }
         };
+        let response = match ok.value.0.downcast::<ChatCompletionResponse>() {
+            Ok(boxed) => *boxed,
+            Err(_) => unreachable!("non-stream flavor boxes a ChatCompletionResponse"),
+        };
+        // Rebind the handler's identity locals to the SERVING hop.
+        provider = ok.provider;
+        deployment_id = ok.deployment_id;
+        fc_guard = ok.fc_guard; // released at scope end (response complete)
+        rollback_from = ok.hops.first().and_then(|h| h.from.clone());
+        rollback_stage = if ok.retried { Some(ok.stage) } else { None };
+        rollback_hops = ok.hops;
+        rollback_serving_model = ok.serving_model.clone();
+        // Fix A (2026-12-14): model_name / inflight / request-rate follow
+        // the SERVING model — stage2 rows used to keep the source model.
+        inflight_model = ok.serving_model.clone();
+        kv_hit_blocks = Some(ok.kv_hit_blocks as i64);
+        kv_input_blocks = Some(ok.kv_input_blocks as i64);
+        queue_wait_ms = ok.queue_wait_ms.map(|v| v.min(i32::MAX as u32) as i32);
+        if let Some(g) = trace_guard.as_ref() {
+            use boom_core::trace::SpanAttributeValue;
+            if let Some(qw) = queue_wait_ms {
+                g.set_attribute("boom-gateway.time_in_queue", SpanAttributeValue::Int(qw as i64));
+                g.set_queue_wait_ms(qw as u64);
+            }
+        }
         if let Some(g) = trace_guard.as_ref() {
             g.note_upstream_end();
         }
+        // The args borrow `prepared`; release before moving it into the
+        // trie record below.
+        drop(dispatch_args);
         // Provider accepted the request — commit the plan charge now.
         let _decision = plan_charge.commit();
         // Release concurrency guard now (non-streaming: response is already complete,
         // concurrency slot no longer needed once we have the full response).
         drop(plan_charge.take_concurrency_guard());
-        crate::health_monitor::reset_request_failure(&state, &deployment_id);
+        // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
         state.kvc_orchestrator.record_success(
@@ -2626,7 +2504,7 @@ pub async fn admin_delete_plan(
 
 /// POST /admin/plans/assign — assign a key to a plan.
 #[derive(serde::Deserialize)]
-pub(crate) struct AssignRequest {
+pub struct AssignRequest {
     key_hash: String,
     plan_name: String,
 }
@@ -2726,7 +2604,7 @@ fn require_master(identity: &AuthIdentity) -> Result<(), GatewayErrorReply> {
 /// converge, and this instance reloads the affected model groups (incl.
 /// the "*" wildcard) immediately. Requires DB + master key.
 #[derive(serde::Deserialize)]
-pub(crate) struct SetDeploymentEnabledRequest {
+pub struct SetDeploymentEnabledRequest {
     pub enabled: bool,
 }
 
@@ -4765,13 +4643,15 @@ pub async fn messages(
         )
         .await;
 
+    // inflight_model / kv_hit_blocks / kv_input_blocks rebind to the
+    // SERVING hop on a successful retry (Fix A + Fix B, 2026-12-14).
     let (
         provider,
         deployment_id,
-        inflight_model,
+        mut inflight_model,
         schedule_policy,
-        kv_hit_blocks,
-        kv_input_blocks,
+        mut kv_hit_blocks,
+        mut kv_input_blocks,
         trie_blocks,
         trie_max_blocks,
         request_bytes,
@@ -4840,43 +4720,9 @@ pub async fn messages(
     };
     let routing_ms = route_start.elapsed().as_millis() as u64;
 
-    // 3.5. Flow control — queue if per-deployment limits exceeded.
+    // 3.5. Flow control — the acquire moved INTO dispatch::attempt.
     let is_vip = is_vip_key(&identity.metadata);
-    let fc_guard = if let Some(ref did) = deployment_id {
-        acquire_fc_guard(
-            &state,
-            did,
-            input_chars as u64,
-            std::time::Duration::from_secs(
-                inner
-                    .config
-                    .router_settings
-                    .flow_control_queue_timeout_secs(),
-            ),
-            is_vip,
-            identity.key_alias.clone(),
-            Some(identity.key_hash.clone()),
-            Some(inflight_model.clone()),
-            "/v1/messages",
-            identity,
-            &model,
-            is_stream,
-            start,
-            &request_id,
-            Some(client_ip.clone()),
-            user_tags.clone(),
-            &mut trace_guard,
-            AnthropicErrorReply,
-        )
-        .await?
-    } else {
-        None
-    };
-    // Snapshot queue wait before the guard moves into a stream wrapper
-    // (or drops at handler return on the non-stream path).
-    let queue_wait_ms: Option<i32> = fc_guard
-        .as_ref()
-        .map(|g| g.wait_duration().as_millis().min(i32::MAX as u128) as i32);
+    let mut queue_wait_ms: Option<i32> = None;
 
     // Stamp trace attributes (request.id, time_in_queue, user.id). Mirror
     // of the chat_completions path.
@@ -4893,13 +4739,8 @@ pub async fn messages(
             &inflight_model,
         );
         g.set_routing_duration_ms(routing_ms);
-        if let Some(qw) = queue_wait_ms {
-            g.set_attribute(
-                "boom-gateway.time_in_queue",
-                SpanAttributeValue::Int(qw as i64),
-            );
-            g.set_queue_wait_ms(qw as u64);
-        }
+        // time_in_queue is stamped after attempt() returns — the acquire
+        // lives inside the unified entry (post-outcome block below).
         if let Some(w3c) = w3c_ctx.as_ref() {
             if let Some(uid) = w3c.tracestate_value("opencode_user_id") {
                 g.set_attribute("boom-gateway.user.id", SpanAttributeValue::String(uid));
@@ -4973,45 +4814,75 @@ pub async fn messages(
     // site; never serialized).
     openai_req.raw_capture = prompt_log_raw_capture.clone();
 
-    // 4. Route to provider.
-    // ── Context rollback setup (design §6; see the chat handler for the
-    // full rationale — clone reserved only on rollback-capable pools). ──
+    // 4. Route to provider — the dispatch::attempt unified entry (see
+    // the chat handler for the full contract; boom-rollback is a pure
+    // decision library, health is reported per-hop inside the entry).
     let rb_patterns = inner.config.router_settings.rollback.effective_patterns();
-    let rb_route = boom_rollback::RollbackRoute {
-        model: &resolved_model,
-        key_hash: Some(&identity.key_hash),
-        input_chars: input_chars as u64,
-        prepared: &prepared,
-        candidates: candidates.as_deref().unwrap_or(&[]),
-    };
     let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
-    // Permission filtering moved INTO the chain (stage2, at trigger time —
-    // rb_permission_gate): the success path pays no per-target
-    // check_model_access and records no counters (PR #184 review).
-    let rb_capable =
-        boom_rollback::chain_capable(rb_route.candidates.len(), !rb_targets_all.is_empty());
+    let rb_capable = boom_rollback::chain_capable(
+        candidates.as_deref().unwrap_or(&[]).len(),
+        !rb_targets_all.is_empty(),
+    );
+    let rb_perm_gate = rb_permission_gate(&state, identity, &resolved_model);
+    let dispatch_args = crate::dispatch::AttemptArgs {
+        state: &state,
+        first: boom_rollback::Hop {
+            provider: provider.clone(),
+            deployment_id: deployment_id.clone(),
+            model: resolved_model.clone(),
+            stage: boom_rollback::FallbackStage::Same,
+        },
+        first_kv_hit_blocks: kv_hit_blocks.unwrap_or_default() as u64,
+        first_kv_input_blocks: kv_input_blocks.unwrap_or_default() as u64,
+        candidates: candidates.as_deref().unwrap_or(&[]),
+        patterns: &rb_patterns,
+        target_models: &rb_targets_all,
+        perm_gate: Some(&rb_perm_gate),
+        prepared: &prepared,
+        fc_timeout: std::time::Duration::from_secs(
+            inner
+                .config
+                .router_settings
+                .flow_control_queue_timeout_secs(),
+        ),
+        is_vip,
+        key_alias: identity.key_alias.clone(),
+        key_hash: Some(identity.key_hash.clone()),
+        input_chars: input_chars as u64,
+        call: if is_stream {
+            crate::dispatch::call_stream
+        } else {
+            crate::dispatch::call_chat
+        },
+        req: &openai_req,
+        call_ctx: None,
+        on_upstream_start: Some(std::sync::Arc::new({
+            // nit #8: stamp AFTER the FC acquire (inside dispatch), so
+            // upstream duration excludes the queue wait. Direct registry
+            // call (TraceGuard is not Clone; the registry IS shared).
+            let trace = state.trace.clone();
+            let rid = request_id.clone();
+            move || {
+                trace.note_upstream_started(
+                    &rid,
+                    chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64,
+                );
+            }
+        })),
+    };
+    // Identity locals, rebound to the SERVING hop on a successful retry.
     let mut provider = provider;
     let mut deployment_id = deployment_id;
-    let mut fc_guard = fc_guard;
+    let mut fc_guard: Option<boom_flowcontrol::FlowControlGuard> = None;
     let mut schedule_policy = schedule_policy;
     let mut rollback_from: Option<String> = None;
     let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
-    let mut rollback_hops: Vec<boom_rollback::RollbackHop> = Vec::new();
+    let mut rollback_hops: Vec<crate::dispatch::ExecutedHop> = Vec::new();
     let mut rollback_serving_model: String = resolved_model.clone();
-    let rb_perm_gate = rb_permission_gate(&state, identity, &resolved_model);
-    let rb_ctx = boom_rollback::RollbackCtx {
-        router: &state.router,
-        flow_controller: &state.flow_controller,
-        stats: &state.rollback_stats,
-        patterns: rb_patterns,
-        fc_queue_timeout_secs: inner
-            .config
-            .router_settings
-            .flow_control_queue_timeout_secs(),
-        perm_gate: Some(&rb_perm_gate),
-    };
-    macro_rules! rb_fail {
-        ($err:expr, $stream:expr, $inert:expr) => {{
+    // Err terminal — PURE reporting (no rollback/health semantics: every
+    // failed hop was already reported inside attempt()).
+    macro_rules! rb_terminal {
+        ($err:expr, $stream:expr) => {{
             // Finalize FIRST so the audit row records the client-visible status.
             let rb_final = boom_rollback::finalize_error(
                 $err,
@@ -5019,7 +4890,7 @@ pub async fn messages(
                 Some(&state.rollback_stats),
                 Some(&resolved_model),
                 deployment_id.as_deref(),
-                $inert,
+                !rb_capable,
             );
             crate::request_log::log_error_with_policy(
                 &state,
@@ -5054,81 +4925,53 @@ pub async fn messages(
                 start,
                 trace_guard.as_mut(),
             );
-            crate::health_monitor::record_request_failure(&state, &deployment_id, &rb_final);
             // plan_charge drops here without commit — no quota consumed.
             return Err(AnthropicErrorReply(rb_final, $stream));
         }};
     }
-    // Retried/NoRetry 重绑定(流/非流两路共用):回退成功 → 身份重绑到
-    // 实际服务的部署;任何失败走 rb_fail!(宏卫生:定义于 handler 内,
-    // 引用的都是此时已声明的局部)。
-    macro_rules! rb_rebind {
-        ($outcome:expr, $orig:expr, $stream:expr) => {{
-            match ($outcome) {
-                boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream, false),
-                boom_rollback::RollbackOutcome::Retried {
-                    result,
-                    provider: p2,
-                    deployment_id: d2,
-                    fc_guard: g2,
-                    from_deployment_id,
-                    stage: rb_hop_stage,
-                    hops: rb_hop_list,
-                    serving_model: rb_serving_model,
-                } => {
-                    provider = p2;
-                    deployment_id = d2;
-                    fc_guard = g2;
-                    rollback_from = from_deployment_id;
-                    rollback_stage = Some(rb_hop_stage);
-                    rollback_hops = rb_hop_list;
-                    rollback_serving_model = rb_serving_model;
-                    match result {
-                        Ok(s) => s,
-                        Err(e2) => rb_fail!(e2, $stream, false),
-                    }
-                }
-            }
-        }};
-    }
-
     if is_stream {
-        if let Some(g) = trace_guard.as_ref() {
-            g.note_upstream_start();
-        }
-        let stream = if rb_capable {
-            match provider.chat_stream(&openai_req).await {
-                Ok(s) => s,
-                Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_stream(
-                        &rb_ctx,
-                        &e,
-                        &openai_req,
-                        None,
-                        provider.clone(),
-                        deployment_id.clone(),
-                        fc_guard.take(),
-                        is_vip,
-                        identity.key_alias.clone(),
-                        &rb_route,
-                        &rb_targets_all
-                    )
-                    .await,
-                    e,
-                    true
-                ),
-            }
-        } else {
-            match provider.chat_stream(&openai_req).await {
-                Ok(s) => s,
-                // Inert pool (single instance, no target): zero rollback
-                // cost, zero counters — the chain never runs (design §3.3).
-                Err(e) => rb_fail!(e, true, true),
+        // note_upstream_start fires inside dispatch (post-FC-acquire).
+        let outcome = crate::dispatch::attempt(&dispatch_args).await;
+        let ok = match outcome {
+            Ok(ok) => ok,
+            Err(err) => {
+                queue_wait_ms = err.queue_wait_ms.map(|v| v.min(i32::MAX as u32) as i32);
+                // Error-row attribution (review nit #7): bind the LAST
+                // failed hop's deployment — the old rb_rebind! rebound
+                // identity before the terminal logged, so the row pointed
+                // at the hop that produced the final error. hops[0] is the
+                // deepest executed hop here (timeline is ordered).
+                deployment_id = err.hops.last().and_then(|h| h.to.clone()).or(deployment_id);
+                rb_terminal!(err.error, true)
             }
         };
+        let stream = match ok.value.0.downcast::<boom_core::types::ChatStream>() {
+            Ok(boxed) => *boxed,
+            Err(_) => unreachable!("stream flavor boxes a ChatStream"),
+        };
+        provider = ok.provider;
+        deployment_id = ok.deployment_id;
+        fc_guard = ok.fc_guard;
+        rollback_from = ok.hops.first().and_then(|h| h.from.clone());
+        rollback_stage = if ok.retried { Some(ok.stage) } else { None };
+        rollback_hops = ok.hops;
+        rollback_serving_model = ok.serving_model.clone();
+        // Fix A: model_name / inflight / request-rate follow the SERVING model.
+        inflight_model = ok.serving_model.clone();
+        kv_hit_blocks = Some(ok.kv_hit_blocks as i64);
+        kv_input_blocks = Some(ok.kv_input_blocks as i64);
+        queue_wait_ms = ok.queue_wait_ms.map(|v| v.min(i32::MAX as u32) as i32);
+        if let Some(g) = trace_guard.as_ref() {
+            use boom_core::trace::SpanAttributeValue;
+            if let Some(qw) = queue_wait_ms {
+                g.set_attribute("boom-gateway.time_in_queue", SpanAttributeValue::Int(qw as i64));
+                g.set_queue_wait_ms(qw as u64);
+            }
+        }
+        drop(dispatch_args);
         // Provider accepted the request — commit the plan charge now.
         let _decision = plan_charge.commit();
-        crate::health_monitor::reset_request_failure(&state, &deployment_id);
+        // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
         state.kvc_orchestrator.record_success(
@@ -5327,47 +5170,48 @@ pub async fn messages(
         } else {
             InFlightGuard::new(state.inflight.clone(), &inflight_model, input_chars as u64)
         };
-        if let Some(g) = trace_guard.as_ref() {
-            g.note_upstream_start();
-        }
-        let response = if rb_capable {
-            match provider.chat(&openai_req).await {
-                Ok(r) => r,
-                Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_call(
-                        &rb_ctx,
-                        &e,
-                        &openai_req,
-                        None,
-                        provider.clone(),
-                        deployment_id.clone(),
-                        fc_guard.take(),
-                        is_vip,
-                        identity.key_alias.clone(),
-                        &rb_route,
-                        &rb_targets_all
-                    )
-                    .await,
-                    e,
-                    false
-                ),
-            }
-        } else {
-            match provider.chat(&openai_req).await {
-                Ok(r) => r,
-                // Inert pool (single instance, no target): zero rollback
-                // cost, zero counters — the chain never runs (design §3.3).
-                Err(e) => rb_fail!(e, false, true),
+        // note_upstream_start fires inside dispatch (post-FC-acquire).
+        let outcome = crate::dispatch::attempt(&dispatch_args).await;
+        let ok = match outcome {
+            Ok(ok) => ok,
+            Err(err) => {
+                queue_wait_ms = err.queue_wait_ms.map(|v| v.min(i32::MAX as u32) as i32);
+                deployment_id = err.hops.last().and_then(|h| h.to.clone()).or(deployment_id);
+                rb_terminal!(err.error, false)
             }
         };
+        let response = match ok.value.0.downcast::<ChatCompletionResponse>() {
+            Ok(boxed) => *boxed,
+            Err(_) => unreachable!("non-stream flavor boxes a ChatCompletionResponse"),
+        };
+        provider = ok.provider;
+        deployment_id = ok.deployment_id;
+        fc_guard = ok.fc_guard; // released at scope end
+        rollback_from = ok.hops.first().and_then(|h| h.from.clone());
+        rollback_stage = if ok.retried { Some(ok.stage) } else { None };
+        rollback_hops = ok.hops;
+        rollback_serving_model = ok.serving_model.clone();
+        // Fix A: model_name / inflight / request-rate follow the SERVING model.
+        inflight_model = ok.serving_model.clone();
+        kv_hit_blocks = Some(ok.kv_hit_blocks as i64);
+        kv_input_blocks = Some(ok.kv_input_blocks as i64);
+        queue_wait_ms = ok.queue_wait_ms.map(|v| v.min(i32::MAX as u32) as i32);
+        if let Some(g) = trace_guard.as_ref() {
+            use boom_core::trace::SpanAttributeValue;
+            if let Some(qw) = queue_wait_ms {
+                g.set_attribute("boom-gateway.time_in_queue", SpanAttributeValue::Int(qw as i64));
+                g.set_queue_wait_ms(qw as u64);
+            }
+        }
         if let Some(g) = trace_guard.as_ref() {
             g.note_upstream_end();
         }
+        drop(dispatch_args);
         // Provider accepted the request — commit the plan charge now.
         let _decision = plan_charge.commit();
         // Release concurrency guard now (non-streaming: response is already complete).
         drop(plan_charge.take_concurrency_guard());
-        crate::health_monitor::reset_request_failure(&state, &deployment_id);
+        // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
         state.kvc_orchestrator.record_success(
@@ -6194,13 +6038,15 @@ pub async fn responses(
         )
         .await;
 
+    // inflight_model / kv_hit_blocks / kv_input_blocks rebind to the
+    // SERVING hop on a successful retry (Fix A + Fix B, 2026-12-14).
     let (
         provider,
         deployment_id,
-        inflight_model,
+        mut inflight_model,
         schedule_policy,
-        kv_hit_blocks,
-        kv_input_blocks,
+        mut kv_hit_blocks,
+        mut kv_input_blocks,
         trie_blocks,
         trie_max_blocks,
         request_bytes,
@@ -6268,41 +6114,9 @@ pub async fn responses(
     };
     let routing_ms = route_start.elapsed().as_millis() as u64;
 
-    // 3.5. Flow control — queue if per-deployment limits exceeded.
+    // 3.5. Flow control — the acquire moved INTO dispatch::attempt.
     let is_vip = is_vip_key(&identity.metadata);
-    let fc_guard = if let Some(ref did) = deployment_id {
-        acquire_fc_guard(
-            &state,
-            did,
-            input_chars as u64,
-            std::time::Duration::from_secs(
-                inner
-                    .config
-                    .router_settings
-                    .flow_control_queue_timeout_secs(),
-            ),
-            is_vip,
-            identity.key_alias.clone(),
-            Some(identity.key_hash.clone()),
-            Some(inflight_model.clone()),
-            "/v1/responses",
-            identity,
-            &model,
-            is_stream,
-            start,
-            &request_id,
-            Some(client_ip.clone()),
-            user_tags.clone(),
-            &mut trace_guard,
-            |e, _is_stream| ResponsesErrorReply(e),
-        )
-        .await?
-    } else {
-        None
-    };
-    let queue_wait_ms: Option<i32> = fc_guard
-        .as_ref()
-        .map(|g| g.wait_duration().as_millis().min(i32::MAX as u128) as i32);
+    let mut queue_wait_ms: Option<i32> = None;
 
     if let Some(g) = trace_guard.as_ref() {
         use boom_core::trace::SpanAttributeValue;
@@ -6317,13 +6131,8 @@ pub async fn responses(
             &inflight_model,
         );
         g.set_routing_duration_ms(routing_ms);
-        if let Some(qw) = queue_wait_ms {
-            g.set_attribute(
-                "boom-gateway.time_in_queue",
-                SpanAttributeValue::Int(qw as i64),
-            );
-            g.set_queue_wait_ms(qw as u64);
-        }
+        // time_in_queue is stamped after attempt() returns — the acquire
+        // lives inside the unified entry (post-outcome block below).
         if let Some(w3c) = w3c_ctx.as_ref() {
             if let Some(uid) = w3c.tracestate_value("opencode_user_id") {
                 g.set_attribute("boom-gateway.user.id", SpanAttributeValue::String(uid));
@@ -6454,49 +6263,84 @@ pub async fn responses(
         });
     }
 
-    // 4. Route to provider.
-    // ── Context rollback setup (design §6; see the chat handler for the
-    // full rationale — clone reserved only on rollback-capable pools). ──
+    // 4. Route to provider — the dispatch::attempt unified entry (see
+    // the chat handler for the full contract; boom-rollback is a pure
+    // decision library, health is reported per-hop inside the entry).
     let rb_patterns = inner.config.router_settings.rollback.effective_patterns();
-    let rb_route = boom_rollback::RollbackRoute {
-        model: &resolved_model,
-        key_hash: Some(&identity.key_hash),
-        input_chars: input_chars as u64,
-        prepared: &prepared,
-        candidates: candidates.as_deref().unwrap_or(&[]),
-    };
     let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
-    // Permission filtering moved INTO the chain (stage2, at trigger time —
-    // rb_permission_gate): the success path pays no per-target
-    // check_model_access and records no counters (PR #184 review).
-    let rb_capable =
-        boom_rollback::chain_capable(rb_route.candidates.len(), !rb_targets_all.is_empty());
+    let rb_capable = boom_rollback::chain_capable(
+        candidates.as_deref().unwrap_or(&[]).len(),
+        !rb_targets_all.is_empty(),
+    );
+    let rb_perm_gate = rb_permission_gate(&state, identity, &resolved_model);
+    let dispatch_args = crate::dispatch::AttemptArgs {
+        state: &state,
+        first: boom_rollback::Hop {
+            provider: provider.clone(),
+            deployment_id: deployment_id.clone(),
+            model: resolved_model.clone(),
+            stage: boom_rollback::FallbackStage::Same,
+        },
+        first_kv_hit_blocks: kv_hit_blocks.unwrap_or_default() as u64,
+        first_kv_input_blocks: kv_input_blocks.unwrap_or_default() as u64,
+        candidates: candidates.as_deref().unwrap_or(&[]),
+        patterns: &rb_patterns,
+        target_models: &rb_targets_all,
+        perm_gate: Some(&rb_perm_gate),
+        prepared: &prepared,
+        fc_timeout: std::time::Duration::from_secs(
+            inner
+                .config
+                .router_settings
+                .flow_control_queue_timeout_secs(),
+        ),
+        is_vip,
+        key_alias: identity.key_alias.clone(),
+        key_hash: Some(identity.key_hash.clone()),
+        input_chars: input_chars as u64,
+        call: if is_stream {
+            crate::dispatch::call_stream
+        } else {
+            crate::dispatch::call_chat
+        },
+        req: &openai_req,
+        call_ctx: None,
+        on_upstream_start: Some(std::sync::Arc::new({
+            // nit #8: stamp AFTER the FC acquire (inside dispatch), so
+            // upstream duration excludes the queue wait. Direct registry
+            // call (TraceGuard is not Clone; the registry IS shared).
+            let trace = state.trace.clone();
+            let rid = request_id.clone();
+            move || {
+                trace.note_upstream_started(
+                    &rid,
+                    chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64,
+                );
+            }
+        })),
+    };
+    // Identity locals, rebound to the SERVING hop on a successful retry.
     let mut provider = provider;
     let mut deployment_id = deployment_id;
-    let mut fc_guard = fc_guard;
+    let mut fc_guard: Option<boom_flowcontrol::FlowControlGuard> = None;
     let mut schedule_policy = schedule_policy;
     let mut rollback_from: Option<String> = None;
     let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
-    let mut rollback_hops: Vec<boom_rollback::RollbackHop> = Vec::new();
+    let mut rollback_hops: Vec<crate::dispatch::ExecutedHop> = Vec::new();
     let mut rollback_serving_model: String = resolved_model.clone();
-    let rb_perm_gate = rb_permission_gate(&state, identity, &resolved_model);
-    let rb_ctx = boom_rollback::RollbackCtx {
-        router: &state.router,
-        flow_controller: &state.flow_controller,
-        stats: &state.rollback_stats,
-        patterns: rb_patterns,
-        fc_queue_timeout_secs: inner
-            .config
-            .router_settings
-            .flow_control_queue_timeout_secs(),
-        perm_gate: Some(&rb_perm_gate),
-    };
     // Streaming failure is delivered IN-STREAM (responses_failed_sse);
     // non-streaming is a plain error return. persist_ctx uses take() so
     // the macro can expand on both the first-error and retry-error paths.
-    macro_rules! rb_fail { ($err:expr, $stream:expr, $inert:expr) => {{
+    // Err terminal — PURE reporting (no rollback/health semantics: every
+    // failed hop was already reported inside attempt() at its
+    // call-result moment).
+    //
+    // Streaming failure is delivered IN-STREAM (responses_failed_sse);
+    // non-streaming is a plain error return. persist_ctx uses take() so
+    // the macro can expand on both the first-error and retry-error paths.
+    macro_rules! rb_terminal { ($err:expr, $stream:expr) => {{
         // Finalize FIRST so the audit row records the client-visible status.
-        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref(), $inert);
+        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref(), !rb_capable);
         crate::request_log::log_error_with_policy(&state, &identity, &model, "/v1/responses", $stream, start, &rb_final, Some(request_id.clone()), deployment_id.clone(), debug_req_body.clone(), Some(client_ip.clone()), user_tags.clone(), schedule_policy.clone());
         write_prompt_log_error(
             &state,
@@ -6516,7 +6360,7 @@ pub async fn responses(
             start,
             trace_guard.as_mut(),
         );
-        crate::health_monitor::record_request_failure(&state, &deployment_id, &rb_final);
+        // health: reported per-hop inside attempt() — no terminal call.
         if $stream {
             // response.created was already promised on the wire — deliver
             // the failure in-stream and checkpoint the failed turn.
@@ -6542,75 +6386,49 @@ pub async fn responses(
             return Err(ResponsesErrorReply(rb_final));
         }
     }} }
-    // Retried/NoRetry 重绑定(流/非流两路共用):回退成功 → 身份重绑到
-    // 实际服务的部署;任何失败走 rb_fail!(宏卫生:定义于 handler 内,
-    // 引用的都是此时已声明的局部)。
-    macro_rules! rb_rebind {
-        ($outcome:expr, $orig:expr, $stream:expr) => {{
-            match ($outcome) {
-                boom_rollback::RollbackOutcome::NoRetry => rb_fail!($orig, $stream, false),
-                boom_rollback::RollbackOutcome::Retried {
-                    result,
-                    provider: p2,
-                    deployment_id: d2,
-                    fc_guard: g2,
-                    from_deployment_id,
-                    stage: rb_hop_stage,
-                    hops: rb_hop_list,
-                    serving_model: rb_serving_model,
-                } => {
-                    provider = p2;
-                    deployment_id = d2;
-                    fc_guard = g2;
-                    rollback_from = from_deployment_id;
-                    rollback_stage = Some(rb_hop_stage);
-                    rollback_hops = rb_hop_list;
-                    rollback_serving_model = rb_serving_model;
-                    match result {
-                        Ok(s) => s,
-                        Err(e2) => rb_fail!(e2, $stream, false),
-                    }
-                }
-            }
-        }};
-    }
 
     if is_stream {
-        if let Some(g) = trace_guard.as_ref() {
-            g.note_upstream_start();
-        }
-        let stream = if rb_capable {
-            match provider.chat_stream(&openai_req).await {
-                Ok(s) => s,
-                Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_stream(
-                        &rb_ctx,
-                        &e,
-                        &openai_req,
-                        None,
-                        provider.clone(),
-                        deployment_id.clone(),
-                        fc_guard.take(),
-                        is_vip,
-                        identity.key_alias.clone(),
-                        &rb_route,
-                        &rb_targets_all
-                    )
-                    .await,
-                    e,
-                    true
-                ),
-            }
-        } else {
-            match provider.chat_stream(&openai_req).await {
-                Ok(s) => s,
-                // Inert pool (single instance, no target): zero rollback
-                // cost, zero counters — the chain never runs (design §3.3).
-                Err(e) => rb_fail!(e, true, true),
+        // note_upstream_start fires inside dispatch (post-FC-acquire).
+        let outcome = crate::dispatch::attempt(&dispatch_args).await;
+        let ok = match outcome {
+            Ok(ok) => ok,
+            Err(err) => {
+                queue_wait_ms = err.queue_wait_ms.map(|v| v.min(i32::MAX as u32) as i32);
+                // Error-row attribution (review nit #7): bind the LAST
+                // failed hop's deployment — the old rb_rebind! rebound
+                // identity before the terminal logged, so the row pointed
+                // at the hop that produced the final error. hops[0] is the
+                // deepest executed hop here (timeline is ordered).
+                deployment_id = err.hops.last().and_then(|h| h.to.clone()).or(deployment_id);
+                rb_terminal!(err.error, true)
             }
         };
+        let stream = match ok.value.0.downcast::<boom_core::types::ChatStream>() {
+            Ok(boxed) => *boxed,
+            Err(_) => unreachable!("stream flavor boxes a ChatStream"),
+        };
+        provider = ok.provider;
+        deployment_id = ok.deployment_id;
+        fc_guard = ok.fc_guard;
+        rollback_from = ok.hops.first().and_then(|h| h.from.clone());
+        rollback_stage = if ok.retried { Some(ok.stage) } else { None };
+        rollback_hops = ok.hops;
+        rollback_serving_model = ok.serving_model.clone();
+        // Fix A: model_name / inflight / request-rate follow the SERVING model.
+        inflight_model = ok.serving_model.clone();
+        kv_hit_blocks = Some(ok.kv_hit_blocks as i64);
+        kv_input_blocks = Some(ok.kv_input_blocks as i64);
+        queue_wait_ms = ok.queue_wait_ms.map(|v| v.min(i32::MAX as u32) as i32);
+        if let Some(g) = trace_guard.as_ref() {
+            use boom_core::trace::SpanAttributeValue;
+            if let Some(qw) = queue_wait_ms {
+                g.set_attribute("boom-gateway.time_in_queue", SpanAttributeValue::Int(qw as i64));
+                g.set_queue_wait_ms(qw as u64);
+            }
+        }
+        drop(dispatch_args);
         let _decision = plan_charge.commit();
-        crate::health_monitor::reset_request_failure(&state, &deployment_id);
+        // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
         state.kvc_orchestrator.record_success(
@@ -6815,6 +6633,8 @@ pub async fn responses(
         }
         Ok(resp)
     } else {
+        // In-flight guard covers the UPSTREAM CALL window (review #2 —
+        // created pre-attempt, binds the first deployment; old semantics).
         let _inflight = if let Some(ref did) = deployment_id {
             InFlightGuard::new_for_deployment(
                 state.inflight.clone(),
@@ -6825,39 +6645,39 @@ pub async fn responses(
         } else {
             InFlightGuard::new(state.inflight.clone(), &inflight_model, input_chars as u64)
         };
-        if let Some(g) = trace_guard.as_ref() {
-            g.note_upstream_start();
-        }
-        let response = if rb_capable {
-            match provider.chat(&openai_req).await {
-                Ok(r) => r,
-                Err(e) => rb_rebind!(
-                    boom_rollback::attempt_rollback_call(
-                        &rb_ctx,
-                        &e,
-                        &openai_req,
-                        None,
-                        provider.clone(),
-                        deployment_id.clone(),
-                        fc_guard.take(),
-                        is_vip,
-                        identity.key_alias.clone(),
-                        &rb_route,
-                        &rb_targets_all
-                    )
-                    .await,
-                    e,
-                    false
-                ),
-            }
-        } else {
-            match provider.chat(&openai_req).await {
-                Ok(r) => r,
-                // Inert pool (single instance, no target): zero rollback
-                // cost, zero counters — the chain never runs (design §3.3).
-                Err(e) => rb_fail!(e, false, true),
+        // note_upstream_start fires inside dispatch (post-FC-acquire).
+        let outcome = crate::dispatch::attempt(&dispatch_args).await;
+        let ok = match outcome {
+            Ok(ok) => ok,
+            Err(err) => {
+                queue_wait_ms = err.queue_wait_ms.map(|v| v.min(i32::MAX as u32) as i32);
+                deployment_id = err.hops.last().and_then(|h| h.to.clone()).or(deployment_id);
+                rb_terminal!(err.error, false)
             }
         };
+        let response = match ok.value.0.downcast::<ChatCompletionResponse>() {
+            Ok(boxed) => *boxed,
+            Err(_) => unreachable!("non-stream flavor boxes a ChatCompletionResponse"),
+        };
+        provider = ok.provider;
+        deployment_id = ok.deployment_id;
+        fc_guard = ok.fc_guard; // released at scope end
+        rollback_from = ok.hops.first().and_then(|h| h.from.clone());
+        rollback_stage = if ok.retried { Some(ok.stage) } else { None };
+        rollback_hops = ok.hops;
+        rollback_serving_model = ok.serving_model.clone();
+        // Fix A: model_name / inflight / request-rate follow the SERVING model.
+        inflight_model = ok.serving_model.clone();
+        kv_hit_blocks = Some(ok.kv_hit_blocks as i64);
+        kv_input_blocks = Some(ok.kv_input_blocks as i64);
+        queue_wait_ms = ok.queue_wait_ms.map(|v| v.min(i32::MAX as u32) as i32);
+        if let Some(g) = trace_guard.as_ref() {
+            use boom_core::trace::SpanAttributeValue;
+            if let Some(qw) = queue_wait_ms {
+                g.set_attribute("boom-gateway.time_in_queue", SpanAttributeValue::Int(qw as i64));
+                g.set_queue_wait_ms(qw as u64);
+            }
+        }
         if let Some(g) = trace_guard.as_ref() {
             g.note_upstream_end();
         }

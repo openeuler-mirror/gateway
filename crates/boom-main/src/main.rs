@@ -1,18 +1,7 @@
-mod admin_command;
-mod alert_reconciler;
-mod config_reconcile;
-mod config_view;
-mod extractor;
-mod health_monitor;
-mod hooks;
-mod kvc;
-mod migrations;
-mod request_log;
-mod revision_watcher;
-mod rewrite;
-mod routes;
-mod state;
-mod ws_transport;
+use boom_main::{
+    admin_command, alert_reconciler, config_view, extractor, health_monitor, revision_watcher,
+    routes, state, ws_transport,
+};
 
 use axum::routing::{delete, get, post, put};
 use axum::Router;

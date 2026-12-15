@@ -370,7 +370,7 @@ async fn handle_create_model(
     state: &AppState,
     req: boom_dashboard::handlers_admin::CreateDeploymentRequest,
 ) -> Result<Value, String> {
-    let request_defaults = req.request_defaults.unwrap_or_default();
+    let request_defaults = req.request_defaults.clone().unwrap_or_default();
     boom_core::request_defaults::validate_for_model(&req.litellm_model, &request_defaults)?;
     let db_pool = state.db_pool.as_ref().ok_or("Database not available")?;
     let headers_json = serde_json::to_value(&req.headers).unwrap_or(json!({}));
@@ -404,9 +404,30 @@ async fn handle_create_model(
         model_info: req.model_info.clone(),
     };
 
-    let id = DeploymentStore::create_db(db_pool, &input)
-        .await
-        .map_err(|e| format!("DB insert failed: {}", e))?;
+    // RB-010 fix (2026-12-15) + review #6: the create form's
+    // visibility/allowed_teams used to be dropped (serde: unknown
+    // fields) — a model created as private was actually Normal. Persist
+    // the model-level config row BEFORE the deployment INSERT: the config
+    // path validates first (private requires a non-empty ACL), so an
+    // invalid request fails before any row lands; if the deployment
+    // INSERT then fails, roll the config row back (best-effort delete —
+    // Normal/no-config models never wrote one, so the orphan window is
+    // exactly this path).
+    persist_create_model_config(state, db_pool, &req).await?;
+
+    let id = match DeploymentStore::create_db(db_pool, &input).await {
+        Ok(id) => id,
+        Err(e) => {
+            if let Err(rb_err) = rollback_create_model_config(db_pool, &req.model_name).await {
+                tracing::warn!(
+                    model = %req.model_name,
+                    error = %rb_err,
+                    "config-row rollback after failed deployment insert failed — manual cleanup needed"
+                );
+            }
+            return Err(format!("DB insert failed: {}", e));
+        }
+    };
 
     // Reload the affected model + wildcard from DB into the live store so the
     // new deployment is routable immediately. YAML persistence (handled by
@@ -416,6 +437,94 @@ async fn handle_create_model(
     reload_model_deployments(state, &req.model_name).await;
 
     Ok(json!({"ok": true, "id": id, "model_name": req.model_name}))
+}
+
+/// Persist the create-request's model-level config (visibility ACL) when
+/// the request actually carries one. Absent / "normal" writes NOTHING —
+/// the "no boom_model_config row = default Normal" contract for existing
+/// models stays intact (creating a model without visibility prefs must
+/// not mint config rows).
+/// Best-effort rollback of the config row written by a create whose
+/// deployment INSERT failed (review #6: no orphan config rows). Only
+/// deletes when the create actually wrote one (non-normal visibility).
+async fn rollback_create_model_config(
+    pool: &boom_db::DbPool,
+    model_name: &str,
+) -> Result<(), String> {
+    boom_routing::delete_model_config_db(pool, model_name)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("DB delete failed: {e}"))
+}
+
+async fn persist_create_model_config(
+    state: &AppState,
+    pool: &boom_db::DbPool,
+    req: &boom_dashboard::handlers_admin::CreateDeploymentRequest,
+) -> Result<(), String> {
+    let Some(visibility_raw) = req.visibility.as_deref() else {
+        return Ok(());
+    };
+    if visibility_raw == "normal" {
+        return Ok(());
+    }
+    let visibility = parse_model_visibility(&Some(visibility_raw.to_string()))?;
+    let teams = match visibility {
+        boom_config::ModelVisibility::Private => {
+            let mut t: Vec<String> = req
+                .allowed_teams
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if t.is_empty() {
+                return Err(
+                    "visibility 'private' requires at least one allowed team".into()
+                );
+            }
+            t.sort();
+            t.dedup();
+            Some(t)
+        }
+        _ => None,
+    };
+    let input = boom_routing::ModelConfigInput {
+        model_name: req.model_name.clone(),
+        visibility: match visibility {
+            boom_config::ModelVisibility::Normal => "normal",
+            boom_config::ModelVisibility::Public => "public",
+            boom_config::ModelVisibility::Private => "private",
+        }
+        .to_string(),
+        allowed_teams: teams,
+        quota_count_ratio: None,
+        cost_template: None,
+    };
+    boom_routing::upsert_model_config_db(pool, &input)
+        .await
+        .map_err(|e| format!("DB write failed: {e}"))?;
+    boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTING).await;
+    // Immediate local apply (same as handle_set_model_config): push the
+    // derived visibility into the live store. reload_model_deployments
+    // (called right after) also re-reads the row, but applying here keeps
+    // the create path correct even when the reload is refused (exclusive
+    // model edge).
+    let row = boom_routing::get_model_config_db(pool, &req.model_name)
+        .await
+        .map_err(|e| format!("DB read failed: {e}"))?;
+    boom_routing::apply_model_config(
+        &state.deployment_store,
+        &state.cost_template_store,
+        &req.model_name,
+        row.as_ref(),
+    );
+    tracing::info!(
+        model = %req.model_name,
+        visibility = %input.visibility,
+        "model config persisted on create"
+    );
+    Ok(())
 }
 
 async fn handle_update_model(

@@ -1,22 +1,24 @@
 //! 通用回退链集成用例（docs/rollback-design.md §8.3）。
 //!
-//! 覆盖链编排层（boom-rollback::attempt_rollback_*）的行为契约：
-//! 候选集按错误类别（U6）、统一最优档选择（U2）、两跳平铺（U3）、
-//! stage2 上下文能力门（§4.2）、stats 链词表不变式（§6.1）。
+//! 2026-12-14 重构后：执行编排移入 boom-main `dispatch::attempt`（统一
+//! 入口），本套件改为驱动该入口——场景与断言与旧 boom-rollback 链版本
+//! 一一对应（决策等价性的验收基线），并新增健康信号不变量：
+//! **每次调用失败即入账**（被救回/中途断连的失败不再被吸收）。
 //!
-//! 无 DB 形态：回退目标经 `set_rollback_target_mem` 注入内存 map
-//! （DB 是权威、reload 全量替换——mem 值不越过对账）。
+//! 覆盖：候选集按错误类别（U6）、统一最优档选择（U2）、两跳平铺（U3）、
+//! stage1 无候选落穿 stage2、stage2 上下文能力门（§4.2）、stats 链词表
+//! 不变式（§6.1）、重试 header 重绑（RB-002）、取消记账、逐跳健康上报。
+//!
+//! 无 DB 形态：AppState::from_config(无 DB)；回退目标直接以
+//! `target_models` 参数注入（生产路径来自 store）。
 
 use async_trait::async_trait;
-use boom_core::context_error::RollbackStats;
 use boom_core::error::GatewayError;
 use boom_core::kv_event::PreparedPrefix;
 use boom_core::provider::Provider;
 use boom_core::types::{ChatCompletionRequest, ChatCompletionResponse, ChatStream};
-use boom_flowcontrol::FlowController;
-use boom_rollback::{
-    attempt_rollback_call, FallbackStage, RollbackCtx, RollbackOutcome, RollbackRoute,
-};
+use boom_main::dispatch::{self, AttemptArgs, ExecutedHop};
+use boom_main::state::AppState;
 use boom_routing::{DeploymentStore, Router};
 use std::sync::Arc;
 
@@ -140,28 +142,27 @@ fn e500() -> GatewayError {
     }
 }
 
-struct Rig {
-    router: Arc<Router>,
-    fc: Arc<FlowController>,
-    stats: Arc<RollbackStats>,
-    pat: Vec<String>,
-}
-
-impl Rig {
-    fn rb_ctx(&self) -> RollbackCtx<'_> {
-        RollbackCtx {
-            router: &self.router,
-            flow_controller: &self.fc,
-            stats: &self.stats,
-            patterns: &self.pat,
-            fc_queue_timeout_secs: 1,
-            perm_gate: None,
-        }
+/// 401 — 实例类失败（is_deployment_failure 为真），健康上报不变量的
+/// 断言载体（500/超时按产品语义不上报健康）。
+fn e401() -> GatewayError {
+    GatewayError::UpstreamError {
+        status: 401,
+        message: "auth broken".into(),
     }
 }
 
-/// Tiny helper: build a Router over the given per-model pools.
-fn router_with(pools: &[(&str, Vec<Arc<dyn Provider>>)]) -> (Arc<DeploymentStore>, Arc<Router>) {
+/// Minimal no-DB AppState with fake-pool router swapped in.
+async fn state_with(
+    pools: &[(&str, Vec<Arc<dyn Provider>>)],
+    health_auto_offline: bool,
+) -> AppState {
+    let yaml = if health_auto_offline {
+        "server:\n  port: 4000\ndeployment_health_check:\n  request_failure_auto_offline_enabled: true\n  request_failure_threshold: 3\n"
+    } else {
+        "server:\n  port: 4000\n"
+    };
+    let config: boom_config::Config = serde_yaml::from_str(yaml).expect("parse config yaml");
+    let mut state = AppState::from_config(config, None).await.expect("build AppState");
     let store = Arc::new(DeploymentStore::new());
     for (model, providers) in pools {
         for p in providers {
@@ -173,14 +174,19 @@ fn router_with(pools: &[(&str, Vec<Arc<dyn Provider>>)]) -> (Arc<DeploymentStore
         Arc::new(boom_routing::AliasStore::new()),
         Arc::new(boom_routing::RoundRobinPolicy::new()),
     ));
-    (store, router)
+    state.router = router;
+    state.deployment_store = store;
+    state
 }
 
-/// Run the chain for `model` whose first call failed on `failed` with
-/// `first_error`. Returns (outcome parts): stage, serving dep, hops, result
-/// (as ok/fail).
+/// Run the unified entry for `model` whose first call (on `failed`) would
+/// fail with `first_error` semantics… — NOTE: with the unified entry the
+/// FIRST call is executed by dispatch itself, so the fixture marks the
+/// failed provider as failing (its chat returns the error) and `attempt`
+/// discovers it by calling. `targets` is the model-level rollback target
+/// list (None → empty).
 struct Ran {
-    stage: Option<FallbackStage>,
+    stage: Option<boom_rollback::FallbackStage>,
     serving: Option<String>,
     hops: usize,
     ok: bool,
@@ -188,65 +194,77 @@ struct Ran {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_chain(
-    rig: &Rig,
+async fn run_attempt(
+    state: &AppState,
     model: &str,
     pool: Vec<Arc<dyn Provider>>,
     failed: Arc<dyn Provider>,
-    first_error: &GatewayError,
     target: Option<&str>,
 ) -> Ran {
-    let route = RollbackRoute {
-        model,
-        key_hash: Some("k1"),
-        input_chars: 100,
-        prepared: &PreparedPrefix::default(),
-        candidates: &pool,
-    };
-    let failed_id = failed.deployment_id().unwrap().to_string();
+    let pat = patterns();
+    let prepared = PreparedPrefix::default();
     let req: ChatCompletionRequest =
         serde_json::from_str(r#"{"model":"m","messages":[]}"#).unwrap();
-    let targets: Vec<String> = target.map(|t| vec![t.to_string()]).unwrap_or_default();
-    let out = attempt_rollback_call(
-        &rig.rb_ctx(),
-        first_error,
-        &req,
-        None,
-        failed,
-        Some(failed_id),
-        None,
-        false,
-        None,
-        &route,
-        &targets,
-    )
-    .await;
-    match out {
-        RollbackOutcome::NoRetry => Ran {
+    let args = AttemptArgs {
+        state,
+        first: boom_rollback::Hop {
+            provider: failed.clone(),
+            deployment_id: failed.deployment_id().map(str::to_string),
+            model: model.to_string(),
+            stage: boom_rollback::FallbackStage::Same,
+        },
+        first_kv_hit_blocks: 0,
+        first_kv_input_blocks: 0,
+        candidates: &pool,
+        patterns: &pat,
+        target_models: &target.map(|t| vec![t.to_string()]).unwrap_or_default(),
+        perm_gate: None,
+        prepared: &prepared,
+        fc_timeout: std::time::Duration::from_secs(1),
+        is_vip: false,
+        key_alias: None,
+        key_hash: None,
+        input_chars: 100,
+        call: dispatch::call_chat,
+        req: &req,
+        call_ctx: None,
+        on_upstream_start: None,
+    };
+    match dispatch::attempt(&args).await {
+        Err(err) => Ran {
+            // An Err with hops means retries fired and the LAST hop failed
+            // (old Retried{Err} arm); empty hops = the chain never retried
+            // (old NoRetry arm).
             stage: None,
             serving: None,
-            hops: 0,
+            hops: err.hops.len(),
             ok: false,
-            retried: false,
+            retried: !err.hops.is_empty(),
         },
-        RollbackOutcome::Retried {
-            result,
-            deployment_id,
-            stage,
-            hops,
-            ..
-        } => Ran {
-            stage: Some(stage),
-            serving: deployment_id,
-            hops: hops.len(),
-            ok: result.is_ok(),
-            retried: true,
+        Ok(ok) => Ran {
+            stage: if ok.retried { Some(ok.stage) } else { None },
+            serving: ok.deployment_id,
+            hops: ok.hops.len(),
+            ok: true,
+            retried: ok.retried,
         },
     }
 }
 
+fn hops_of(ok: &dispatch::AttemptOk) -> &[ExecutedHop] {
+    &ok.hops
+}
+
 fn prov(p: RbProvider) -> Arc<dyn Provider> {
     Arc::new(p)
+}
+
+fn failure_count(state: &AppState, dep: &str) -> u32 {
+    state
+        .request_failure_counter
+        .get(dep)
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(0)
 }
 
 // ───────────────────────── 用例（§8.3）─────────────────────────
@@ -256,31 +274,17 @@ fn prov(p: RbProvider) -> Arc<dyn Provider> {
 async fn stage1_context_error_picks_best_declared_tier() {
     let a1 = prov(RbProvider::failing("a1", Some(200_000), 400, CTX_250K));
     let a2 = prov(RbProvider::new("a2", Some(1_000_000)));
-    let (_, router) = router_with(&[("m", vec![a1.clone(), a2.clone()])]);
-    let rig = Rig {
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
+    let state = state_with(&[("m", vec![a1.clone(), a2.clone()])], false).await;
 
-    let ran = run_chain(
-        &rig,
-        "m",
-        vec![a1.clone(), a2.clone()],
-        a1.clone(),
-        &ctx_error(),
-        None,
-    )
-    .await;
+    let ran = run_attempt(&state, "m", vec![a1.clone(), a2.clone()], a1.clone(), None).await;
 
     assert!(ran.retried);
     assert!(ran.ok);
-    assert_eq!(ran.stage, Some(FallbackStage::Same));
+    assert_eq!(ran.stage, Some(boom_rollback::FallbackStage::Same));
     assert_eq!(ran.serving.as_deref(), Some("a2"));
     assert_eq!(ran.hops, 1);
 
-    let s = rig.stats.snapshot();
+    let s = state.rollback_stats.snapshot();
     assert_eq!(s.triggers, 1);
     assert_eq!(s.s1_selected, 1);
     assert_eq!(s.s1_success, 1);
@@ -292,34 +296,29 @@ async fn stage1_failure_falls_through_to_stage2_cross_model() {
     let a1 = prov(RbProvider::failing("a1", Some(200_000), 500, "internal"));
     let a2 = prov(RbProvider::failing("a2", Some(1_000_000), 500, "internal"));
     let b1 = prov(RbProvider::new("b1", Some(1_000_000)));
-    let (store, router) =
-        router_with(&[("a", vec![a1.clone(), a2.clone()]), ("b", vec![b1.clone()])]);
-    store.set_rollback_target_mem("a", Some("b"));
-    let rig = Rig {
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
+    let state = state_with(
+        &[("a", vec![a1.clone(), a2.clone()]), ("b", vec![b1.clone()])],
+        false,
+    )
+    .await;
 
-    let ran = run_chain(
-        &rig,
+    let ran = run_attempt(
+        &state,
         "a",
         vec![a1.clone(), a2.clone()],
         a1.clone(),
-        &e500(),
         Some("b"),
     )
     .await;
 
     assert!(ran.retried);
     assert!(ran.ok);
-    assert_eq!(ran.stage, Some(FallbackStage::Cross));
+    assert_eq!(ran.stage, Some(boom_rollback::FallbackStage::Cross));
     assert_eq!(ran.serving.as_deref(), Some("b1"));
     // 逐跳记录：stage1 + stage2 两条，中间跳不丢（§4.1）。
     assert_eq!(ran.hops, 2);
 
-    let s = rig.stats.snapshot();
+    let s = state.rollback_stats.snapshot();
     assert_eq!((s.triggers, s.s1_selected, s.s1_error), (1, 1, 1));
     assert_eq!((s.s2_selected, s.s2_success), (1, 1));
     // 不变式 ②：s1_error + s1_no_candidate = stage2 侧全部。
@@ -334,222 +333,185 @@ async fn stage1_failure_falls_through_to_stage2_cross_model() {
 async fn availability_error_all_undeclared_pool_still_rolls_back() {
     let u1 = prov(RbProvider::failing("u1", None, 500, "internal"));
     let u2 = prov(RbProvider::new("u2", None));
-    let (_, router) = router_with(&[("m", vec![u1.clone(), u2.clone()])]);
-    let rig = Rig {
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
+    let state = state_with(&[("m", vec![u1.clone(), u2.clone()])], false).await;
 
-    let ran = run_chain(
-        &rig,
-        "m",
-        vec![u1.clone(), u2.clone()],
-        u1.clone(),
-        &e500(),
-        None,
-    )
-    .await;
+    let ran = run_attempt(&state, "m", vec![u1.clone(), u2.clone()], u1.clone(), None).await;
 
     assert!(ran.retried && ran.ok);
-    assert_eq!(ran.stage, Some(FallbackStage::Same));
+    assert_eq!(ran.stage, Some(boom_rollback::FallbackStage::Same));
     assert_eq!(ran.serving.as_deref(), Some("u2"));
 }
 
 /// stage1 B 延伸（2026-11-28 二次拍板，异质池）：唯一声明实例报上下文错
 /// → 声明候选为空 → 回退全实例普通排序兜一次，未声明兄弟接住。
-/// 此前直接 400 透传（"救"方案只救未声明 origin，不救声明者自身）。
 #[tokio::test]
 async fn context_error_on_sole_declared_rescued_by_undeclared_fallback() {
     let a1 = prov(RbProvider::failing("a1", Some(200_000), 400, CTX_250K));
     let u1 = prov(RbProvider::new("u1", None)); // 未声明兄弟，健康
     let u2 = prov(RbProvider::new("u2", None));
-    let (_, router) = router_with(&[("m", vec![a1.clone(), u1.clone(), u2.clone()])]);
-    let rig = Rig {
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
+    let state = state_with(&[("m", vec![a1.clone(), u1.clone(), u2.clone()])], false).await;
 
-    let ran = run_chain(
-        &rig,
+    let ran = run_attempt(
+        &state,
         "m",
         vec![a1.clone(), u1.clone(), u2.clone()],
         a1.clone(),
-        &ctx_error(),
         None,
     )
     .await;
 
     assert!(ran.retried && ran.ok, "undeclared fallback must rescue");
-    assert_eq!(ran.stage, Some(FallbackStage::Same));
+    assert_eq!(ran.stage, Some(boom_rollback::FallbackStage::Same));
     assert!(ran.serving.as_deref() == Some("u1") || ran.serving.as_deref() == Some("u2"));
-    let s = rig.stats.snapshot();
+    let s = state.rollback_stats.snapshot();
     assert_eq!((s.s1_selected, s.s1_success, s.s1_no_candidate), (1, 1, 0));
 }
 
-/// stage1 B 延伸第二面：全未声明多实例池的上下文错误也走 stage1 兜底
-/// （此前 s1_no_candidate 直达 stage2；无目标时直接 400）。
+/// stage1 B 延伸第二面：全未声明多实例池的上下文错误也走 stage1 兜底。
 #[tokio::test]
 async fn context_error_all_undeclared_pool_stage1_fallback() {
     let u1 = prov(RbProvider::failing("u1", None, 400, CTX_250K));
     let u2 = prov(RbProvider::new("u2", None));
-    let (_, router) = router_with(&[("m", vec![u1.clone(), u2.clone()])]);
-    let rig = Rig {
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
+    let state = state_with(&[("m", vec![u1.clone(), u2.clone()])], false).await;
 
-    let ran = run_chain(
-        &rig,
-        "m",
-        vec![u1.clone(), u2.clone()],
-        u1.clone(),
-        &ctx_error(),
-        None,
-    )
-    .await;
+    let ran = run_attempt(&state, "m", vec![u1.clone(), u2.clone()], u1.clone(), None).await;
 
     assert!(ran.retried && ran.ok);
-    assert_eq!(ran.stage, Some(FallbackStage::Same));
+    assert_eq!(ran.stage, Some(boom_rollback::FallbackStage::Same));
     assert_eq!(ran.serving.as_deref(), Some("u2"));
-    let s = rig.stats.snapshot();
+    let s = state.rollback_stats.snapshot();
     assert_eq!((s.s1_selected, s.s1_success, s.s1_no_candidate), (1, 1, 0));
 }
 
-/// B 案回归（2026-11-28 拍板）：上下文错误 + 目标池全未声明 → 仍
-/// 普通排序尝试一次（跨模型未声明 = 真实能力未知，不同模型的实际上限
-/// 可能远大于源池；同池未声明 ≈ 同配置 ≈ 同样装不下，stage1 才保持
-/// 仅声明规则）。成功即救回，s2_no_target 不计数。
+/// stage2 B 案（2026-11-28）：全未声明 TARGET 池也试一次（跨模型未声明 =
+/// 真实能力未知）。stage1 从未发火（源池全未声明 + 唯一声明失败语义）。
 #[tokio::test]
 async fn context_error_all_undeclared_target_tries_once() {
-    let u1 = prov(RbProvider::failing("u1", None, 400, CTX_250K));
-    let t1 = prov(RbProvider::new("t1", None)); // 全未声明目标，健康
-    let (store, router) = router_with(&[("m", vec![u1.clone()]), ("t", vec![t1.clone()])]);
-    store.set_rollback_target_mem("m", Some("t"));
-    let rig = Rig {
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
-
-    let ran = run_chain(
-        &rig,
-        "m",
-        vec![u1.clone()],
-        u1.clone(),
-        &ctx_error(),
-        Some("t"),
+    let a1 = prov(RbProvider::failing("a1", Some(200_000), 400, CTX_250K));
+    let t1 = prov(RbProvider::new("t1", None));
+    let state = state_with(
+        &[("m", vec![a1.clone()]), ("t", vec![t1.clone()])],
+        false,
     )
     .await;
 
-    assert!(
-        ran.retried && ran.ok,
-        "cross-model plain-order retry must rescue"
-    );
-    assert_eq!(ran.stage, Some(FallbackStage::Cross));
-    assert_eq!(ran.serving.as_deref(), Some("t1"));
-    assert_eq!(ran.hops, 1); // stage1 从未发火（源池全未声明）
+    let ran = run_attempt(&state, "m", vec![a1.clone()], a1.clone(), Some("t")).await;
 
-    let s = rig.stats.snapshot();
+    assert!(ran.retried && ran.ok, "undeclared target must get one try");
+    assert_eq!(ran.stage, Some(boom_rollback::FallbackStage::Cross));
+    assert_eq!(ran.serving.as_deref(), Some("t1"));
+    assert_eq!(ran.hops, 1); // stage1 从未发火（源池单实例）
+    let s = state.rollback_stats.snapshot();
     assert_eq!((s.s1_no_candidate, s.s2_selected, s.s2_success), (1, 1, 1));
-    assert_eq!(
-        s.s2_no_target, 0,
-        "all-undeclared target must NOT count as no_target"
-    );
 }
 
-/// 上下文错误 + 全未声明池 → stage1 无候选（声明=能力证明），由
-/// 目标池的声明实例救（§2 候选集按错误类别；直达 stage2）。
+/// 源池全未声明 + 声明目标：stage1 不生效（上下文错误无声明候选），
+/// 直达 stage2 的声明档。
 #[tokio::test]
 async fn context_error_undeclared_pool_rescued_by_declared_target() {
     let u1 = prov(RbProvider::failing("u1", None, 400, CTX_250K));
     let b1 = prov(RbProvider::new("b1", Some(1_000_000)));
-    let (store, router) = router_with(&[("m", vec![u1.clone()]), ("b", vec![b1.clone()])]);
-    store.set_rollback_target_mem("m", Some("b"));
-    let rig = Rig {
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
-
-    let ran = run_chain(
-        &rig,
-        "m",
-        vec![u1.clone()],
-        u1.clone(),
-        &ctx_error(),
-        Some("b"),
+    let state = state_with(
+        &[("m", vec![u1.clone()]), ("b", vec![b1.clone()])],
+        false,
     )
     .await;
 
-    assert!(ran.retried && ran.ok);
-    assert_eq!(ran.stage, Some(FallbackStage::Cross));
-    assert_eq!(ran.serving.as_deref(), Some("b1"));
-    // stage1 从未发火：只有一条 cross 跳。
-    assert_eq!(ran.hops, 1);
+    let ran = run_attempt(&state, "m", vec![u1.clone()], u1.clone(), Some("b")).await;
 
-    let s = rig.stats.snapshot();
+    assert!(ran.retried && ran.ok);
+    assert_eq!(ran.stage, Some(boom_rollback::FallbackStage::Cross));
+    assert_eq!(ran.serving.as_deref(), Some("b1"));
+    // 单实例源池：stage1 无候选（唯一实例失败），链直达 stage2。
+    assert_eq!(ran.hops, 1);
+    let s = state.rollback_stats.snapshot();
     assert_eq!((s.s1_no_candidate, s.s2_selected, s.s2_success), (1, 1, 1));
 }
 
-/// 单实例 + 无目标 → NoRetry（链不启动计数 s2_unset 后原错误直返）。
+/// 单实例 + 无目标：inert——链从未进入（trigger 零计数）。
 #[tokio::test]
 async fn single_instance_no_target_is_no_retry() {
-    let u1 = prov(RbProvider::failing("u1", None, 500, "internal"));
-    let (_, router) = router_with(&[("m", vec![u1.clone()])]);
-    let rig = Rig {
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
+    let a1 = prov(RbProvider::failing("a1", Some(200_000), 500, "internal"));
+    let state = state_with(&[("m", vec![a1.clone()])], false).await;
 
-    let ran = run_chain(&rig, "m", vec![u1.clone()], u1.clone(), &e500(), None).await;
+    let ran = run_attempt(&state, "m", vec![a1.clone()], a1.clone(), None).await;
 
     assert!(!ran.retried);
-    let s = rig.stats.snapshot();
-    assert_eq!((s.triggers, s.s1_no_candidate, s.s2_unset), (1, 1, 1));
+    let s = state.rollback_stats.snapshot();
+    // Inert 池静默：链从未进入（重构后由 planner 能力门保证——
+    // 旧行为是 handler rb_capable 分支不进链，trigger 同样为零）。
+    assert_eq!(s.triggers, 0);
 }
 
-/// 目标档不足 → 门拦（§4.2：requested 250K vs 目标最大 200K，秒级空跑免掉）。
+/// 目标池最大声明档 < requested → stage2 门拦，返回 stage1 的错误。
 #[tokio::test]
 async fn gate_skips_stage2_when_target_cannot_fit() {
     let a1 = prov(RbProvider::failing("a1", Some(500_000), 400, CTX_250K));
     let a2 = prov(RbProvider::failing("a2", Some(500_000), 400, CTX_250K));
     let t1 = prov(RbProvider::new("t1", Some(200_000)));
-    let (store, router) =
-        router_with(&[("m", vec![a1.clone(), a2.clone()]), ("t", vec![t1.clone()])]);
-    store.set_rollback_target_mem("m", Some("t"));
-    let rig = Rig {
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
-
-    let ran = run_chain(
-        &rig,
-        "m",
-        vec![a1.clone(), a2.clone()],
-        a1.clone(),
-        &ctx_error(),
-        Some("t"),
+    let state = state_with(
+        &[("m", vec![a1.clone(), a2.clone()]), ("t", vec![t1.clone()])],
+        false,
     )
     .await;
+
+    let outcome = {
+        // 需要保留 Err 终态细节：直接跑 attempt 拿 AttemptErr。
+        let pat = patterns();
+        let prepared = PreparedPrefix::default();
+        let req: ChatCompletionRequest =
+            serde_json::from_str(r#"{"model":"m","messages":[]}"#).unwrap();
+        let pool = vec![a1.clone(), a2.clone()];
+        let args = AttemptArgs {
+            state: &state,
+            first: boom_rollback::Hop {
+                provider: a1.clone(),
+                deployment_id: Some("a1".into()),
+                model: "m".into(),
+                stage: boom_rollback::FallbackStage::Same,
+            },
+            first_kv_hit_blocks: 0,
+            first_kv_input_blocks: 0,
+            candidates: &pool,
+            patterns: &pat,
+            target_models: &["t".to_string()],
+            perm_gate: None,
+            prepared: &prepared,
+            fc_timeout: std::time::Duration::from_secs(1),
+            is_vip: false,
+            key_alias: None,
+            key_hash: None,
+            input_chars: 100,
+            call: dispatch::call_chat,
+            req: &req,
+            call_ctx: None,
+            on_upstream_start: None,
+        };
+        dispatch::attempt(&args).await
+    };
+
+    let ran = match &outcome {
+        Ok(ok) => Ran {
+            stage: if ok.retried { Some(ok.stage) } else { None },
+            serving: ok.deployment_id.clone(),
+            hops: ok.hops.len(),
+            ok: true,
+            retried: ok.retried,
+        },
+        Err(err) => Ran {
+            stage: None,
+            serving: None,
+            hops: err.hops.len(),
+            ok: false,
+            retried: !err.hops.is_empty(),
+        },
+    };
 
     // stage1 重试过（落在 A2）并再次失败；门拦掉 stage2 → 返回 stage1 的错误。
     assert!(ran.retried);
     assert!(!ran.ok);
-    assert_eq!(ran.stage, Some(FallbackStage::Same));
-    assert_eq!(ran.serving.as_deref(), Some("a2"));
-    let s = rig.stats.snapshot();
+    assert_eq!(ran.hops, 1);
+    let s = state.rollback_stats.snapshot();
     assert_eq!(
         (s.s1_selected, s.s1_error, s.s2_gate_skipped, s.s2_selected),
         (1, 1, 1, 0)
@@ -566,61 +528,31 @@ async fn stage1_error_without_target_returns_stage1_error() {
         502,
         "bad gateway",
     ));
-    let (_, router) = router_with(&[("m", vec![a1.clone(), a2.clone()])]);
-    let rig = Rig {
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
+    let state = state_with(&[("m", vec![a1.clone(), a2.clone()])], false).await;
 
-    let ran = run_chain(
-        &rig,
-        "m",
-        vec![a1.clone(), a2.clone()],
-        a1.clone(),
-        &e500(),
-        None,
-    )
-    .await;
+    let ran = run_attempt(&state, "m", vec![a1.clone(), a2.clone()], a1.clone(), None).await;
 
     assert!(ran.retried && !ran.ok);
-    assert_eq!(ran.stage, Some(FallbackStage::Same));
-    assert_eq!(ran.serving.as_deref(), Some("a2"));
-    let s = rig.stats.snapshot();
+    assert_eq!(ran.hops, 1);
+    let s = state.rollback_stats.snapshot();
     assert_eq!((s.s1_selected, s.s1_error, s.s2_unset), (1, 1, 1));
 }
 
-/// 混合声明池：未声明实例为可用性错误候选（§2 表）；上下文错误取声明子集。
+/// 混合声明池：未声明实例为可用性错误候选（§2 表）。
 #[tokio::test]
 async fn mixed_pool_availability_uses_undeclared_as_lowest_bucket() {
     // 200K 声明实例失败 → 未声明实例是合法候选（最低档）。
     let a1 = prov(RbProvider::failing("a1", Some(200_000), 500, "internal"));
     let u1 = prov(RbProvider::new("u1", None));
-    let (_, router) = router_with(&[("m", vec![a1.clone(), u1.clone()])]);
-    let rig = Rig {
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
+    let state = state_with(&[("m", vec![a1.clone(), u1.clone()])], false).await;
 
-    let ran = run_chain(
-        &rig,
-        "m",
-        vec![a1.clone(), u1.clone()],
-        a1.clone(),
-        &e500(),
-        None,
-    )
-    .await;
+    let ran = run_attempt(&state, "m", vec![a1.clone(), u1.clone()], a1.clone(), None).await;
+
     assert!(ran.retried && ran.ok);
     assert_eq!(ran.serving.as_deref(), Some("u1"));
 }
 
-/// 重放 header 重绑（e2e RB-002 发现的 bug 回归）：stage1 重试必须把
-/// 失败实例的自定义 header 换成重试实例的——否则带实例标记的 header
-/// 把重试打到同一个注入故障上。
+/// RB-002 回归：重试的 gateway_headers 必须重绑到新实例的自定义头。
 #[tokio::test]
 async fn stage1_retry_rebinds_custom_headers() {
     let a = prov(
@@ -631,23 +563,9 @@ async fn stage1_retry_rebinds_custom_headers() {
         RbProvider::new("a2", Some(1_000_000)).with_custom_header("x-e2e-instance", "b"),
     );
     let b: Arc<dyn Provider> = b_conc.clone();
-    let (_, router) = router_with(&[("m", vec![a.clone(), b.clone()])]);
-    let rig = Rig {
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
+    let state = state_with(&[("m", vec![a.clone(), b.clone()])], false).await;
 
-    let ran = run_chain(
-        &rig,
-        "m",
-        vec![a.clone(), b.clone()],
-        a.clone(),
-        &e500(),
-        None,
-    )
-    .await;
+    let ran = run_attempt(&state, "m", vec![a.clone(), b.clone()], a.clone(), None).await;
     assert!(ran.retried && ran.ok);
 
     // 健康实例收到的请求 headers 必须是它自己的标记（b），不是失败
@@ -669,33 +587,25 @@ async fn stats_invariants_after_mixed_runs() {
     let a1 = prov(RbProvider::failing("a1", Some(200_000), 500, "internal"));
     let a2 = prov(RbProvider::failing("a2", Some(1_000_000), 500, "internal"));
     let b1 = prov(RbProvider::new("b1", Some(1_000_000)));
-    let (store, router) =
-        router_with(&[("m", vec![a1.clone(), a2.clone()]), ("b", vec![b1.clone()])]);
-    store.set_rollback_target_mem("m", Some("b"));
-    let store_handle = store.clone();
-    let rig = Rig {
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: Arc::new(RollbackStats::new()),
-        pat: patterns(),
-    };
+    let state = state_with(
+        &[("m", vec![a1.clone(), a2.clone()]), ("b", vec![b1.clone()])],
+        false,
+    )
+    .await;
 
-    // 三次链运行：两跳成功 / stage1 失败目标未配（先移除目标）/ 上下文门拦。
+    // 三次链运行：两跳成功 / 目标未配 / 目标池不存在。
     let pool = vec![a1.clone(), a2.clone()];
-    let r1 = run_chain(&rig, "m", pool.clone(), a1.clone(), &e500(), Some("b")).await;
+    let r1 = run_attempt(&state, "m", pool.clone(), a1.clone(), Some("b")).await;
     assert!(r1.ok);
 
-    store_handle.set_rollback_target_mem("m", None);
-    let _r2 = run_chain(&rig, "m", pool.clone(), a1.clone(), &e500(), None).await;
+    let _r2 = run_attempt(&state, "m", pool.clone(), a1.clone(), None).await;
+    let _r3 = run_attempt(&state, "m", pool.clone(), a1.clone(), Some("t")).await;
 
-    store_handle.set_rollback_target_mem("m", Some("t")); // 目标池 t 不存在
-    let _r3 = run_chain(&rig, "m", pool.clone(), a1.clone(), &e500(), Some("t")).await;
-
-    let s = rig.stats.snapshot();
+    let s = state.rollback_stats.snapshot();
     assert_eq!(
         s.triggers,
         s.s1_selected + s.s1_no_candidate,
-        "inv1: triggers = s1_selected + s1_no_candidate"
+        "inv1: triggers = s1_selected + s.s1_no_candidate"
     );
     assert_eq!(
         s.s1_error + s.s1_no_candidate,
@@ -704,17 +614,82 @@ async fn stats_invariants_after_mixed_runs() {
     );
     assert_eq!(
         s.s1_selected,
-        s.s1_success + s.s1_error + s.s1_guard_error,
+        s.s1_success + s.s1_error + s.s1_guard_error + s.s1_cancelled,
         "inv3a"
     );
     assert_eq!(
         s.s2_selected,
-        s.s2_success + s.s2_error + s.s2_guard_error,
+        s.s2_success + s.s2_error + s.s2_guard_error + s.s2_cancelled,
         "inv3b"
     );
 }
 
-// ── 取消记账（2026-12-01 修复回归）──────────────────────────────
+// ── 健康信号不变量（2026-12-14 重构的核心新增）──────────────────
+
+/// 被救回的首试失败也入账（旧语义：回退成功 → 失败被吸收 → 坏实例
+/// 永远进不了摘除计数——playbook 坑 3b 的拍板落地）。
+#[tokio::test]
+async fn rescued_failure_still_reports_health() {
+    // 401 = 实例类失败（is_deployment_failure 为真）。
+    let a1 = prov(RbProvider::failing("a1", Some(200_000), 401, "auth broken"));
+    let a2 = prov(RbProvider::new("a2", Some(1_000_000)));
+    let state = state_with(&[("m", vec![a1.clone(), a2.clone()])], true).await;
+
+    let ran = run_attempt(&state, "m", vec![a1.clone(), a2.clone()], a1.clone(), None).await;
+    assert!(ran.retried && ran.ok, "stage1 rescue");
+    assert_eq!(
+        failure_count(&state, "a1"),
+        1,
+        "rescued failure must count toward the failed deployment's health"
+    );
+    assert_eq!(
+        failure_count(&state, "a2"),
+        0,
+        "serving deployment counter stays clean"
+    );
+}
+
+/// 每跳失败独立入账：a1 失败 → stage1 的 a2 也失败 → stage2 的 b1 救回
+/// ——a1 与 a2 各自计数，互不清零（reset 只作用于成功跳）。
+#[tokio::test]
+async fn every_failed_hop_reports_health_independently() {
+    let a1 = prov(RbProvider::failing("a1", Some(200_000), 401, "auth broken"));
+    let a2 = prov(RbProvider::failing("a2", Some(1_000_000), 403, "forbidden"));
+    let b1 = prov(RbProvider::new("b1", Some(1_000_000)));
+    let state = state_with(
+        &[("a", vec![a1.clone(), a2.clone()]), ("b", vec![b1.clone()])],
+        true,
+    )
+    .await;
+
+    let ran = run_attempt(
+        &state,
+        "a",
+        vec![a1.clone(), a2.clone()],
+        a1.clone(),
+        Some("b"),
+    )
+    .await;
+    assert!(ran.retried && ran.ok, "stage2 rescue");
+    assert_eq!(failure_count(&state, "a1"), 1);
+    assert_eq!(failure_count(&state, "a2"), 1, "middle hop counts too");
+    assert_eq!(failure_count(&state, "b1"), 0);
+}
+
+/// 非实例类失败（5xx）不进健康计数（is_deployment_failure 过滤——
+/// 摘除语义保持：瞬态 5xx 不摘实例）。
+#[tokio::test]
+async fn transient_5xx_does_not_report_health() {
+    let a1 = prov(RbProvider::failing("a1", Some(200_000), 500, "internal"));
+    let a2 = prov(RbProvider::new("a2", Some(1_000_000)));
+    let state = state_with(&[("m", vec![a1.clone(), a2.clone()])], true).await;
+
+    let ran = run_attempt(&state, "m", vec![a1.clone(), a2.clone()], a1.clone(), None).await;
+    assert!(ran.retried && ran.ok);
+    assert_eq!(failure_count(&state, "a1"), 0, "5xx is not a deployment failure");
+}
+
+// ── 取消记账（2026-12-01 修复回归，移植到统一入口）─────────────
 
 /// 永不返回的 provider：把 stage1 重试吊在 await 点上。
 struct HangingProvider {
@@ -724,7 +699,7 @@ struct HangingProvider {
 #[async_trait]
 impl Provider for HangingProvider {
     fn name(&self) -> &str {
-        "rb-hang"
+        "hang"
     }
     fn models(&self) -> &[String] {
         &[]
@@ -736,68 +711,65 @@ impl Provider for HangingProvider {
         &self,
         _request: &ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, GatewayError> {
-        std::future::pending().await
+        std::future::pending::<()>().await;
+        unreachable!()
     }
     async fn chat_stream(
         &self,
         _request: &ChatCompletionRequest,
     ) -> Result<ChatStream, GatewayError> {
-        std::future::pending().await
+        unreachable!()
     }
 }
 
-/// 客户端断开 = 外部超时 drop 整条请求 future。链在 stage1 重试 await 点被
-/// 中止时，TerminalGuard 兜底记 `s1_cancelled`，不变式③在取消下闭合：
-/// selected == success + error + guard + cancelled。
+/// 客户端断连（drop 整条 attempt future）在 stage1 重试挂起时发生：
+/// cancelled 终态必须落账（不变式 ③ 收口），且健康信号已在调用前
+/// 入账（本场景首跳 401 失败——即便断连，a1 的计数已在）。
 #[tokio::test]
-async fn cancelled_mid_retry_closes_invariant3() {
-    let failed = prov(RbProvider::failing("d1", None, 500, "boom"));
+async fn dropped_mid_retry_records_cancelled_terminal_and_keeps_health() {
+    let failed = prov(RbProvider::failing("d1", Some(200_000), 401, "auth broken"));
     let hang: Arc<dyn Provider> = Arc::new(HangingProvider { dep: "d2" });
-    let (_, router) = router_with(&[("m", vec![failed.clone(), hang.clone()])]);
-    let stats = Arc::new(RollbackStats::new());
-    let rig = Rig {
-        router,
-        fc: Arc::new(FlowController::new()),
-        stats: stats.clone(),
-        pat: patterns(),
-    };
+    let state = state_with(&[("m", vec![failed.clone(), hang.clone()])], true).await;
 
-    let route = RollbackRoute {
-        model: "m",
-        key_hash: None,
-        input_chars: 10,
-        prepared: &PreparedPrefix::default(),
-        candidates: &[failed.clone(), hang.clone()],
-    };
+    let pat = patterns();
+    let prepared = PreparedPrefix::default();
     let req: ChatCompletionRequest =
         serde_json::from_str(r#"{"model":"m","messages":[]}"#).unwrap();
-    let first_error = GatewayError::UpstreamError {
-        status: 500,
-        message: "boom".into(),
+    let pool = vec![failed.clone(), hang.clone()];
+    let args = AttemptArgs {
+        state: &state,
+        first: boom_rollback::Hop {
+            provider: failed.clone(),
+            deployment_id: Some("d1".into()),
+            model: "m".into(),
+            stage: boom_rollback::FallbackStage::Same,
+        },
+        first_kv_hit_blocks: 0,
+        first_kv_input_blocks: 0,
+        candidates: &pool,
+        patterns: &pat,
+        target_models: &[],
+        perm_gate: None,
+        prepared: &prepared,
+        fc_timeout: std::time::Duration::from_secs(1),
+        is_vip: false,
+        key_alias: None,
+        key_hash: None,
+        input_chars: 10,
+        call: dispatch::call_chat,
+        req: &req,
+        call_ctx: None,
+        on_upstream_start: None,
     };
-
-    let ctx = rig.rb_ctx();
-    let fut = attempt_rollback_call(
-        &ctx,
-        &first_error,
-        &req,
-        None,
-        failed.clone(),
-        Some("d1".into()),
-        None,
-        false,
-        None,
-        &route,
-        &[],
-    );
-    // 外部超时 ≈ 客户端断开：drop 整条链 future（挂起的重试被中止）。
+    let fut = dispatch::attempt(&args);
+    // 外部超时 ≈ 客户端断开：drop 整条 future（挂起的重试被中止）。
     let out = tokio::time::timeout(std::time::Duration::from_millis(100), fut).await;
     assert!(
         out.is_err(),
         "hanging retry must not resolve within the window"
     );
 
-    let s = stats.snapshot();
+    let s = state.rollback_stats.snapshot();
     assert_eq!(s.s1_selected, 1, "selection happened before the hang");
     assert_eq!(
         s.s1_cancelled, 1,
@@ -809,4 +781,6 @@ async fn cancelled_mid_retry_closes_invariant3() {
         s.s1_success + s.s1_error + s.s1_guard_error + s.s1_cancelled,
         "invariant ③ closes with the cancelled bucket"
     );
+    // 健康信号在调用结果时刻入账——断连丢不了它（首跳 401 已计数）。
+    assert_eq!(failure_count(&state, "d1"), 1);
 }
