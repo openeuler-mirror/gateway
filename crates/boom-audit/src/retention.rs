@@ -305,11 +305,11 @@ async fn child_partitions(conn: &mut DbConnection) -> Result<Vec<String>, DbErro
     }
     let sql = if shape_profile().listing_pg_partition {
         "SELECT relname FROM pg_partition \
-         WHERE parentid = to_regclass($1) AND parttype = 'p' ORDER BY relname"
+         WHERE parentid = $1::regclass AND parttype = 'p' ORDER BY relname"
     } else {
         "SELECT c.relname FROM pg_inherits i \
          JOIN pg_class c ON c.oid = i.inhrelid \
-         WHERE i.inhparent = to_regclass($1) ORDER BY c.relname"
+         WHERE i.inhparent = $1::regclass ORDER BY c.relname"
     };
     Ok(qs::<String>(sql)
         .bind("boom_request_log")
@@ -446,7 +446,7 @@ async fn legacy_covered_day(
         return Ok(None); // 无 legacy 落分区，无需跳过
     }
     let rows: Vec<(String, String)> = qa("SELECT relname, unnest(boundaries) FROM pg_partition \
-         WHERE parentid = to_regclass($1) AND parttype = 'p'")
+         WHERE parentid = $1::regclass AND parttype = 'p'")
     .bind("boom_request_log")
     .fetch_all(&mut *conn)
     .await?;
@@ -674,7 +674,7 @@ async fn migrate_pg(conn: &mut DbConnection, t0: &str) -> Result<(), DbError> {
 async fn migrate_gaussdb(conn: &mut DbConnection, t0: &str) -> Result<(), DbError> {
     let pk: Option<String> = qs::<String>(
         "SELECT conname FROM pg_constraint \
-         WHERE conrelid = to_regclass($1) AND contype = 'p'",
+         WHERE conrelid = $1::regclass AND contype = 'p'",
     )
     .bind("boom_request_log")
     .fetch_optional(&mut *conn)
@@ -842,34 +842,54 @@ async fn probe_gaussdb_steps(
         return None;
     };
     // 3) 分区清单来源：pg_partition（openGauss）或 pg_inherits（PG 系），
-    //    以真实可查到 2 个分区为准。
-    let listing_pg_partition = if qs::<String>(
+    //    以真实可查到 2 个分区为准。父表 OID 解析用 `$1::regclass`（9.2
+    //    内核原生 cast，官方文档同款）而非 `to_regclass()`（PG 9.4 才有，
+    //    openGauss 内核无此函数）。两侧查询失败/行数异常均如实记日志——
+    //    清单来源选错会让补齐/老化全链路失明，不能吞。
+    let pgpart = qs::<String>(
         "SELECT relname FROM pg_partition \
-         WHERE parentid = to_regclass($1) AND parttype = 'p' ORDER BY relname",
+         WHERE parentid = $1::regclass AND parttype = 'p' ORDER BY relname",
     )
     .bind(parent)
     .fetch_all(&mut *conn)
-    .await
-    .map(|v| v.len() == 2)
-    .unwrap_or(false)
-    {
-        true
-    } else if qs::<String>(
-        "SELECT c.relname FROM pg_inherits i \
-         JOIN pg_class c ON c.oid = i.inhrelid \
-         WHERE i.inhparent = to_regclass($1) ORDER BY c.relname",
-    )
-    .bind(parent)
-    .fetch_all(&mut *conn)
-    .await
-    .map(|v| v.len() == 2)
-    .unwrap_or(false)
-    {
-        false
-    } else {
+    .await;
+    let mut listing_pg_partition = false;
+    let mut listed = false;
+    match pgpart {
+        Ok(rows) if rows.len() == 2 => {
+            listing_pg_partition = true;
+            listed = true;
+        }
+        Ok(rows) => tracing::warn!(
+            count = rows.len(),
+            "gaussdb probe: pg_partition listing unexpected count"
+        ),
+        Err(e) => tracing::warn!(error = %e, "gaussdb probe: pg_partition listing query failed"),
+    }
+    if !listed {
+        let inherits = qs::<String>(
+            "SELECT c.relname FROM pg_inherits i \
+             JOIN pg_class c ON c.oid = i.inhrelid \
+             WHERE i.inhparent = $1::regclass ORDER BY c.relname",
+        )
+        .bind(parent)
+        .fetch_all(&mut *conn)
+        .await;
+        match inherits {
+            Ok(rows) if rows.len() == 2 => listed = true,
+            Ok(rows) => tracing::warn!(
+                count = rows.len(),
+                "gaussdb probe: pg_inherits listing unexpected count"
+            ),
+            Err(e) => {
+                tracing::warn!(error = %e, "gaussdb probe: pg_inherits listing query failed")
+            }
+        }
+    }
+    if !listed {
         tracing::warn!("gaussdb probe: partition listing visible in neither catalog");
         return None;
-    };
+    }
     // 4) DROP PARTITION。
     if let Err(e) = q(format!("ALTER TABLE {parent} DROP PARTITION pp1"))
         .execute(&mut *conn)
