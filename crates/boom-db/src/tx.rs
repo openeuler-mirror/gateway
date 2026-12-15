@@ -111,3 +111,42 @@ pub async fn set_tx_statement_timeout(
     }
     Ok(())
 }
+
+/// 识别 PG 与 MySQL 两族后端的语句执行超时错误。
+///
+/// - PG / GaussDB PG：SQLSTATE `57014`（`query_canceled`），或错误文案含
+///   `statement timeout` / `canceling statement`。
+/// - MySQL / GaussDB M：错误码 `3024`（`ER_QUERY_TIMEOUT`），或错误文案含
+///   `maximum statement execution time exceeded` / `max_execution_time`。
+pub fn is_statement_timeout(err: &sqlx::Error) -> bool {
+    if let sqlx::Error::Database(db_err) = err {
+        if let Some(code) = db_err.code() {
+            if code.as_ref() == "57014" || code.as_ref() == "3024" {
+                return true;
+            }
+        }
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("statement timeout")
+        || msg.contains("canceling statement")
+        || msg.contains("maximum statement execution time exceeded")
+        || msg.contains("max_execution_time")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statement_timeout_matches_pg_and_mysql_variants() {
+        assert!(is_statement_timeout(&sqlx::Error::Protocol(
+            "canceling statement due to statement timeout".into()
+        )));
+        assert!(is_statement_timeout(&sqlx::Error::Protocol(
+            "ERROR 3024 (HY000): Query execution was interrupted, maximum statement execution time exceeded".into()
+        )));
+        assert!(!is_statement_timeout(&sqlx::Error::Protocol(
+            "syntax error at or near \"dm\"".into()
+        )));
+    }
+}

@@ -3912,7 +3912,7 @@ pub async fn list_logs(
         Err(e) => {
             let msg = e.to_string();
             tracing::error!("Dashboard list_logs query failed: {}", msg);
-            if msg.contains("statement timeout") || msg.contains("canceling statement") {
+            if boom_db::is_statement_timeout(&e) {
                 return (
                     StatusCode::GATEWAY_TIMEOUT,
                     Json(json!({
@@ -7843,8 +7843,7 @@ pub async fn get_anomalies(
             Ok(v) => v,
             Err(e) => {
                 let msg = e.to_string();
-                let timeout_hint =
-                    msg.contains("statement timeout") || msg.contains("canceling statement");
+                let timeout_hint = boom_db::is_statement_timeout(&e);
                 tracing::error!("Failed to query anomalies: {}", msg);
                 return Json(json!({
                     "error": msg,

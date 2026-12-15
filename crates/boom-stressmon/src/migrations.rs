@@ -1,4 +1,7 @@
-use boom_db::{existing_columns, index_missing, q, DbConnection, DbError, DbPool, Dialect};
+use boom_db::{
+    columns_missing, existing_columns, index_missing, q, table_missing, DbConnection, DbError,
+    DbPool, Dialect,
+};
 
 /// One row per (instance, 10s bucket). PK gives idempotent placement for
 /// re-finalized buckets; the secondary index serves the incremental
@@ -43,18 +46,23 @@ CREATE INDEX IF NOT EXISTS idx_boom_stress_sample_ts ON boom_stress_sample (ts_s
 
 pub async fn run(pool: &DbPool) -> Result<(), DbError> {
     let dialect = pool.dialect();
-    q(stress_sample_ddl(dialect)).execute(pool).await?;
+    let mut conn: DbConnection = pool.acquire().await?;
+    // 探针先行：暖重启跳过已存在的表/索引/列，避免对热写表 boom_stress_sample 获取 DDL 锁。
+    if table_missing(&mut conn, "boom_stress_sample").await {
+        q(stress_sample_ddl(dialect)).execute(&mut conn).await?;
+    }
     match dialect {
-        // PG：单语句 q() + 串内 IF NOT EXISTS 自含幂等（原路径）。
         Dialect::Pg => {
-            q(stress_sample_ts_index_ddl()).execute(pool).await?;
-            // fc_queue 是后加列：存量表靠 ALTER 补，新表由 CREATE 自含。
-            q("ALTER TABLE boom_stress_sample ADD COLUMN IF NOT EXISTS fc_queue INT NOT NULL DEFAULT 0")
-                .execute(pool)
-                .await?;
+            if index_missing(&mut conn, "boom_stress_sample", "idx_boom_stress_sample_ts").await {
+                q(stress_sample_ts_index_ddl()).execute(&mut conn).await?;
+            }
+            if columns_missing(&mut conn, "boom_stress_sample", &["fc_queue"]).await {
+                q("ALTER TABLE boom_stress_sample ADD COLUMN IF NOT EXISTS fc_queue INT NOT NULL DEFAULT 0")
+                    .execute(&mut conn)
+                    .await?;
+            }
         }
         Dialect::MySql => {
-            let mut conn: DbConnection = pool.acquire().await?;
             // MySQL 8 无 ADD COLUMN IF NOT EXISTS（MariaDB 才有）——
             // information_schema 探针先行，同 index_missing 模式。
             let existing = existing_columns(&mut conn, "boom_stress_sample").await;
