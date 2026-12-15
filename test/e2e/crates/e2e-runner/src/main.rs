@@ -457,11 +457,18 @@ async fn start_group_env(
     decision_base_shared: bool,
 ) -> anyhow::Result<e2e_envs::TestEnv> {
     let root = e2e_root();
+    // E2E_PROMPT_LOG=1 = 渲染 prompt_log（回退证据链段文件；dir 固定在
+    // /tmp/e2e-prompt-logs——环境回收不删，取证后手动清）。
+    let prompt_log_dir = std::env::var("E2E_PROMPT_LOG")
+        .ok()
+        .filter(|v| v == "1")
+        .map(|_| "/tmp/e2e-prompt-logs".to_string());
     let params = e2e_envs::EnvParams {
         gateway_bin: gateway_bin(),
         mock_bin: mock_bin(),
         master_key: "sk-e2e-master".to_string(),
         model_name: "e2e-model".to_string(),
+        prompt_log_dir,
         instances: match group {
             // 回退链/kvc 亲和都是单实例行为（不测多实例广播），一个网关足够。
             EnvGroup::GRollback | EnvGroup::GKvc => vec![e2e_envs::InstanceSpec {
@@ -876,6 +883,7 @@ async fn stress(cmd: StressArgs) -> anyhow::Result<()> {
                 } else {
                     None
                 },
+                prompt_log_dir: None,
             },
         )?;
         let log = run_root.join("logs").join(format!("{name}.log"));
@@ -908,6 +916,7 @@ async fn stress(cmd: StressArgs) -> anyhow::Result<()> {
         schedule_policy: Some("kvc_aware".to_string()),
         rate_limit_disabled: true,
         health_check_yaml: None,
+        prompt_log_dir: None,
     };
     e2e_envs::fixture::seed(&pg, &run_root, &params)?;
 
