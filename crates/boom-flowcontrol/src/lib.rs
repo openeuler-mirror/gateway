@@ -742,6 +742,22 @@ impl FlowController {
         }
     }
 
+    /// Total waiting requests (normal + VIP) across all deployment slots.
+    /// Zero-allocation alternative to [`Self::get_stats`] for 1 Hz pressure
+    /// sampling (avoids allocating a `Vec<FlowControlStat>` and cloning every
+    /// `deployment_id`).
+    pub fn total_waiting(&self) -> usize {
+        self.slots
+            .iter()
+            .map(|r| {
+                let inner = r.value().inner.lock().unwrap();
+                let vip_waiting = inner.vip_queue.iter().filter(|e| !e.dispatched).count();
+                let normal_waiting = inner.normal_queue.iter().filter(|e| !e.dispatched).count();
+                vip_waiting + normal_waiting
+            })
+            .sum()
+    }
+
     pub fn get_stats(&self) -> Vec<FlowControlStat> {
         self.slots
             .iter()
@@ -1413,5 +1429,76 @@ mod tests {
             stat.max_inflight, expected,
             "slot effective max_inflight must always agree with current topology"
         );
+    }
+
+    #[tokio::test]
+    async fn test_total_waiting_counts_only_undispatched_across_slots() {
+        let fc = Arc::new(FlowController::new());
+        assert_eq!(fc.total_waiting(), 0);
+
+        let cfg = FlowControlConfig {
+            max_inflight: 1,
+            max_context: 0,
+            inflight_scope: InflightScope::PerNode,
+        };
+        fc.ensure_slot("dep-a", &cfg);
+        fc.ensure_slot("dep-b", &cfg);
+
+        // Occupy both slots (dispatched, not waiting).
+        let guard_a = fc
+            .acquire("dep-a", 0, Duration::from_secs(5), false, None, None, None)
+            .await
+            .unwrap();
+        let guard_b = fc
+            .acquire("dep-b", 0, Duration::from_secs(5), false, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(fc.total_waiting(), 0);
+
+        // Spawn 2 waiters on dep-a (1 normal + 1 VIP) and 1 normal waiter on dep-b.
+        let fc1 = fc.clone();
+        let w1 = tokio::spawn(async move {
+            fc1.acquire("dep-a", 0, Duration::from_secs(5), false, None, None, None)
+                .await
+        });
+        let fc2 = fc.clone();
+        let w2 = tokio::spawn(async move {
+            fc2.acquire("dep-a", 0, Duration::from_secs(5), true, None, None, None)
+                .await
+        });
+        let fc3 = fc.clone();
+        let w3 = tokio::spawn(async move {
+            fc3.acquire("dep-b", 0, Duration::from_secs(5), false, None, None, None)
+                .await
+        });
+
+        // Wait until all 3 waiters have entered the queues.
+        for _ in 0..100 {
+            if fc.total_waiting() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fc.total_waiting(), 3);
+        let stats_sum: usize = fc
+            .get_stats()
+            .iter()
+            .map(|s| s.waiters + s.vip_waiters)
+            .sum();
+        assert_eq!(fc.total_waiting(), stats_sum);
+
+        // Release both in-flight slots; VIP on dep-a and normal on dep-b dispatch,
+        // leaving 1 waiter on dep-a.
+        drop(guard_a);
+        drop(guard_b);
+        let g2 = w2.await.unwrap().unwrap();
+        let g3 = w3.await.unwrap().unwrap();
+        assert_eq!(fc.total_waiting(), 1);
+
+        drop(g2);
+        drop(g3);
+        let g1 = w1.await.unwrap().unwrap();
+        assert_eq!(fc.total_waiting(), 0);
+        drop(g1);
     }
 }
