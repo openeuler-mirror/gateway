@@ -152,18 +152,47 @@ impl KvcOrchestrator {
             return None;
         }
 
-        // ── Step 0.5: single candidate — no routing decision to make, and the
-        //    trie will never be queried (select_with_context short-circuits on
-        //    len==1). Skip prefix computation and record to save CPU + memory.
-        //    Return None so the handler's default routing path handles it.
-        if candidates.len() <= 1 {
-            return None;
-        }
+        // ── Step 0.5: single candidate — no routing decision to make and the
+        //    trie query is skipped for THIS hop (select_with_context
+        //    short-circuits on len==1). But the prefix card must still be
+        //    computed and returned: the request's RETRY hops run over
+        //    multi-candidate pools (stage1 remainder / stage2 target), and an
+        //    empty card (the pre-2026-12-15 None → fallback → default()
+        //    behavior) degraded EVERY hop's select to empty-prefix mode —
+        //    cross rows logged kv_input_blocks=0 forever even with
+        //    multi-deployment targets. CPU note: hashing once per request is
+        //    the same cost the multi-candidate path already pays; the record
+        //    (spawn_blocking) remains the only deferred work.
 
         // ── Step 1: get kv_index (None = kvc not initialized) ──
         let kv_guard = self.kv_index.load();
         let kv_index = (**kv_guard).as_ref()?.clone();
         drop(kv_guard);
+
+        if candidates.len() <= 1 {
+            let provider = candidates[0].clone();
+            let deployment_id = provider.deployment_id().map(|s| s.to_string());
+            let inflight_model = self.router.resolve_model_name(resolved_model);
+            let prefix_bytes = Self::compute_prefix_bytes(req);
+            let request_bytes = if prefix_bytes.is_empty() {
+                None
+            } else {
+                Some(prefix_bytes.len() as i64)
+            };
+            let prepared = kv_index.prepare_prefix(&prefix_bytes);
+            return Some(RouteResult {
+                provider,
+                deployment_id,
+                inflight_model: Some(inflight_model),
+                schedule_policy: Some("kvc".to_string()),
+                kv_hit_blocks: Some(0),
+                kv_input_blocks: Some(0),
+                trie_blocks: Some(kv_index.block_count() as i64),
+                trie_max_blocks: Some(config.router_settings.kvc_aware.max_blocks as i64),
+                request_bytes,
+                prepared,
+            });
+        }
 
         // ── Step 2: serialize the request prefix to bytes and hash it into
         // block keys ONCE (always — even on a cold trie, so we can record

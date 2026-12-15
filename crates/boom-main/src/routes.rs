@@ -36,6 +36,41 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 #[allow(clippy::too_many_arguments)]
+/// Prompt-log rollback evidence (design 2026-12-15): the first failed
+/// deployment, the ORIGIN error, and the per-hop timeline with full error
+/// text — assembled from the dispatch outcome. `None` when the request
+/// never entered the rollback chain (direct hit / hop-0 guard failure):
+/// the key then serializes away and legacy entries stay shape-identical.
+/// The audit row deliberately does NOT carry this (debug info belongs to
+/// the debug channel; the Logs/KVC-DFX pages are untouched).
+fn rollback_prompt_log_json(
+    first_error: Option<&str>,
+    hops: &[crate::dispatch::ExecutedHop],
+) -> Option<serde_json::Value> {
+    if first_error.is_none() && hops.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        // The chain's entry point: hops[0].from is the FIRST failed
+        // deployment (the timeline records retry hops only, so [0]'s
+        // `from` is the origin instance).
+        "first_failed": hops.first().and_then(|h| h.from.clone()),
+        "first_error": first_error,
+        "hops": hops
+            .iter()
+            .map(|h| {
+                serde_json::json!({
+                    "stage": h.stage.label(),
+                    "from": h.from,
+                    "to": h.to,
+                    "ms": h.ms,
+                    "error": h.error,
+                })
+            })
+            .collect::<Vec<_>>(),
+    }))
+}
+
 fn write_prompt_log_error(
     state: &AppState,
     should_capture: bool,
@@ -51,6 +86,7 @@ fn write_prompt_log_error(
     error: &GatewayError,
     raw_capture: Option<&boom_core::provider::SharedRawCapture>,
     pl_raw_capture: Option<&boom_core::provider::SharedRawCapture>,
+    rollback: Option<serde_json::Value>,
     start: Instant,
     trace_guard: Option<&mut boom_trace::TraceGuard>,
 ) {
@@ -144,6 +180,9 @@ fn write_prompt_log_error(
         _ => boom_promptlog::error_code::UPSTREAM_ERROR,
     };
     response_entry.set_error(error_code, error.to_string());
+    if let Some(rb) = rollback {
+        response_entry.set_rollback(std::sync::Arc::new(rb));
+    }
     state.prompt_log_writer.send(response_entry);
 }
 
@@ -1600,6 +1639,8 @@ async fn chat_completions_inner(
     let mut rollback_from: Option<String> = None;
     let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
     let mut rollback_hops: Vec<crate::dispatch::ExecutedHop> = Vec::new();
+    // ORIGIN (first-attempt) error text — prompt-log rollback evidence.
+    let mut rollback_first_error: Option<String> = None;
     let mut rollback_serving_model: String = resolved_model.clone();
     // Err terminal — PURE reporting: finalize (400 passthrough),
     // partial-usage settle, audit + prompt-log writes. NO health call:
@@ -1612,7 +1653,7 @@ async fn chat_completions_inner(
             // Finalize FIRST so the audit row records the client-visible status
             // (400 passthrough for context errors), not the masked 502.
             let rb_final = boom_rollback::finalize_error(
-                $err,
+                $err.error,
                 rb_patterns,
                 Some(&state.rollback_stats),
                 Some(&resolved_model),
@@ -1653,6 +1694,9 @@ async fn chat_completions_inner(
                 &rb_final,
                 prompt_log_raw_capture.as_ref(),
                 prompt_log_pl_raw_capture.as_ref(),
+                // Rollback evidence for the debug channel: first failure
+                // + per-hop errors from the dispatch outcome.
+                rollback_prompt_log_json($err.first_error.as_deref(), &$err.hops),
                 start,
                 trace_guard.as_mut(),
             );
@@ -1677,7 +1721,7 @@ async fn chat_completions_inner(
                 // at the hop that produced the final error. hops[0] is the
                 // deepest executed hop here (timeline is ordered).
                 deployment_id = err.hops.last().and_then(|h| h.to.clone()).or(deployment_id);
-                rb_terminal!(err.error, true)
+                rb_terminal!(err, true)
             }
         };
         let stream = match ok.value.0.downcast::<boom_core::types::ChatStream>() {
@@ -1691,6 +1735,7 @@ async fn chat_completions_inner(
         rollback_from = ok.hops.first().and_then(|h| h.from.clone());
         rollback_stage = if ok.retried { Some(ok.stage) } else { None };
         rollback_hops = ok.hops;
+        rollback_first_error = ok.first_error;
         rollback_serving_model = ok.serving_model.clone();
         // Fix A (2026-12-14): model_name / inflight / request-rate follow
         // the SERVING model — stage2 rows used to keep the source model.
@@ -1853,8 +1898,21 @@ async fn chat_completions_inner(
                     prompt_entry,
                     sse_raw_data_extractor(response_id_slot.clone()),
                 );
+                // Rollback evidence rides the enricher hook (runs at Drop,
+                // before the response entry ships) — computed HERE while
+                // the outcome locals are alive.
+                let rb_json =
+                    rollback_prompt_log_json(rollback_first_error.as_deref(), &rollback_hops);
                 prompt_logged =
                     prompt_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
+                if let Some(rb) = rb_json {
+                    let rb = std::sync::Arc::new(rb);
+                    prompt_logged = prompt_logged.with_entry_enricher(Arc::new(
+                        move |entry: &mut boom_promptlog::PromptLogEntry| {
+                            entry.set_rollback(std::sync::Arc::clone(&rb));
+                        },
+                    ));
+                }
                 // Trace llm_response for streams: the sink stamps the
                 // assembled response on the still-active span BEFORE the
                 // inner LoggedStream's Drop finalizes it.
@@ -1948,7 +2006,7 @@ async fn chat_completions_inner(
             Err(err) => {
                 queue_wait_ms = err.queue_wait_ms.map(|v| v.min(i32::MAX as u32) as i32);
                 deployment_id = err.hops.last().and_then(|h| h.to.clone()).or(deployment_id);
-                rb_terminal!(err.error, false)
+                rb_terminal!(err, false)
             }
         };
         let response = match ok.value.0.downcast::<ChatCompletionResponse>() {
@@ -1962,6 +2020,7 @@ async fn chat_completions_inner(
         rollback_from = ok.hops.first().and_then(|h| h.from.clone());
         rollback_stage = if ok.retried { Some(ok.stage) } else { None };
         rollback_hops = ok.hops;
+        rollback_first_error = ok.first_error;
         rollback_serving_model = ok.serving_model.clone();
         // Fix A (2026-12-14): model_name / inflight / request-rate follow
         // the SERVING model — stage2 rows used to keep the source model.
@@ -2159,6 +2218,13 @@ async fn chat_completions_inner(
                 if let Some(cap) = prompt_log_pl_raw_capture.as_ref() {
                     response_entry
                         .set_raw_exchange(cap.take_request_body(), cap.take_response_body());
+                }
+                // Rollback evidence (debug channel): first failure +
+                // per-hop errors, only when the chain fired.
+                if let Some(rb) =
+                    rollback_prompt_log_json(rollback_first_error.as_deref(), &rollback_hops)
+                {
+                    response_entry.set_rollback(std::sync::Arc::new(rb));
                 }
                 response_entry.set_status(200, duration_ms as u64);
                 let _ = sender.try_send(response_entry);
@@ -2954,6 +3020,8 @@ fn check_client_block_rules(
         header_snapshot.as_ref(),
         &err,
         None,
+        None,
+        // Pre-dispatch failure — no rollback chain to record.
         None,
         start,
         None,
@@ -4878,6 +4946,8 @@ pub async fn messages(
     let mut rollback_from: Option<String> = None;
     let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
     let mut rollback_hops: Vec<crate::dispatch::ExecutedHop> = Vec::new();
+    // ORIGIN (first-attempt) error text — prompt-log rollback evidence.
+    let mut rollback_first_error: Option<String> = None;
     let mut rollback_serving_model: String = resolved_model.clone();
     // Err terminal — PURE reporting (no rollback/health semantics: every
     // failed hop was already reported inside attempt()).
@@ -4885,7 +4955,7 @@ pub async fn messages(
         ($err:expr, $stream:expr) => {{
             // Finalize FIRST so the audit row records the client-visible status.
             let rb_final = boom_rollback::finalize_error(
-                $err,
+                $err.error,
                 rb_patterns,
                 Some(&state.rollback_stats),
                 Some(&resolved_model),
@@ -4922,6 +4992,9 @@ pub async fn messages(
                 &rb_final,
                 prompt_log_raw_capture.as_ref(),
                 prompt_log_pl_raw_capture.as_ref(),
+                // Rollback evidence for the debug channel: first failure
+                // + per-hop errors from the dispatch outcome.
+                rollback_prompt_log_json($err.first_error.as_deref(), &$err.hops),
                 start,
                 trace_guard.as_mut(),
             );
@@ -4942,7 +5015,7 @@ pub async fn messages(
                 // at the hop that produced the final error. hops[0] is the
                 // deepest executed hop here (timeline is ordered).
                 deployment_id = err.hops.last().and_then(|h| h.to.clone()).or(deployment_id);
-                rb_terminal!(err.error, true)
+                rb_terminal!(err, true)
             }
         };
         let stream = match ok.value.0.downcast::<boom_core::types::ChatStream>() {
@@ -4955,6 +5028,7 @@ pub async fn messages(
         rollback_from = ok.hops.first().and_then(|h| h.from.clone());
         rollback_stage = if ok.retried { Some(ok.stage) } else { None };
         rollback_hops = ok.hops;
+        rollback_first_error = ok.first_error;
         rollback_serving_model = ok.serving_model.clone();
         // Fix A: model_name / inflight / request-rate follow the SERVING model.
         inflight_model = ok.serving_model.clone();
@@ -5111,8 +5185,21 @@ pub async fn messages(
                     prompt_entry,
                     sse_anthropic_extractor(response_id_slot.clone()),
                 );
+                // Rollback evidence rides the enricher hook (runs at Drop,
+                // before the response entry ships) — computed HERE while
+                // the outcome locals are alive.
+                let rb_json =
+                    rollback_prompt_log_json(rollback_first_error.as_deref(), &rollback_hops);
                 prompt_logged =
                     prompt_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
+                if let Some(rb) = rb_json {
+                    let rb = std::sync::Arc::new(rb);
+                    prompt_logged = prompt_logged.with_entry_enricher(Arc::new(
+                        move |entry: &mut boom_promptlog::PromptLogEntry| {
+                            entry.set_rollback(std::sync::Arc::clone(&rb));
+                        },
+                    ));
+                }
                 // Trace llm_response for streams — see chat path comment.
                 if trace_cfg.enabled && trace_cfg.capture_body {
                     let reg = state.trace.clone();
@@ -5177,7 +5264,7 @@ pub async fn messages(
             Err(err) => {
                 queue_wait_ms = err.queue_wait_ms.map(|v| v.min(i32::MAX as u32) as i32);
                 deployment_id = err.hops.last().and_then(|h| h.to.clone()).or(deployment_id);
-                rb_terminal!(err.error, false)
+                rb_terminal!(err, false)
             }
         };
         let response = match ok.value.0.downcast::<ChatCompletionResponse>() {
@@ -5190,6 +5277,7 @@ pub async fn messages(
         rollback_from = ok.hops.first().and_then(|h| h.from.clone());
         rollback_stage = if ok.retried { Some(ok.stage) } else { None };
         rollback_hops = ok.hops;
+        rollback_first_error = ok.first_error;
         rollback_serving_model = ok.serving_model.clone();
         // Fix A: model_name / inflight / request-rate follow the SERVING model.
         inflight_model = ok.serving_model.clone();
@@ -5367,6 +5455,13 @@ pub async fn messages(
                 }
                 if let Some(ra) = resp_arc.clone() {
                     response_entry.set_response(ra);
+                }
+                // Rollback evidence (debug channel): first failure +
+                // per-hop errors, only when the chain fired.
+                if let Some(rb) =
+                    rollback_prompt_log_json(rollback_first_error.as_deref(), &rollback_hops)
+                {
+                    response_entry.set_rollback(std::sync::Arc::new(rb));
                 }
                 response_entry.set_status(200, duration_ms as u64);
                 let _ = sender.try_send(response_entry);
@@ -6327,6 +6422,8 @@ pub async fn responses(
     let mut rollback_from: Option<String> = None;
     let mut rollback_stage: Option<boom_rollback::FallbackStage> = None;
     let mut rollback_hops: Vec<crate::dispatch::ExecutedHop> = Vec::new();
+    // ORIGIN (first-attempt) error text — prompt-log rollback evidence.
+    let mut rollback_first_error: Option<String> = None;
     let mut rollback_serving_model: String = resolved_model.clone();
     // Streaming failure is delivered IN-STREAM (responses_failed_sse);
     // non-streaming is a plain error return. persist_ctx uses take() so
@@ -6340,7 +6437,7 @@ pub async fn responses(
     // the macro can expand on both the first-error and retry-error paths.
     macro_rules! rb_terminal { ($err:expr, $stream:expr) => {{
         // Finalize FIRST so the audit row records the client-visible status.
-        let rb_final = boom_rollback::finalize_error($err, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref(), !rb_capable);
+        let rb_final = boom_rollback::finalize_error($err.error, rb_patterns, Some(&state.rollback_stats), Some(&resolved_model), deployment_id.as_deref(), !rb_capable);
         crate::request_log::log_error_with_policy(&state, &identity, &model, "/v1/responses", $stream, start, &rb_final, Some(request_id.clone()), deployment_id.clone(), debug_req_body.clone(), Some(client_ip.clone()), user_tags.clone(), schedule_policy.clone());
         write_prompt_log_error(
             &state,
@@ -6357,6 +6454,7 @@ pub async fn responses(
             &rb_final,
             prompt_log_raw_capture.as_ref(),
             prompt_log_pl_raw_capture.as_ref(),
+            rollback_prompt_log_json($err.first_error.as_deref(), &$err.hops),
             start,
             trace_guard.as_mut(),
         );
@@ -6400,7 +6498,7 @@ pub async fn responses(
                 // at the hop that produced the final error. hops[0] is the
                 // deepest executed hop here (timeline is ordered).
                 deployment_id = err.hops.last().and_then(|h| h.to.clone()).or(deployment_id);
-                rb_terminal!(err.error, true)
+                rb_terminal!(err, true)
             }
         };
         let stream = match ok.value.0.downcast::<boom_core::types::ChatStream>() {
@@ -6413,6 +6511,7 @@ pub async fn responses(
         rollback_from = ok.hops.first().and_then(|h| h.from.clone());
         rollback_stage = if ok.retried { Some(ok.stage) } else { None };
         rollback_hops = ok.hops;
+        rollback_first_error = ok.first_error;
         rollback_serving_model = ok.serving_model.clone();
         // Fix A: model_name / inflight / request-rate follow the SERVING model.
         inflight_model = ok.serving_model.clone();
@@ -6565,8 +6664,21 @@ pub async fn responses(
                     prompt_entry,
                     sse_responses_extractor(response_id_slot.clone()),
                 );
+                // Rollback evidence rides the enricher hook (runs at Drop,
+                // before the response entry ships) — computed HERE while
+                // the outcome locals are alive.
+                let rb_json =
+                    rollback_prompt_log_json(rollback_first_error.as_deref(), &rollback_hops);
                 prompt_logged =
                     prompt_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
+                if let Some(rb) = rb_json {
+                    let rb = std::sync::Arc::new(rb);
+                    prompt_logged = prompt_logged.with_entry_enricher(Arc::new(
+                        move |entry: &mut boom_promptlog::PromptLogEntry| {
+                            entry.set_rollback(std::sync::Arc::clone(&rb));
+                        },
+                    ));
+                }
                 // Trace llm_response for streams — see chat path comment.
                 if trace_cfg.enabled && trace_cfg.capture_body {
                     let reg = state.trace.clone();
@@ -6652,7 +6764,7 @@ pub async fn responses(
             Err(err) => {
                 queue_wait_ms = err.queue_wait_ms.map(|v| v.min(i32::MAX as u32) as i32);
                 deployment_id = err.hops.last().and_then(|h| h.to.clone()).or(deployment_id);
-                rb_terminal!(err.error, false)
+                rb_terminal!(err, false)
             }
         };
         let response = match ok.value.0.downcast::<ChatCompletionResponse>() {
@@ -6665,6 +6777,7 @@ pub async fn responses(
         rollback_from = ok.hops.first().and_then(|h| h.from.clone());
         rollback_stage = if ok.retried { Some(ok.stage) } else { None };
         rollback_hops = ok.hops;
+        rollback_first_error = ok.first_error;
         rollback_serving_model = ok.serving_model.clone();
         // Fix A: model_name / inflight / request-rate follow the SERVING model.
         inflight_model = ok.serving_model.clone();
@@ -6830,6 +6943,13 @@ pub async fn responses(
                 if let Some(cap) = prompt_log_pl_raw_capture.as_ref() {
                     response_entry
                         .set_raw_exchange(cap.take_request_body(), cap.take_response_body());
+                }
+                // Rollback evidence (debug channel): first failure +
+                // per-hop errors, only when the chain fired.
+                if let Some(rb) =
+                    rollback_prompt_log_json(rollback_first_error.as_deref(), &rollback_hops)
+                {
+                    response_entry.set_rollback(std::sync::Arc::new(rb));
                 }
                 response_entry.set_status(200, duration_ms as u64);
                 let _ = sender.try_send(response_entry);

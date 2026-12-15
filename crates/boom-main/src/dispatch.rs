@@ -80,6 +80,11 @@ pub struct ExecutedHop {
     pub from: Option<String>,
     pub to: Option<String>,
     pub ms: u64,
+    /// This hop's own failure text (code-grade classification + raw error
+    /// string, 8 KiB cap) — `None` when the hop succeeded. Carried for the
+    /// prompt-log rollback evidence; the audit row stays untouched (debug
+    /// info belongs to the debug channel).
+    pub error: Option<String>,
 }
 
 /// Terminal-settlement guard (2026-12-01 semantics, ported from the old
@@ -196,6 +201,11 @@ pub struct AttemptOk {
     /// hop that actually served, instead of being frozen at 0.
     pub kv_hit_blocks: u64,
     pub kv_input_blocks: u64,
+    /// The ORIGIN (first-attempt) provider error's text — present iff the
+    /// chain entered (hop 0's provider call failed). Prompt-log rollback
+    /// evidence; `None` on direct hits and on hop-0 guard failures (no
+    /// provider call was made, the chain never entered).
+    pub first_error: Option<String>,
 }
 
 /// Failed attempt outcome — the final error + hops timeline. Health was
@@ -206,6 +216,9 @@ pub struct AttemptErr {
     /// First-hop queue wait captured before the failure (the audit error
     /// row uses it on the FC-timeout path).
     pub queue_wait_ms: Option<u32>,
+    /// The ORIGIN (first-attempt) provider error's text — same semantics
+    /// as [`AttemptOk::first_error`]: present iff the chain entered.
+    pub first_error: Option<String>,
 }
 
 /// The unified entry (hop 0). Returns the serving hop's identity on Ok,
@@ -328,10 +341,23 @@ where
                     from: from_dep,
                     to: hop.deployment_id,
                     ms: 0,
+                    error: Some(hop_error_text(&e)),
                 }];
-                return Err(AttemptErr { error: e, hops, queue_wait_ms });
+                return Err(AttemptErr {
+                    error: e,
+                    hops,
+                    queue_wait_ms,
+                    first_error: origin_error.as_deref().map(hop_error_text),
+                });
             }
-            return Err(AttemptErr { error: e, hops: Vec::new(), queue_wait_ms });
+            // Hop-0 guard failure: the chain never entered — no rollback
+            // evidence to carry.
+            return Err(AttemptErr {
+                error: e,
+                hops: Vec::new(),
+                queue_wait_ms,
+                first_error: None,
+            });
         }
 
         // ── 2. Invoke the provider ──────────────────────────────────
@@ -401,11 +427,14 @@ where
                             from: from_dep,
                             to: hop.deployment_id,
                             ms: hop_ms,
+                            // This hop succeeded — no error text.
+                            error: None,
                         }],
                         fc_guard,
                         queue_wait_ms,
                         kv_hit_blocks,
                         kv_input_blocks,
+                        first_error: origin_error.as_deref().map(hop_error_text),
                     });
                 }
                 return Ok(AttemptOk {
@@ -420,6 +449,7 @@ where
                     queue_wait_ms,
                     kv_hit_blocks,
                     kv_input_blocks,
+                    first_error: None,
                 });
             }
             Err(e) => {
@@ -532,7 +562,10 @@ where
                             };
                             // Recurse (Box::pin — async recursion). The
                             // origin error and this hop's identity travel
-                            // down for the stats vocabulary.
+                            // down for the stats vocabulary. Extract this
+                            // hop's error text BEFORE the ordinal-0 move
+                            // into the Arc carrier (timeline entry below).
+                            let e_text = hop_error_text(&e);
                             let next_origin = if ordinal == 0 {
                                 Some(Arc::new(e))
                             } else {
@@ -569,6 +602,9 @@ where
                                     from: from_dep,
                                     to: hop.deployment_id,
                                     ms: hop_ms,
+                                    // This hop failed (we are in its Err
+                                    // branch) — record its error text.
+                                    error: Some(e_text),
                                 })
                             } else {
                                 None
@@ -638,14 +674,49 @@ where
                         from: from_dep,
                         to: hop.deployment_id,
                         ms: hop_ms,
+                        error: Some(hop_error_text(&e)),
                     }]
                 } else {
                     Vec::new()
                 };
-                Err(AttemptErr { error: e, hops, queue_wait_ms })
+                // Stop path: at ordinal 0 the current error IS the origin
+                // error; deeper levels read it off the recursion carrier.
+                let first_error = if ordinal == 0 {
+                    Some(hop_error_text(&e))
+                } else {
+                    origin_error.as_deref().map(hop_error_text)
+                };
+                Err(AttemptErr {
+                    error: e,
+                    hops,
+                    queue_wait_ms,
+                    first_error,
+                })
             }
         }
     })
+}
+
+/// Full per-hop error text for the prompt-log rollback evidence:
+/// code-grade classification prefix + the raw error string (upstream
+/// bodies included), capped at 8 KiB so pathological bodies stay out of
+/// the log. Byte-cap truncation lands on a char boundary.
+fn hop_error_text(e: &GatewayError) -> String {
+    const CAP: usize = 8 * 1024;
+    let mut s = format!(
+        "{}: {}",
+        boom_core::context_error::error_code_of(e),
+        e
+    );
+    if s.len() > CAP {
+        let cut = s
+            .char_indices()
+            .nth(CAP)
+            .map(|(i, _)| i)
+            .unwrap_or(s.len());
+        s.truncate(cut);
+    }
+    s
 }
 
 
