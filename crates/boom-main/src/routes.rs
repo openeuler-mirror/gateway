@@ -1363,6 +1363,11 @@ async fn chat_completions_inner(
     //    gets a RouteResult or None (fallback). plan_charge is NOT passed in;
     //    it stays in the handler scope, preserving the two-phase commit.
     let candidates = state.router.candidates_for(&resolved_model);
+    // Rollback targets fetched BEFORE route(): the single-candidate prefix-
+    // card fast path (kvc.rs) needs to know whether a stage2 retry could
+    // ever read the card (2026-12-16 CPU regression fix — no target =>
+    // skip prefix serialisation/hashing/learning entirely).
+    let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
     let route_start = Instant::now();
     let kvc_route = state
         .kvc_orchestrator
@@ -1373,6 +1378,7 @@ async fn chat_completions_inner(
             input_chars as u64,
             &req,
             candidates.as_deref().unwrap_or(&[]),
+            !rb_targets_all.is_empty(),
         )
         .await;
 
@@ -1579,7 +1585,6 @@ async fn chat_completions_inner(
     // the planner answers Stop with zero events, matching the old
     // never-entered-chain semantics. ──
     let rb_patterns = inner.config.router_settings.rollback.effective_patterns();
-    let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
     let rb_capable = boom_rollback::chain_capable(
         candidates.as_deref().unwrap_or(&[]).len(),
         !rb_targets_all.is_empty(),
@@ -1758,11 +1763,19 @@ async fn chat_completions_inner(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(
-            &rollback_serving_model,
-            provider.kv_worker_id(),
-            prepared,
-        );
+        // Learning gate (2026-12-16 CPU fix): a single-candidate source
+        // pool's direct-success learning is never read (select short-
+        // circuits at len==1) — only multi-candidate source pools, or a
+        // retried request (stage2 rescue records in the serving/target
+        // model's domain), warrant the trie insert. Skipping restores the
+        // old zero-cost fast path for single-instance models.
+        if ok.retried || candidates.as_deref().map(|c| c.len() > 1).unwrap_or(false) {
+            state.kvc_orchestrator.record_success(
+                &rollback_serving_model,
+                provider.kv_worker_id(),
+                prepared,
+            );
+        }
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
             &state,
@@ -2054,11 +2067,19 @@ async fn chat_completions_inner(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(
-            &rollback_serving_model,
-            provider.kv_worker_id(),
-            prepared,
-        );
+        // Learning gate (2026-12-16 CPU fix): a single-candidate source
+        // pool's direct-success learning is never read (select short-
+        // circuits at len==1) — only multi-candidate source pools, or a
+        // retried request (stage2 rescue records in the serving/target
+        // model's domain), warrant the trie insert. Skipping restores the
+        // old zero-cost fast path for single-instance models.
+        if ok.retried || candidates.as_deref().map(|c| c.len() > 1).unwrap_or(false) {
+            state.kvc_orchestrator.record_success(
+                &rollback_serving_model,
+                provider.kv_worker_id(),
+                prepared,
+            );
+        }
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
             &state,
@@ -4703,6 +4724,11 @@ pub async fn messages(
     //    before the trie query, which would degrade every /v1/messages request
     //    to key_affinity and never request a full KV report.
     let candidates = state.router.candidates_for(&resolved_model);
+    // Rollback targets fetched BEFORE route(): the single-candidate prefix-
+    // card fast path (kvc.rs) needs to know whether a stage2 retry could
+    // ever read the card (2026-12-16 CPU regression fix — no target =>
+    // skip prefix serialisation/hashing/learning entirely).
+    let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
     let route_start = Instant::now();
     let kvc_route = state
         .kvc_orchestrator
@@ -4713,6 +4739,7 @@ pub async fn messages(
             input_chars as u64,
             &openai_req,
             candidates.as_deref().unwrap_or(&[]),
+            !rb_targets_all.is_empty(),
         )
         .await;
 
@@ -4891,7 +4918,6 @@ pub async fn messages(
     // the chat handler for the full contract; boom-rollback is a pure
     // decision library, health is reported per-hop inside the entry).
     let rb_patterns = inner.config.router_settings.rollback.effective_patterns();
-    let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
     let rb_capable = boom_rollback::chain_capable(
         candidates.as_deref().unwrap_or(&[]).len(),
         !rb_targets_all.is_empty(),
@@ -5053,11 +5079,19 @@ pub async fn messages(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(
-            &rollback_serving_model,
-            provider.kv_worker_id(),
-            prepared,
-        );
+        // Learning gate (2026-12-16 CPU fix): a single-candidate source
+        // pool's direct-success learning is never read (select short-
+        // circuits at len==1) — only multi-candidate source pools, or a
+        // retried request (stage2 rescue records in the serving/target
+        // model's domain), warrant the trie insert. Skipping restores the
+        // old zero-cost fast path for single-instance models.
+        if ok.retried || candidates.as_deref().map(|c| c.len() > 1).unwrap_or(false) {
+            state.kvc_orchestrator.record_success(
+                &rollback_serving_model,
+                provider.kv_worker_id(),
+                prepared,
+            );
+        }
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
             &state,
@@ -5312,11 +5346,19 @@ pub async fn messages(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(
-            &rollback_serving_model,
-            provider.kv_worker_id(),
-            prepared,
-        );
+        // Learning gate (2026-12-16 CPU fix): a single-candidate source
+        // pool's direct-success learning is never read (select short-
+        // circuits at len==1) — only multi-candidate source pools, or a
+        // retried request (stage2 rescue records in the serving/target
+        // model's domain), warrant the trie insert. Skipping restores the
+        // old zero-cost fast path for single-instance models.
+        if ok.retried || candidates.as_deref().map(|c| c.len() > 1).unwrap_or(false) {
+            state.kvc_orchestrator.record_success(
+                &rollback_serving_model,
+                provider.kv_worker_id(),
+                prepared,
+            );
+        }
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
             &state,
@@ -6130,6 +6172,11 @@ pub async fn responses(
 
     // 3. Route (kvc-aware or default).
     let candidates = state.router.candidates_for(&resolved_model);
+    // Rollback targets fetched BEFORE route(): the single-candidate prefix-
+    // card fast path (kvc.rs) needs to know whether a stage2 retry could
+    // ever read the card (2026-12-16 CPU regression fix — no target =>
+    // skip prefix serialisation/hashing/learning entirely).
+    let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
     let route_start = Instant::now();
     let kvc_route = state
         .kvc_orchestrator
@@ -6140,6 +6187,7 @@ pub async fn responses(
             input_chars as u64,
             &openai_req,
             candidates.as_deref().unwrap_or(&[]),
+            !rb_targets_all.is_empty(),
         )
         .await;
 
@@ -6372,7 +6420,6 @@ pub async fn responses(
     // the chat handler for the full contract; boom-rollback is a pure
     // decision library, health is reported per-hop inside the entry).
     let rb_patterns = inner.config.router_settings.rollback.effective_patterns();
-    let rb_targets_all = state.deployment_store.rollback_targets_of(&resolved_model);
     let rb_capable = boom_rollback::chain_capable(
         candidates.as_deref().unwrap_or(&[]).len(),
         !rb_targets_all.is_empty(),
@@ -6540,11 +6587,19 @@ pub async fn responses(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(
-            &rollback_serving_model,
-            provider.kv_worker_id(),
-            prepared,
-        );
+        // Learning gate (2026-12-16 CPU fix): a single-candidate source
+        // pool's direct-success learning is never read (select short-
+        // circuits at len==1) — only multi-candidate source pools, or a
+        // retried request (stage2 rescue records in the serving/target
+        // model's domain), warrant the trie insert. Skipping restores the
+        // old zero-cost fast path for single-instance models.
+        if ok.retried || candidates.as_deref().map(|c| c.len() > 1).unwrap_or(false) {
+            state.kvc_orchestrator.record_success(
+                &rollback_serving_model,
+                provider.kv_worker_id(),
+                prepared,
+            );
+        }
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
             &state,
@@ -6811,14 +6866,22 @@ pub async fn responses(
         }
         let _decision = plan_charge.commit();
         drop(plan_charge.take_concurrency_guard());
-        crate::health_monitor::reset_request_failure(&state, &deployment_id);
+        // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        state.kvc_orchestrator.record_success(
-            &rollback_serving_model,
-            provider.kv_worker_id(),
-            prepared,
-        );
+        // Learning gate (2026-12-16 CPU fix): a single-candidate source
+        // pool's direct-success learning is never read (select short-
+        // circuits at len==1) — only multi-candidate source pools, or a
+        // retried request (stage2 rescue records in the serving/target
+        // model's domain), warrant the trie insert. Skipping restores the
+        // old zero-cost fast path for single-instance models.
+        if ok.retried || candidates.as_deref().map(|c| c.len() > 1).unwrap_or(false) {
+            state.kvc_orchestrator.record_success(
+                &rollback_serving_model,
+                provider.kv_worker_id(),
+                prepared,
+            );
+        }
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
             &state,

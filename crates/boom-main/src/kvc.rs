@@ -146,6 +146,12 @@ impl KvcOrchestrator {
         input_chars: u64,
         req: &ChatCompletionRequest,
         candidates: &[Arc<dyn Provider>],
+        // True when the model has a cross-model rollback target configured
+        // (stage2 can fire). Single-candidate pools only ever need the
+        // prefix card for that retry hop; without a target the card is
+        // never read (select short-circuits at len==1) and computing it is
+        // pure CPU waste (2026-12-16 regression fix).
+        has_rollback_targets: bool,
     ) -> Option<RouteResult> {
         // ── Step 0: kvc enabled? ──
         if config.router_settings.schedule_policy != "kvc_aware" {
@@ -170,6 +176,16 @@ impl KvcOrchestrator {
         drop(kv_guard);
 
         if candidates.len() <= 1 {
+            // Empty pool (model unroutable) — let the handler's fallback
+            // surface ModelNotFound (candidates[0] below would panic).
+            // Single candidate WITHOUT a rollback target — restore the old
+            // zero-cost fast path: the trie is never queried for this model
+            // (len==1 short-circuit) and no retry hop can fire (stage1
+            // excludes the failed candidate -> 0; stage2 unset) — skip
+            // prefix serialisation, hashing and learning to save CPU+memory.
+            if candidates.is_empty() || !has_rollback_targets {
+                return None;
+            }
             let provider = candidates[0].clone();
             let deployment_id = provider.deployment_id().map(|s| s.to_string());
             let inflight_model = self.router.resolve_model_name(resolved_model);
@@ -546,7 +562,7 @@ mod tests {
         req: &ChatCompletionRequest,
     ) -> RouteResult {
         let cands = router.candidates_for("m").expect("candidates");
-        orch.route(&kvc_config(), "m", "k1", 100, req, &cands)
+        orch.route(&kvc_config(), "m", "k1", 100, req, &cands, false)
             .await
             .expect("route returns a selection")
     }
