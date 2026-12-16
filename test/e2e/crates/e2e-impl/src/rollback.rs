@@ -16,6 +16,74 @@ fn client(env: &e2e_envs::TestEnv) -> HttpTestClient {
 
 /// RB-001：stage1 同模型回退——实例 a 注入 500，请求仍 200（实例 b 接住），
 /// 审计行 schedule_policy 带 +rollback，stats s1_success=1。
+
+/// RB-015：流式回退的 prompt-log 证据链（2026-12-16 生产 bug 回归钉子）。
+/// enricher 单槽被 stamp 挂载覆盖 → 流式被救回请求 rollback 节点丢失。
+/// 修复 = rb 注入合并进唯一的 stamp/raw-capture enricher。
+fn rb015<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let c = client(env);
+        let admin = AdminClient::login(&env.gateway("gw-a").base_url, &env.master_key).await?;
+        let (_, before) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+        let before_s1 = before["s1_success"].as_u64().unwrap_or(0);
+
+        // 注入 a 持续 500 → 流式请求（round-robin 落 a 则回退，落 b 重试一轮）。
+        AdminClient::inject_fail(&env.mock.base_url, "a", 10, 500, "boom").await?;
+        let mut saw_s1 = false;
+        for i in 0..4 {
+            let out = c.chat_stream("rb-model", &format!("rb015-{i}")).await?;
+            anyhow::ensure!(out.status == 200, "stream must stay 200, got {}", out.status);
+            let (_, stats) = admin.get_json("/dashboard/api/admin/stats/rollback").await?;
+            if stats["s1_success"].as_u64().unwrap_or(0) > before_s1 {
+                saw_s1 = true;
+                break;
+            }
+        }
+        AdminClient::inject_fail(&env.mock.base_url, "a", 0, 500, "").await?;
+        anyhow::ensure!(saw_s1, "must observe at least one stage1 rescue");
+
+        // 读段文件：流式回退行必须有 rollback 证据。
+        let dump = std::process::Command::new("cargo")
+            .args(["run", "-p", "boom-promptlog", "--bin", "boom-pl", "--", "-d", "/tmp/e2e-prompt-logs", "dump"])
+            .current_dir(env_dir_root())
+            .output()?;
+        anyhow::ensure!(dump.status.success(), "boom-pl dump failed");
+        let text = String::from_utf8_lossy(&dump.stdout);
+        let mut evidence = Vec::new();
+        for line in text.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            if v["phase"] == "response" && v["is_stream"] == true && v.get("rollback").is_some() {
+                let rb = &v["rollback"];
+                anyhow::ensure!(
+                    rb["first_error"].is_string() && rb["hops"].is_array(),
+                    "stream rollback evidence malformed: {rb}"
+                );
+                evidence.push(format!(
+                    "stream req {} first_error={:?} hops={}",
+                    v["request_id"].as_str().unwrap_or("?").chars().take(8).collect::<String>(),
+                    rb["first_error"].as_str().unwrap_or("?"),
+                    rb["hops"].as_array().map(|a| a.len()).unwrap_or(0)
+                ));
+            }
+        }
+        anyhow::ensure!(
+            !evidence.is_empty(),
+            "NO streamed rescued request carries a rollback node — the enricher overwrite regression is back"
+        );
+        Ok(evidence)
+    })
+}
+
+fn env_dir_root() -> std::path::PathBuf {
+    // boom-pl 是主仓 workspace 成员；从 e2e crate 上跳到 gateway 根。
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf())
+        .expect("gateway root from e2e crate")
+}
+
 fn rb001<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
     Box::pin(async move {
         let c = client(env);
@@ -785,6 +853,14 @@ fn rb012<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<Str
 }
 
 pub const ALL: &[CaseEntry] = &[
+    CaseEntry {
+        id: "RB-015",
+        title: "流式回退 prompt-log 证据链：enricher 单槽覆盖回归钉子（2026-12-16 生产 bug）",
+        env_group: EnvGroup::GRollback,
+        severity: "P1",
+        decision_base_shared: false,
+        run: rb015,
+    },
     CaseEntry {
         id: "RB-001",
         title: "stage1 同模型回退：实例故障换最优候选，客户端无感",
