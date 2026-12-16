@@ -100,6 +100,14 @@ pub struct PromptLogEntry {
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    /// Rollback-chain evidence (Response phase only): the first failed
+    /// deployment, the origin error, and the per-hop timeline with full
+    /// error text. Populated by boom-main when the request went through
+    /// the rollback chain (rescued or terminal); `None` on direct hits —
+    /// the key serializes away, so legacy segments and readers stay
+    /// compatible in both directions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback: Option<Arc<serde_json::Value>>,
 }
 
 /// Recursively estimate a `serde_json::Value`'s heap footprint: strings by
@@ -215,6 +223,7 @@ impl PromptLogEntry {
             raw_response: None,
             error_code: None,
             error_message: None,
+            rollback: None,
         }
     }
 
@@ -244,6 +253,7 @@ impl PromptLogEntry {
             raw_response: None,
             error_code: None,
             error_message: None,
+            rollback: None,
         }
     }
 
@@ -270,6 +280,12 @@ impl PromptLogEntry {
     pub fn set_error(&mut self, error_code: &str, error_message: String) {
         self.error_code = Some(error_code.to_string());
         self.error_message = Some(error_message);
+    }
+
+    /// Attach the rollback-chain evidence (first failure + per-hop errors).
+    /// Response-phase only; `None` entries keep the key out of the JSONL.
+    pub fn set_rollback(&mut self, rollback: Arc<serde_json::Value>) {
+        self.rollback = Some(rollback);
     }
 }
 
@@ -394,5 +410,52 @@ mod tests {
             entry.request.as_ref().unwrap().as_ref(),
             &serde_json::json!({"messages": [{"role": "user", "content": "hi"}]})
         );
+    }
+
+    /// The `rollback` evidence field: absent when never set (legacy shape
+    /// identical), present with the exact JSON when set — the segment
+    /// format's both-direction compatibility hinges on this skip.
+    #[test]
+    fn rollback_field_serializes_only_when_set() {
+        let req = PromptLogEntry::new_request(
+            "req-rb",
+            None,
+            "kh",
+            None,
+            None,
+            "m",
+            "/v1/chat/completions",
+            true,
+            Arc::new(serde_json::json!({})),
+            None,
+            None,
+        );
+        let mut resp = PromptLogEntry::new_response_from(&req);
+        resp.set_status(200, 42);
+
+        // Not set → key absent.
+        let plain = serde_json::to_value(&resp).unwrap();
+        assert!(plain.get("rollback").is_none());
+
+        // Set → key carries the evidence object verbatim.
+        resp.set_rollback(Arc::new(serde_json::json!({
+            "first_failed": "a1",
+            "first_error": "upstream_error HTTP(500): boom",
+            "hops": [
+                {"stage": "same", "from": "a1", "to": "a2", "ms": 3, "error": null}
+            ]
+        })));
+        let with_rb = serde_json::to_value(&resp).unwrap();
+        let rb = with_rb.get("rollback").expect("rollback key present");
+        assert_eq!(rb.get("first_failed"), Some(&serde_json::json!("a1")));
+        assert_eq!(
+            rb["hops"][0].get("to"),
+            Some(&serde_json::json!("a2"))
+        );
+
+        // And the legacy reader direction: an entry WITHOUT the field
+        // deserializes back with rollback == None.
+        let back: PromptLogEntry = serde_json::from_value(plain).unwrap();
+        assert!(back.rollback.is_none());
     }
 }

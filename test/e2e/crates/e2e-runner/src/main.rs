@@ -63,6 +63,20 @@ enum Cmd {
         /// 矩阵模式单相位时长（默认 75s：8 相位合计约 10 分钟）
         #[arg(long, default_value = "75s")]
         phase_duration: String,
+        /// 镜像负载（开销对比模式 2026-12-15）：矩阵相位期间对 gw-old 同时
+        /// 打同形态 bench——但注入只落在主 mock 的共享实例上，old 侧模型
+        /// 流量不打注入（全正常流）→ 两个网关同屏双真实承压曲线
+        /// （new=回退流、old=正常流）。看板系统压力页即对比页。
+        /// 注意：S4/S5/S7（全灭/挂死）相位 old 侧仍打——其模型池未注入，
+        /// 走正常 200；S6 kill mock-c 只影响 new 侧 rb-a 池。
+        #[arg(long, default_value_t = false)]
+        mirror_load: bool,
+        /// 相位 bench 采用共享前缀（bench-client --shared-prefix：全相位
+        /// 同一 800KB prompt）——kvc 亲和形态的回退压测（多轮对话/共享
+        /// system prompt 的业务签名）。默认 false = 每请求随机前缀
+        /// （Trie-Hit 恒 0 是该形态的正确读数，见 playbook 坑 9）。
+        #[arg(long, default_value_t = false)]
+        shared_prefix: bool,
     },
 }
 
@@ -305,7 +319,10 @@ struct CaseOutcome {
     error: Option<String>,
 }
 
-const SMOKE: &[&str] = &["MI-001", "MI-002", "MI-004", "MI-005"];
+// 2026-12-15 修剪：MI-004(draft)/MI-005(specified) 从未实现——列表按台账
+// 计划写、实现未跟上，导致 --suite smoke 自诞生起整体报错（首次执行暴露）。
+// 修剪为已实现子集；MI-004/005 实现转 automated 后再加回。
+const SMOKE: &[&str] = &["MI-001", "MI-002"];
 
 async fn run(cmd: RunArgs) -> anyhow::Result<()> {
     // 有 cargo 则总是增量构建（秒级跳过无变化，杜绝旧二进制与源码行为漂移）；
@@ -440,11 +457,18 @@ async fn start_group_env(
     decision_base_shared: bool,
 ) -> anyhow::Result<e2e_envs::TestEnv> {
     let root = e2e_root();
+    // E2E_PROMPT_LOG=1 = 渲染 prompt_log（回退证据链段文件；dir 固定在
+    // /tmp/e2e-prompt-logs——环境回收不删，取证后手动清）。
+    let prompt_log_dir = std::env::var("E2E_PROMPT_LOG")
+        .ok()
+        .filter(|v| v == "1")
+        .map(|_| "/tmp/e2e-prompt-logs".to_string());
     let params = e2e_envs::EnvParams {
         gateway_bin: gateway_bin(),
         mock_bin: mock_bin(),
         master_key: "sk-e2e-master".to_string(),
         model_name: "e2e-model".to_string(),
+        prompt_log_dir,
         instances: match group {
             // 回退链/kvc 亲和都是单实例行为（不测多实例广播），一个网关足够。
             EnvGroup::GRollback | EnvGroup::GKvc => vec![e2e_envs::InstanceSpec {
@@ -717,6 +741,8 @@ async fn main() -> anyhow::Result<()> {
             duration,
             rollback_matrix,
             phase_duration,
+            mirror_load,
+            shared_prefix,
         } => {
             stress(StressArgs {
                 old,
@@ -727,6 +753,8 @@ async fn main() -> anyhow::Result<()> {
                 duration,
                 rollback_matrix,
                 phase_duration,
+                mirror_load,
+                shared_prefix,
             })
             .await
         }
@@ -756,6 +784,8 @@ struct StressArgs {
     duration: String,
     rollback_matrix: bool,
     phase_duration: String,
+    mirror_load: bool,
+    shared_prefix: bool,
 }
 
 /// 双网关 A/B 压测：同一 PG + 同一 mock，两网关各挂一份等量 bench 负载。
@@ -802,6 +832,10 @@ async fn stress(cmd: StressArgs) -> anyhow::Result<()> {
     let mock_api_base = format!("http://127.0.0.1:{mock_port}/v1");
 
     // 3. 双网关：同 model_list（kvc-model 双部署 → 多候选，kvc 路径活跃）
+    // 2026-12-15 三部署化：S2/S8 注入 a 后 stage1 候选 = [b, k]（>1）——
+    // 回退跳 trie 查询真实发生，kvc+rollback 行 kv_hit/kv_input 有数
+    // （双部署时代选=1 单候选短路 0/0 未查询）。标签 k 避开 mock_base_for
+    // 的 c(mock-c)/e(mock-hung) 专用映射，落主 mock。
     let model_list = r#"- model_name: kvc-model
   litellm_params:
     model: openai/gpt-4o-mini
@@ -815,7 +849,14 @@ async fn stress(cmd: StressArgs) -> anyhow::Result<()> {
     api_base: {mock_url}
     api_key: sk-e2e-mock
     headers:
-      x-e2e-instance: b"#
+      x-e2e-instance: b
+- model_name: kvc-model
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: k"#
         .to_string();
 
     let master_key = "sk-e2e-master".to_string();
@@ -842,6 +883,7 @@ async fn stress(cmd: StressArgs) -> anyhow::Result<()> {
                 } else {
                     None
                 },
+                prompt_log_dir: None,
             },
         )?;
         let log = run_root.join("logs").join(format!("{name}.log"));
@@ -874,6 +916,7 @@ async fn stress(cmd: StressArgs) -> anyhow::Result<()> {
         schedule_policy: Some("kvc_aware".to_string()),
         rate_limit_disabled: true,
         health_check_yaml: None,
+        prompt_log_dir: None,
     };
     e2e_envs::fixture::seed(&pg, &run_root, &params)?;
 
@@ -885,6 +928,7 @@ async fn stress(cmd: StressArgs) -> anyhow::Result<()> {
             &pg,
             mock_port,
             gateways[1].1,
+            gateways[0].1, // old side port for --mirror-load
             &master_key,
             &mock_bin_path,
         )
@@ -1050,8 +1094,8 @@ const RB_PHASES: &[RbPhase] = &[
     RbPhase { name: "S1-baseline", model: "kvc-model", inject: &[], timeline: &[], expect: "零触发全 200" },
     RbPhase { name: "S2-stage1-rescue", model: "kvc-model", inject: &["a"], timeline: &[], expect: "~50% 触发 s1 救回全 200（tie 交替）" },
     RbPhase { name: "S3-stage2-rescue", model: "rb-a", inject: &["c"], timeline: &[], expect: "~100% 触发 s2 跨模型救回全 200" },
-    RbPhase { name: "S4-pool-dead", model: "kvc-model", inject: &["a", "b"], timeline: &[], expect: "stage1 重试亦失败，无 s2 目标 → 全 5xx" },
-    RbPhase { name: "S5-all-dead", model: "rb-a", inject: &["c", "d"], timeline: &[], expect: "两级全灭 → 全 5xx（s2_error）" },
+    RbPhase { name: "S4-pool-dead", model: "kvc-model", inject: &["a", "b", "k"], timeline: &[], expect: "stage1 重试亦失败，无 s2 目标 → 全 5xx" },
+    RbPhase { name: "S5-all-dead", model: "rb-a", inject: &["c", "d1", "d2"], timeline: &[], expect: "两级全灭 → 全 5xx（s2_error）" },
     // ── 下线型故障 ──
     RbPhase { name: "S6-offline-rescue-recover", model: "rb-a", inject: &[], timeline: &[(15, "kill_mock", "c"), (50, "start_mock", "c")], expect: "15s kill 专用 mock：连接拒绝 s2 救回+探测摘除；50s 重启：探测恢复流量回归" },
     RbPhase { name: "S7-hung-timeout-offline", model: "rb-a2", inject: &[], timeline: &[], expect: "常挂 mock：每次等满 3s 超时后由 s2 跨模型救回（p50 ~3s 台阶；/models 探测仍 200 且救回不计请求失败，见 RB-013/014）" },
@@ -1181,12 +1225,14 @@ INSERT INTO boom_config_revision (category, revision) VALUES ('routing', 1) ON C
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_rollback_matrix(
     cmd: &StressArgs,
     run_root: &Path,
     pg: &e2e_envs::postgres::PostgresInstance,
     mock_port: u16,
     gw_port: u16,
+    gw_old_port: u16,
     master_key: &str,
     mock_bin: &Path,
 ) -> anyhow::Result<()> {
@@ -1238,14 +1284,20 @@ async fn run_rollback_matrix(
     let hung_base = format!("http://{mh_bind}");
     println!("[rb-matrix] 专用 mock：mock-c={mock_c_base}（rb-a 后端，可 kill）、mock-hung={hung_base}（常挂 60s）");
 
-    // 1. seed：rb-a→mock-c(实例c)、rb-b→主mock(实例d)、rb-a2→mock-hung(实例e, timeout=3s)
+    // 1. seed（2026-12-15 rb-b 多实例化：cross 跳 trie 查询发生——单部署目标池
+//    单候选短路 kv_input_blocks=0/0，kvc+rollback-cross 行 Trie-Hit 恒空）：
+//    rb-a→mock-c(实例c 单，保 S3 落穿剧本)、rb-b→主mock(实例d1/d2 双)、
+//    rb-a2→mock-hung(实例e, timeout=3s)
     //    + 回退目标 rb-a→rb-b、rb-a2→rb-b + bump routing
     let sql = format!(
         r#"INSERT INTO boom_model_deployment (id, enabled, auto_disabled, model_name, litellm_model, api_key, api_base, headers, deployment_id, source, visibility)
 SELECT gen_random_uuid(), true, false, 'rb-a', litellm_model, api_key, '{mock_c_base}/v1', '{{"x-e2e-instance":"c"}}'::jsonb, gen_random_uuid(), 'db', visibility
 FROM boom_model_deployment WHERE model_name='kvc-model' LIMIT 1;
 INSERT INTO boom_model_deployment (id, enabled, auto_disabled, model_name, litellm_model, api_key, api_base, headers, deployment_id, source, visibility)
-SELECT gen_random_uuid(), true, false, 'rb-b', litellm_model, api_key, '{main_mock}/v1', '{{"x-e2e-instance":"d"}}'::jsonb, gen_random_uuid(), 'db', visibility
+SELECT gen_random_uuid(), true, false, 'rb-b', litellm_model, api_key, '{main_mock}/v1', '{{"x-e2e-instance":"d1"}}'::jsonb, gen_random_uuid(), 'db', visibility
+FROM boom_model_deployment WHERE model_name='kvc-model' LIMIT 1;
+INSERT INTO boom_model_deployment (id, enabled, auto_disabled, model_name, litellm_model, api_key, api_base, headers, deployment_id, source, visibility)
+SELECT gen_random_uuid(), true, false, 'rb-b', litellm_model, api_key, '{main_mock}/v1', '{{"x-e2e-instance":"d2"}}'::jsonb, gen_random_uuid(), 'db', visibility
 FROM boom_model_deployment WHERE model_name='kvc-model' LIMIT 1;
 INSERT INTO boom_model_deployment (id, enabled, auto_disabled, model_name, litellm_model, api_key, api_base, headers, timeout, deployment_id, source, visibility)
 SELECT gen_random_uuid(), true, false, 'rb-a2', litellm_model, api_key, '{hung_base}/v1', '{{"x-e2e-instance":"e"}}'::jsonb, 3, gen_random_uuid(), 'db', visibility
@@ -1263,6 +1315,7 @@ INSERT INTO boom_config_revision (category, revision) VALUES ('routing', 1) ON C
         cmd,
         run_root,
         gw_port,
+        gw_old_port,
         master_key,
         mock_bin_str,
         &main_mock,
@@ -1296,6 +1349,7 @@ async fn run_rollback_matrix_phases(
     cmd: &StressArgs,
     run_root: &Path,
     gw_port: u16,
+    gw_old_port: u16,
     master_key: &str,
     mock_bin_str: &str,
     main_mock: &str,
@@ -1341,7 +1395,8 @@ async fn run_rollback_matrix_phases(
     let bench_bin = cmd.bench.to_str().unwrap_or("bench-client");
 
     let mut report = String::from("| 相位 | 模型 | sent | ok | 5xx | QPS | p50ms | p99ms | Δtrig | Δs1ok | Δs2ok | Δs1err | Δs2err | 预期 |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
-    println!("[rb-matrix] 开始：{} 相位 × {}（合计 ~{} 分钟）", RB_PHASES.len(), cmd.phase_duration, (RB_PHASES.len() as u64) * phase_secs / 60);
+    println!("[rb-matrix] 开始：{} 相位 × {}（合计 ~{} 分钟）{}", RB_PHASES.len(), cmd.phase_duration, (RB_PHASES.len() as u64) * phase_secs / 60,
+        if cmd.mirror_load { "【镜像负载开启：old 侧同步打 kvc-model 正常流】" } else { "" });
 
     for phase in RB_PHASES {
         let pre = rb_stats(&admin).await?;
@@ -1399,7 +1454,7 @@ async fn run_rollback_matrix_phases(
         }).collect();
 
         let report_path = run_root.join(format!("bench-{}.json", phase.name));
-        let args = vec![
+        let mut args = vec![
             "--target".to_string(), format!("http://127.0.0.1:{gw_port}"),
             "--format".to_string(), "openai".to_string(),
             "--keys".to_string(), e2e_envs::fixture::KEY_MAIN.to_string(),
@@ -1412,10 +1467,52 @@ async fn run_rollback_matrix_phases(
             "--duration".to_string(), cmd.phase_duration.clone(),
             "--report".to_string(), report_path.to_string_lossy().to_string(),
         ];
+        if cmd.shared_prefix {
+            args.push("--shared-prefix".to_string());
+        }
         let arg_refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
         let log = run_root.join("logs").join(format!("bench-{}.log", phase.name));
         let mut child = e2e_tools::ManagedChild::spawn(phase.name, bench_bin, &arg_refs, &log, &[])?;
+
+        // ── 镜像负载（--mirror-load）：old 侧同形态 bench，指向 kvc-model
+        // （正常池——注入只在 new 侧相位模型上生效）。同起同收，双网关
+        // 每相位同时承压；报告侧标记 mirror 行。
+        let mirror_child = if cmd.mirror_load {
+            let mirror_report = run_root.join(format!("bench-{}-mirror-old.json", phase.name));
+            let mut margs = vec![
+                "--target".to_string(), format!("http://127.0.0.1:{gw_old_port}"),
+                "--format".to_string(), "openai".to_string(),
+                "--keys".to_string(), e2e_envs::fixture::KEY_MAIN.to_string(),
+                "--model".to_string(), "kvc-model".to_string(),
+                "--mode".to_string(), format!("concurrent={}", cmd.concurrency),
+                "--prompt-min".to_string(), cmd.prompt_bytes.to_string(),
+                "--prompt-max".to_string(), cmd.prompt_bytes.to_string(),
+                "--stream".to_string(), "false".to_string(),
+                "--request-timeout-secs".to_string(), "30".to_string(),
+                "--duration".to_string(), cmd.phase_duration.clone(),
+                "--report".to_string(), mirror_report.to_string_lossy().to_string(),
+            ];
+            if cmd.shared_prefix {
+                margs.push("--shared-prefix".to_string());
+            }
+            let mrefs: Vec<&str> = margs.iter().map(|a| a.as_str()).collect();
+            let mlog = run_root.join("logs").join(format!("bench-{}-mirror-old.log", phase.name));
+            Some(e2e_tools::ManagedChild::spawn(
+                &format!("{}-mirror-old", phase.name),
+                bench_bin,
+                &mrefs,
+                &mlog,
+                &[],
+            )?)
+        } else {
+            None
+        };
+
         let bench_res = wait_bench(&mut child, phase_secs).await;
+        if let Some(mut mc) = mirror_child {
+            // 同窗口收尾（bench 自身 duration 对齐；额外等待容忍收尾差异）
+            let _ = wait_bench(&mut mc, 10).await;
+        }
         for h in timeline_handles {
             let _ = h.await;
         }

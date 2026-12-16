@@ -89,6 +89,9 @@ pub struct LogRow {
     pub team_id: Option<String>,
     pub team_alias: Option<String>,
     pub model: String,
+    /// The model that ACTUALLY served: equals `model` on a direct hit,
+    /// the rollback target model on a stage2 rescue (Fix A, 2026-12-14).
+    pub model_name: Option<String>,
     pub api_path: String,
     pub is_stream: bool,
     pub status_code: i16,
@@ -669,7 +672,7 @@ impl LogsFilterPlan {
         format!(
             r#"SELECT rl.request_id, rl.key_hash, rl.key_name, rl.key_alias, rl.team_id,
                       bt.team_alias,
-                      rl.model, rl.api_path,
+                      rl.model, rl.model_name, rl.api_path,
                       rl.is_stream, rl.status_code, rl.error_type, rl.error_message,
                       rl.input_tokens, rl.output_tokens, rl.duration_ms, rl.ttft_ms, rl.created_at,
                       rl.deployment_id, rl.client_ip, rl.cached_tokens,
@@ -678,7 +681,7 @@ impl LogsFilterPlan {
                       rl.queue_wait_ms, rl.instance_id, rl.user_tag1, rl.user_tag2, rl.user_tag3
                FROM (
                    SELECT rl.request_id, rl.key_hash, rl.key_name, rl.key_alias, rl.team_id,
-                          rl.model, rl.api_path,
+                          rl.model, rl.model_name, rl.api_path,
                           rl.is_stream, rl.status_code, rl.error_type, rl.error_message,
                           rl.input_tokens, rl.output_tokens, rl.duration_ms, rl.ttft_ms, rl.created_at,
                           rl.deployment_id, rl.client_ip, rl.cached_tokens,
@@ -985,6 +988,7 @@ pub async fn list_logs_for_key(
 
     let rows: Vec<LogRow> = match qa::<LogRow>(
         r#"SELECT request_id, key_hash, key_name, model, api_path,
+                  NULL::text AS model_name,
                   is_stream, status_code, error_type, error_message,
                   input_tokens, output_tokens, duration_ms, created_at,
                   client_ip, cached_tokens, queue_wait_ms,

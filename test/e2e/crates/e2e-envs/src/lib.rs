@@ -51,6 +51,9 @@ pub struct EnvParams {
     pub rate_limit_disabled: bool,
     /// 压测台架：deployment_health_check 节（回退矩阵用）。
     pub health_check_yaml: Option<String>,
+    /// Prompt log 输出目录（Some = 渲染 prompt_log 节并 enabled；回退
+    /// 证据链段文件——ad4bd3c 的 first_error/逐跳错误落此）。
+    pub prompt_log_dir: Option<String>,
 }
 
 pub struct GatewayHandle {
@@ -169,6 +172,7 @@ pub async fn start_env(root: &std::path::Path, params: &EnvParams) -> anyhow::Re
                 schedule_policy: params.schedule_policy.clone(),
                 rate_limit_disabled: params.rate_limit_disabled,
                 health_check_yaml: params.health_check_yaml.clone(),
+                prompt_log_dir: params.prompt_log_dir.clone(),
             },
         )?;
         let log = run_root.join("logs").join(format!("{}.log", inst.name));

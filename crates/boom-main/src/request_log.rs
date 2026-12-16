@@ -99,46 +99,6 @@ pub fn log_error_with_policy(
     );
 }
 
-/// Same as `log_error` but with an explicit `queue_wait_ms` value.
-///
-/// Used by the flow-control timeout path: the request actually queued
-/// before timing out, so its audit log must record the wait. Other error
-/// paths default to `None` via `log_error` (the request never entered
-/// the queue, or the queue wait is unknown at the error site).
-pub fn log_error_with_queue_wait(
-    state: &AppState,
-    identity: &AuthIdentity,
-    model: &str,
-    api_path: &str,
-    is_stream: bool,
-    start: Instant,
-    error: &GatewayError,
-    request_id: Option<String>,
-    deployment_id: Option<String>,
-    request_body: Option<String>,
-    client_ip: Option<String>,
-    user_tags: crate::routes::UserTags,
-    queue_wait_ms: Option<i32>,
-) {
-    log_error_with_usage(
-        state,
-        identity,
-        model,
-        api_path,
-        is_stream,
-        start,
-        error,
-        request_id,
-        deployment_id,
-        request_body,
-        client_ip,
-        user_tags,
-        None,
-        queue_wait_ms,
-        None,
-    );
-}
-
 /// Log an auth-phase error from the extractor, before `AuthIdentity` exists.
 ///
 /// Constructs a minimal identity keyed by `hash_token(raw_key)` — enough to

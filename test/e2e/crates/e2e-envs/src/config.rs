@@ -26,6 +26,11 @@ pub struct RenderConfig {
     /// 压测台架：`deployment_health_check` 节原文（回退矩阵 S6-S8 需要
     /// 探测摘除/恢复/请求失败摘除；None = 不渲染该节）。
     pub health_check_yaml: Option<String>,
+    /// Prompt log 输出目录（Some = 渲染 prompt_log 节并 enabled=true——
+    /// 回退证据链（ad4bd3c：first_error + 逐跳错误全文）的段文件落此，
+    /// 段由 runner 生命周期外的目录承载，环境回收不删）。None = 不渲染
+    /// （默认关——压测通道不付段写 I/O）。
+    pub prompt_log_dir: Option<String>,
 }
 
 pub fn render(cfg: &RenderConfig) -> String {
@@ -54,6 +59,15 @@ quota_sync:
         interval = cfg.quota_sync_interval_secs,
         policy = cfg.schedule_policy.as_deref().unwrap_or("round_robin"),
     );
+
+    // prompt_log：Some = 渲染并 enabled（回退证据链段文件）。
+    let head = head
+        + &match &cfg.prompt_log_dir {
+            Some(dir) => format!(
+                "\nprompt_log:\n  enabled: true\n  dir: \"{}\"\n", dir
+            ),
+            None => String::new(),
+        };
 
     // model_list：覆盖形态（回退链）优先；否则默认单模型。
     let model_list = match &cfg.model_list_yaml {

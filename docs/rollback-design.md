@@ -105,9 +105,9 @@ chain_capable  = 本池 ≥2 在线实例 || 回退目标已配   ← 链武装�
 
 ## 4. 执行链
 
-### 4.1 衔接点
+### 4.1 衔接点（2026-12-14 重构：attempt 统一入口）
 
-挂点不变（三个 chat 入口 Err 分支）。routes.rs 由"调一次 attempt"改为**调一次 `attempt_rollback`**（boom-rollback 内部平铺两跳，每跳复用 attempt 核心：guard swap + verbatim 重放 + 身份重绑）：
+三个 chat 入口（chat_completions / messages / responses）改为**各调一次 `boom_main::dispatch::attempt()`** —— 统一入口拥有每跳的完整调用生命周期：流控槽获取/换持 → provider 调用（首跳 verbatim、重试跳 header 重绑克隆）→ **调用结果时刻的健康入账**（Err 报该跳部署、Ok 复位服务部署）→ stats 终态 → 咨询 planner。stage1/stage2 是 planner 产出的**数据**（hop 票据 + 候选集），不再是 boom-rollback 里的代码路径；boom-rollback 瘦身为纯决策库（无 async、无 provider 调用、无流控、无健康调用，甩掉 flowcontrol 依赖）。`rb_fail!/rb_rebind!` 宏消亡，Err 终态退化为纯上报宏 `rb_terminal!`（零健康调用——每跳失败已在入口入账）。首跳流控获取随迁入 attempt（queue_wait DFX 经 Outcome 带出）；inert 池不再分支——planner 能力门静默 Stop（trigger 零计数）。boom-main 增设 lib target（dt-test 可驱动统一入口做覆盖率）：
 
 | 衔接点 | 处理 |
 |---|---|
@@ -119,6 +119,7 @@ chain_capable  = 本池 ≥2 在线实例 || 回退目标已配   ← 链武装�
 | kvc 记忆 | stage1 带 prefix_bytes 正常走（Err 零记录不变）；stage2 **传实际 prefix_bytes**（U7 修订：跨模型 trie 亲和有意义——同前缀的 stage2 重试偏向已缓存实例）；**记录在目标模型的 trie**（serving_model 区分，源模型不记死条目） |
 | 权限 | 跨模型回退**必须经 key 模型白名单**（`check_model_access`——覆盖 public/private/team-ACL/wildcard/alias/master；无权限 → stage2 拦截，`s2_permission_denied` 计数，客户端收到 stage1 原始错误——权限是内部路由决策）。**U9 修订 2026-11-28；再修订 2026-11-30（U18）**：过滤从 handler 成功路径**移入链内**（attempt stage2 触发时经 `ctx.perm_gate` 执行）——成功路径零权限检查、计数器只随链触发增长（不变式②恒成立），无限制 key 也不再绕过私有目标 ACL（RB-010 红绿验证） |
 | 延迟预算 | 最坏 3 次尝试；context 类失败往返秒级（实测 4.1s），最坏 ~12s+——有界，avg_ms 监控 |
+| **健康检测** | **每跳失败时刻入账**（Err → `record_request_failure(该跳部署, 原始错误)`，先于任何恢复决策；Ok → `reset_request_failure(服务部署)`）。被救回的失败照常计数、中途断连不再丢信号、中间跳独立累积互不清零（2026-12-14 拍板，playbook 坑 3b 的落地）；`is_deployment_failure` 过滤保持（实例类错误才计数，瞬态 5xx/超时/超限不摘实例）。回退链（planner）与健康模块零调用边——解耦由统一入口串联 |
 
 ### 4.2 stage2 上下文能力门（唯一的 context 专项残留）
 
@@ -250,6 +251,10 @@ pool_rescue = full（声明实例 ≥2） → 上下文回退 ✓
 | 4 | 混配组 inert + 告警 | 混配合法（未声明最低档） | 排序统一推论 |
 | 5 | 401/403 原路径不回落 | 进链（auto-offline 计数不变） | U1 推论 |
 | 6 | 识别仅服务 context 分派 | 识别服务候选分派 + finalize + §4.2 门 | 统一推论 |
+| 7 | 回退成功吸收首试失败（健康盲；终态才上报） | 每跳失败时刻入账（NoRetry 不双报、中间跳独立计数、断连不丢） | 2026-12-14 统一入口重构 |
+| 8 | `rb_fail!/rb_rebind!` 宏 ×3 handler 拷贝 | 宏消亡；attempt 统一入口 + `rb_terminal!` 纯上报宏 | 同上 |
+| 9 | stage2 行 Model 列/`model_name`/inflight/request_rate 显示源模型 | 跟随 serving_model（终态模型） | Fix A 同批 |
+| 10 | cross 行 DFX Trie-Hit 恒 0（链内选择证据被丢弃） | AttemptOk 带出服务跳的 kv_hit_blocks | Fix B 同批 |
 
 ### 8.2 ΔPRs（已全部落地：52fc003 / 962f0da / ΔPR4 提交）
 
@@ -264,7 +269,7 @@ pool_rescue = full（声明实例 ≥2） → 上下文回退 ✓
 
 ### 8.3 测试要点
 
-A1(200K) 400 → stage1 落最优档 A2(1M)；A2 也 400 → stage2 落目标池最优档；非上下文 500 → 同流程；单实例 + 目标已配 → 直达 stage2；目标全未声明 → 可用性 stage2 放行（普通排序）/ 上下文 B 案：普通排序试一次（成功即救，s2_no_target 不计数）；目标档不足 → gate 跳过；全败返回最后错误 + 400 透传判定；同档全 1M + 请求 1.5M → stage1 门拦不试；门拦 + 未声明兄弟 → 兜底救；全未声明池：可用性错误 stage1 生效、上下文错误 stage1 池内兜底；唯一声明实例失败 → 未声明兄弟兜底；混合池：未声明实例为可用性最低档候选 + 未声明实例上的上下文失败被声明同伴救；stage2 空 prefix_bytes（断言源模型 trie 无写入）；同 key 第二次请求沿迁移路径直达最终实例；目标表复合 PK 多目标（重复对拒绝 + set 整表覆盖 + 清除）；悬空目标 → no_target + Pool States ⚠；SetModelRollbackTarget 后 ≤5s 他实例对账生效；目标 ≠ 本模型 / ≠ `"*"` 校验拒绝；401/403 进链且 auto-offline 计数不变。
+A1(200K) 400 → stage1 落最优档 A2(1M)；A2 也 400 → stage2 落目标池最优档；非上下文 500 → 同流程；单实例 + 目标已配 → 直达 stage2；目标全未声明 → 可用性 stage2 放行（普通排序）/ 上下文 B 案：普通排序试一次（成功即救，s2_no_target 不计数）；目标档不足 → gate 跳过；全败返回最后错误 + 400 透传判定；同档全 1M + 请求 1.5M → stage1 门拦不试；门拦 + 未声明兄弟 → 兜底救；全未声明池：可用性错误 stage1 生效、上下文错误 stage1 池内兜底；唯一声明实例失败 → 未声明兄弟兜底；混合池：未声明实例为可用性最低档候选 + 未声明实例上的上下文失败被声明同伴救；stage2 空 prefix_bytes（断言源模型 trie 无写入）；同 key 第二次请求沿迁移路径直达最终实例；目标表复合 PK 多目标（重复对拒绝 + set 整表覆盖 + 清除）；悬空目标 → no_target + Pool States ⚠；SetModelRollbackTarget 后 ≤5s 他实例对账生效；目标 ≠ 本模型 / ≠ `"*"` 校验拒绝；401/403 进链且 auto-offline 计数不变；被救回的首试失败入账（counter[a1]==1）且 5xx 不计数；每跳独立累积（中间跳 counter 独立）；断连于重试中：cancelled 终态落账 + 健康信号已在（dt rollback.rs 2026-12-14 版 17 例）。
 
 ## 9. 决策记录
 
