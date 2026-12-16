@@ -1900,19 +1900,19 @@ async fn chat_completions_inner(
                 );
                 // Rollback evidence rides the enricher hook (runs at Drop,
                 // before the response entry ships) — computed HERE while
-                // the outcome locals are alive.
-                let rb_json =
-                    rollback_prompt_log_json(rollback_first_error.as_deref(), &rollback_hops);
+                // the outcome locals are alive. SINGLE ENRICHER SLOT:
+                // with_entry_enricher OVERWRITES, so the rb injection is
+                // merged into the unconditional stamp/raw-capture enricher
+                // below — attaching it separately let the stamp call
+                // overwrite it (2026-12-16 production bug: every streamed
+                // rescued request lost its rollback node).
+                let rb_arc = rollback_prompt_log_json(
+                    rollback_first_error.as_deref(),
+                    &rollback_hops,
+                )
+                .map(std::sync::Arc::new);
                 prompt_logged =
                     prompt_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
-                if let Some(rb) = rb_json {
-                    let rb = std::sync::Arc::new(rb);
-                    prompt_logged = prompt_logged.with_entry_enricher(Arc::new(
-                        move |entry: &mut boom_promptlog::PromptLogEntry| {
-                            entry.set_rollback(std::sync::Arc::clone(&rb));
-                        },
-                    ));
-                }
                 // Trace llm_response for streams: the sink stamps the
                 // assembled response on the still-active span BEFORE the
                 // inner LoggedStream's Drop finalizes it.
@@ -1942,6 +1942,11 @@ async fn chat_completions_inner(
                     stamp(entry);
                     if let Some(cap) = raw_capture.as_ref() {
                         entry.set_raw_exchange(cap.take_request_body(), cap.take_response_body());
+                    }
+                    // Rollback evidence — merged into this (the only) enricher
+                    // slot; see the rb_arc comment above.
+                    if let Some(rb) = rb_arc.as_ref() {
+                        entry.set_rollback(std::sync::Arc::clone(rb));
                     }
                 }));
                 let response =
@@ -5187,19 +5192,19 @@ pub async fn messages(
                 );
                 // Rollback evidence rides the enricher hook (runs at Drop,
                 // before the response entry ships) — computed HERE while
-                // the outcome locals are alive.
-                let rb_json =
-                    rollback_prompt_log_json(rollback_first_error.as_deref(), &rollback_hops);
+                // the outcome locals are alive. SINGLE ENRICHER SLOT:
+                // with_entry_enricher OVERWRITES, so the rb injection is
+                // merged into the unconditional stamp/raw-capture enricher
+                // below — attaching it separately let the stamp call
+                // overwrite it (2026-12-16 production bug: every streamed
+                // rescued request lost its rollback node).
+                let rb_arc = rollback_prompt_log_json(
+                    rollback_first_error.as_deref(),
+                    &rollback_hops,
+                )
+                .map(std::sync::Arc::new);
                 prompt_logged =
                     prompt_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
-                if let Some(rb) = rb_json {
-                    let rb = std::sync::Arc::new(rb);
-                    prompt_logged = prompt_logged.with_entry_enricher(Arc::new(
-                        move |entry: &mut boom_promptlog::PromptLogEntry| {
-                            entry.set_rollback(std::sync::Arc::clone(&rb));
-                        },
-                    ));
-                }
                 // Trace llm_response for streams — see chat path comment.
                 if trace_cfg.enabled && trace_cfg.capture_body {
                     let reg = state.trace.clone();
@@ -5218,6 +5223,11 @@ pub async fn messages(
                     stamp(entry);
                     if let Some(cap) = raw_capture.as_ref() {
                         entry.set_raw_exchange(cap.take_request_body(), cap.take_response_body());
+                    }
+                    // Rollback evidence — merged into this (the only) enricher
+                    // slot; see the rb_arc comment above.
+                    if let Some(rb) = rb_arc.as_ref() {
+                        entry.set_rollback(std::sync::Arc::clone(rb));
                     }
                 }));
                 let response =
@@ -6666,19 +6676,19 @@ pub async fn responses(
                 );
                 // Rollback evidence rides the enricher hook (runs at Drop,
                 // before the response entry ships) — computed HERE while
-                // the outcome locals are alive.
-                let rb_json =
-                    rollback_prompt_log_json(rollback_first_error.as_deref(), &rollback_hops);
+                // the outcome locals are alive. SINGLE ENRICHER SLOT:
+                // with_entry_enricher OVERWRITES, so the rb injection is
+                // merged into the unconditional stamp/raw-capture enricher
+                // below — attaching it separately let the stamp call
+                // overwrite it (2026-12-16 production bug: every streamed
+                // rescued request lost its rollback node).
+                let rb_arc = rollback_prompt_log_json(
+                    rollback_first_error.as_deref(),
+                    &rollback_hops,
+                )
+                .map(std::sync::Arc::new);
                 prompt_logged =
                     prompt_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
-                if let Some(rb) = rb_json {
-                    let rb = std::sync::Arc::new(rb);
-                    prompt_logged = prompt_logged.with_entry_enricher(Arc::new(
-                        move |entry: &mut boom_promptlog::PromptLogEntry| {
-                            entry.set_rollback(std::sync::Arc::clone(&rb));
-                        },
-                    ));
-                }
                 // Trace llm_response for streams — see chat path comment.
                 if trace_cfg.enabled && trace_cfg.capture_body {
                     let reg = state.trace.clone();
@@ -6697,6 +6707,11 @@ pub async fn responses(
                     stamp(entry);
                     if let Some(cap) = raw_capture.as_ref() {
                         entry.set_raw_exchange(cap.take_request_body(), cap.take_response_body());
+                    }
+                    // Rollback evidence — merged into this (the only) enricher
+                    // slot; see the rb_arc comment above.
+                    if let Some(rb) = rb_arc.as_ref() {
+                        entry.set_rollback(std::sync::Arc::clone(rb));
                     }
                 }));
                 let response =

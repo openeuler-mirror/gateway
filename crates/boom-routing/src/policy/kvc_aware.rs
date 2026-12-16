@@ -183,12 +183,20 @@ impl SchedulePolicy for KvcAwarePolicy {
 
         // Single candidate — no routing decision to make; skip the KV lookup.
         if candidates.len() == 1 {
+            // Single candidate: no routing decision, the trie lookup is
+            // skipped. But DFX carries the prefix's block count so the
+            // Trie-Hit cell shows 0.0% (queried-and-missed semantics for
+            // observability — an operator watching rescued requests sees
+            // the hit ratio CLIMB as the rescuing instance learns the
+            // prefix) instead of the old `-` (which read as "no data" and
+            // was indistinguishable from an un-queried row). The hit
+            // blocks stay 0 — nothing was looked up.
             tracing::trace!(model, "single candidate, skip KVC lookup");
             return Some(Selection {
                 provider: candidates[0].clone(),
                 kv_hit_ratio: 0.0,
                 kv_hit_blocks: 0,
-                kv_input_blocks: 0,
+                kv_input_blocks: prepared.total_blocks(),
                 kv_match_attempted: false,
                 degraded: false,
             });
