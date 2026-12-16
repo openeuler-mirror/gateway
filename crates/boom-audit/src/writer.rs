@@ -118,7 +118,10 @@ impl LogWriter {
     pub async fn shutdown_flush(&self) {
         let (ack_tx, ack_rx) = oneshot::channel();
         if self.shutdown_tx.send(ack_tx).await.is_ok() {
-            if tokio::time::timeout(LOG_SHUTDOWN_TIMEOUT, ack_rx).await.is_err() {
+            if tokio::time::timeout(LOG_SHUTDOWN_TIMEOUT, ack_rx)
+                .await
+                .is_err()
+            {
                 tracing::warn!(
                     timeout_secs = LOG_SHUTDOWN_TIMEOUT.as_secs(),
                     "audit log final flush still in progress — tail batch may be lost"
@@ -163,7 +166,8 @@ async fn log_writer_task(
     pool: DbPool,
     dropped: Arc<AtomicU64>,
     instance_id: Arc<str>,
-) {    tracing::info!(
+) {
+    tracing::info!(
         channel_capacity = LOG_CHANNEL_CAPACITY,
         batch_size = LOG_BATCH_SIZE,
         flush_ms = LOG_FLUSH_INTERVAL.as_millis() as u64,
@@ -282,8 +286,11 @@ async fn flush_batch(
         attempt += 1;
         let write = async {
             match batch_insert(pool, buffer, instance_id, &ids).await {
-                Err(err) if attempt > 1
-                    && err.as_database_error().is_some_and(|e| e.is_unique_violation()) =>
+                Err(err)
+                    if attempt > 1
+                        && err
+                            .as_database_error()
+                            .is_some_and(|e| e.is_unique_violation()) =>
                 {
                     if already_committed(pool, &ids).await? {
                         Ok(batch_len as u64)
@@ -405,7 +412,9 @@ mod retry_tests {
     #[test]
     fn retry_only_transient_failures() {
         assert!(transient(&DbError::PoolTimedOut));
-        assert!(transient(&DbError::Io(std::io::ErrorKind::ConnectionReset.into())));
+        assert!(transient(&DbError::Io(
+            std::io::ErrorKind::ConnectionReset.into()
+        )));
         assert!(!transient(&DbError::PoolClosed));
         assert!(!transient(&DbError::RowNotFound));
         assert!(!transient(&DbError::Protocol("bad query".into())));

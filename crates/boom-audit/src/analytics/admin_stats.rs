@@ -7,8 +7,8 @@
 //! detail pages via `AnalyticsHub`; these serve manual-refresh admin
 //! endpoints, so they are plain per-call queries with no cache.
 
-use chrono::{DateTime, Utc};
 use boom_db::{qa, qs, DbError, DbPool, Dialect, FromRow};
+use chrono::{DateTime, Utc};
 
 // ═══════════════════════════════════════════════════════════
 // Deployment 24h summary
@@ -480,7 +480,6 @@ fn anomaly_center_sql_mysql() -> String {
     )
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::anomaly_center_sql_mysql;
@@ -503,7 +502,10 @@ mod tests {
                 sql.contains(&format!("AS {prefix}_p25, ")),
                 "output {prefix}_p25"
             );
-            assert!(sql.contains(&format!("AS {prefix}_p75 FROM")), "output {prefix}_p75");
+            assert!(
+                sql.contains(&format!("AS {prefix}_p75 FROM")),
+                "output {prefix}_p75"
+            );
         }
         assert!(sql.contains("e AS ("));
         assert!(sql.contains("AS err_rate_avg"));
@@ -515,8 +517,16 @@ mod tests {
         assert_eq!(sql.matches("FLOOR(0.25 * (MAX(n) - 1))").count(), 5);
         // 线性插值锚点形状：v_lo 在锚点表达式里出现两次（本体 + hi−lo
         // 差值项），p25/p75 各 5 → 0.75 的 v_lo 共 10 处、0.25 的 v_hi 5 处。
-        assert_eq!(sql.matches("MAX(CASE WHEN rn - 1 <= 0.75 * (n - 1)").count(), 10);
-        assert_eq!(sql.matches("MIN(CASE WHEN rn - 1 >= 0.25 * (n - 1)").count(), 5);
+        assert_eq!(
+            sql.matches("MAX(CASE WHEN rn - 1 <= 0.75 * (n - 1)")
+                .count(),
+            10
+        );
+        assert_eq!(
+            sql.matches("MIN(CASE WHEN rn - 1 >= 0.25 * (n - 1)")
+                .count(),
+            5
+        );
         // 不允许残留 PG 专属语法
         assert!(!sql.contains("percentile_cont"));
         assert!(!sql.contains("::"));

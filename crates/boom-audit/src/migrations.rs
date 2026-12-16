@@ -11,7 +11,8 @@ use boom_db::{q, qs, run_ddl, DbConnection, DbError, Dialect};
 /// INSERT 列清单不含 id（靠 DEFAULT）且从不按 id 反查，无需回读。
 pub fn request_log_ddl(dialect: Dialect) -> &'static str {
     match dialect {
-        Dialect::Pg => r#"
+        Dialect::Pg => {
+            r#"
 CREATE TABLE IF NOT EXISTS boom_request_log (
     id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     request_id     TEXT,
@@ -34,8 +35,10 @@ CREATE TABLE IF NOT EXISTS boom_request_log (
 CREATE INDEX IF NOT EXISTS idx_request_log_created ON boom_request_log(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_request_log_key_hash ON boom_request_log(key_hash);
 CREATE INDEX IF NOT EXISTS idx_request_log_model ON boom_request_log(model);
-"#,
-        Dialect::MySql => r#"
+"#
+        }
+        Dialect::MySql => {
+            r#"
 CREATE TABLE IF NOT EXISTS boom_request_log (
     id             BINARY(16) PRIMARY KEY DEFAULT (UUID_TO_BIN(UUID())),
     request_id     TEXT,
@@ -54,7 +57,8 @@ CREATE TABLE IF NOT EXISTS boom_request_log (
     duration_ms    INTEGER,
     created_at     DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 );
-"#,
+"#
+        }
     }
 }
 
@@ -196,11 +200,7 @@ const REQUEST_LOG_INDEXES: &[(&str, &str)] = &[
 /// - 暖重启先查 `pg_class`/`pg_index`（纯只读 SELECT），索引已有效则直接跳过零 DDL；
 /// - 若在大表上因 `statement_timeout` 超时失败，仅清理无效索引并告警，**不降级为锁表建索引**；
 /// - 仅在底层兼容库不支持 `CONCURRENTLY`（如部分 GaussDB 版本）时回退普通 `CREATE INDEX`。
-async fn create_index_concurrently(
-    conn: &mut DbConnection,
-    index_name: &str,
-    index_def: &str,
-) {
+async fn create_index_concurrently(conn: &mut DbConnection, index_name: &str, index_def: &str) {
     let valid_exists: bool = qs::<bool>(
         "SELECT EXISTS (
              SELECT 1
@@ -218,7 +218,8 @@ async fn create_index_concurrently(
         return;
     }
 
-    let concurrent_sql = format!("CREATE INDEX CONCURRENTLY IF NOT EXISTS {index_name} {index_def}");
+    let concurrent_sql =
+        format!("CREATE INDEX CONCURRENTLY IF NOT EXISTS {index_name} {index_def}");
     let Err(e) = q(&concurrent_sql).execute(&mut *conn).await else {
         return;
     };
@@ -286,9 +287,11 @@ async fn run_request_log_migration_mysql(conn: &mut DbConnection) -> Result<(), 
     for (col, decl) in add_columns {
         if !existing.iter().any(|c| c == col) {
             // 吞错语义与 execute_alter 一致（列添加非致命）。
-            let _ = q(format!("ALTER TABLE boom_request_log ADD COLUMN {col} {decl}"))
-                .execute(&mut *conn)
-                .await;
+            let _ = q(format!(
+                "ALTER TABLE boom_request_log ADD COLUMN {col} {decl}"
+            ))
+            .execute(&mut *conn)
+            .await;
         }
     }
 
@@ -344,16 +347,20 @@ async fn run_request_log_migration_mysql(conn: &mut DbConnection) -> Result<(), 
 /// `CHECK (id = 1)` 8.0.16+ 强制执行。
 pub fn user_tag_config_ddl(dialect: Dialect) -> &'static str {
     match dialect {
-        Dialect::Pg => r#"CREATE TABLE IF NOT EXISTS boom_user_tag_config (
+        Dialect::Pg => {
+            r#"CREATE TABLE IF NOT EXISTS boom_user_tag_config (
     id         INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     headers    JSONB NOT NULL DEFAULT '[]',
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-)"#,
-        Dialect::MySql => r#"CREATE TABLE IF NOT EXISTS boom_user_tag_config (
+)"#
+        }
+        Dialect::MySql => {
+            r#"CREATE TABLE IF NOT EXISTS boom_user_tag_config (
     id         INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     headers    JSON NOT NULL DEFAULT ('[]'),
     updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
-)"#,
+)"#
+        }
     }
 }
 
@@ -376,8 +383,14 @@ mod tests {
         // 传播到全部既有分区（大 legacy 分区重建），索引严禁进本列表。
         assert!(!REQUEST_LOG_PG_ALTERS.is_empty());
         for sql in REQUEST_LOG_PG_ALTERS {
-            assert!(sql.contains("ADD COLUMN IF NOT EXISTS"), "non-add-column alter: {sql}");
-            assert!(!sql.to_lowercase().contains("create index"), "index in ALTER list: {sql}");
+            assert!(
+                sql.contains("ADD COLUMN IF NOT EXISTS"),
+                "non-add-column alter: {sql}"
+            );
+            assert!(
+                !sql.to_lowercase().contains("create index"),
+                "index in ALTER list: {sql}"
+            );
         }
     }
 
@@ -398,14 +411,21 @@ mod tests {
                 "index definition must target boom_request_log: {name} -> {def}"
             );
         }
-        assert_eq!(names.len(), 2, "must not add new indexes to boom_request_log");
+        assert_eq!(
+            names.len(),
+            2,
+            "must not add new indexes to boom_request_log"
+        );
         assert!(names.contains("idx_request_log_key_created"));
         assert!(names.contains("idx_request_log_model_created"));
     }
 
     #[test]
     fn mysql_ddl_avoids_pg_only_syntax() {
-        for ddl in [request_log_ddl(Dialect::MySql), user_tag_config_ddl(Dialect::MySql)] {
+        for ddl in [
+            request_log_ddl(Dialect::MySql),
+            user_tag_config_ddl(Dialect::MySql),
+        ] {
             let lower = ddl.to_lowercase();
             for banned in [
                 "timestamptz",
@@ -437,8 +457,10 @@ mod tests {
 
     #[test]
     fn pg_ddl_strings_preserved() {
-        assert!(request_log_ddl(Dialect::Pg).contains("id             UUID PRIMARY KEY DEFAULT gen_random_uuid()"));
-        assert!(request_log_ddl(Dialect::Pg).contains("CREATE INDEX IF NOT EXISTS idx_request_log_created"));
+        assert!(request_log_ddl(Dialect::Pg)
+            .contains("id             UUID PRIMARY KEY DEFAULT gen_random_uuid()"));
+        assert!(request_log_ddl(Dialect::Pg)
+            .contains("CREATE INDEX IF NOT EXISTS idx_request_log_created"));
         assert!(user_tag_config_ddl(Dialect::Pg).contains("headers    JSONB NOT NULL DEFAULT '[]'"));
     }
 }

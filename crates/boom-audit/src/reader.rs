@@ -2,7 +2,7 @@
 //! boom_request_log 的全部 SQL。Dashboard 的日志/DFX 页通过本模块查询,
 //! 不再手写他人表的 SQL。
 
-use boom_db::{q, qa, qs, BiExec, Dialect, DbError, DbPool, DbTransaction, FromRow};
+use boom_db::{q, qa, qs, BiExec, DbError, DbPool, DbTransaction, Dialect, FromRow};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -128,7 +128,9 @@ fn normalize_pagination(page: i64, per_page: i64) -> (i64, i64) {
 /// Escape LIKE/ILIKE metacharacters so a literal "%" or "_" in a filter
 /// value can't widen the match to unrelated rows.
 fn escape_like(v: &str) -> String {
-    v.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    v.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 /// 标准 36 字符 UUID 形态判断（8-4-4-4-12 十六进制），避免引入额外 crate 依赖。
@@ -199,14 +201,20 @@ fn resolve_text_match(
         if inner.is_empty() {
             return None;
         }
-        return Some(ResolvedTextMatch::Contains(format!("%{}%", escape_like(inner))));
+        return Some(ResolvedTextMatch::Contains(format!(
+            "%{}%",
+            escape_like(inner)
+        )));
     }
     match default_mode {
         TextMatchDefault::ExactOrPrefix => {
             if is_exact_value(trimmed) {
                 Some(ResolvedTextMatch::Exact(trimmed.to_string()))
             } else {
-                Some(ResolvedTextMatch::Prefix(format!("{}%", escape_like(trimmed))))
+                Some(ResolvedTextMatch::Prefix(format!(
+                    "{}%",
+                    escape_like(trimmed)
+                )))
             }
         }
         TextMatchDefault::Prefix => Some(ResolvedTextMatch::Prefix(format!(
@@ -215,14 +223,21 @@ fn resolve_text_match(
         ))),
         TextMatchDefault::PathPrefixOrContains => {
             if trimmed.starts_with('/') {
-                Some(ResolvedTextMatch::Prefix(format!("{}%", escape_like(trimmed))))
+                Some(ResolvedTextMatch::Prefix(format!(
+                    "{}%",
+                    escape_like(trimmed)
+                )))
             } else {
-                Some(ResolvedTextMatch::Contains(format!("%{}%", escape_like(trimmed))))
+                Some(ResolvedTextMatch::Contains(format!(
+                    "%{}%",
+                    escape_like(trimmed)
+                )))
             }
         }
-        TextMatchDefault::Contains => {
-            Some(ResolvedTextMatch::Contains(format!("%{}%", escape_like(trimmed))))
-        }
+        TextMatchDefault::Contains => Some(ResolvedTextMatch::Contains(format!(
+            "%{}%",
+            escape_like(trimmed)
+        ))),
     }
 }
 
@@ -425,15 +440,17 @@ async fn resolve_models_via_loose_index_scan(
         // 不支持预处理协议（ER 1295）——直接执行，失败同样按策略降级。
         let step: Result<Option<String>, DbError> = if is_mysql {
             match bound.as_deref() {
-                None => qs::<Option<String>>("SELECT MIN(model) FROM boom_request_log")
-                    .fetch_one(&mut *tx)
-                    .await,
-                Some(prev) => qs::<Option<String>>(
-                    "SELECT MIN(model) FROM boom_request_log WHERE model > $1",
-                )
-                .bind(prev)
-                .fetch_one(&mut *tx)
-                .await,
+                None => {
+                    qs::<Option<String>>("SELECT MIN(model) FROM boom_request_log")
+                        .fetch_one(&mut *tx)
+                        .await
+                }
+                Some(prev) => {
+                    qs::<Option<String>>("SELECT MIN(model) FROM boom_request_log WHERE model > $1")
+                        .bind(prev)
+                        .fetch_one(&mut *tx)
+                        .await
+                }
             }
         } else {
             match bound.as_deref() {
@@ -557,7 +574,8 @@ impl LogsFilterPlan {
                 clauses.push(format!("rl.model = ANY(${i})"));
             }
         } else if !model_part.is_empty() {
-            if let Some(m) = resolve_text_match(&model_part, TextMatchDefault::Contains, never_exact)
+            if let Some(m) =
+                resolve_text_match(&model_part, TextMatchDefault::Contains, never_exact)
             {
                 push_text_clause(&mut clauses, &mut binds, "rl.model", m);
             }
@@ -764,9 +782,7 @@ impl Drop for PgCancelGuard {
             handle.spawn(async move {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
-                    q("SELECT pg_cancel_backend($1)")
-                        .bind(pid)
-                        .execute(&pool),
+                    q("SELECT pg_cancel_backend($1)").bind(pid).execute(&pool),
                 )
                 .await;
             });
@@ -1183,10 +1199,7 @@ mod tests {
         ];
         let plan = LogsFilterPlan::build(&empty_query(), Some(&multi_models));
         assert!(plan.where_sql.contains("rl.model = ANY($1)"));
-        assert_eq!(
-            plan.binds,
-            vec![FilterBind::TextArray(multi_models)]
-        );
+        assert_eq!(plan.binds, vec![FilterBind::TextArray(multi_models)]);
     }
 
     #[test]
@@ -1321,9 +1334,9 @@ mod tests {
         let mut team_q = empty_query();
         team_q.team_alias = Some("platform".into());
         let team_plan = LogsFilterPlan::build(&team_q, None);
-        assert!(team_plan
-            .where_sql
-            .contains("rl.team_id IN (SELECT team_id FROM boom_team_table WHERE team_alias ILIKE $1)"));
+        assert!(team_plan.where_sql.contains(
+            "rl.team_id IN (SELECT team_id FROM boom_team_table WHERE team_alias ILIKE $1)"
+        ));
         let team_count_sql = team_plan.build_count_sql();
         assert!(!team_count_sql.contains("LEFT JOIN"));
         let list_sql = team_plan.build_list_sql();
@@ -1371,9 +1384,7 @@ mod tests {
             ProbeFailurePolicy::TransientRetry
         );
         assert_eq!(
-            probe_failure_policy(&DbError::Protocol(
-                "syntax error at or near \"dm\"".into()
-            )),
+            probe_failure_policy(&DbError::Protocol("syntax error at or near \"dm\"".into())),
             ProbeFailurePolicy::DisablePermanently
         );
         assert_eq!(

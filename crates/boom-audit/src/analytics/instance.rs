@@ -9,8 +9,8 @@
 //! derived by summing the grouped rows. NULL `instance_id` = rows written
 //! by older binaries before the column existed → the "unknown" bucket.
 
-use serde::Serialize;
 use boom_db::{qa, DbError, DbPool, FromRow};
+use serde::Serialize;
 
 use crate::daily_stats::StatsRange;
 

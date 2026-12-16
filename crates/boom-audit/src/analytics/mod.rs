@@ -34,9 +34,9 @@ mod model;
 mod schedule;
 
 pub use admin_stats::{
-    query_agent_buckets, query_anomaly_scan, query_deployment_summary_24h,
-    query_kvc_calibration, query_request_rate_buckets, AgentBucketRow, AnomalyDim, CenterRow,
-    DeploymentSummaryRow, GroupRow, KvcCalibAgg, KvcCalibCell, KvcCalibration, RateBucketRow,
+    query_agent_buckets, query_anomaly_scan, query_deployment_summary_24h, query_kvc_calibration,
+    query_request_rate_buckets, AgentBucketRow, AnomalyDim, CenterRow, DeploymentSummaryRow,
+    GroupRow, KvcCalibAgg, KvcCalibCell, KvcCalibration, RateBucketRow,
 };
 pub use consumption::{
     query_consumption, query_key_consumption_detail, ConsumptionSeriesPoint, ConsumptionSnapshot,
@@ -150,9 +150,7 @@ impl<T> TtlCache<T> {
         if guard.len() <= MAX_SLOTS {
             return;
         }
-        guard.retain(|_, slot| {
-            now - slot.last_used.load(Ordering::Relaxed) < PRUNE_AFTER_SECS
-        });
+        guard.retain(|_, slot| now - slot.last_used.load(Ordering::Relaxed) < PRUNE_AFTER_SECS);
         if guard.len() > MAX_SLOTS {
             let mut by_age: Vec<(String, i64)> = guard
                 .iter()
@@ -245,9 +243,15 @@ mod tests {
     async fn distinct_keys_refresh_independently() {
         let cache: TtlCache<i64> = TtlCache::new();
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let a = refresh(&cache, "gpt-4o|today", 300, false, 1, &calls).await.unwrap();
-        let b = refresh(&cache, "gpt-4o|1d", 300, false, 2, &calls).await.unwrap();
-        let c = refresh(&cache, "claude|today", 300, false, 3, &calls).await.unwrap();
+        let a = refresh(&cache, "gpt-4o|today", 300, false, 1, &calls)
+            .await
+            .unwrap();
+        let b = refresh(&cache, "gpt-4o|1d", 300, false, 2, &calls)
+            .await
+            .unwrap();
+        let c = refresh(&cache, "claude|today", 300, false, 3, &calls)
+            .await
+            .unwrap();
         assert_eq!((*a, *b, *c), (1, 2, 3));
         assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
