@@ -1761,8 +1761,6 @@ async fn chat_completions_inner(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        // Trie learning: admission success is the "it fits" proof — record
-        // only on the Ok path (Err prefixes must never learn, design §7).
         // Single-candidate pools produce no route-time card (zero-cost fast
         // path); if a retry hop selected over a multi-candidate pool the
         // card was computed lazily and rides AttemptOk.lazy_prepared.
@@ -2062,8 +2060,6 @@ async fn chat_completions_inner(
         // concurrency slot no longer needed once we have the full response).
         drop(plan_charge.take_concurrency_guard());
         // reset_request_failure moved INTO attempt (Ok hop → reset).
-        // Trie learning: admission success is the "it fits" proof — record
-        // only on the Ok path (Err prefixes must never learn, design §7).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
         // Single-candidate pools produce no route-time card (zero-cost fast
@@ -5073,8 +5069,6 @@ pub async fn messages(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        // Trie learning: admission success is the "it fits" proof — record
-        // only on the Ok path (Err prefixes must never learn, design §7).
         // Single-candidate pools produce no route-time card (zero-cost fast
         // path); if a retry hop selected over a multi-candidate pool the
         // card was computed lazily and rides AttemptOk.lazy_prepared.
@@ -5337,8 +5331,6 @@ pub async fn messages(
         // Release concurrency guard now (non-streaming: response is already complete).
         drop(plan_charge.take_concurrency_guard());
         // reset_request_failure moved INTO attempt (Ok hop → reset).
-        // Trie learning: admission success is the "it fits" proof — record
-        // only on the Ok path (Err prefixes must never learn, design §7).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
         // Single-candidate pools produce no route-time card (zero-cost fast
@@ -6577,8 +6569,6 @@ pub async fn responses(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
-        // Trie learning: admission success is the "it fits" proof — record
-        // only on the Ok path (Err prefixes must never learn, design §7).
         // Single-candidate pools produce no route-time card (zero-cost fast
         // path); if a retry hop selected over a multi-candidate pool the
         // card was computed lazily and rides AttemptOk.lazy_prepared.
@@ -6855,9 +6845,7 @@ pub async fn responses(
         }
         let _decision = plan_charge.commit();
         drop(plan_charge.take_concurrency_guard());
-        // reset_request_failure moved INTO attempt (Ok hop → reset).
-        // Trie learning: admission success is the "it fits" proof — record
-        // only on the Ok path (Err prefixes must never learn, design §7).
+        crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
         // Single-candidate pools produce no route-time card (zero-cost fast

@@ -384,6 +384,7 @@ async fn run(cmd: RunArgs) -> anyhow::Result<()> {
         EnvGroup::GFault,
         EnvGroup::GRollback,
         EnvGroup::GKvc,
+        EnvGroup::GKvcSolo,
     ] {
         for shared in [false, true] {
             let group_cases: Vec<&&CaseEntry> = selected
@@ -477,10 +478,12 @@ async fn start_group_env(
         prompt_log_dir,
         instances: match group {
             // 回退链/kvc 亲和都是单实例行为（不测多实例广播），一个网关足够。
-            EnvGroup::GRollback | EnvGroup::GKvc => vec![e2e_envs::InstanceSpec {
-                name: "gw-a",
-                instance_id: "gw-a",
-            }],
+            EnvGroup::GRollback | EnvGroup::GKvc | EnvGroup::GKvcSolo => {
+                vec![e2e_envs::InstanceSpec {
+                    name: "gw-a",
+                    instance_id: "gw-a",
+                }]
+            }
             _ => vec![
                 e2e_envs::InstanceSpec {
                     name: "gw-a",
@@ -520,6 +523,30 @@ async fn start_group_env(
     api_key: sk-e2e-mock
     headers:
       x-e2e-instance: b"#
+                    .to_string(),
+            ),
+            EnvGroup::GKvcSolo => Some(
+                r#"- model_name: kv-solo-rb
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: s0
+- model_name: kv-tgt
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: t1
+- model_name: kv-tgt
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: t2"#
                     .to_string(),
             ),
             EnvGroup::GRollback => Some(
@@ -600,11 +627,12 @@ async fn start_group_env(
         },
         rollback_targets_yaml: match group {
             EnvGroup::GRollback => Some("rb-a: rb-b\nrb-multi:\n  - rb-t1\n  - rb-t2".to_string()),
+            EnvGroup::GKvcSolo => Some("kv-solo-rb: kv-tgt".to_string()),
             _ => None,
         },
         // G-kvc：kvc_aware 策略（空库首启 seed 进 boom_router_policy 单行表）。
         schedule_policy: match group {
-            EnvGroup::GKvc => Some("kvc_aware".to_string()),
+            EnvGroup::GKvc | EnvGroup::GKvcSolo => Some("kvc_aware".to_string()),
             _ => None,
         },
         rate_limit_disabled: false,

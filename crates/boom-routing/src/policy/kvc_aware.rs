@@ -727,5 +727,10 @@ mod tests {
             .expect("selection");
         assert!(!sel.kv_match_attempted);
         assert_eq!(stats.snapshot().total, 0, "no decision made — not counted");
+        // 83c92b3 semantics: single-candidate short-circuit reports 0/0
+        // blocks → dashboard Trie-Hit renders '-' (never queried), not 0.0%.
+        assert_eq!(sel.kv_input_blocks, 0, "single candidate: no KV query");
+        assert_eq!(sel.kv_hit_blocks, 0, "single candidate: no KV query");
+        assert_eq!(sel.kv_hit_ratio, 0.0);
     }
 }

@@ -859,6 +859,312 @@ fn kv005<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<Str
     })
 }
 
+
+/// KV-006：单候选源池 + 多候选目标池 stage2 懒卡（2026-12-17）——
+/// route() 单候选返回 None 后，首跳失败进入 stage2 且目标池 2 部署：
+/// dispatch 懒计算 prefix 卡并用于目标域 trie 查询（kv_input_blocks>0），
+/// 救回轮学习落到目标模型 trie，后续同前缀探针命中同一救回 worker。
+fn kv006<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let c = client(env);
+        let admin = e2e_tools::AdminClient::login(
+            &env.gateway("gw-a").base_url,
+            &env.master_key,
+        )
+        .await?;
+
+        // ① seed：kv-solo 单部署 s1；kv-multi 双部署 t1/t2；目标 kv-solo→kv-multi。
+        let mut made: Vec<String> = Vec::new();
+        for (model, inst) in [
+            ("kv-solo", "s1"),
+            ("kv-multi", "t1"),
+            ("kv-multi", "t2"),
+        ] {
+            let (st, created) = admin
+                .post_json(
+                    "/dashboard/api/admin/models",
+                    &serde_json::json!({
+                        "model_name": model,
+                        "litellm_model": "openai/gpt-4o-mini",
+                        "api_base": format!("{}/v1", env.mock.base_url),
+                        "api_key": "sk-e2e-mock",
+                        "headers": {"x-e2e-instance": inst},
+                    }),
+                )
+                .await?;
+            anyhow::ensure!(st == 200, "create {model}/{inst} failed: {st}");
+            made.push(created["id"].as_str().unwrap_or("").to_string());
+        }
+        let (st, body) = admin
+            .put_json(
+                "/dashboard/api/admin/models/rollback-target",
+                &serde_json::json!({"model_name": "kv-solo", "targets": ["kv-multi"]}),
+            )
+            .await?;
+        anyhow::ensure!(st == 200, "set kv-solo target failed: {st} {body}");
+
+        // 等对账：两个模型均出现在 admin 列表 + rollback target 行已落库。
+        let admin_probe = admin.clone();
+        e2e_tools::poll::poll_until(
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_millis(500),
+            move || {
+                let admin = admin_probe.clone();
+                Box::pin(async move {
+                    let (_, v) = admin.get_json("/dashboard/api/admin/models").await?;
+                    let names: Vec<String> = v
+                        .get("models")
+                        .and_then(|m| m.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| m.get("model_name").and_then(|x| x.as_str()))
+                                .map(|s| s.to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Ok((names.contains(&"kv-solo".to_string())
+                        && names.contains(&"kv-multi".to_string()))
+                    .then_some(names))
+                })
+            },
+        )
+        .await?;
+        env.db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_model_rollback_target \
+                 WHERE model_name = 'kv-solo' AND target_model = 'kv-multi'",
+                vec![],
+                move |v| v.as_i64().filter(|n| *n >= 1),
+            )
+            .await?;
+
+        // ② 注入 s1 500 → 单候选源首跳失败落穿 stage2。
+        e2e_tools::AdminClient::inject_fail(&env.mock.base_url, "s1", 10, 500, "kv006-rb")
+            .await?;
+        let base_msg = content(P1);
+        let out = c.chat_with_content("kv-solo", &base_msg, "kv006-rb").await?;
+        anyhow::ensure!(out.status == 200, "kv006 stage2 must be 200, got {}", out.status);
+        env.db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_request_log WHERE model = 'kv-solo' AND status_code = 200",
+                vec![],
+                move |v| v.as_i64().filter(|n| *n >= 1),
+            )
+            .await?;
+        let row: String = env
+            .db
+            .scalar_opt(
+                "SELECT schedule_policy || '|' || COALESCE(model_name,'') || '|' || \
+                        COALESCE(deployment_id,'') || '|' || COALESCE(kv_hit_blocks,-1) || '|' || \
+                        COALESCE(kv_input_blocks,-1) \
+                 FROM boom_request_log WHERE model = 'kv-solo' AND status_code = 200 \
+                 ORDER BY created_at DESC LIMIT 1",
+                &[],
+            )
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let parts: Vec<&str> = row.split('|').collect();
+        anyhow::ensure!(parts.len() == 5, "row parse: {row}");
+        let (policy, serving, rescuer_dep, hit_s, input_s) =
+            (parts[0], parts[1], parts[2], parts[3], parts[4]);
+        anyhow::ensure!(
+            policy.contains("+rollback-cross"),
+            "kv006 policy must be kvc+rollback-cross, got '{policy}'"
+        );
+        anyhow::ensure!(
+            serving == "kv-multi",
+            "kv006 serving model_name must be kv-multi, got '{serving}'"
+        );
+        anyhow::ensure!(!rescuer_dep.is_empty(), "kv006 missing serving deployment_id");
+        let hit: i64 = hit_s.parse().unwrap_or(-1);
+        let input: i64 = input_s.parse().unwrap_or(-1);
+        anyhow::ensure!(
+            input > 0,
+            "stage2 multi-candidate target must query trie via lazy card (kv_input_blocks>0), got {input}"
+        );
+        anyhow::ensure!(hit >= 0, "kv006 kv_hit_blocks must be readable, got {hit_s}");
+
+        // ③ 同前缀探针直接打目标模型：救回轮 record_success 已把懒卡写入
+        //    kv-multi 域 → 探针命中同一救回 worker。
+        let probe = c.chat_with_content("kv-multi", &base_msg, "kv006-probe").await?;
+        anyhow::ensure!(probe.status == 200, "kv006 probe must be 200, got {}", probe.status);
+        env.db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_request_log WHERE model = 'kv-multi' AND status_code = 200",
+                vec![],
+                move |v| v.as_i64().filter(|n| *n >= 1),
+            )
+            .await?;
+        let prow: String = env
+            .db
+            .scalar_opt(
+                "SELECT deployment_id || '|' || COALESCE(kv_hit_blocks,-1) || '|' || \
+                        COALESCE(kv_input_blocks,-1) \
+                 FROM boom_request_log WHERE model = 'kv-multi' AND status_code = 200 \
+                 ORDER BY created_at DESC LIMIT 1",
+                &[],
+            )
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let pp: Vec<&str> = prow.split('|').collect();
+        anyhow::ensure!(pp.len() == 3, "probe row parse: {prow}");
+        let probe_hit: i64 = pp[1].parse().unwrap_or(-1);
+        let probe_input: i64 = pp[2].parse().unwrap_or(-1);
+        anyhow::ensure!(
+            probe_hit > 0 && pp[0] == rescuer_dep,
+            "probe must hit rescuer {rescuer_dep} with kv_hit_blocks>0, got dep={} hit={probe_hit} input={probe_input}",
+            pp[0]
+        );
+
+        // ④ 清理：清注入 + 删 target + 删临时部署。
+        let _ = e2e_tools::AdminClient::inject_fail(&env.mock.base_url, "s1", 0, 500, "").await;
+        let _ = admin
+            .put_json(
+                "/dashboard/api/admin/models/rollback-target",
+                &serde_json::json!({"model_name": "kv-solo", "targets": []}),
+            )
+            .await;
+        for id in &made {
+            let _ = admin.delete(&format!("/dashboard/api/admin/models/{id}")).await;
+        }
+
+        Ok(vec![
+            format!("kv006 stage2 policy={policy} serving={serving} dep={rescuer_dep} input={input} hit={hit}"),
+            format!("kv006 probe hit rescuer dep={} hit={probe_hit} input={probe_input}", pp[0]),
+            "single-candidate source -> multi-candidate stage2 lazy card verified".to_string(),
+        ])
+    })
+}
+
+/// KV-007：单候选 + 配置 rollback target 但直连成功（隔离空 trie）——
+/// 不得计算 prefix 卡/写 trie；审计 kv_hit/kv_input 为 NULL（Dashboard
+/// Trie-Hit '-'），trie_blocks 保持 0。
+fn kv007<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let c = client(env);
+        let admin = e2e_tools::AdminClient::login(
+            &env.gateway("gw-a").base_url,
+            &env.master_key,
+        )
+        .await?;
+        // 非空动态检查：确认两个模型与 rollback target 已 seed 生效。
+        let admin_probe = admin.clone();
+        e2e_tools::poll::poll_until(
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_millis(500),
+            move || {
+                let admin = admin_probe.clone();
+                Box::pin(async move {
+                    let (_, v) = admin.get_json("/dashboard/api/admin/models").await?;
+                    let names: Vec<String> = v
+                        .get("models")
+                        .and_then(|m| m.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| m.get("model_name").and_then(|x| x.as_str()))
+                                .map(|s| s.to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Ok((names.contains(&"kv-solo-rb".to_string())
+                        && names.contains(&"kv-tgt".to_string()))
+                    .then_some(names))
+                })
+            },
+        )
+        .await?;
+        env.db
+            .poll_scalar::<i64, _>(
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_millis(300),
+                "SELECT COUNT(*) FROM boom_model_rollback_target \
+                 WHERE model_name = 'kv-solo-rb' AND target_model = 'kv-tgt'",
+                vec![],
+                move |v| v.as_i64().filter(|n| *n >= 1),
+            )
+            .await?;
+
+        // 同一 ≥2 块前缀直连 4 次（源池单候选、target 配了但不触发）。
+        let base_msg = content(P1);
+        for i in 0..4 {
+            let out = c
+                .chat_with_content("kv-solo-rb", &base_msg, &format!("kv007-turn{i}"))
+                .await?;
+            anyhow::ensure!(out.status == 200, "kv007 turn {i} must be 200, got {}", out.status);
+            let want = i + 1;
+            env.db
+                .poll_scalar::<i64, _>(
+                    std::time::Duration::from_secs(15),
+                    std::time::Duration::from_millis(300),
+                    "SELECT COUNT(*) FROM boom_request_log WHERE model = 'kv-solo-rb' AND status_code = 200",
+                    vec![],
+                    move |v| v.as_i64().filter(|n| *n >= want),
+                )
+                .await?;
+        }
+        let rows: String = env
+            .db
+            .scalar_opt(
+                "SELECT string_agg(line, E'\\n') FROM ( \
+                   SELECT schedule_policy || '|' || \
+                          COALESCE(kv_hit_blocks::text,'NULL') || '|' || \
+                          COALESCE(kv_input_blocks::text,'NULL') || '|' || \
+                          COALESCE(trie_blocks::text,'NULL') || '|' || \
+                          COALESCE(deployment_id,'') AS line \
+                   FROM boom_request_log WHERE model = 'kv-solo-rb' AND status_code = 200 \
+                   ORDER BY created_at DESC LIMIT 4) t",
+                &[],
+            )
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let lines: Vec<&str> = rows.lines().filter(|l| !l.is_empty()).collect();
+        anyhow::ensure!(lines.len() == 4, "kv007 expected 4 audit rows, got {lines:?}");
+        let mut dep_seen: Option<String> = None;
+        for line in &lines {
+            let p: Vec<&str> = line.split('|').collect();
+            anyhow::ensure!(p.len() == 5, "kv007 row parse: {line}");
+            anyhow::ensure!(p[0] == "kvc", "kv007 policy must be 'kvc', got '{}'", p[0]);
+            anyhow::ensure!(
+                p[1] == "NULL" || p[1] == "0",
+                "kv007 kv_hit_blocks must be NULL/0 (no query), got '{}'",
+                p[1]
+            );
+            anyhow::ensure!(
+                p[2] == "NULL" || p[2] == "0",
+                "kv007 kv_input_blocks must be NULL/0 (no query), got '{}'",
+                p[2]
+            );
+            anyhow::ensure!(
+                p[3] == "0",
+                "kv007 isolated trie_blocks must stay 0 (no write), got '{}'",
+                p[3]
+            );
+            let dep = p[4].to_string();
+            if let Some(prev) = &dep_seen {
+                anyhow::ensure!(
+                    prev == &dep,
+                    "kv007 single source must serve same deployment, got {prev} vs {dep}"
+                );
+            } else {
+                dep_seen = Some(dep);
+            }
+        }
+        Ok(vec![
+            format!("kv007 4 direct rows policy=kvc kv_hit/input=NULL-or-0 trie_blocks=0 dep={:?}", dep_seen),
+            "single-candidate direct fast path with rollback target: no card, no trie write (kv_input<=0 -> Dashboard Trie-Hit '-')".to_string(),
+        ])
+    })
+}
+
 pub const ALL: &[CaseEntry] = &[
     CaseEntry {
         id: "KV-001",
@@ -899,5 +1205,21 @@ pub const ALL: &[CaseEntry] = &[
         severity: "P1",
         decision_base_shared: false,
         run: kv005,
+    },
+    CaseEntry {
+        id: "KV-006",
+        title: "kvc 单候选源→多候选目标 stage2 懒卡：目标域 trie 查询/学习与亲和命中",
+        env_group: EnvGroup::GKvc,
+        severity: "P1",
+        decision_base_shared: false,
+        run: kv006,
+    },
+    CaseEntry {
+        id: "KV-007",
+        title: "kvc 单候选+回退目标直连快路径：不算卡/不写 trie，DFX NULL→Trie-Hit '-'",
+        env_group: EnvGroup::GKvcSolo,
+        severity: "P1",
+        decision_base_shared: false,
+        run: kv007,
     },
 ];

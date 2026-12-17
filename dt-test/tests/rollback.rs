@@ -83,6 +83,9 @@ impl Provider for RbProvider {
     fn deployment_id(&self) -> Option<&str> {
         Some(self.dep)
     }
+    fn kv_worker_id(&self) -> Option<&str> {
+        Some(self.dep)
+    }
     fn max_context_tokens(&self) -> Option<u64> {
         self.max_ctx
     }
@@ -783,4 +786,348 @@ async fn dropped_mid_retry_records_cancelled_terminal_and_keeps_health() {
     );
     // 健康信号在调用结果时刻入账——断连丢不了它（首跳 401 已计数）。
     assert_eq!(failure_count(&state, "d1"), 1);
+}
+
+// ───────────────────────── dispatch lazy-card integration ─────────────────
+
+/// Build a real kvc_aware AppState (real TokenPrefixIndex + KvcAwarePolicy
+/// router, built by from_config) and register the fake pools in its store.
+/// Unlike `state_with`, the router is NOT replaced — dispatch's lazy-card
+/// selection and the kvc orchestrator must share the real policy + trie.
+async fn state_kvc_with(pools: &[(&str, Vec<Arc<dyn Provider>>)]) -> AppState {
+    let yaml = "server:\n  port: 4000\nrouter_settings:\n  schedule_policy: kvc_aware\n";
+    let config: boom_config::Config = serde_yaml::from_str(yaml).expect("parse config yaml");
+    let state = AppState::from_config(config, None)
+        .await
+        .expect("build kvc AppState");
+    for (model, providers) in pools {
+        for p in providers {
+            state.deployment_store.add_deployment(model, p.clone());
+        }
+    }
+    state
+}
+
+fn big_req(marker: &str) -> ChatCompletionRequest {
+    serde_json::from_value(serde_json::json!({
+        "model": "a",
+        "messages": [
+            {"role": "user", "content": format!("{}-{}", marker, "x".repeat(1024))}
+        ]
+    }))
+    .unwrap()
+}
+
+fn kvc_blocks(state: &AppState) -> usize {
+    let g = state.kv_index.load();
+    (**g).as_ref().map(|i| i.block_count()).unwrap_or(0)
+}
+
+/// Review follow-up #2: full chain for the lazy prefix card.
+/// single-candidate source pool fails → stage2 multi-candidate target pool:
+/// dispatch lazily computes the card, threads it into select and returns it
+/// via AttemptOk.lazy_prepared; handler records it under the serving model
+/// and the next same-prefix request affinitizes to the rescued worker.
+#[tokio::test]
+async fn lazy_card_stage2_single_source_multi_target_full_chain() {
+    let a1 = prov(RbProvider::failing("a1", Some(200_000), 400, CTX_250K));
+    let b1 = prov(RbProvider::new("b1", Some(1_000_000)));
+    let b2 = prov(RbProvider::new("b2", Some(1_000_000)));
+    let state = state_kvc_with(&[("a", vec![a1.clone()]), ("b", vec![b1.clone(), b2.clone()])]).await;
+
+    let req = big_req("lazy-chain");
+    let pat = patterns();
+    let prepared = PreparedPrefix::default();
+    let args = AttemptArgs {
+        state: &state,
+        first: boom_rollback::Hop {
+            provider: a1.clone(),
+            deployment_id: a1.deployment_id().map(str::to_string),
+            model: "a".to_string(),
+            stage: boom_rollback::FallbackStage::Same,
+        },
+        first_kv_hit_blocks: 0,
+        first_kv_input_blocks: 0,
+        candidates: std::slice::from_ref(&a1),
+        patterns: &pat,
+        target_models: &["b".to_string()],
+        perm_gate: None,
+        prepared: &prepared,
+        fc_timeout: std::time::Duration::from_secs(1),
+        is_vip: false,
+        key_alias: None,
+        key_hash: Some("k1".to_string()),
+        input_chars: 100,
+        call: dispatch::call_chat,
+        req: &req,
+        call_ctx: None,
+        on_upstream_start: None,
+    };
+    let ok = match dispatch::attempt(&args).await {
+        Ok(ok) => ok,
+        Err(err) => panic!("stage2 must rescue, got error: {}", err.error),
+    };
+    assert!(ok.retried);
+    assert_eq!(ok.stage, boom_rollback::FallbackStage::Cross);
+    assert_eq!(ok.serving_model, "b");
+    let card = ok
+        .lazy_prepared
+        .clone()
+        .expect("dispatch must lazily build a card for a 2-candidate target pool");
+    assert!(
+        card.total_blocks() > 0,
+        "lazy card must contain full 512B blocks (got total_bytes={})",
+        card.total_bytes
+    );
+
+    // Handler-equivalent Ok path: record under the serving (target) model
+    // with the lazy card.
+    state.kvc_orchestrator.record_success(
+        &ok.serving_model,
+        ok.provider.kv_worker_id(),
+        card,
+    );
+    for _ in 0..400 {
+        if kvc_blocks(&state) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(kvc_blocks(&state) > 0, "lazy card must be recorded in trie");
+
+    // Next same-prefix request over the target pool affinitizes to the
+    // rescuing worker and reports a hit.
+    let cfg: boom_config::Config = serde_yaml::from_str(
+        "server:\n  port: 4000\nrouter_settings:\n  schedule_policy: kvc_aware\n",
+    )
+    .unwrap();
+    let target_cands = state.router.candidates_for("b").expect("b candidates");
+    assert_eq!(target_cands.len(), 2);
+    let rr = state
+        .kvc_orchestrator
+        .route(&cfg, "b", "k1", 100, &req, &target_cands)
+        .await
+        .expect("multi-candidate route returns Some");
+    assert!(
+        rr.kv_hit_blocks.unwrap_or(0) > 0,
+        "same-prefix request must hit the learned target trie"
+    );
+    assert_eq!(
+        rr.provider.kv_worker_id(),
+        ok.provider.kv_worker_id(),
+        "affinity must return the rescuing worker"
+    );
+}
+
+/// Review follow-up #2 second half: single-candidate direct success never
+/// computes a card and never writes the trie (zero-cost fast path).
+#[tokio::test]
+async fn single_candidate_direct_success_no_card_no_trie_write() {
+    let c1 = prov(RbProvider::new("c1", Some(1_000_000)));
+    let state = state_kvc_with(&[("c", vec![c1.clone()])]).await;
+    assert_eq!(kvc_blocks(&state), 0);
+
+    let req = big_req("direct");
+    let pat = patterns();
+    let prepared = PreparedPrefix::default();
+    let args = AttemptArgs {
+        state: &state,
+        first: boom_rollback::Hop {
+            provider: c1.clone(),
+            deployment_id: c1.deployment_id().map(str::to_string),
+            model: "c".to_string(),
+            stage: boom_rollback::FallbackStage::Same,
+        },
+        first_kv_hit_blocks: 0,
+        first_kv_input_blocks: 0,
+        candidates: std::slice::from_ref(&c1),
+        patterns: &pat,
+        target_models: &[],
+        perm_gate: None,
+        prepared: &prepared,
+        fc_timeout: std::time::Duration::from_secs(1),
+        is_vip: false,
+        key_alias: None,
+        key_hash: Some("k1".to_string()),
+        input_chars: 100,
+        call: dispatch::call_chat,
+        req: &req,
+        call_ctx: None,
+        on_upstream_start: None,
+    };
+    let ok = match dispatch::attempt(&args).await {
+        Ok(ok) => ok,
+        Err(err) => panic!("direct success expected, got error: {}", err.error),
+    };
+    assert!(!ok.retried);
+    assert!(
+        ok.lazy_prepared.is_none(),
+        "single-candidate direct success must not compute a prefix card"
+    );
+    // Handler-equivalent Ok path: empty card → record_success no-ops.
+    state.kvc_orchestrator.record_success(
+        &ok.serving_model,
+        ok.provider.kv_worker_id(),
+        ok.lazy_prepared.unwrap_or_default(),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        kvc_blocks(&state),
+        0,
+        "single-candidate direct success must never write the trie"
+    );
+    // And single-candidate route() stays None (no kvc query).
+    let cfg: boom_config::Config = serde_yaml::from_str(
+        "server:\n  port: 4000\nrouter_settings:\n  schedule_policy: kvc_aware\n",
+    )
+    .unwrap();
+    let cands = state.router.candidates_for("c").expect("c candidates");
+    assert!(state
+        .kvc_orchestrator
+        .route(&cfg, "c", "k1", 100, &req, &cands)
+        .await
+        .is_none());
+}
+
+/// Single-candidate source with a configured rollback target (target pool
+/// multi-deployment) but the first hop succeeds directly: must stay on the
+/// zero-cost fast path — no lazy card, no trie write, no kvc route query.
+#[tokio::test]
+async fn single_candidate_with_rollback_target_direct_success_no_card_no_trie() {
+    let c1 = prov(RbProvider::new("c1", Some(1_000_000)));
+    let b1 = prov(RbProvider::new("b1", Some(1_000_000)));
+    let b2 = prov(RbProvider::new("b2", Some(1_000_000)));
+    let state = state_kvc_with(&[("c", vec![c1.clone()]), ("b", vec![b1.clone(), b2.clone()])]).await;
+    assert_eq!(kvc_blocks(&state), 0);
+
+    let req = big_req("direct-with-target");
+    let pat = patterns();
+    let prepared = PreparedPrefix::default();
+    let targets = vec!["b".to_string()];
+    let args = AttemptArgs {
+        state: &state,
+        first: boom_rollback::Hop {
+            provider: c1.clone(),
+            deployment_id: c1.deployment_id().map(str::to_string),
+            model: "c".to_string(),
+            stage: boom_rollback::FallbackStage::Same,
+        },
+        first_kv_hit_blocks: 0,
+        first_kv_input_blocks: 0,
+        candidates: std::slice::from_ref(&c1),
+        patterns: &pat,
+        target_models: &targets,
+        perm_gate: None,
+        prepared: &prepared,
+        fc_timeout: std::time::Duration::from_secs(1),
+        is_vip: false,
+        key_alias: None,
+        key_hash: Some("k1".to_string()),
+        input_chars: 100,
+        call: dispatch::call_chat,
+        req: &req,
+        call_ctx: None,
+        on_upstream_start: None,
+    };
+    let ok = match dispatch::attempt(&args).await {
+        Ok(ok) => ok,
+        Err(err) => panic!("direct success expected, got error: {}", err.error),
+    };
+    assert!(!ok.retried);
+    assert_eq!(ok.serving_model, "c");
+    assert!(
+        ok.lazy_prepared.is_none(),
+        "direct success with rollback target must not compute a lazy card"
+    );
+    // Handler-equivalent Ok path: empty card → record_success no-ops.
+    state.kvc_orchestrator.record_success(
+        &ok.serving_model,
+        ok.provider.kv_worker_id(),
+        ok.lazy_prepared.unwrap_or_default(),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(kvc_blocks(&state), 0, "no trie write on direct success");
+
+    // Single-candidate route() stays None even with rollback target present.
+    let cfg: boom_config::Config = serde_yaml::from_str(
+        "server:\n  port: 4000\nrouter_settings:\n  schedule_policy: kvc_aware\n",
+    )
+    .unwrap();
+    let cands = state.router.candidates_for("c").expect("c candidates");
+    assert_eq!(cands.len(), 1);
+    assert!(state
+        .kvc_orchestrator
+        .route(&cfg, "c", "k1", 100, &req, &cands)
+        .await
+        .is_none());
+}
+
+/// Optional concurrency coverage for the slim branch's synchronous lazy
+/// prepare_card inside dispatch: 64 concurrent stage2 attempts all rescue
+/// with non-empty lazy cards and record into the target trie.
+#[tokio::test]
+async fn concurrent_lazy_card_stage2_64() {
+    let a1 = prov(RbProvider::failing("a1", Some(200_000), 400, CTX_250K));
+    let b1 = prov(RbProvider::new("b1", Some(1_000_000)));
+    let b2 = prov(RbProvider::new("b2", Some(1_000_000)));
+    let state = state_kvc_with(&[("a", vec![a1.clone()]), ("b", vec![b1.clone(), b2.clone()])]).await;
+    let req = big_req("lazy-concurrent");
+    let pat = patterns();
+    let targets = vec!["b".to_string()];
+    let state_ref = &state;
+    let req_ref = &req;
+    let pat_ref = &pat;
+    let targets_ref = &targets;
+    let a1_ref = &a1;
+    let cands = std::slice::from_ref(&a1);
+
+    let futs = (0..64).map(|_| async move {
+        let prepared = PreparedPrefix::default();
+        let args = AttemptArgs {
+            state: state_ref,
+            first: boom_rollback::Hop {
+                provider: a1_ref.clone(),
+                deployment_id: a1_ref.deployment_id().map(str::to_string),
+                model: "a".to_string(),
+                stage: boom_rollback::FallbackStage::Same,
+            },
+            first_kv_hit_blocks: 0,
+            first_kv_input_blocks: 0,
+            candidates: &cands[..],
+            patterns: pat_ref,
+            target_models: targets_ref,
+            perm_gate: None,
+            prepared: &prepared,
+            fc_timeout: std::time::Duration::from_secs(1),
+            is_vip: false,
+            key_alias: None,
+            key_hash: Some("k1".to_string()),
+            input_chars: 100,
+            call: dispatch::call_chat,
+            req: req_ref,
+            call_ctx: None,
+            on_upstream_start: None,
+        };
+        let ok = match dispatch::attempt(&args).await {
+            Ok(ok) => ok,
+            Err(e) => panic!("concurrent stage2 failed: {}", e.error),
+        };
+        assert!(ok.retried);
+        assert_eq!(ok.serving_model, "b");
+        let card = ok.lazy_prepared.clone().expect("lazy card must be present");
+        assert!(card.total_blocks() > 0);
+        state_ref.kvc_orchestrator.record_success(
+            &ok.serving_model,
+            ok.provider.kv_worker_id(),
+            card,
+        );
+    });
+    futures::future::join_all(futs).await;
+    for _ in 0..400 {
+        if kvc_blocks(&state) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(kvc_blocks(&state) > 0, "concurrent lazy cards must record");
 }

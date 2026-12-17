@@ -18,6 +18,8 @@ pub enum EnvGroup {
     GRollback,
     /// kvc_aware 前缀亲和（kvc.rs）：单实例 + 单模型双部署 + kvc_aware 策略。
     GKvc,
+    /// 隔离 kvc 直连快路径（KV-007）：全新空 trie + 单候选源 + 可回退目标。
+    GKvcSolo,
 }
 
 /// 用例函数：输入就绪环境，输出证据行；Err = 失败（带 divergence）
