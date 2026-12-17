@@ -5742,34 +5742,65 @@ pub async fn get_agent_stats(
 // ═══════════════════════════════════════════════════════════
 
 /// POST /admin/limits/reset/{key_hash} — clear all rate limit windows for one key.
+/// DB-authoritative: deletes the shared counter rows (dashboard reads them
+/// directly) and broadcasts a revision bump so every instance drops its
+/// in-memory counters. Cumulative metering is deliberately untouched.
 pub async fn reset_limits_for_key(
     _session: AdminSession,
     Extension(state): Extension<Arc<DashboardState>>,
     Path(key_hash): Path<String>,
-) -> Json<Value> {
+) -> Response {
     tracing::info!(key_hash = %key_hash, "Admin resetting rate limit windows for key");
-    let removed = state.limiter.clear_for_key(&key_hash);
+    let cleared = match &state.db_pool {
+        Some(pool) => match state.limiter.reset_windows_for_key_db(pool, &key_hash).await {
+            Ok((db_deleted, local_cleared)) => db_deleted.max(local_cleared as u64),
+            Err(e) => {
+                tracing::error!(key_hash = %key_hash, error = %e, "reset_limits_for_key failed");
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok": false, "error": format!("Reset failed: {}", e)})),
+                )
+                    .into_response();
+            }
+        },
+        None => state.limiter.clear_for_key(&key_hash) as u64,
+    };
     Json(json!({
         "ok": true,
-        "cleared": removed,
-        "message": format!("Cleared {} window counter(s) for key '{}'", removed, key_hash)
+        "cleared": cleared,
+        "message": format!("Cleared {} window counter(s) for key '{}'", cleared, key_hash)
     }))
+    .into_response()
 }
 
 /// POST /admin/limits/reset — clear all rate limit windows for all keys.
-/// Only sliding windows; cumulative metering (spend / budget enforcement)
-/// is deliberately untouched.
+/// DB-authoritative (see `reset_limits_for_key`). Only sliding windows;
+/// cumulative metering (spend / budget enforcement) is deliberately untouched.
 pub async fn reset_limits_all(
     _session: AdminSession,
     Extension(state): Extension<Arc<DashboardState>>,
-) -> Json<Value> {
+) -> Response {
     tracing::info!("Admin resetting ALL rate limit windows");
-    let removed = state.limiter.clear_all_windows();
+    let cleared = match &state.db_pool {
+        Some(pool) => match state.limiter.reset_all_windows_db(pool).await {
+            Ok((db_deleted, local_cleared)) => db_deleted.max(local_cleared as u64),
+            Err(e) => {
+                tracing::error!(error = %e, "reset_limits_all failed");
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok": false, "error": format!("Reset failed: {}", e)})),
+                )
+                    .into_response();
+            }
+        },
+        None => state.limiter.clear_all_windows() as u64,
+    };
     Json(json!({
         "ok": true,
-        "cleared": removed,
-        "message": format!("Cleared all {} window counter(s)", removed)
+        "cleared": cleared,
+        "message": format!("Cleared all {} window counter(s)", cleared)
     }))
+    .into_response()
 }
 
 // ═══════════════════════════════════════════════════════════

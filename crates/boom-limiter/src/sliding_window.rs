@@ -1577,12 +1577,51 @@ impl SlidingWindowLimiter {
                 }
             }
         }
+        // Reset propagation: the read-back is scoped to our own window keys,
+        // so a key whose DB row was deleted (admin reset) simply returns no
+        // row. Absence is the authoritative zero — drop the stale global base
+        // so enforcement stops charging pre-reset usage. Local unpushed
+        // increments stay; they land on a fresh row next cycle.
+        if pull {
+            let pulled_keys: HashSet<(&str, i64)> = pulled_win
+                .iter()
+                .map(|(k, _, _, _, ws)| (k.as_str(), *ws))
+                .collect();
+            for k in &pull_window_keys {
+                if let Some(mut c) = self.windows.get_mut(k.as_str()) {
+                    let c = c.value_mut();
+                    if !pulled_keys.contains(&(k.as_str(), c.window_start as i64)) {
+                        c.g_counts = 0;
+                        c.g_tokens = 0;
+                        c.g_costs_micros = 0;
+                    }
+                }
+            }
+        }
         for (k, v) in &pulled_cum {
             // Hydrate first-sight keys (MI-019: a peer-created row must seed
             // this instance's decision base) AND refresh known ones — one
             // atomic entry() per key, preserving any concurrently-created
             // local unpushed delta (see the method's race doc).
             self.hydrate_or_refresh_cumulative(k, *v);
+        }
+        // Same reset propagation for cumulative: the pull is a full-table
+        // read, so an in-memory entry absent from it was deleted (admin
+        // quota reset). Zero the global base; a non-zero local delta pushes
+        // onto a fresh row next cycle.
+        if pull {
+            let present: HashSet<&str> = pulled_cum.iter().map(|(k, _)| k.as_str()).collect();
+            let stale: Vec<String> = self
+                .cumulative
+                .iter()
+                .filter(|e| e.value().g != 0 && !present.contains(e.key().as_str()))
+                .map(|e| e.key().clone())
+                .collect();
+            for k in stale {
+                if let Some(mut e) = self.cumulative.get_mut(&k) {
+                    e.value_mut().g = 0;
+                }
+            }
         }
         stats.pulled_windows = pulled_win.len();
         stats.pulled_cumulative = pulled_cum.len();
@@ -1828,13 +1867,13 @@ async fn delete_prefix_rows(
     pool: &boom_db::DbPool,
     table: &str,
     prefix: &str,
-) -> Result<(), DbError> {
+) -> Result<u64, DbError> {
     let sql = format!(r#"DELETE FROM {table} WHERE cache_key LIKE $1"#);
-    q(sql.as_str())
+    let res = q(sql.as_str())
         .bind(format!("{}:%", prefix))
         .execute(pool)
         .await?;
-    Ok(())
+    Ok(res.rows_affected())
 }
 
 impl SlidingWindowLimiter {
@@ -1857,6 +1896,11 @@ impl SlidingWindowLimiter {
 
         // DB cleanup — windows
         delete_prefix_rows(pool, "boom_rate_limit_state", key_hash).await?;
+        boom_state::revision::bump_best_effort(
+            pool,
+            boom_state::revision::CATEGORY_WINDOW_RESET,
+        )
+        .await;
 
         Ok(prev)
     }
@@ -1886,6 +1930,11 @@ impl SlidingWindowLimiter {
         for kh in member_keys {
             self.clear_key_all(pool, kh).await?;
         }
+        boom_state::revision::bump_best_effort(
+            pool,
+            boom_state::revision::CATEGORY_WINDOW_RESET,
+        )
+        .await;
 
         Ok(())
     }
@@ -1952,6 +2001,83 @@ impl SlidingWindowLimiter {
     ) -> Result<usize, DbError> {
         let removed = self.clear_for_key(key_hash);
         delete_prefix_rows(pool, "boom_rate_limit_state", key_hash).await?;
+        boom_state::revision::bump_best_effort(
+            pool,
+            boom_state::revision::CATEGORY_WINDOW_RESET,
+        )
+        .await;
+        Ok(removed)
+    }
+
+    /// Cluster-wide admin window reset for one key: delete the authoritative
+    /// DB rows, clear local memory, then bump `CATEGORY_WINDOW_RESET` so peer
+    /// instances drop their in-memory counters. Cumulative metering is
+    /// deliberately untouched. Returns (DB rows deleted, local entries cleared).
+    pub async fn reset_windows_for_key_db(
+        &self,
+        pool: &boom_db::DbPool,
+        key_hash: &str,
+    ) -> Result<(u64, usize), DbError> {
+        let deleted = delete_prefix_rows(pool, "boom_rate_limit_state", key_hash).await?;
+        let local = self.clear_for_key(key_hash);
+        boom_state::revision::bump_best_effort(
+            pool,
+            boom_state::revision::CATEGORY_WINDOW_RESET,
+        )
+        .await;
+        Ok((deleted, local))
+    }
+
+    /// Cluster-wide admin window reset for every key. Returns (DB rows
+    /// deleted, local entries cleared).
+    pub async fn reset_all_windows_db(
+        &self,
+        pool: &boom_db::DbPool,
+    ) -> Result<(u64, usize), DbError> {
+        let res = q(r#"DELETE FROM boom_rate_limit_state"#)
+            .execute(pool)
+            .await?;
+        let local = self.clear_all_windows();
+        boom_state::revision::bump_best_effort(
+            pool,
+            boom_state::revision::CATEGORY_WINDOW_RESET,
+        )
+        .await;
+        Ok((res.rows_affected(), local))
+    }
+
+    /// Drop in-memory window counters whose backing DB row is gone (admin
+    /// reset deleted it). Entries that carry no global base yet — fresh
+    /// local unpushed increments whose row simply hasn't been written — are
+    /// kept. Returns entries dropped.
+    pub async fn reconcile_windows_with_db(&self, pool: &boom_db::DbPool) -> Result<usize, DbError> {
+        // 300s grace past expiry: the SQL clock is the DB server's, the
+        // in-memory window generations use the app clock — without the
+        // margin a skewed boundary could read a still-live entry as gone.
+        // Reset rows are DELETED outright, so the grace never masks a reset.
+        let rows = qa::<(String, i64)>(
+            r#"SELECT cache_key, window_start
+               FROM boom_rate_limit_state
+               WHERE window_start + window_secs > EXTRACT(EPOCH FROM NOW())::BIGINT - 300"#,
+        )
+        .fetch_all(pool)
+        .await?;
+        let live: HashSet<(String, u64)> = rows
+            .into_iter()
+            .map(|(k, ws)| (k, ws.max(0) as u64))
+            .collect();
+        let mut removed = 0;
+        self.windows.retain(|k, c| {
+            if c.g_counts == 0 && c.g_tokens == 0 && c.g_costs_micros == 0 {
+                return true;
+            }
+            if live.contains(&(k.clone(), c.window_start)) {
+                true
+            } else {
+                removed += 1;
+                false
+            }
+        });
         Ok(removed)
     }
 

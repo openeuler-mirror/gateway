@@ -564,6 +564,17 @@ async fn dispatch(category: &str, state: &AppState, pool: &DbPool) -> anyhow::Re
             state.retention_notify.notify_one();
             tracing::info!("request-log retention change — reconciler notified (revision bump)");
         }
+        boom_state::CATEGORY_WINDOW_RESET => {
+            // Admin window reset: the deleted rows are the payload. Drop
+            // in-memory counters whose backing row is gone so peers stop
+            // charging pre-reset usage immediately (the sync pull carries
+            // the same convergence as a fallback).
+            let removed = state.limiter.reconcile_windows_with_db(pool).await?;
+            tracing::info!(
+                removed,
+                "window reset propagated — stale counters dropped (revision bump)"
+            );
+        }
         other => {
             // warn, not debug: a bumped category without a dispatch arm means
             // someone added a write-side bump but forgot the reconcile —
