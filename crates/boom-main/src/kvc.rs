@@ -44,12 +44,14 @@ pub struct RouteResult {
     /// The request prefix, pre-hashed ONCE into per-block keys (16B per
     /// 512B block — the raw serialized prefix is dropped inside `route()`
     /// and never travels with the request). Non-empty only when the
-    /// orchestrator computed it (kvc_aware + multi-candidate). The handler
-    /// MOVES it into [`KvcOrchestrator::record_success`] AFTER the provider
-    /// accepts the request — recording is deferred to the Ok path so failed
-    /// prefixes never learn (tie trap, design doc §7), and moving (not
-    /// borrowing) means the record task pays zero copy. Empty = nothing to
-    /// record (kvc disabled / single candidate — matches the old skip).
+    /// orchestrator computed it (kvc_aware + multi-candidate). For a
+    /// single-candidate pool route() returns None (no card) — if a retry
+    /// hop later selects over a multi-candidate pool (stage2 target), the
+    /// card is computed lazily and returned via `AttemptOk.lazy_prepared`.
+    /// The handler MOVES it into [`KvcOrchestrator::record_success`] AFTER
+    /// the provider accepts the request — recording is deferred to the Ok
+    /// path so failed prefixes never learn (tie trap, design doc §7), and
+    /// moving (not borrowing) means the record task pays zero copy.
     pub prepared: PreparedPrefix,
 }
 
@@ -131,9 +133,38 @@ impl KvcOrchestrator {
         bytes
     }
 
+    /// Compute the request's prefix card lazily (serialize + hash once).
+    /// Used by dispatch when a retry hop selects over a multi-candidate
+    /// pool and `route()` returned None (single-candidate fast path produced
+    /// no card). Empty when kvc is not initialized or the prefix is empty.
+    pub fn prepare_card(&self, req: &ChatCompletionRequest) -> PreparedPrefix {
+        let kv_guard = self.kv_index.load();
+        let Some(kv_index) = (**kv_guard).as_ref() else {
+            return PreparedPrefix::default();
+        };
+        let prefix_bytes = Self::compute_prefix_bytes(req);
+        kv_index.prepare_prefix(&prefix_bytes)
+    }
+
+    /// Cheap DFX gauge (trie blocks, capacity) for the single-candidate
+    /// fallback path — no prefix work performed. None when kvc is not
+    /// initialized.
+    pub fn trie_dfx_snapshot(&self) -> Option<(i64, i64)> {
+        let kv_guard = self.kv_index.load();
+        let kv_index = (**kv_guard).as_ref()?;
+        Some((
+            kv_index.block_count() as i64,
+            kv_index.block_capacity() as i64,
+        ))
+    }
+
     /// Prefix-serialize → trie query → select provider → DFX.
-    /// Returns None when kvc is disabled or no provider matches; the handler
-    /// falls back to the default routing path.
+    /// Returns None when kvc is disabled, no provider matches, or the pool
+    /// has <= 1 candidate (single-candidate fast path — no routing decision
+    /// and the trie is never queried; the prefix card is computed LAZILY by
+    /// dispatch only if a retry hop actually selects over a multi-candidate
+    /// pool, e.g. a stage2 target pool; see dispatch.rs). The handler falls
+    /// back to the default routing path on None.
     ///
     /// Does NOT record — learning is deferred to the handler's Ok path via
     /// [`KvcOrchestrator::record_success`] (admission success is the "it
@@ -152,47 +183,23 @@ impl KvcOrchestrator {
             return None;
         }
 
-        // ── Step 0.5: single candidate — no routing decision to make and the
-        //    trie query is skipped for THIS hop (select_with_context
-        //    short-circuits on len==1). But the prefix card must still be
-        //    computed and returned: the request's RETRY hops run over
-        //    multi-candidate pools (stage1 remainder / stage2 target), and an
-        //    empty card (the pre-2026-12-15 None → fallback → default()
-        //    behavior) degraded EVERY hop's select to empty-prefix mode —
-        //    cross rows logged kv_input_blocks=0 forever even with
-        //    multi-deployment targets. CPU note: hashing once per request is
-        //    the same cost the multi-candidate path already pays; the record
-        //    (spawn_blocking) remains the only deferred work.
+        // ── Step 0.5: single candidate (or empty pool) — no routing decision
+        //    to make and the trie is never queried (select_with_context
+        //    short-circuits on len==1). Skip ALL prefix work: no JSON
+        //    re-serialisation, no block hashing, no trie learning — the card
+        //    is only ever useful for a retry hop selecting over a
+        //    multi-candidate pool (stage2 target pool), and dispatch
+        //    computes it lazily at that point (KvcOrchestrator::prepare_card)
+        //    — a request that never retries pays zero cost (2026-12-16 CPU
+        //    regression fix).
+        if candidates.len() <= 1 {
+            return None;
+        }
 
         // ── Step 1: get kv_index (None = kvc not initialized) ──
         let kv_guard = self.kv_index.load();
         let kv_index = (**kv_guard).as_ref()?.clone();
         drop(kv_guard);
-
-        if candidates.len() <= 1 {
-            let provider = candidates[0].clone();
-            let deployment_id = provider.deployment_id().map(|s| s.to_string());
-            let inflight_model = self.router.resolve_model_name(resolved_model);
-            let prefix_bytes = Self::compute_prefix_bytes(req);
-            let request_bytes = if prefix_bytes.is_empty() {
-                None
-            } else {
-                Some(prefix_bytes.len() as i64)
-            };
-            let prepared = kv_index.prepare_prefix(&prefix_bytes);
-            return Some(RouteResult {
-                provider,
-                deployment_id,
-                inflight_model: Some(inflight_model),
-                schedule_policy: Some("kvc".to_string()),
-                kv_hit_blocks: Some(0),
-                kv_input_blocks: Some(0),
-                trie_blocks: Some(kv_index.block_count() as i64),
-                trie_max_blocks: Some(config.router_settings.kvc_aware.max_blocks as i64),
-                request_bytes,
-                prepared,
-            });
-        }
 
         // ── Step 2: serialize the request prefix to bytes and hash it into
         // block keys ONCE (always — even on a cold trie, so we can record
@@ -522,6 +529,41 @@ mod tests {
         )
     }
 
+    /// 单实例池 rig（1 deployment）—— 单候选快路径测试用。
+    fn single_candidate_rig() -> (
+        KvcOrchestrator,
+        Arc<ArcSwap<Option<Arc<dyn KvIndexBackend>>>>,
+        Arc<Router>,
+    ) {
+        let index: Arc<dyn KvIndexBackend> =
+            Arc::new(boom_kvindex::TokenPrefixIndex::new(512, 1024));
+        let handle = Arc::new(ArcSwap::from_pointee(Some(index.clone())));
+        let store = Arc::new(boom_routing::DeploymentStore::new());
+        store.add_deployment(
+            "m",
+            Arc::new(IdentityProvider {
+                dep: "d1",
+                worker: "w1",
+            }) as Arc<dyn Provider>,
+        );
+        let policy = boom_routing::KvcAwarePolicy::new(
+            index,
+            Arc::new(boom_routing::InFlightTracker::new()),
+            None,
+            None,
+        );
+        let router = Arc::new(Router::new(
+            store,
+            Arc::new(boom_routing::AliasStore::new()),
+            Arc::new(policy),
+        ));
+        (
+            KvcOrchestrator::new(handle.clone(), router.clone()),
+            handle,
+            router,
+        )
+    }
+
     fn kvc_config() -> Config {
         serde_yaml::from_str(
             "server:\n  port: 4000\nrouter_settings:\n  schedule_policy: kvc_aware\n",
@@ -647,5 +689,59 @@ mod tests {
             .map(|i| i.block_count())
             .unwrap_or(0);
         assert_eq!(blocks, 0);
+    }
+
+    // ── 单候选快路径（2026-12-16 CPU 回归修复回归钉子）──────────────
+
+    #[tokio::test]
+    async fn single_candidate_route_returns_none_without_prefix_work() {
+        let (orch, handle, router) = single_candidate_rig();
+        let req = req_with_marker("solo");
+        let cands = router.candidates_for("m").expect("candidates");
+        assert_eq!(cands.len(), 1);
+        let r = orch
+            .route(&kvc_config(), "m", "k1", 100, &req, &cands)
+            .await;
+        assert!(
+            r.is_none(),
+            "single-candidate fast path must return None (no card, no record)"
+        );
+        let blocks = (**handle.load())
+            .as_ref()
+            .map(|i| i.block_count())
+            .unwrap_or(0);
+        assert_eq!(blocks, 0, "single-candidate route must not learn");
+    }
+
+    #[tokio::test]
+    async fn empty_candidates_route_returns_none_without_panic() {
+        let (orch, _, _) = single_candidate_rig();
+        let req = req_with_marker("empty");
+        let r = orch
+            .route(&kvc_config(), "m", "k1", 100, &req, &[])
+            .await;
+        assert!(r.is_none(), "empty pool must return None (no panic)");
+    }
+
+    #[tokio::test]
+    async fn prepare_card_builds_card_lazily_for_retry_hops() {
+        let (orch, _, _) = single_candidate_rig();
+        let req = req_with_marker("lazy");
+        let card = orch.prepare_card(&req);
+        assert!(!card.is_empty(), "lazy card must be non-empty for a >512B prefix");
+        assert_eq!(
+            card.total_blocks(),
+            (card.total_bytes / 512) as u64,
+            "card block count == full 512B blocks"
+        );
+        // Multi-candidate route still hands out a card eagerly.
+        let (orch2, _, router2) = closed_loop_rig();
+        let cands = router2.candidates_for("m").expect("candidates");
+        assert_eq!(cands.len(), 2);
+        let rr = orch2
+            .route(&kvc_config(), "m", "k1", 100, &req, &cands)
+            .await
+            .expect("multi-candidate route returns Some");
+        assert!(!rr.prepared.is_empty());
     }
 }

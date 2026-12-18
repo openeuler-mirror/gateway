@@ -1382,8 +1382,11 @@ async fn chat_completions_inner(
             let im = state.router.resolve_model_name(&resolved_model);
             // Policy label via the shared helper (HEAD's c0db6e55 and the
             // upstream PR131 inline mapping are the same fix — keep the
-            // helper; kvc_aware normalizes to "kvc"). Empty prepared card:
-            // the kvc orchestrator fills it when it computes a prefix.
+            // helper; kvc_aware normalizes to "kvc"). Single-candidate /
+            // kvc-off fast path computes no prefix card; keep the cheap
+            // trie gauge (blocks/capacity) for the DFX page without any
+            // prefix work. request_bytes stays None (would need serialisation).
+            let trie_dfx = state.kvc_orchestrator.trie_dfx_snapshot();
             (
                 selection.provider,
                 did,
@@ -1391,8 +1394,8 @@ async fn chat_completions_inner(
                 Some(routing_policy_label(&state.router)),
                 None,
                 None,
-                None,
-                None,
+                trie_dfx.map(|(b, _)| b),
+                trie_dfx.map(|(_, c)| c),
                 None,
                 PreparedPrefix::default(),
             )
@@ -1705,10 +1708,15 @@ async fn chat_completions_inner(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
+        // Single-candidate pools produce no route-time card (zero-cost fast
+        // path); if a retry hop selected over a multi-candidate pool the
+        // card was computed lazily and rides AttemptOk.lazy_prepared.
+        // record_success itself no-ops on an empty card.
+        let prepared_for_record = ok.lazy_prepared.unwrap_or(prepared);
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            prepared,
+            prepared_for_record,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
@@ -1847,19 +1855,19 @@ async fn chat_completions_inner(
                 );
                 // Rollback evidence rides the enricher hook (runs at Drop,
                 // before the response entry ships) — computed HERE while
-                // the outcome locals are alive.
-                let rb_json =
-                    rollback_prompt_log_json(rollback_first_error.as_deref(), &rollback_hops);
+                // the outcome locals are alive. SINGLE ENRICHER SLOT:
+                // with_entry_enricher OVERWRITES, so the rb injection is
+                // merged into the unconditional stamp/raw-capture enricher
+                // below — attaching it separately let the stamp call
+                // overwrite it (2026-12-16 production bug: every streamed
+                // rescued request lost its rollback node).
+                let rb_arc = rollback_prompt_log_json(
+                    rollback_first_error.as_deref(),
+                    &rollback_hops,
+                )
+                .map(std::sync::Arc::new);
                 prompt_logged =
                     prompt_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
-                if let Some(rb) = rb_json {
-                    let rb = std::sync::Arc::new(rb);
-                    prompt_logged = prompt_logged.with_entry_enricher(Arc::new(
-                        move |entry: &mut boom_promptlog::PromptLogEntry| {
-                            entry.set_rollback(std::sync::Arc::clone(&rb));
-                        },
-                    ));
-                }
                 // Trace llm_response for streams: the sink stamps the
                 // assembled response on the still-active span BEFORE the
                 // inner LoggedStream's Drop finalizes it.
@@ -1889,6 +1897,11 @@ async fn chat_completions_inner(
                     stamp(entry);
                     if let Some(cap) = raw_capture.as_ref() {
                         entry.set_raw_exchange(cap.take_request_body(), cap.take_response_body());
+                    }
+                    // Rollback evidence — merged into this (the only) enricher
+                    // slot; see the rb_arc comment above.
+                    if let Some(rb) = rb_arc.as_ref() {
+                        entry.set_rollback(std::sync::Arc::clone(rb));
                     }
                 }));
                 let response =
@@ -1996,10 +2009,15 @@ async fn chat_completions_inner(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
+        // Single-candidate pools produce no route-time card (zero-cost fast
+        // path); if a retry hop selected over a multi-candidate pool the
+        // card was computed lazily and rides AttemptOk.lazy_prepared.
+        // record_success itself no-ops on an empty card.
+        let prepared_for_record = ok.lazy_prepared.unwrap_or(prepared);
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            prepared,
+            prepared_for_record,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
@@ -4717,8 +4735,11 @@ pub async fn messages(
             let im = state.router.resolve_model_name(&resolved_model);
             // Policy label via the shared helper (HEAD's c0db6e55 and the
             // upstream PR131 inline mapping are the same fix — keep the
-            // helper; kvc_aware normalizes to "kvc"). Empty prepared card:
-            // the kvc orchestrator fills it when it computes a prefix.
+            // helper; kvc_aware normalizes to "kvc"). Single-candidate /
+            // kvc-off fast path computes no prefix card; keep the cheap
+            // trie gauge (blocks/capacity) for the DFX page without any
+            // prefix work. request_bytes stays None (would need serialisation).
+            let trie_dfx = state.kvc_orchestrator.trie_dfx_snapshot();
             (
                 selection.provider,
                 did,
@@ -4726,8 +4747,8 @@ pub async fn messages(
                 Some(routing_policy_label(&state.router)),
                 None,
                 None,
-                None,
-                None,
+                trie_dfx.map(|(b, _)| b),
+                trie_dfx.map(|(_, c)| c),
                 None,
                 PreparedPrefix::default(),
             )
@@ -4995,10 +5016,15 @@ pub async fn messages(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
+        // Single-candidate pools produce no route-time card (zero-cost fast
+        // path); if a retry hop selected over a multi-candidate pool the
+        // card was computed lazily and rides AttemptOk.lazy_prepared.
+        // record_success itself no-ops on an empty card.
+        let prepared_for_record = ok.lazy_prepared.unwrap_or(prepared);
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            prepared,
+            prepared_for_record,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
@@ -5134,19 +5160,19 @@ pub async fn messages(
                 );
                 // Rollback evidence rides the enricher hook (runs at Drop,
                 // before the response entry ships) — computed HERE while
-                // the outcome locals are alive.
-                let rb_json =
-                    rollback_prompt_log_json(rollback_first_error.as_deref(), &rollback_hops);
+                // the outcome locals are alive. SINGLE ENRICHER SLOT:
+                // with_entry_enricher OVERWRITES, so the rb injection is
+                // merged into the unconditional stamp/raw-capture enricher
+                // below — attaching it separately let the stamp call
+                // overwrite it (2026-12-16 production bug: every streamed
+                // rescued request lost its rollback node).
+                let rb_arc = rollback_prompt_log_json(
+                    rollback_first_error.as_deref(),
+                    &rollback_hops,
+                )
+                .map(std::sync::Arc::new);
                 prompt_logged =
                     prompt_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
-                if let Some(rb) = rb_json {
-                    let rb = std::sync::Arc::new(rb);
-                    prompt_logged = prompt_logged.with_entry_enricher(Arc::new(
-                        move |entry: &mut boom_promptlog::PromptLogEntry| {
-                            entry.set_rollback(std::sync::Arc::clone(&rb));
-                        },
-                    ));
-                }
                 // Trace llm_response for streams — see chat path comment.
                 if trace_cfg.enabled && trace_cfg.capture_body {
                     let reg = state.trace.clone();
@@ -5165,6 +5191,11 @@ pub async fn messages(
                     stamp(entry);
                     if let Some(cap) = raw_capture.as_ref() {
                         entry.set_raw_exchange(cap.take_request_body(), cap.take_response_body());
+                    }
+                    // Rollback evidence — merged into this (the only) enricher
+                    // slot; see the rb_arc comment above.
+                    if let Some(rb) = rb_arc.as_ref() {
+                        entry.set_rollback(std::sync::Arc::clone(rb));
                     }
                 }));
                 let response =
@@ -5249,10 +5280,15 @@ pub async fn messages(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
+        // Single-candidate pools produce no route-time card (zero-cost fast
+        // path); if a retry hop selected over a multi-candidate pool the
+        // card was computed lazily and rides AttemptOk.lazy_prepared.
+        // record_success itself no-ops on an empty card.
+        let prepared_for_record = ok.lazy_prepared.unwrap_or(prepared);
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            prepared,
+            prepared_for_record,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
@@ -6138,8 +6174,11 @@ pub async fn responses(
             let im = state.router.resolve_model_name(&resolved_model);
             // Policy label via the shared helper (HEAD's c0db6e55 and the
             // upstream PR131 inline mapping are the same fix — keep the
-            // helper; kvc_aware normalizes to "kvc"). Empty prepared card:
-            // the kvc orchestrator fills it when it computes a prefix.
+            // helper; kvc_aware normalizes to "kvc"). Single-candidate /
+            // kvc-off fast path computes no prefix card; keep the cheap
+            // trie gauge (blocks/capacity) for the DFX page without any
+            // prefix work. request_bytes stays None (would need serialisation).
+            let trie_dfx = state.kvc_orchestrator.trie_dfx_snapshot();
             (
                 selection.provider,
                 did,
@@ -6147,8 +6186,8 @@ pub async fn responses(
                 Some(routing_policy_label(&state.router)),
                 None,
                 None,
-                None,
-                None,
+                trie_dfx.map(|(b, _)| b),
+                trie_dfx.map(|(_, c)| c),
                 None,
                 PreparedPrefix::default(),
             )
@@ -6477,10 +6516,15 @@ pub async fn responses(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
+        // Single-candidate pools produce no route-time card (zero-cost fast
+        // path); if a retry hop selected over a multi-candidate pool the
+        // card was computed lazily and rides AttemptOk.lazy_prepared.
+        // record_success itself no-ops on an empty card.
+        let prepared_for_record = ok.lazy_prepared.unwrap_or(prepared);
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            prepared,
+            prepared_for_record,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
@@ -6613,19 +6657,19 @@ pub async fn responses(
                 );
                 // Rollback evidence rides the enricher hook (runs at Drop,
                 // before the response entry ships) — computed HERE while
-                // the outcome locals are alive.
-                let rb_json =
-                    rollback_prompt_log_json(rollback_first_error.as_deref(), &rollback_hops);
+                // the outcome locals are alive. SINGLE ENRICHER SLOT:
+                // with_entry_enricher OVERWRITES, so the rb injection is
+                // merged into the unconditional stamp/raw-capture enricher
+                // below — attaching it separately let the stamp call
+                // overwrite it (2026-12-16 production bug: every streamed
+                // rescued request lost its rollback node).
+                let rb_arc = rollback_prompt_log_json(
+                    rollback_first_error.as_deref(),
+                    &rollback_hops,
+                )
+                .map(std::sync::Arc::new);
                 prompt_logged =
                     prompt_logged.with_failure_sink(stream_failure_sink(stream_meta.clone()));
-                if let Some(rb) = rb_json {
-                    let rb = std::sync::Arc::new(rb);
-                    prompt_logged = prompt_logged.with_entry_enricher(Arc::new(
-                        move |entry: &mut boom_promptlog::PromptLogEntry| {
-                            entry.set_rollback(std::sync::Arc::clone(&rb));
-                        },
-                    ));
-                }
                 // Trace llm_response for streams — see chat path comment.
                 if trace_cfg.enabled && trace_cfg.capture_body {
                     let reg = state.trace.clone();
@@ -6644,6 +6688,11 @@ pub async fn responses(
                     stamp(entry);
                     if let Some(cap) = raw_capture.as_ref() {
                         entry.set_raw_exchange(cap.take_request_body(), cap.take_response_body());
+                    }
+                    // Rollback evidence — merged into this (the only) enricher
+                    // slot; see the rb_arc comment above.
+                    if let Some(rb) = rb_arc.as_ref() {
+                        entry.set_rollback(std::sync::Arc::clone(rb));
                     }
                 }));
                 let response =
@@ -6746,10 +6795,15 @@ pub async fn responses(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
+        // Single-candidate pools produce no route-time card (zero-cost fast
+        // path); if a retry hop selected over a multi-candidate pool the
+        // card was computed lazily and rides AttemptOk.lazy_prepared.
+        // record_success itself no-ops on an empty card.
+        let prepared_for_record = ok.lazy_prepared.unwrap_or(prepared);
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            prepared,
+            prepared_for_record,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(

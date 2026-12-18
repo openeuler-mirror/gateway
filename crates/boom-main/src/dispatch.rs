@@ -206,6 +206,13 @@ pub struct AttemptOk {
     /// evidence; `None` on direct hits and on hop-0 guard failures (no
     /// provider call was made, the chain never entered).
     pub first_error: Option<String>,
+    /// Prefix card computed LAZILY for a retry hop (single-candidate source
+    /// pool → route() returned None, no card; a retry selecting over a
+    /// multi-candidate pool — stage2 target pool >= 2 — needed one for trie
+    /// affinity, so dispatch built it on demand). Some only when the serving
+    /// hop's selection used a lazy card; the handler records with it under
+    /// the serving model. None = use the handler's route-time `prepared`.
+    pub lazy_prepared: Option<PreparedPrefix>,
 }
 
 /// Failed attempt outcome — the final error + hops timeline. Health was
@@ -229,7 +236,7 @@ pub async fn attempt(args: &AttemptArgs<'_>) -> Result<AttemptOk, AttemptErr> {
         kv_hit_blocks: args.first_kv_hit_blocks,
         kv_input_blocks: args.first_kv_input_blocks,
     };
-    attempt_hop(args, 0, first, None, None, None, None, args.first.provider.clone()).await
+    attempt_hop(args, 0, first, None, None, None, None, args.first.provider.clone(), None).await
 }
 
 /// The running state of one hop.
@@ -262,6 +269,11 @@ fn attempt_hop<'a, 'g>(
     // for the next hop — its custom upstream headers must be removed,
     // RB-002).
     from_provider: Arc<dyn Provider>,
+    // lazy_prepared: prefix card computed on demand (single-candidate
+    // source pool — route() returned None; first retry selecting over a
+    // multi-candidate pool computes it lazily and threads it down so the
+    // serving hop can carry it back via AttemptOk.lazy_prepared).
+    lazy_prepared: Option<Arc<PreparedPrefix>>,
 ) -> Pin<Box<dyn Future<Output = Result<AttemptOk, AttemptErr>> + Send + 'g>>
 where
     'a: 'g,
@@ -435,6 +447,7 @@ where
                         kv_hit_blocks,
                         kv_input_blocks,
                         first_error: origin_error.as_deref().map(hop_error_text),
+                        lazy_prepared: lazy_prepared.map(|c| (*c).clone()),
                     });
                 }
                 return Ok(AttemptOk {
@@ -450,6 +463,7 @@ where
                     kv_hit_blocks,
                     kv_input_blocks,
                     first_error: None,
+                    lazy_prepared: lazy_prepared.map(|c| (*c).clone()),
                 });
             }
             Err(e) => {
@@ -513,6 +527,27 @@ where
                     candidates,
                 } = plan
                 {
+                    // Lazy prefix card (2026-12-16 CPU fix): a single-
+                    // candidate source pool returned None from route() (no
+                    // card computed). A retry hopping over a multi-candidate
+                    // pool (stage2 target pool >= 2) needs one for trie
+                    // affinity — build it here, only when the retry actually
+                    // fires. Threaded down so the serving hop returns it in
+                    // AttemptOk.lazy_prepared for learning.
+                    let lazy_card: Option<Arc<PreparedPrefix>> = lazy_prepared.or_else(|| {
+                        if args.prepared.is_empty() && candidates.len() > 1 {
+                            let card = state.kvc_orchestrator.prepare_card(args.req);
+                            if card.is_empty() {
+                                None
+                            } else {
+                                Some(Arc::new(card))
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    let select_prepared: &PreparedPrefix =
+                        lazy_card.as_deref().unwrap_or(args.prepared);
                     // Run the REAL selection — best-first bucketing over
                     // the planned candidates through the full policy
                     // pipeline (kvc / key affinity / rebalance).
@@ -522,7 +557,7 @@ where
                         &candidates,
                         args.key_hash.as_deref(),
                         args.input_chars,
-                        args.prepared,
+                        select_prepared,
                     ) {
                         Some(sel) => {
                             next_hop.provider = sel.provider.clone();
@@ -585,6 +620,7 @@ where
                                 next_origin_model,
                                 hop.deployment_id.clone(),
                                 hop.provider.clone(),
+                                lazy_card,
                             )
                             .await;
                             // Real terminal recorded inside the recursion —
