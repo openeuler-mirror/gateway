@@ -119,9 +119,9 @@
 
 ## 快速开始
 
-### 源码部署
+两种部署方式：**SQLite 单机极简部署**（零外部依赖，本地开发 / 个人使用 / 单机小流量）与 **PostgreSQL 生产部署**（高性能生产环境、多实例）。
 
-前置条件：Rust 1.75+（含 cargo）、PostgreSQL 13+。
+前置条件：Rust 1.75+（含 cargo）。
 
 ```bash
 git clone https://atomgit.com/openeuler/gateway.git
@@ -131,14 +131,7 @@ cargo build --release
 # 二进制位于 target/release/boom-gateway
 ```
 
-**1. 准备数据库** — 只需一个空库，启动时自动创建全部表：
-
-```bash
-createdb boom_gateway
-# 或：psql -U postgres -c "CREATE DATABASE boom_gateway;"
-```
-
-**2. 编写最小配置** `config.yaml`（完整字段参考见 [config.example.yaml](config.example.yaml)，每个字段带注释）：
+**1. 编写最小配置** `config.yaml`（完整字段参考见 [config.example.yaml](config.example.yaml)，每个字段带注释；`database_url` 仅 PostgreSQL 方式需要，SQLite 方式由 `--sqlite` 覆盖）：
 
 ```yaml
 model_list:
@@ -162,9 +155,29 @@ server:
   port: 4000
 ```
 
-**3. 启动**：
+**2. 启动**（二选一）
+
+**方式 A：极简本地部署（SQLite）** — 零外部依赖，无需安装数据库：
 
 ```bash
+export MASTER_KEY="sk-your-master-key"
+export OPENAI_API_KEY="sk-..."
+
+./target/release/boom-gateway --config config.yaml --sqlite
+# 默认数据文件 ./data/boom.db（自动创建目录）；指定路径：--sqlite /path/to/boom.db
+```
+
+- 无需设置 `DATABASE_URL`：`--sqlite` 优先于 YAML 中的 `database_url` / 环境变量；首次启动自动建表并 seed YAML 配置
+- 能力限制：单实例本地文件模式，不支持多实例；请求日志按天分区老化（request-log retention）不支持（仅 PostgreSQL 支持）
+- 适用场景：本地开发、个人使用、单机小流量；高并发生产环境请使用下方 PostgreSQL 方式
+
+**方式 B：生产部署（PostgreSQL）** — 前置条件：PostgreSQL 13+：
+
+```bash
+# 准备数据库：只需一个空库，启动时自动创建全部表
+createdb boom_gateway
+# 或：psql -U postgres -c "CREATE DATABASE boom_gateway;"
+
 export MASTER_KEY="sk-your-master-key"
 export DATABASE_URL="postgres://user:pass@localhost:5432/boom_gateway"
 export OPENAI_API_KEY="sk-..."
@@ -172,7 +185,7 @@ export OPENAI_API_KEY="sk-..."
 ./target/release/boom-gateway --config config.yaml
 ```
 
-**4. 创建密钥并调用**：
+**3. 创建密钥并调用**：
 
 ```bash
 # 通过面板 API 创建一个 API 密钥（响应中的明文密钥只显示一次，请立即保存）
@@ -193,15 +206,13 @@ curl http://localhost:4000/v1/chat/completions \
 
 浏览器打开 `http://localhost:4000/dashboard` 进入管理面板（master key 以 admin 登录，API key 以普通用户登录）。
 
-### 容器部署
-
-容器化部署方案正在完善中，当前请使用源码部署。
+**容器部署** — 容器化部署方案正在完善中，当前请使用上述源码方式部署。
 
 ---
 
 ## 多实例部署
 
-多个网关实例指向同一个 `database_url` 即自动组成多实例：实例注册、配置广播、限流计费同步零配置开启，单实例部署行为不变。
+多个网关实例指向同一个 `database_url` 即自动组成多实例：实例注册、配置广播、限流计费同步零配置开启，单实例部署行为不变。多实例要求 PostgreSQL；SQLite 为单机文件模式，不支持多实例共享。
 
 > **当前一致性边界（如实说明）**：限流 / 计费当前为**基础定时增量同步**（默认 60s，`quota_sync.interval_secs` 可调 30–600s），**不支持实时一致性**——同步周期内各实例的本地增量互不可见，跨实例超限判定存在至多一个周期的宽限窗口。判定口径默认取本地增量 + 自身上推的全局基数，需要纳入同伴增量时在面板 Quota 页打开 `decision_base_shared`（同样滞后至多一个周期）。业务配置广播 ≤5s，同为最终一致。
 
@@ -264,7 +275,7 @@ gateway/
 | 语言 | Rust（edition 2021） |
 | HTTP 框架 | Axum |
 | 异步运行时 | Tokio（多线程） |
-| 数据库 | PostgreSQL（sqlx，自动迁移） |
+| 数据库 | PostgreSQL（生产，sqlx 自动迁移）/ SQLite（单机极简，`--sqlite`） |
 | 并发原语 | DashMap、ArcSwap |
 | 计费 | rust_decimal |
 | CLI | clap |
