@@ -38,7 +38,10 @@ impl UserTagStore {
     }
 
     fn set(&self, headers: Vec<String>) {
-        *self.headers.write().expect("user_tag_headers lock poisoned") = headers;
+        *self
+            .headers
+            .write()
+            .expect("user_tag_headers lock poisoned") = headers;
     }
 
     /// Adopt the header list from `boom_user_tag_config`. When the row is
@@ -55,11 +58,10 @@ impl UserTagStore {
         pool: &DbPool,
         yaml_default: Option<Vec<String>>,
     ) -> Result<Vec<String>, DbError> {
-        let current: Option<serde_json::Value> = qs::<serde_json::Value>(
-            "SELECT headers FROM boom_user_tag_config WHERE id = 1",
-        )
-        .fetch_optional(pool)
-        .await?;
+        let current: Option<serde_json::Value> =
+            qs::<serde_json::Value>("SELECT headers FROM boom_user_tag_config WHERE id = 1")
+                .fetch_optional(pool)
+                .await?;
 
         let headers = match current {
             Some(v) => match headers_from_json(v) {
@@ -73,14 +75,11 @@ impl UserTagStore {
             },
             None => {
                 let seed = yaml_default.unwrap_or_default();
-                let seed_json =
-                    serde_json::to_value(&seed).unwrap_or(serde_json::json!([]));
-                let inserted = q(
-                    "INSERT INTO boom_user_tag_config (id, headers) VALUES (1, $1)",
-                )
-                .bind(&seed_json)
-                .execute(pool)
-                .await;
+                let seed_json = serde_json::to_value(&seed).unwrap_or(serde_json::json!([]));
+                let inserted = q("INSERT INTO boom_user_tag_config (id, headers) VALUES (1, $1)")
+                    .bind(&seed_json)
+                    .execute(pool)
+                    .await;
                 match inserted {
                     Ok(_) => {
                         tracing::info!(
@@ -109,26 +108,16 @@ impl UserTagStore {
 
     /// Persist the header list to DB and memory (dashboard write path —
     /// DB first, memory only on success).
-    pub async fn set_headers_db(
-        &self,
-        pool: &DbPool,
-        headers: Vec<String>,
-    ) -> Result<(), DbError> {
+    pub async fn set_headers_db(&self, pool: &DbPool, headers: Vec<String>) -> Result<(), DbError> {
         let json = serde_json::to_value(&headers).unwrap_or(serde_json::json!([]));
         boom_db::gaussdb_upsert!(
             pool,
-            || q(
-                "UPDATE boom_user_tag_config SET headers = $1, updated_at = NOW() WHERE id = 1",
-            )
-            .bind(&json),
-            || q(
-                "INSERT INTO boom_user_tag_config (id, headers) VALUES (1, $1)",
-            )
-            .bind(&json)
+            || q("UPDATE boom_user_tag_config SET headers = $1, updated_at = NOW() WHERE id = 1",)
+                .bind(&json),
+            || q("INSERT INTO boom_user_tag_config (id, headers) VALUES (1, $1)",).bind(&json)
         )?;
         self.set(headers);
-        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_USER_TAG)
-            .await;
+        boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_USER_TAG).await;
         Ok(())
     }
 }

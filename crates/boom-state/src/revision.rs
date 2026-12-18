@@ -62,6 +62,11 @@ pub const CATEGORY_PROMPTLOG: &str = "promptlog";
 /// the shared schema and only one instance performs the one-shot migration /
 /// aging (advisory locks), so peers just need to re-read the policy promptly.
 pub const CATEGORY_REQUESTLOG_RETENTION: &str = "requestlog_retention";
+/// Admin window reset (`boom_rate_limit_state` rows deleted). Unlike the
+/// payload-free config categories, the deleted rows ARE the payload: each
+/// instance re-reads the live row set and drops in-memory window counters
+/// that lost their backing row.
+pub const CATEGORY_WINDOW_RESET: &str = "window_reset";
 
 /// Atomically increment a category's revision counter.
 ///

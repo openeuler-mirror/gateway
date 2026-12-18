@@ -21,8 +21,8 @@
 //!   meaningful across a mid-window capacity change.
 //! - `cached_tokens` / `input_tokens` — provider-side prompt cache.
 
-use serde::Serialize;
 use boom_db::{qa, DbError, DbPool, FromRow};
+use serde::Serialize;
 
 use crate::daily_stats::StatsRange;
 
@@ -141,10 +141,7 @@ pub struct ScheduleSnapshot {
 
 /// Aggregate the schedule & cache report for one range window.
 /// All queries share `WHERE created_at >= $1`.
-pub async fn query_schedule(
-    range: StatsRange,
-    pool: &DbPool,
-) -> Result<ScheduleSnapshot, DbError> {
+pub async fn query_schedule(range: StatsRange, pool: &DbPool) -> Result<ScheduleSnapshot, DbError> {
     let (since, bucket, total_slots) = range.window();
 
     let policy_rows = qa::<PolicyBucketRow>(

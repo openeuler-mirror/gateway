@@ -13,8 +13,8 @@
 //! rides the `idx_request_log_key_created (key_hash, created_at DESC)`
 //! index.
 
-use serde::Serialize;
 use boom_db::{qa, DbError, DbPool, FromRow};
+use serde::Serialize;
 
 use crate::daily_stats::StatsRange;
 

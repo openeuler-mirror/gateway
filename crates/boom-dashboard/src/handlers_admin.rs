@@ -1049,6 +1049,551 @@ fn normalize_pagination(page: i64, per_page: i64) -> (i64, i64) {
     (page.max(1), per_page.clamp(1, 1000))
 }
 
+// ── Shared rate-limit evaluation (mirrors boom-main check_plan_limits) ──
+//
+// The keys table and the limited-keys modal must report every layer the
+// request path enforces: key plan windows (`{kh}:__plan__`), team plan
+// windows (`__team__{tid}:__plan__`), legacy per-model windows (`{kh}:{model}:{secs}`)
+// for keys without a key plan, plan cumulative total_token/total_cost limits,
+// and per-key max_budget only when no plan governs (fallback-only policy).
+
+#[derive(Debug, Clone)]
+struct EvalWindow {
+    scope: &'static str,
+    model: Option<String>,
+    window_secs: u64,
+    counts: u64,
+    tokens: u64,
+    costs_micros: u64,
+    remaining_secs: u64,
+    limit_counts: Option<u64>,
+    limit_tokens: Option<u64>,
+    limit_costs: Option<rust_decimal::Decimal>,
+    exceeded: bool,
+    utilization: f64,
+}
+
+#[derive(Debug, Default)]
+struct PlanTotalEval {
+    key_tokens: u64,
+    key_token_limit: Option<u64>,
+    key_token_exceeded: bool,
+    key_cost_micros: u64,
+    key_cost_limit: Option<rust_decimal::Decimal>,
+    key_cost_exceeded: bool,
+    team_tokens: u64,
+    team_token_limit: Option<u64>,
+    team_token_exceeded: bool,
+    team_cost_micros: u64,
+    team_cost_limit: Option<rust_decimal::Decimal>,
+    team_cost_exceeded: bool,
+    exceeded: bool,
+}
+
+impl PlanTotalEval {
+    fn has_limits(&self) -> bool {
+        self.key_token_limit.is_some()
+            || self.key_cost_limit.is_some()
+            || self.team_token_limit.is_some()
+            || self.team_cost_limit.is_some()
+    }
+}
+
+struct KeyLimitState {
+    windows: Vec<EvalWindow>,
+    primary: Option<EvalWindow>,
+    window_limited: bool,
+    total_limited: bool,
+    budget_limited: bool,
+    budget_eligible: bool,
+    plan_total: PlanTotalEval,
+    team_plan_name: Option<String>,
+}
+
+struct LimitEvalInputs {
+    cumulative: std::collections::HashMap<boom_limiter::QuotaScope, boom_limiter::CumulativeDb>,
+    plan_windows: std::collections::HashMap<String, Vec<boom_limiter::WindowUsage>>,
+    legacy_windows: std::collections::HashMap<String, Vec<boom_limiter::LegacyWindowUsage>>,
+    team_windows: std::collections::HashMap<String, Vec<boom_limiter::WindowUsage>>,
+    now: u64,
+}
+
+async fn load_limit_eval_inputs(
+    db_pool: &boom_db::DbPool,
+    rows: &[KeyRow],
+) -> Result<LimitEvalInputs, boom_db::DbError> {
+    let key_hashes: Vec<String> = rows.iter().map(|r| r.token.clone()).collect();
+    let mut team_ids: Vec<String> = rows
+        .iter()
+        .filter_map(|r| r.team_id.clone())
+        .filter(|t| !t.is_empty())
+        .collect();
+    team_ids.sort_unstable();
+    team_ids.dedup();
+
+    let mut scopes: Vec<boom_limiter::QuotaScope> = key_hashes
+        .iter()
+        .map(|h| boom_limiter::QuotaScope::Key {
+            key_hash: h.clone(),
+        })
+        .collect();
+    scopes.extend(
+        team_ids
+            .iter()
+            .map(|t| boom_limiter::QuotaScope::Team {
+                team_id: t.clone(),
+            }),
+    );
+
+    let cumulative = boom_limiter::peek_cumulative_batch_db(db_pool, &scopes).await?;
+    let plan_windows = boom_limiter::peek_plan_windows_db(db_pool, &key_hashes).await?;
+    let legacy_windows = boom_limiter::peek_legacy_windows_db(db_pool, &key_hashes).await?;
+    let team_windows = boom_limiter::peek_team_plan_windows_db(db_pool, &team_ids).await?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Ok(LimitEvalInputs {
+        cumulative,
+        plan_windows,
+        legacy_windows,
+        team_windows,
+        now,
+    })
+}
+
+const KEY_ROW_SELECT: &str = r#"SELECT token, key_name, key_alias, key_prefix, tag, user_id, team_id, models,
+                      blocked, rpm_limit, tpm_limit, max_parallel_requests, max_budget,
+                      budget_duration, expires, metadata, created_at
+               FROM "boom_verification_token""#;
+
+async fn fetch_all_key_rows(db_pool: &boom_db::DbPool) -> Result<Vec<KeyRow>, boom_db::DbError> {
+    let rows: Vec<KeyRow> = qa(KEY_ROW_SELECT).fetch_all(db_pool).await?;
+    Ok(rows)
+}
+
+async fn fetch_key_row_by_hash(
+    db_pool: &boom_db::DbPool,
+    token_hash: &str,
+) -> Result<Option<KeyRow>, boom_db::DbError> {
+    let sql = format!(r#"{} WHERE token = $1"#, KEY_ROW_SELECT);
+    let rows: Vec<KeyRow> = qa(sql.as_str()).bind(token_hash).fetch_all(db_pool).await?;
+    Ok(rows.into_iter().next())
+}
+
+fn aligned_remaining_secs(secs: u64, now: u64) -> u64 {
+    if secs == 0 {
+        0
+    } else {
+        secs - (now % secs)
+    }
+}
+
+fn slot_min_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+fn slot_min_decimal(
+    a: Option<rust_decimal::Decimal>,
+    b: Option<rust_decimal::Decimal>,
+) -> Option<rust_decimal::Decimal> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x <= y { x } else { y }),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+fn merge_window_limits(limits: &[boom_core::types::WindowLimit]) -> Vec<boom_core::types::WindowLimit> {
+    let mut out: Vec<boom_core::types::WindowLimit> = Vec::new();
+    for wl in limits {
+        if wl.is_empty() {
+            continue;
+        }
+        match out.iter_mut().find(|w| w.window_secs == wl.window_secs) {
+            Some(existing) => {
+                existing.counts = slot_min_u64(existing.counts, wl.counts);
+                existing.tokens = slot_min_u64(existing.tokens, wl.tokens);
+                existing.costs = slot_min_decimal(existing.costs, wl.costs);
+            }
+            None => out.push(wl.clone()),
+        }
+    }
+    out
+}
+
+fn make_eval_window(
+    scope: &'static str,
+    model: Option<String>,
+    wl: &boom_core::types::WindowLimit,
+    counts: u64,
+    tokens: u64,
+    costs_micros: u64,
+    remaining_secs: u64,
+) -> EvalWindow {
+    let limit_costs_micros = wl.costs.map(boom_limiter::decimal_to_micros);
+    let mut exceeded = false;
+    let mut utilization = 0.0f64;
+    if let Some(c) = wl.counts {
+        if counts >= c {
+            exceeded = true;
+        }
+        if c > 0 {
+            utilization = utilization.max(counts as f64 / c as f64);
+        }
+    }
+    if let Some(t) = wl.tokens {
+        if tokens >= t {
+            exceeded = true;
+        }
+        if t > 0 {
+            utilization = utilization.max(tokens as f64 / t as f64);
+        }
+    }
+    if let Some(cm) = limit_costs_micros {
+        if costs_micros >= cm {
+            exceeded = true;
+        }
+        if cm > 0 {
+            utilization = utilization.max(costs_micros as f64 / cm as f64);
+        }
+    }
+    EvalWindow {
+        scope,
+        model,
+        window_secs: wl.window_secs,
+        counts,
+        tokens,
+        costs_micros,
+        remaining_secs,
+        limit_counts: wl.counts,
+        limit_tokens: wl.tokens,
+        limit_costs: wl.costs,
+        exceeded,
+        utilization,
+    }
+}
+
+fn eval_plan_windows(
+    scope: &'static str,
+    limits: &[boom_core::types::WindowLimit],
+    rows: &[boom_limiter::WindowUsage],
+    now: u64,
+) -> Vec<EvalWindow> {
+    let merged = merge_window_limits(limits);
+    merged
+        .iter()
+        .map(|wl| match rows.iter().find(|u| u.window_secs == wl.window_secs) {
+            Some(u) => make_eval_window(
+                scope,
+                None,
+                wl,
+                u.counts,
+                u.tokens,
+                u.costs_micros,
+                u.window_secs.saturating_sub(u.elapsed_secs),
+            ),
+            None => make_eval_window(
+                scope,
+                None,
+                wl,
+                0,
+                0,
+                0,
+                aligned_remaining_secs(wl.window_secs, now),
+            ),
+        })
+        .collect()
+}
+
+fn eval_legacy_windows(
+    limits: &[boom_core::types::WindowLimit],
+    rows: &[boom_limiter::LegacyWindowUsage],
+    now: u64,
+) -> Vec<EvalWindow> {
+    let merged = merge_window_limits(limits);
+    if merged.is_empty() {
+        return Vec::new();
+    }
+    let mut models: Vec<&str> = rows.iter().map(|r| r.model.as_str()).collect();
+    models.sort_unstable();
+    models.dedup();
+    if models.is_empty() {
+        return merged
+            .iter()
+            .map(|wl| {
+                make_eval_window(
+                    "legacy",
+                    None,
+                    wl,
+                    0,
+                    0,
+                    0,
+                    aligned_remaining_secs(wl.window_secs, now),
+                )
+            })
+            .collect();
+    }
+    let mut out = Vec::new();
+    for model in models {
+        for wl in &merged {
+            let found = rows
+                .iter()
+                .find(|u| u.model.as_str() == model && u.window_secs == wl.window_secs);
+            match found {
+                Some(u) => out.push(make_eval_window(
+                    "legacy",
+                    Some(model.to_string()),
+                    wl,
+                    u.counts,
+                    u.tokens,
+                    u.costs_micros,
+                    u.window_secs.saturating_sub(u.elapsed_secs),
+                )),
+                None => out.push(make_eval_window(
+                    "legacy",
+                    Some(model.to_string()),
+                    wl,
+                    0,
+                    0,
+                    0,
+                    aligned_remaining_secs(wl.window_secs, now),
+                )),
+            }
+        }
+    }
+    out
+}
+
+fn budget_spend_for_key(
+    r: &KeyRow,
+    cum_db: Option<&boom_limiter::CumulativeDb>,
+    now: u64,
+) -> (u64, String) {
+    match r
+        .budget_duration
+        .as_deref()
+        .and_then(boom_core::types::parse_budget_duration_secs)
+    {
+        Some(secs) => {
+            let micros = cum_db
+                .map(|c| c.budget_period_spend_micros(secs, now))
+                .unwrap_or(0);
+            (
+                micros,
+                format!(
+                    "period({raw})",
+                    raw = r.budget_duration.clone().unwrap_or_default()
+                ),
+            )
+        }
+        None => (
+            cum_db.map(|c| c.display.total_cost_micros).unwrap_or(0),
+            "lifetime".to_string(),
+        ),
+    }
+}
+
+fn evaluate_key_limits(
+    plan_store: &boom_limiter::PlanStore,
+    fallback: &boom_limiter::RateLimitFallback,
+    inputs: &LimitEvalInputs,
+    r: &KeyRow,
+) -> KeyLimitState {
+    let key_plan = plan_store.resolve_effective_key_plan(&r.token);
+    let team_id = r.team_id.as_deref().filter(|t| !t.is_empty());
+    let team_plan = team_id.and_then(|tid| plan_store.resolve_team_plan(tid));
+
+    let mut windows: Vec<EvalWindow> = Vec::new();
+    if let Some(kp) = &key_plan {
+        let (_, limits, _) = kp.effective_limits();
+        let rows = inputs
+            .plan_windows
+            .get(&r.token)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        windows.extend(eval_plan_windows("key_plan", &limits, rows, inputs.now));
+    } else {
+        let rpm = r.rpm_limit.filter(|v| *v > 0).map(|v| v as u64);
+        let tpm = r.tpm_limit.filter(|v| *v > 0).map(|v| v as u64);
+        let limits = fallback.legacy_windows(rpm, tpm);
+        let rows = inputs
+            .legacy_windows
+            .get(&r.token)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        windows.extend(eval_legacy_windows(&limits, rows, inputs.now));
+    }
+    if let (Some(tp), Some(tid)) = (&team_plan, team_id) {
+        let (_, limits, _) = tp.effective_limits();
+        let rows = inputs
+            .team_windows
+            .get(tid)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        windows.extend(eval_plan_windows("team_plan", &limits, rows, inputs.now));
+    }
+
+    let window_limited = windows.iter().any(|w| w.exceeded);
+
+    let key_cum = inputs
+        .cumulative
+        .get(&boom_limiter::QuotaScope::Key {
+            key_hash: r.token.clone(),
+        });
+    let team_cum = team_id.and_then(|tid| {
+        inputs
+            .cumulative
+            .get(&boom_limiter::QuotaScope::Team {
+                team_id: tid.to_string(),
+            })
+    });
+
+    let mut plan_total = PlanTotalEval::default();
+    if let Some(kp) = &key_plan {
+        let (inp, outp, cost) = key_cum
+            .map(|c| {
+                (
+                    c.display.input_tokens,
+                    c.display.output_tokens,
+                    c.display.total_cost_micros,
+                )
+            })
+            .unwrap_or((0, 0, 0));
+        plan_total.key_tokens = inp.saturating_add(outp);
+        plan_total.key_cost_micros = cost;
+        plan_total.key_token_limit = kp.total_token_limit;
+        plan_total.key_cost_limit = kp.total_cost_limit;
+        if let Some(lim) = kp.total_token_limit {
+            plan_total.key_token_exceeded = plan_total.key_tokens >= lim;
+        }
+        if let Some(lim) = kp.total_cost_limit {
+            plan_total.key_cost_exceeded = cost >= boom_limiter::decimal_to_micros(lim);
+        }
+    }
+    if let Some(tp) = &team_plan {
+        let (inp, outp, cost) = team_cum
+            .map(|c| {
+                (
+                    c.display.input_tokens,
+                    c.display.output_tokens,
+                    c.display.total_cost_micros,
+                )
+            })
+            .unwrap_or((0, 0, 0));
+        plan_total.team_tokens = inp.saturating_add(outp);
+        plan_total.team_cost_micros = cost;
+        plan_total.team_token_limit = tp.total_token_limit;
+        plan_total.team_cost_limit = tp.total_cost_limit;
+        if let Some(lim) = tp.total_token_limit {
+            plan_total.team_token_exceeded = plan_total.team_tokens >= lim;
+        }
+        if let Some(lim) = tp.total_cost_limit {
+            plan_total.team_cost_exceeded = cost >= boom_limiter::decimal_to_micros(lim);
+        }
+    }
+    plan_total.exceeded = plan_total.key_token_exceeded
+        || plan_total.key_cost_exceeded
+        || plan_total.team_token_exceeded
+        || plan_total.team_cost_exceeded;
+    let total_limited = plan_total.exceeded;
+
+    let budget_eligible = key_plan.is_none() && team_plan.is_none();
+    let budget_limited = if budget_eligible {
+        match r.max_budget.filter(|b| b.is_finite() && *b > 0.0) {
+            Some(max) => {
+                let budget_micros = (max * 1_000_000.0).round() as i64;
+                let (spent_micros, _) = budget_spend_for_key(r, key_cum, inputs.now);
+                spent_micros as i64 >= budget_micros
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
+
+    let primary = windows.iter().cloned().max_by(|a, b| {
+        a.utilization
+            .total_cmp(&b.utilization)
+            .then_with(|| a.counts.cmp(&b.counts))
+            .then_with(|| a.tokens.cmp(&b.tokens))
+            .then_with(|| a.costs_micros.cmp(&b.costs_micros))
+            .then_with(|| a.window_secs.cmp(&b.window_secs))
+    });
+
+    KeyLimitState {
+        windows,
+        primary,
+        window_limited,
+        total_limited,
+        budget_limited,
+        budget_eligible,
+        plan_total,
+        team_plan_name: team_plan.as_ref().map(|p| p.name.clone()),
+    }
+}
+
+fn limited_reasons(
+    window_limited: bool,
+    total_limited: bool,
+    budget_limited: bool,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    if window_limited {
+        reasons.push("window");
+    }
+    if total_limited {
+        reasons.push("total");
+    }
+    if budget_limited {
+        reasons.push("budget");
+    }
+    reasons
+}
+
+fn micros_to_cost_string(micros: u64) -> String {
+    (rust_decimal::Decimal::from(micros) / rust_decimal::Decimal::from(1_000_000u64)).to_string()
+}
+
+fn eval_window_json(w: &EvalWindow) -> Value {
+    json!({
+        "scope": w.scope,
+        "model": w.model,
+        "window_secs": w.window_secs,
+        "counts": w.counts,
+        "tokens": w.tokens,
+        "cost": micros_to_cost_string(w.costs_micros),
+        "limit_counts": w.limit_counts,
+        "limit_tokens": w.limit_tokens,
+        "limit_cost": w.limit_costs.map(|d| d.to_string()),
+        "remaining_secs": w.remaining_secs,
+        "exceeded": w.exceeded,
+        "utilization": w.utilization,
+    })
+}
+
+fn plan_total_json(p: &PlanTotalEval) -> Value {
+    json!({
+        "key_tokens": p.key_tokens,
+        "key_token_limit": p.key_token_limit,
+        "key_token_exceeded": p.key_token_exceeded,
+        "key_cost": micros_to_cost_string(p.key_cost_micros),
+        "key_cost_limit": p.key_cost_limit.map(|d| d.to_string()),
+        "key_cost_exceeded": p.key_cost_exceeded,
+        "team_tokens": p.team_tokens,
+        "team_token_limit": p.team_token_limit,
+        "team_token_exceeded": p.team_token_exceeded,
+        "team_cost": micros_to_cost_string(p.team_cost_micros),
+        "team_cost_limit": p.team_cost_limit.map(|d| d.to_string()),
+        "team_cost_exceeded": p.team_cost_exceeded,
+        "exceeded": p.exceeded,
+    })
+}
+
 pub async fn list_keys(
     _session: AdminSession,
     Extension(state): Extension<std::sync::Arc<DashboardState>>,
@@ -1113,21 +1658,13 @@ pub async fn list_keys(
 
     let _total_before_filter = rows.len() as i64;
 
-    // DB-authoritative quota reads: cumulative rows + plan-window usage for
-    // every listed key — two batched queries, the same cluster-consistent
-    // source the user dashboard reads. In-memory mirrors only cover keys
-    // this instance has routed, so keys whose traffic lives on a peer
-    // instance would otherwise show zeros here.
-    let scopes: Vec<boom_limiter::QuotaScope> = rows
-        .iter()
-        .map(|r| boom_limiter::QuotaScope::Key {
-            key_hash: r.token.clone(),
-        })
-        .collect();
-    let cumulative_db = match boom_limiter::peek_cumulative_batch_db(db_pool, &scopes).await {
-        Ok(m) => m,
+    // DB-authoritative quota reads: cumulative (keys + teams), key-plan,
+    // legacy per-model and team-plan window rows — batched queries, the same
+    // cluster-consistent source the user dashboard reads.
+    let inputs = match load_limit_eval_inputs(db_pool, &rows).await {
+        Ok(i) => i,
         Err(e) => {
-            tracing::error!("Dashboard list_keys cumulative query failed: {}", e);
+            tracing::error!("Dashboard list_keys quota query failed: {}", e);
             return (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal error",
@@ -1135,208 +1672,59 @@ pub async fn list_keys(
                 .into_response();
         }
     };
-    let plan_windows = match boom_limiter::peek_plan_windows_db(
-        db_pool,
-        &rows.iter().map(|r| r.token.clone()).collect::<Vec<_>>(),
-    )
-    .await
-    {
-        Ok(m) => m,
-        Err(e) => {
-            tracing::error!("Dashboard list_keys plan-window query failed: {}", e);
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "Internal error",
-            )
-                .into_response();
-        }
-    };
-    let now_epoch = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let fallback = state.plan_store.fallback();
+    let now_epoch = inputs.now;
 
     let mut keys: Vec<Value> = rows
         .into_iter()
         .map(|r| {
             let token_prefix = format!("{}...", &r.token[..8.min(r.token.len())]);
-            // Three-state plan assignment. The frontend distinguishes:
-            //   - "default"   → no DB row (follows default_plan at runtime)
-            //   - "no_plan"   → row with plan_name IS NULL (explicit opt-out)
-            //   - "plan"      → row with plan_name = "x"
             let explicit = state.plan_store.get_plan_name_explicit(&r.token);
             let plan_assignment_kind = match explicit {
                 None => "default",
                 Some(None) => "no_plan",
                 Some(Some(_)) => "plan",
             };
-            // Effective plan name (what the runtime actually uses). Falls back
-            // to default_plan for None and Some(None)-without-default.
             let plan_name = match &explicit {
                 Some(Some(n)) => Some(n.clone()),
                 None => state.plan_store.get_default_plan_name(),
                 Some(None) => None,
             };
 
-            // Window usage: all three metrics come from the key's EFFECTIVE
-            // plan windows — the same `__plan__` counters the request path
-            // charges (`{key_hash}:__plan__:{window_secs}`). No effective
-            // plan → nulls (frontend renders "-/-/-").
-            //
-            // Per dimension we report the LARGEST window that limits it (the
-            // primary quota window; smaller same-dimension windows are burst
-            // guards like the 60s rpm shorthand). If a dimension is not
-            // limited, we still report it from the largest plan window —
-            // every counter records all three dimensions, so this yields the
-            // actual usage inside the plan's window instead of a misleading 0.
-            let (usage_count, usage_tokens, usage_cost_micros, usage_reset_secs, window_limited) =
-                match state.plan_store.resolve_effective_key_plan(&r.token) {
-                    None => (None, None, None, 0u64, false),
-                    Some(plan) => {
-                        let windows: &[boom_limiter::WindowUsage] = plan_windows
-                            .get(&r.token)
-                            .map(|v| v.as_slice())
-                            .unwrap_or(&[]);
-                        let (_, effective, _) = plan.effective_limits();
-                        let mut dim_secs: [Option<u64>; 3] = [None, None, None]; // counts/tokens/cost
-                        let mut max_secs: Option<u64> = None;
-                        for w in &effective {
-                            if w.counts.is_some() {
-                                dim_secs[0] = Some(
-                                    dim_secs[0].map_or(w.window_secs, |s| s.max(w.window_secs)),
-                                );
-                            }
-                            if w.tokens.is_some() {
-                                dim_secs[1] = Some(
-                                    dim_secs[1].map_or(w.window_secs, |s| s.max(w.window_secs)),
-                                );
-                            }
-                            if w.costs.is_some() {
-                                dim_secs[2] = Some(
-                                    dim_secs[2].map_or(w.window_secs, |s| s.max(w.window_secs)),
-                                );
-                            }
-                            max_secs =
-                                Some(max_secs.map_or(w.window_secs, |s| s.max(w.window_secs)));
-                        }
-                        let fallback = max_secs;
-                        let pick = |secs: Option<u64>, dim: usize| -> (Option<u64>, u64) {
-                            let secs = match secs.or(fallback) {
-                                Some(s) => s,
-                                // Plan defines no windows at all (only
-                                // concurrency/total limits) — nothing is
-                                // recorded under __plan__.
-                                None => return (Some(0), 0),
-                            };
-                            match windows.iter().find(|w| w.window_secs == secs) {
-                                Some(w) => {
-                                    let v = match dim {
-                                        0 => w.counts,
-                                        1 => w.tokens,
-                                        _ => w.costs_micros,
-                                    };
-                                    (Some(v), w.window_secs.saturating_sub(w.elapsed_secs))
-                                }
-                                // Window never created (no traffic yet).
-                                None => (Some(0), 0),
-                            }
-                        };
-                        let (c, c_reset) = pick(dim_secs[0], 0);
-                        let (t, t_reset) = pick(dim_secs[1], 1);
-                        let (m, m_reset) = pick(dim_secs[2], 2);
-                        // Window-limited right now: any effective window whose
-                        // live usage has reached its cap in any dimension.
-                        let million = rust_decimal::Decimal::from(1_000_000u64);
-                        let mut window_limited = false;
-                        for w in &effective {
-                            let usage =
-                                match windows.iter().find(|u| u.window_secs == w.window_secs) {
-                                    Some(u) => u,
-                                    None => continue,
-                                };
-                            if let Some(c) = w.counts {
-                                if usage.counts >= c {
-                                    window_limited = true;
-                                    break;
-                                }
-                            }
-                            if let Some(tk) = w.tokens {
-                                if usage.tokens >= tk {
-                                    window_limited = true;
-                                    break;
-                                }
-                            }
-                            if let Some(cost) = w.costs {
-                                if rust_decimal::Decimal::from(usage.costs_micros) >= cost * million
-                                {
-                                    window_limited = true;
-                                    break;
-                                }
-                            }
-                        }
-                        (c, t, m, c_reset.max(t_reset).max(m_reset), window_limited)
-                    }
+            let eval = evaluate_key_limits(&state.plan_store, &fallback, &inputs, &r);
+            let (usage_count, usage_tokens, usage_cost_micros, usage_reset_secs) =
+                match &eval.primary {
+                    Some(w) => (
+                        Some(w.counts),
+                        Some(w.tokens),
+                        Some(w.costs_micros),
+                        w.remaining_secs,
+                    ),
+                    None => (None, None, None, 0u64),
                 };
             let usage_cost = usage_cost_micros.map(|micros| {
                 rust_decimal::Decimal::from(micros) / rust_decimal::Decimal::from(1_000_000)
             });
 
-            // Cumulative total cost across the key's lifetime — cluster-wide
-            // DB truth (boom_rate_limit_cumulative, ≤ one quota_sync interval
-            // stale), NOT boom_verification_token.spend (litellm legacy column
-            // we never write).
             let key_scope = boom_limiter::QuotaScope::Key {
                 key_hash: r.token.clone(),
             };
-            let cum_db = cumulative_db.get(&key_scope);
+            let cum_db = inputs.cumulative.get(&key_scope);
             let total_cost_micros = cum_db.map(|c| c.display.total_cost_micros).unwrap_or(0);
             let total_cost = rust_decimal::Decimal::from(total_cost_micros)
                 / rust_decimal::Decimal::from(1_000_000);
 
-            // Budget-scope-aligned spend: the enforcement path charges the
-            // PERIOD counter when budget_duration is set (total − baseline)
-            // and the lifetime cumulative otherwise. Surfacing that exact
-            // number keeps the displayed spend comparable to max_budget —
-            // lifetime spend vs a period cap was apples-to-oranges.
-            let (budget_period_spend, budget_scope) = r
-                .budget_duration
-                .as_deref()
-                .and_then(boom_core::types::parse_budget_duration_secs)
-                .map(|secs| {
-                    let micros = cum_db
-                        .map(|c| c.budget_period_spend_micros(secs, now_epoch))
-                        .unwrap_or(0);
-                    let d = rust_decimal::Decimal::from(micros)
-                        / rust_decimal::Decimal::from(1_000_000);
-                    (
-                        d.to_string(),
-                        format!(
-                            "period({raw})",
-                            raw = r.budget_duration.clone().unwrap_or_default()
-                        ),
-                    )
-                })
-                .unwrap_or_else(|| (total_cost.to_string(), "lifetime".to_string()));
+            let (budget_spend_micros, budget_scope) = budget_spend_for_key(&r, cum_db, now_epoch);
+            let budget_period_spend = (rust_decimal::Decimal::from(budget_spend_micros)
+                / rust_decimal::Decimal::from(1_000_000))
+            .to_string();
 
-            // Budget-limited right now: period spend (scope-aligned above)
-            // has reached max_budget. Keys without a budget are never
-            // budget-limited.
-            let budget_limited = r
-                .max_budget
-                .filter(|max| *max > 0.0)
-                .and_then(rust_decimal::Decimal::from_f64_retain)
-                .map(|max_dec| {
-                    budget_period_spend
-                        .parse::<rust_decimal::Decimal>()
-                        .map(|sp| sp >= max_dec)
-                        .unwrap_or(false)
-                })
-                .unwrap_or(false);
-            let limited_by = match (window_limited, budget_limited) {
-                (false, false) => serde_json::Value::Null,
-                (true, false) => json!("window"),
-                (false, true) => json!("budget"),
-                (true, true) => json!("both"),
+            let reasons =
+                limited_reasons(eval.window_limited, eval.total_limited, eval.budget_limited);
+            let limited_by = if reasons.is_empty() {
+                serde_json::Value::Null
+            } else {
+                json!(reasons.join("+"))
             };
 
             json!({
@@ -1358,7 +1746,6 @@ pub async fn list_keys(
                 "rpm_limit": r.rpm_limit,
                 "tpm_limit": r.tpm_limit,
                 "max_parallel_requests": r.max_parallel_requests,
-                "max_budget": r.max_budget,
                 "budget_duration": r.budget_duration,
                 "expires": r.expires.map(|d| d.to_string()),
                 "metadata": r.metadata,
@@ -1367,37 +1754,61 @@ pub async fn list_keys(
                 "usage_reset_secs": usage_reset_secs,
                 "usage_tokens": usage_tokens,
                 "usage_cost": usage_cost.map(|d| d.to_string()),
+                "usage_scope": eval.primary.as_ref().map(|w| w.scope),
+                "usage_window_secs": eval.primary.as_ref().map(|w| w.window_secs),
+                "usage_model": eval.primary.as_ref().and_then(|w| w.model.clone()),
+                "usage_utilization": eval.primary.as_ref().map(|w| w.utilization),
                 "plan_name": plan_name,
                 "plan_assignment_kind": plan_assignment_kind,
                 "limited_by": limited_by,
+                "limited_reasons": reasons,
             })
         })
         .collect();
 
-    // Sort globally by usage_count descending.
+    // Sort globally by window usage descending (counts, then tokens, then cost).
     keys.sort_by(|a, b| {
-        let ca = a.get("usage_count").and_then(|v| v.as_u64()).unwrap_or(0);
-        let cb = b.get("usage_count").and_then(|v| v.as_u64()).unwrap_or(0);
-        cb.cmp(&ca)
+        let u = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+        u(b, "usage_count")
+            .cmp(&u(a, "usage_count"))
+            .then_with(|| u(b, "usage_tokens").cmp(&u(a, "usage_tokens")))
+            .then_with(|| {
+                let ca = a
+                    .get("usage_cost")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<rust_decimal::Decimal>().ok())
+                    .unwrap_or(rust_decimal::Decimal::ZERO);
+                let cb = b
+                    .get("usage_cost")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<rust_decimal::Decimal>().ok())
+                    .unwrap_or(rust_decimal::Decimal::ZERO);
+                cb.cmp(&ca)
+            })
+            .then_with(|| {
+                let ha = a.get("token_hash").and_then(|v| v.as_str()).unwrap_or("");
+                let hb = b.get("token_hash").and_then(|v| v.as_str()).unwrap_or("");
+                ha.cmp(hb)
+            })
     });
 
-    // Page-level summary cards. Computed BEFORE the VIP/plan retain filters:
-    // the cards answer "how is the whole key fleet doing", not "how many
-    // rows does the current filter match". Normal = neither blocked nor
-    // expired (the two states can overlap on one key, so it is counted
-    // directly rather than derived from total - blocked - expired).
+    let has_reason = |k: &Value, r: &str| {
+        k.get("limited_reasons")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().any(|x| x.as_str() == Some(r)))
+            .unwrap_or(false)
+    };
     let now = chrono::Utc::now().naive_utc();
     let mut s_active = 0i64;
     let mut s_blocked = 0i64;
     let mut s_expired = 0i64;
     let mut s_vip = 0i64;
     let mut s_limited_window = 0i64;
+    let mut s_limited_total = 0i64;
     let mut s_limited_budget = 0i64;
     let mut spend_sum = rust_decimal::Decimal::ZERO;
     for k in &keys {
         let blocked = k.get("blocked").and_then(|v| v.as_bool()).unwrap_or(false);
-        // The per-key json stringifies the DB's NaiveDateTime with
-        // to_string() → "YYYY-MM-DD HH:MM:SS" (naive, UTC-stored).
         let expired = k
             .get("expires")
             .and_then(|v| v.as_str())
@@ -1420,13 +1831,14 @@ pub async fn list_keys(
         {
             s_vip += 1;
         }
-        match k.get("limited_by").and_then(|v| v.as_str()) {
-            Some("window") | Some("both") => s_limited_window += 1,
-            _ => {}
+        if has_reason(k, "window") {
+            s_limited_window += 1;
         }
-        match k.get("limited_by").and_then(|v| v.as_str()) {
-            Some("budget") | Some("both") => s_limited_budget += 1,
-            _ => {}
+        if has_reason(k, "total") {
+            s_limited_total += 1;
+        }
+        if has_reason(k, "budget") {
+            s_limited_budget += 1;
         }
         if let Some(c) = k
             .get("total_cost")
@@ -1442,12 +1854,13 @@ pub async fn list_keys(
         "blocked": s_blocked,
         "expired": s_expired,
         "vip": s_vip,
-        // Union — a key limited by both window and budget counts once.
+        // Union — a key limited by any dimension counts once.
         "limited_now": keys.iter()
             .filter(|k| k.get("limited_by").and_then(|v| v.as_str()).is_some())
             .count() as i64,
         "limited_by_window": s_limited_window,
         "limited_by_budget": s_limited_budget,
+        "limited_by_total": s_limited_total,
         "spend_sum": spend_sum.to_string(),
     });
 
@@ -5742,34 +6155,317 @@ pub async fn get_agent_stats(
 // ═══════════════════════════════════════════════════════════
 
 /// POST /admin/limits/reset/{key_hash} — clear all rate limit windows for one key.
+/// DB-authoritative: deletes the shared counter rows (dashboard reads them
+/// directly) and broadcasts a revision bump so every instance drops its
+/// in-memory counters. Cumulative metering is deliberately untouched.
 pub async fn reset_limits_for_key(
     _session: AdminSession,
     Extension(state): Extension<Arc<DashboardState>>,
     Path(key_hash): Path<String>,
-) -> Json<Value> {
+) -> Response {
     tracing::info!(key_hash = %key_hash, "Admin resetting rate limit windows for key");
-    let removed = state.limiter.clear_for_key(&key_hash);
+    let cleared = match &state.db_pool {
+        Some(pool) => {
+            // A team plan that is itself over a window limit would keep this
+            // key blocked after deleting only the key's own rows — cascade the
+            // team-plan windows when that layer is what is exceeded.
+            let mut team_ids: Vec<String> = Vec::new();
+            if let Ok(Some(row)) = fetch_key_row_by_hash(pool, &key_hash).await {
+                if let Ok(inputs) =
+                    load_limit_eval_inputs(pool, std::slice::from_ref(&row)).await
+                {
+                    let fallback = state.plan_store.fallback();
+                    let eval =
+                        evaluate_key_limits(&state.plan_store, &fallback, &inputs, &row);
+                    if eval
+                        .windows
+                        .iter()
+                        .any(|w| w.scope == "team_plan" && w.exceeded)
+                    {
+                        if let Some(tid) =
+                            row.team_id.as_deref().filter(|t| !t.is_empty())
+                        {
+                            team_ids.push(tid.to_string());
+                        }
+                    }
+                }
+            }
+            let key_hashes = [key_hash.clone()];
+            match state
+                .limiter
+                .reset_windows_for_keys_db(pool, &key_hashes, &team_ids)
+                .await
+            {
+                Ok((db_deleted, local_cleared)) => db_deleted.max(local_cleared as u64),
+                Err(e) => {
+                    tracing::error!(key_hash = %key_hash, error = %e, "reset_limits_for_key failed");
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"ok": false, "error": format!("Reset failed: {}", e)})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        None => state.limiter.clear_for_key(&key_hash) as u64,
+    };
     Json(json!({
         "ok": true,
-        "cleared": removed,
-        "message": format!("Cleared {} window counter(s) for key '{}'", removed, key_hash)
+        "cleared": cleared,
+        "message": format!("Cleared {} window counter(s) for key '{}'", cleared, key_hash)
     }))
+    .into_response()
 }
 
 /// POST /admin/limits/reset — clear all rate limit windows for all keys.
-/// Only sliding windows; cumulative metering (spend / budget enforcement)
-/// is deliberately untouched.
+/// DB-authoritative (see `reset_limits_for_key`). Only sliding windows;
+/// cumulative metering (spend / budget enforcement) is deliberately untouched.
 pub async fn reset_limits_all(
     _session: AdminSession,
     Extension(state): Extension<Arc<DashboardState>>,
-) -> Json<Value> {
+) -> Response {
     tracing::info!("Admin resetting ALL rate limit windows");
-    let removed = state.limiter.clear_all_windows();
+    let cleared = match &state.db_pool {
+        Some(pool) => match state.limiter.reset_all_windows_db(pool).await {
+            Ok((db_deleted, local_cleared)) => db_deleted.max(local_cleared as u64),
+            Err(e) => {
+                tracing::error!(error = %e, "reset_limits_all failed");
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok": false, "error": format!("Reset failed: {}", e)})),
+                )
+                    .into_response();
+            }
+        },
+        None => state.limiter.clear_all_windows() as u64,
+    };
     Json(json!({
         "ok": true,
-        "cleared": removed,
-        "message": format!("Cleared all {} window counter(s)", removed)
+        "cleared": cleared,
+        "message": format!("Cleared all {} window counter(s)", cleared)
     }))
+    .into_response()
+}
+
+/// GET /admin/limits/limited — full in-window usage view of every key that is
+/// currently limited (window, plan total, or budget layer). Same evaluation
+/// as the keys table / request path (`check_plan_limits`).
+pub async fn get_limited_keys(
+    _session: AdminSession,
+    Extension(state): Extension<Arc<DashboardState>>,
+) -> Response {
+    let db_pool = match &state.db_pool {
+        Some(pool) => pool,
+        None => {
+            return Json(json!({"error": "Database not available"})).into_response();
+        }
+    };
+    let rows = match fetch_all_key_rows(db_pool).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("get_limited_keys query failed: {}", e);
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal error",
+            )
+                .into_response();
+        }
+    };
+    let inputs = match load_limit_eval_inputs(db_pool, &rows).await {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::error!("get_limited_keys quota query failed: {}", e);
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal error",
+            )
+                .into_response();
+        }
+    };
+    let fallback = state.plan_store.fallback();
+
+    let mut entries: Vec<(f64, u64, String, Value)> = Vec::new();
+    for r in &rows {
+        let eval = evaluate_key_limits(&state.plan_store, &fallback, &inputs, r);
+        let reasons = limited_reasons(eval.window_limited, eval.total_limited, eval.budget_limited);
+        if reasons.is_empty() {
+            continue;
+        }
+        let token_prefix = format!("{}...", &r.token[..8.min(r.token.len())]);
+        let explicit = state.plan_store.get_plan_name_explicit(&r.token);
+        let plan_name = match &explicit {
+            Some(Some(n)) => Some(n.clone()),
+            None => state.plan_store.get_default_plan_name(),
+            Some(None) => None,
+        };
+        let key_scope = boom_limiter::QuotaScope::Key {
+            key_hash: r.token.clone(),
+        };
+        let cum_db = inputs.cumulative.get(&key_scope);
+        let mut windows = eval.windows.clone();
+        windows.sort_by(|a, b| {
+            b.exceeded
+                .cmp(&a.exceeded)
+                .then_with(|| b.utilization.total_cmp(&a.utilization))
+                .then_with(|| b.window_secs.cmp(&a.window_secs))
+        });
+        let windows_json: Vec<Value> = windows.iter().map(eval_window_json).collect();
+
+        let budget_json = if eval.budget_eligible
+            && r.max_budget.is_some_and(|b| b.is_finite() && b > 0.0)
+        {
+            let (spend_micros, scope) = budget_spend_for_key(r, cum_db, inputs.now);
+            let budget_micros = (r.max_budget.unwrap_or(0.0) * 1_000_000.0).round() as i64;
+            Some(json!({
+                "max_budget": r.max_budget,
+                "spend": micros_to_cost_string(spend_micros),
+                "scope": scope,
+                "exceeded": spend_micros as i64 >= budget_micros,
+            }))
+        } else {
+            None
+        };
+
+        let utilization = eval.primary.as_ref().map(|w| w.utilization).unwrap_or(0.0);
+        let counts = eval.primary.as_ref().map(|w| w.counts).unwrap_or(0);
+        let value = json!({
+            "token_prefix": token_prefix,
+            "token_hash": r.token,
+            "key_name": r.key_name,
+            "key_alias": r.key_alias,
+            "key_prefix": r.key_prefix,
+            "user_id": r.user_id,
+            "team_id": r.team_id,
+            "plan_name": plan_name,
+            "team_plan_name": eval.team_plan_name,
+            "limited_by": reasons.join("+"),
+            "limited_reasons": reasons,
+            "windows": windows_json,
+            "plan_total": if eval.plan_total.has_limits() {
+                Some(plan_total_json(&eval.plan_total))
+            } else {
+                None
+            },
+            "budget": budget_json,
+        });
+        entries.push((utilization, counts, r.token.clone(), value));
+    }
+
+    entries.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let keys: Vec<Value> = entries.into_iter().map(|(_, _, _, v)| v).collect();
+    Json(json!({
+        "total": keys.len(),
+        "keys": keys,
+    }))
+    .into_response()
+}
+
+/// POST /admin/limits/reset-limited — clear the sliding-window counters of
+/// every currently limited key (plus any team-plan namespace whose windows
+/// are exceeded). Cumulative metering (plan totals / budget) is deliberately
+/// untouched, so keys limited only by `total`/`budget` stay limited.
+pub async fn reset_limited_keys(
+    _session: AdminSession,
+    Extension(state): Extension<Arc<DashboardState>>,
+) -> Response {
+    let db_pool = match &state.db_pool {
+        Some(pool) => pool,
+        None => {
+            return Json(json!({"error": "Database not available"})).into_response();
+        }
+    };
+    let rows = match fetch_all_key_rows(db_pool).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("reset_limited_keys query failed: {}", e);
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok": false, "error": format!("Reset failed: {}", e)})),
+            )
+                .into_response();
+        }
+    };
+    let inputs = match load_limit_eval_inputs(db_pool, &rows).await {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::error!("reset_limited_keys quota query failed: {}", e);
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok": false, "error": format!("Reset failed: {}", e)})),
+            )
+                .into_response();
+        }
+    };
+    let fallback = state.plan_store.fallback();
+    let mut key_hashes: Vec<String> = Vec::new();
+    let mut team_ids: Vec<String> = Vec::new();
+    for r in &rows {
+        let eval = evaluate_key_limits(&state.plan_store, &fallback, &inputs, r);
+        let reasons = limited_reasons(eval.window_limited, eval.total_limited, eval.budget_limited);
+        if reasons.is_empty() {
+            continue;
+        }
+        key_hashes.push(r.token.clone());
+        if eval
+            .windows
+            .iter()
+            .any(|w| w.scope == "team_plan" && w.exceeded)
+        {
+            if let Some(tid) = r.team_id.as_deref().filter(|t| !t.is_empty()) {
+                team_ids.push(tid.to_string());
+            }
+        }
+    }
+    team_ids.sort_unstable();
+    team_ids.dedup();
+
+    if key_hashes.is_empty() {
+        return Json(json!({
+            "ok": true,
+            "reset_keys": 0,
+            "reset_teams": 0,
+            "cleared": 0,
+            "message": "No limited keys to reset"
+        }))
+        .into_response();
+    }
+    tracing::info!(
+        keys = key_hashes.len(),
+        teams = team_ids.len(),
+        "Admin resetting rate limit windows for limited keys"
+    );
+    match state
+        .limiter
+        .reset_windows_for_keys_db(db_pool, &key_hashes, &team_ids)
+        .await
+    {
+        Ok((db_deleted, local_cleared)) => {
+            let cleared = db_deleted.max(local_cleared as u64);
+            Json(json!({
+                "ok": true,
+                "reset_keys": key_hashes.len(),
+                "reset_teams": team_ids.len(),
+                "cleared": cleared,
+                "message": format!(
+                    "Cleared {} window counter(s) for {} limited key(s)",
+                    cleared, key_hashes.len()
+                )
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "reset_limited_keys failed");
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok": false, "error": format!("Reset failed: {}", e)})),
+            )
+                .into_response()
+        }
+    }
 }
 
 // ═══════════════════════════════════════════════════════════

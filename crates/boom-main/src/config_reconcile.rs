@@ -770,6 +770,10 @@ pub(crate) fn model_config_inputs_from_config(
         .collect();
 
     let mut inputs = Vec::new();
+    // boom_model_config 主键是 model_name，而 model_list 按 deployment 排布
+    // （同一模型多个 deployment 是常态）——同名只取首条，否则新库首启 seed
+    // 会撞 PK 唯一约束。
+    let mut seen = std::collections::HashSet::new();
     for entry in &config.model_list {
         // Effective visibility once — the ACL is persisted only when it is
         // actually in force (a leftover `allowed_teams` on a normal entry is
@@ -796,7 +800,7 @@ pub(crate) fn model_config_inputs_from_config(
             || teams.is_some()
             || ratio.map(|r| r != 1).unwrap_or(false)
             || template.is_some();
-        if !any {
+        if !any || !seen.insert(entry.model_name.as_str()) {
             continue;
         }
         inputs.push(boom_routing::ModelConfigInput {

@@ -9,8 +9,8 @@
 //! error-path rows leave the latency columns NULL so COUNT < requests.
 //! GaussDB constraints: CASE-based conditional aggregation only.
 
-use serde::Serialize;
 use boom_db::{qa, DbError, DbPool, FromRow};
+use serde::Serialize;
 
 use crate::daily_stats::StatsRange;
 
