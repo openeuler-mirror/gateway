@@ -43,6 +43,18 @@ CREATE TABLE IF NOT EXISTS boom_rate_limit_state (
     PRIMARY KEY (cache_key, window_start)
 );
 "#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_rate_limit_state (
+    cache_key     TEXT NOT NULL,
+    count         BIGINT NOT NULL DEFAULT 0,
+    tokens        BIGINT,
+    costs_micros  BIGINT,
+    window_start  BIGINT NOT NULL,
+    window_secs   BIGINT NOT NULL,
+    updated_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')),
+    PRIMARY KEY (cache_key, window_start)
+);
+"#,
     }
 }
 
@@ -84,6 +96,8 @@ pub async fn ensure_state_pk(conn: &mut DbConnection) -> Result<(), DbError> {
             }
             Ok(())
         }
+        // SQLite base DDL already creates the composite PK (cache_key, window_start).
+        Dialect::Sqlite => Ok(()),
     }
 }
 
@@ -144,6 +158,16 @@ CREATE TABLE IF NOT EXISTS boom_quota_delta (
     PRIMARY KEY (instance_id, seq)
 );
 "#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_quota_delta (
+    instance_id       TEXT NOT NULL,
+    seq               BIGINT NOT NULL,
+    window_deltas     TEXT NOT NULL DEFAULT '[]',
+    cumulative_deltas TEXT NOT NULL DEFAULT '[]',
+    applied_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')),
+    PRIMARY KEY (instance_id, seq)
+);
+"#,
     }
 }
 
@@ -172,6 +196,10 @@ ALTER TABLE boom_rate_limit_state
     ADD COLUMN tokens       BIGINT,
     ADD COLUMN costs_micros BIGINT;
 "#,
+        Dialect::Sqlite => r#"
+ALTER TABLE boom_rate_limit_state ADD COLUMN tokens BIGINT;
+ALTER TABLE boom_rate_limit_state ADD COLUMN costs_micros BIGINT;
+"#,
     }
 }
 
@@ -199,6 +227,13 @@ CREATE TABLE IF NOT EXISTS boom_rate_limit_cumulative (
     updated_at  DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 );
 "#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_rate_limit_cumulative (
+    cache_key   TEXT PRIMARY KEY,
+    value       BIGINT NOT NULL DEFAULT 0,
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+);
+"#,
     }
 }
 
@@ -221,6 +256,13 @@ CREATE TABLE IF NOT EXISTS boom_key_plan_assignment (
     key_hash     VARCHAR(255) PRIMARY KEY,
     plan_name    TEXT,
     assigned_at  DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+);
+"#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_key_plan_assignment (
+    key_hash     TEXT PRIMARY KEY,
+    plan_name    TEXT,
+    assigned_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
 );
 "#,
     }
@@ -251,6 +293,8 @@ END $$;
         Dialect::MySql => r#"
 ALTER TABLE boom_key_plan_assignment MODIFY plan_name TEXT NULL;
 "#,
+        // SQLite base DDL already declares plan_name nullable.
+        Dialect::Sqlite => "",
     }
 }
 
@@ -269,6 +313,13 @@ CREATE TABLE IF NOT EXISTS boom_team_plan_assignment (
     team_id     VARCHAR(255) PRIMARY KEY,
     plan_name   TEXT NOT NULL,
     assigned_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+);
+"#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_team_plan_assignment (
+    team_id     TEXT PRIMARY KEY,
+    plan_name   TEXT NOT NULL,
+    assigned_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
 );
 "#,
     }
@@ -327,6 +378,29 @@ CREATE TABLE IF NOT EXISTS boom_rate_limit_plan (
     source            VARCHAR(64) NOT NULL DEFAULT 'yaml',
     updated_at        DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 );
+"#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_rate_limit_plan (
+    name                    TEXT PRIMARY KEY,
+    type                    TEXT NOT NULL DEFAULT 'key',
+    member_plan             TEXT,
+    concurrency_limit       INTEGER,
+    rpm_limit               BIGINT,
+    tpm_limit               BIGINT,
+    total_token_limit       BIGINT,
+    total_cost_limit_micros BIGINT,
+    window_limits           TEXT NOT NULL DEFAULT '[]',
+    schedule                TEXT NOT NULL DEFAULT '[]',
+    is_default              BOOLEAN NOT NULL DEFAULT false,
+    is_default_team         BOOLEAN NOT NULL DEFAULT false,
+    source                  TEXT NOT NULL DEFAULT 'yaml',
+    updated_at              TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_boom_plan_default
+    ON boom_rate_limit_plan (is_default) WHERE is_default = true;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_boom_plan_default_team
+    ON boom_rate_limit_plan (is_default_team) WHERE is_default_team = true;
 "#,
     }
 }
@@ -536,6 +610,26 @@ pub async fn ensure_plan(conn: &mut DbConnection) -> Result<(), DbError> {
                     q(format!("ALTER TABLE boom_rate_limit_plan DROP COLUMN {col}"))
                         .execute(&mut *conn)
                         .await?;
+                }
+            }
+            Ok(())
+        }
+        Dialect::Sqlite => {
+            run_ddl(conn, plan_ddl(Dialect::Sqlite)).await?;
+            for (col, decl) in [
+                ("type", "TEXT NOT NULL DEFAULT 'key'"),
+                ("member_plan", "TEXT"),
+                ("tpm_limit", "BIGINT"),
+                ("total_token_limit", "BIGINT"),
+                ("total_cost_limit_micros", "BIGINT"),
+                ("is_default_team", "BOOLEAN NOT NULL DEFAULT false"),
+            ] {
+                if columns_missing(conn, "boom_rate_limit_plan", &[col]).await {
+                    q(format!(
+                        "ALTER TABLE boom_rate_limit_plan ADD COLUMN {col} {decl}"
+                    ))
+                    .execute(&mut *conn)
+                    .await?;
                 }
             }
             Ok(())

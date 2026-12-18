@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::encode::IsNull;
 use sqlx::mysql::{MySql, MySqlTypeInfo};
 use sqlx::postgres::{PgArgumentBuffer, PgTypeInfo, Postgres};
+use sqlx::sqlite::{Sqlite, SqliteArgumentValue, SqliteTypeInfo};
 use sqlx::types::Json;
 use sqlx::{Decode, Encode, Type};
 
@@ -139,6 +140,37 @@ impl Decode<'_, MySql> for StrVec {
     }
 }
 
+// ── SQLite：JSON 文本 ──
+
+impl Type<Sqlite> for StrVec {
+    fn type_info() -> SqliteTypeInfo {
+        <Json<Vec<String>> as Type<Sqlite>>::type_info()
+    }
+
+    fn compatible(ty: &SqliteTypeInfo) -> bool {
+        <Json<Vec<String>> as Type<Sqlite>>::compatible(ty)
+    }
+}
+
+impl<'q> Encode<'q, Sqlite> for StrVec {
+    fn encode_by_ref(
+        &self,
+        buf: &mut Vec<SqliteArgumentValue<'q>>,
+    ) -> Result<IsNull, BoxDynError> {
+        let s = serde_json::to_string(&self.0).unwrap_or_else(|_| "[]".to_string());
+        buf.push(SqliteArgumentValue::Text(std::borrow::Cow::Owned(s)));
+        Ok(IsNull::No)
+    }
+}
+
+impl Decode<'_, Sqlite> for StrVec {
+    fn decode(value: sqlx::sqlite::SqliteValueRef<'_>) -> Result<Self, BoxDynError> {
+        Ok(StrVec(
+            <Json<Vec<String>> as Decode<Sqlite>>::decode(value)?.0,
+        ))
+    }
+}
+
 /// 擦除的绑定值：MySql 侧惰性渲染的数据源（boom-db 内部机制，
 /// 由 [`BiArgCapture::capture`] 产出；业务代码不构造）。
 #[derive(Debug, Clone)]
@@ -198,6 +230,54 @@ impl LazyArg {
             }
             LazyArg::StrVec(v) => {
                 // Vec<String> 序列化不会失败；失败时退化为空数组。
+                let s = serde_json::to_string(&v.0).unwrap_or_else(|_| "[]".to_string());
+                let _ = args.add(s);
+            }
+            LazyArg::Json(v) => {
+                let s = serde_json::to_string(v).unwrap_or_else(|_| "null".to_string());
+                let _ = args.add(s);
+            }
+        }
+    }
+
+    /// SQLite 单占位符语义渲染（StrVec/Json → JSON 文本）。
+    pub(crate) fn sqlite_add(&self, args: &mut sqlx::sqlite::SqliteArguments<'_>) {
+        use sqlx::Arguments;
+        match self {
+            LazyArg::Null => {
+                let _ = args.add(Option::<String>::None);
+            }
+            LazyArg::Str(v) => {
+                let _ = args.add(v.clone());
+            }
+            LazyArg::I16(v) => {
+                let _ = args.add(*v);
+            }
+            LazyArg::I32(v) => {
+                let _ = args.add(*v);
+            }
+            LazyArg::I64(v) => {
+                let _ = args.add(*v);
+            }
+            LazyArg::F32(v) => {
+                let _ = args.add(*v);
+            }
+            LazyArg::F64(v) => {
+                let _ = args.add(*v);
+            }
+            LazyArg::Bool(v) => {
+                let _ = args.add(*v);
+            }
+            LazyArg::Uuid(v) => {
+                let _ = args.add(*v);
+            }
+            LazyArg::Naive(v) => {
+                let _ = args.add(*v);
+            }
+            LazyArg::DateTimeUtc(v) => {
+                let _ = args.add(*v);
+            }
+            LazyArg::StrVec(v) => {
                 let s = serde_json::to_string(&v.0).unwrap_or_else(|_| "[]".to_string());
                 let _ = args.add(s);
             }

@@ -29,6 +29,9 @@ const LOG_CHANNEL_CAPACITY: usize = 100_000;
 /// Max rows per batch INSERT. PG parameter limit (65535) / 31 columns ≈ 2114.
 /// 2000 leaves headroom and aligns with flush interval at 50K QPS.
 const LOG_BATCH_SIZE: usize = 2_000;
+/// SQLite default SQLITE_MAX_VARIABLE_NUMBER is 32766 (32766 / 31 ≈ 1056).
+/// Keep batches at 500 rows (15,500 params) for generous headroom and short write locks.
+const LOG_BATCH_SIZE_SQLITE: usize = 500;
 /// Flush window. At 50K QPS this batches ~5000 rows (3 INSERTs).
 const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 /// Per-batch INSERT timeout. 2000-row INSERT can take ~1s under load.
@@ -163,14 +166,20 @@ async fn log_writer_task(
     pool: DbPool,
     dropped: Arc<AtomicU64>,
     instance_id: Arc<str>,
-) {    tracing::info!(
+) {
+    let batch_size = if pool.dialect() == boom_db::Dialect::Sqlite {
+        LOG_BATCH_SIZE_SQLITE
+    } else {
+        LOG_BATCH_SIZE
+    };
+    tracing::info!(
         channel_capacity = LOG_CHANNEL_CAPACITY,
-        batch_size = LOG_BATCH_SIZE,
+        batch_size = batch_size,
         flush_ms = LOG_FLUSH_INTERVAL.as_millis() as u64,
         "log_writer task started"
     );
 
-    let mut buffer: Vec<RequestLog> = Vec::with_capacity(LOG_BATCH_SIZE);
+    let mut buffer: Vec<RequestLog> = Vec::with_capacity(batch_size);
     // Skip missed ticks — under load the channel arm fires more often than
     // the timer; default tokio interval would "catch up" with rapid flushes
     // we don't need.
@@ -191,7 +200,7 @@ async fn log_writer_task(
             // recv() returns None when all senders dropped — only happens at shutdown.
             Some(log) = rx.recv() => {
                 buffer.push(log);
-                if buffer.len() >= LOG_BATCH_SIZE {
+                if buffer.len() >= batch_size {
                     flush_batch(&pool, &mut buffer, &dropped, &instance_id).await;
                 }
             }
@@ -220,7 +229,7 @@ async fn log_writer_task(
                 rx.close();
                 while let Some(log) = rx.recv().await {
                     buffer.push(log);
-                    if buffer.len() >= LOG_BATCH_SIZE {
+                    if buffer.len() >= batch_size {
                         flush_batch(&pool, &mut buffer, &dropped, &instance_id).await;
                     }
                 }
@@ -244,7 +253,7 @@ fn transient(err: &DbError) -> bool {
             code.starts_with("08")
                 || matches!(
                     code.as_ref(),
-                    "40001" | "40P01" | "55P03" | "57014" | "57P01" | "57P02" | "57P03" | "53300"
+                    "40001" | "40P01" | "55P03" | "57014" | "57P01" | "57P02" | "57P03" | "53300" | "5" | "6"
                 )
         }),
         _ => false,

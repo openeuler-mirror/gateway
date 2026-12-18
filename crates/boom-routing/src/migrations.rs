@@ -72,6 +72,38 @@ CREATE TABLE IF NOT EXISTS boom_model_deployment (
     updated_at        DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 );
 "#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_model_deployment (
+    id                BLOB PRIMARY KEY DEFAULT (randomblob(16)),
+    model_name        TEXT    NOT NULL,
+    litellm_model     TEXT    NOT NULL,
+    api_key           TEXT,
+    api_key_env       BOOLEAN NOT NULL DEFAULT false,
+    api_base          TEXT,
+    api_version       TEXT,
+    aws_region_name   TEXT,
+    aws_access_key_id TEXT,
+    aws_secret_access_key TEXT,
+    rpm               BIGINT,
+    tpm               BIGINT,
+    timeout           BIGINT  NOT NULL DEFAULT 1200,
+    headers           TEXT    NOT NULL DEFAULT '{}',
+    request_defaults  TEXT    NOT NULL DEFAULT '{}',
+    temperature       REAL,
+    max_tokens        INTEGER,
+    max_context_tokens BIGINT,
+    inflight_scope    TEXT    NOT NULL DEFAULT 'per_node',
+    enabled           BOOLEAN NOT NULL DEFAULT true,
+    auto_disabled     BOOLEAN NOT NULL DEFAULT false,
+    source            TEXT    NOT NULL DEFAULT 'yaml',
+    deployment_id     TEXT,
+    client_type_header BOOLEAN NOT NULL DEFAULT false,
+    created_at        TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')),
+    updated_at        TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_boom_deployment_model ON boom_model_deployment(model_name);
+"#,
     }
 }
 
@@ -101,6 +133,7 @@ pub fn migration_add_request_defaults(dialect: Dialect) -> &'static str {
     match dialect {
         Dialect::Pg => "ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS request_defaults JSONB NOT NULL DEFAULT '{}';",
         Dialect::MySql => "ALTER TABLE boom_model_deployment ADD COLUMN request_defaults JSON NOT NULL DEFAULT ('{}');",
+        Dialect::Sqlite => "ALTER TABLE boom_model_deployment ADD COLUMN request_defaults TEXT NOT NULL DEFAULT '{}';",
     }
 }
 
@@ -110,7 +143,7 @@ pub fn migration_add_auto_disabled(dialect: Dialect) -> &'static str {
         Dialect::Pg => r#"
 ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS auto_disabled BOOLEAN NOT NULL DEFAULT false;
 "#,
-        Dialect::MySql => r#"
+        Dialect::MySql | Dialect::Sqlite => r#"
 ALTER TABLE boom_model_deployment ADD COLUMN auto_disabled BOOLEAN NOT NULL DEFAULT false;
 "#,
     }
@@ -127,6 +160,9 @@ ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS allowed_teams JSONB;
 "#,
         Dialect::MySql => r#"
 ALTER TABLE boom_model_deployment ADD COLUMN allowed_teams JSON;
+"#,
+        Dialect::Sqlite => r#"
+ALTER TABLE boom_model_deployment ADD COLUMN allowed_teams TEXT;
 "#,
     }
 }
@@ -194,10 +230,17 @@ pub async fn ensure_deployment_columns(conn: &mut DbConnection) {
                 let _ = q(*pg_sql).execute(&mut *conn).await;
             }
         }
-        Dialect::MySql => {
+        Dialect::MySql | Dialect::Sqlite => {
             for (col, _, mysql_sql) in columns {
                 if columns_missing(conn, "boom_model_deployment", &[col]).await {
-                    let _ = q(*mysql_sql).execute(&mut *conn).await;
+                    let sql = if dialect == Dialect::Sqlite && *col == "model_info" {
+                        "ALTER TABLE boom_model_deployment ADD COLUMN model_info TEXT"
+                    } else if dialect == Dialect::Sqlite && *col == "allowed_teams" {
+                        migration_add_allowed_teams(Dialect::Sqlite)
+                    } else {
+                        *mysql_sql
+                    };
+                    let _ = q(sql).execute(&mut *conn).await;
                 }
             }
         }
@@ -227,16 +270,19 @@ ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS visibility TEXT NOT N
         Dialect::MySql => r#"
 ALTER TABLE boom_model_deployment ADD COLUMN visibility VARCHAR(64) NOT NULL DEFAULT 'normal';
 "#,
+        Dialect::Sqlite => r#"
+ALTER TABLE boom_model_deployment ADD COLUMN visibility TEXT NOT NULL DEFAULT 'normal';
+"#,
     }
 }
 
-/// [`migration_add_visibility`] 的执行入口：MySql arm 探针先行。
+/// [`migration_add_visibility`] 的执行入口：MySql/SQLite arm 探针先行。
 pub async fn ensure_visibility(conn: &mut DbConnection) -> Result<(), DbError> {
     match conn.dialect() {
         Dialect::Pg => run_ddl(conn, migration_add_visibility(Dialect::Pg)).await,
-        Dialect::MySql => {
+        d @ (Dialect::MySql | Dialect::Sqlite) => {
             if columns_missing(conn, "boom_model_deployment", &["visibility"]).await {
-                run_ddl(conn, migration_add_visibility(Dialect::MySql)).await?;
+                run_ddl(conn, migration_add_visibility(d)).await?;
             }
             Ok(())
         }
@@ -255,19 +301,19 @@ pub fn migration_add_max_context_tokens(dialect: Dialect) -> &'static str {
         Dialect::Pg => r#"
 ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS max_context_tokens BIGINT;
 "#,
-        Dialect::MySql => r#"
+        Dialect::MySql | Dialect::Sqlite => r#"
 ALTER TABLE boom_model_deployment ADD COLUMN max_context_tokens BIGINT;
 "#,
     }
 }
 
-/// [`migration_add_max_context_tokens`] 的执行入口：MySql arm 探针先行。
+/// [`migration_add_max_context_tokens`] 的执行入口：MySql/SQLite arm 探针先行。
 pub async fn ensure_max_context_tokens(conn: &mut DbConnection) -> Result<(), DbError> {
     match conn.dialect() {
         Dialect::Pg => run_ddl(conn, migration_add_max_context_tokens(Dialect::Pg)).await,
-        Dialect::MySql => {
+        d @ (Dialect::MySql | Dialect::Sqlite) => {
             if columns_missing(conn, "boom_model_deployment", &["max_context_tokens"]).await {
-                run_ddl(conn, migration_add_max_context_tokens(Dialect::MySql)).await?;
+                run_ddl(conn, migration_add_max_context_tokens(d)).await?;
             }
             Ok(())
         }
@@ -284,6 +330,9 @@ ALTER TABLE boom_model_deployment ADD COLUMN IF NOT EXISTS inflight_scope TEXT N
 "#,
         Dialect::MySql => r#"
 ALTER TABLE boom_model_deployment ADD COLUMN inflight_scope VARCHAR(64) NOT NULL DEFAULT 'per_node';
+"#,
+        Dialect::Sqlite => r#"
+ALTER TABLE boom_model_deployment ADD COLUMN inflight_scope TEXT NOT NULL DEFAULT 'per_node';
 "#,
     }
 }
@@ -320,6 +369,15 @@ CREATE TABLE IF NOT EXISTS boom_model_rollback_target (
     PRIMARY KEY (model_name, target_model)
 )
 "#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_model_rollback_target (
+    model_name   TEXT NOT NULL,
+    target_model TEXT NOT NULL,
+    priority     INTEGER NOT NULL DEFAULT 0,
+    updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')),
+    PRIMARY KEY (model_name, target_model)
+)
+"#,
     }
 }
 
@@ -334,6 +392,15 @@ CREATE TABLE IF NOT EXISTS boom_model_rollback_target (
 pub async fn migration_upgrade_rollback_target_multi(
     conn: &mut DbConnection,
 ) -> Result<(), DbError> {
+    if conn.dialect() == Dialect::Sqlite {
+        // SQLite base DDL already creates `priority` + composite PK.
+        if columns_missing(conn, "boom_model_rollback_target", &["priority"]).await {
+            q("ALTER TABLE boom_model_rollback_target ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+                .execute(&mut *conn)
+                .await?;
+        }
+        return Ok(());
+    }
     // Add priority column if missing (probe SQL is portable: no schema
     // qualifier, single-database deployment).
     let has_priority: Option<(i32,)> = qa::<(i32,)>(
@@ -371,6 +438,7 @@ pub async fn migration_upgrade_rollback_target_multi(
             .await?;
             pk_cols < 2
         }
+        Dialect::Sqlite => unreachable!(),
     };
     if need_composite_pk {
         // Drop the old single-column PK (ignore error — may not exist)
@@ -387,6 +455,7 @@ pub async fn migration_upgrade_rollback_target_multi(
                     .execute(&mut *conn)
                     .await;
             }
+            Dialect::Sqlite => unreachable!(),
         }
         // Add composite PK
         q(
@@ -414,13 +483,18 @@ pub async fn migration_upgrade_rollback_target_multi(
 pub async fn migration_drop_rollback_enabled(
     conn: &mut DbConnection,
 ) -> Result<(), DbError> {
-    let exists: Option<(i32,)> = qa::<(i32,)>(
-        "SELECT 1 FROM information_schema.columns \
-         WHERE table_name = 'boom_model_deployment' AND column_name = 'rollback_enabled' LIMIT 1",
-    )
-    .fetch_optional(&mut *conn)
-    .await?;
-    if exists.is_none() {
+    let has_col = if conn.dialect() == Dialect::Sqlite {
+        !columns_missing(conn, "boom_model_deployment", &["rollback_enabled"]).await
+    } else {
+        let exists: Option<(i32,)> = qa::<(i32,)>(
+            "SELECT 1 FROM information_schema.columns \
+             WHERE table_name = 'boom_model_deployment' AND column_name = 'rollback_enabled' LIMIT 1",
+        )
+        .fetch_optional(&mut *conn)
+        .await?;
+        exists.is_some()
+    };
+    if !has_col {
         return Ok(());
     }
 
@@ -470,8 +544,8 @@ pub async fn migration_drop_rollback_enabled(
                 .execute(&mut *conn)
                 .await?;
         }
-        // 探针已确认列存在（exists.is_some() 才走到这里）。
-        Dialect::MySql => {
+        // 探针已确认列存在（has_col 才走到这里）。
+        Dialect::MySql | Dialect::Sqlite => {
             q("ALTER TABLE boom_model_deployment DROP COLUMN rollback_enabled")
                 .execute(&mut *conn)
                 .await?;
@@ -524,6 +598,15 @@ CREATE TABLE IF NOT EXISTS boom_model_alias (
     updated_at    DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 );
 "#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_model_alias (
+    alias_name    TEXT PRIMARY KEY,
+    target_model  TEXT    NOT NULL,
+    hidden        BOOLEAN NOT NULL DEFAULT false,
+    source        TEXT    NOT NULL DEFAULT 'yaml',
+    updated_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+);
+"#,
     }
 }
 
@@ -549,6 +632,16 @@ CREATE TABLE IF NOT EXISTS boom_cost_template (
     output_cost_per_million_tokens       DOUBLE PRECISION,
     created_at                           DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     updated_at                           DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+);
+"#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_cost_template (
+    name                                 TEXT PRIMARY KEY,
+    input_cost_per_million_tokens        REAL,
+    cached_input_cost_per_million_tokens REAL,
+    output_cost_per_million_tokens       REAL,
+    created_at                           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')),
+    updated_at                           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
 );
 "#,
     }
@@ -591,6 +684,18 @@ CREATE TABLE IF NOT EXISTS boom_router_policy (
     updated_at                      DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 );
 "#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_router_policy (
+    id                              INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    schedule_policy                 TEXT NOT NULL DEFAULT 'round_robin',
+    key_affinity_context_threshold  BIGINT NOT NULL DEFAULT 0,
+    key_affinity_ttl_secs           BIGINT,
+    rebalance_threshold             SMALLINT NOT NULL DEFAULT 20,
+    kvc_router_ttl_secs             REAL NOT NULL DEFAULT 1200,
+    kvc_max_blocks                  BIGINT,
+    updated_at                      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+);
+"#,
     }
 }
 
@@ -611,7 +716,7 @@ ALTER TABLE boom_router_policy ADD COLUMN IF NOT EXISTS kvc_max_blocks BIGINT;
             )
             .await
         }
-        Dialect::MySql => {
+        Dialect::MySql | Dialect::Sqlite => {
             if columns_missing(conn, "boom_router_policy", &["kvc_max_blocks"]).await {
                 q("ALTER TABLE boom_router_policy ADD COLUMN kvc_max_blocks BIGINT")
                     .execute(&mut *conn)

@@ -397,7 +397,7 @@ async fn resolve_models_via_loose_index_scan(
     }
     // 方言分流（循环内每步查询的执行形态）：MySQL 直连执行，PG 系包
     // SAVEPOINT——理由见循环内注释。
-    let is_mysql = tx.dialect() == Dialect::MySql;
+    let is_mysql = matches!(tx.dialect(), Dialect::MySql | Dialect::Sqlite);
     // 起步步无下界（MIN 直接取全表最小），后续步用上一步返回的真实
     // 模型名做排他下界。不能用 `> ''` 起步：A 兼容（Oracle 语义）
     // GaussDB 把 '' 字面量当 NULL，`model > NULL` 恒假，首步 MIN 即

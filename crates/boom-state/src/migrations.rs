@@ -30,6 +30,18 @@ CREATE TABLE IF NOT EXISTS boom_instance_state (
     heartbeat_at    DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 );
 "#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_instance_state (
+    instance_id     TEXT PRIMARY KEY,
+    hostname        TEXT NOT NULL,
+    pid             BIGINT NOT NULL,
+    version         TEXT,
+    advertise_addr  TEXT,
+    snapshot        TEXT,
+    started_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')),
+    heartbeat_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+);
+"#,
     }
 }
 
@@ -50,6 +62,13 @@ CREATE TABLE IF NOT EXISTS boom_config_revision (
     category    VARCHAR(255) PRIMARY KEY,
     revision    BIGINT NOT NULL DEFAULT 0,
     updated_at  DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+);
+"#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_config_revision (
+    category    TEXT PRIMARY KEY,
+    revision    BIGINT NOT NULL DEFAULT 0,
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
 );
 "#,
     }

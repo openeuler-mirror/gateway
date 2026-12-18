@@ -33,6 +33,7 @@ pub async fn begin_with_timeout(pool: &Db) -> Result<DbTransaction<'_>, sqlx::Er
                 restore_ms: Some(*stmt_timeout_ms),
             })
         }
+        Db::Sqlite(p) => Ok(DbTransaction::Sqlite(p.begin().await?)),
     }
 }
 
@@ -88,6 +89,7 @@ pub async fn begin_with_budget(
                 0,
             ))
         }
+        Db::Sqlite(p) => Ok((DbTransaction::Sqlite(p.begin().await?), 0)),
     }
 }
 
@@ -117,6 +119,10 @@ pub async fn set_tx_statement_timeout(
             sqlx::query(&format!("SET SESSION max_execution_time = {ms}"))
                 .execute(&mut **t)
                 .await?;
+        }
+        DbTransaction::Sqlite(_) => {
+            // SQLite has no per-statement timeout SQL knob; lock waits are
+            // bounded by PRAGMA busy_timeout configured on connection open.
         }
     }
     Ok(())

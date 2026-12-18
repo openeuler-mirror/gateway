@@ -25,12 +25,14 @@
 
 use crate::args::LazyArg;
 use sqlx::mysql::MySqlArguments;
+use sqlx::sqlite::SqliteArguments;
 
 /// 目标方言。bootstrap 期由 URL scheme 决定，不热切。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
     Pg,
     MySql,
+    Sqlite,
 }
 
 impl Dialect {
@@ -39,17 +41,21 @@ impl Dialect {
         match self {
             Dialect::Pg => "pg",
             Dialect::MySql => "mysql",
+            Dialect::Sqlite => "sqlite",
         }
     }
 }
 
 /// 从 database_url 识别方言（bootstrap 配置的唯一载体，零新配置字段）。
 ///
-/// `mysql://` / `mariadb://` → MySql；`postgres://` / `postgresql://` /
-/// 不带 scheme → Pg（现状行为）；其余 scheme → Err（不静默当 PG——
-/// 连不上时错误信息指向配置，而不是协议报错）。
+/// `sqlite://` / `sqlite:` → Sqlite；`mysql://` / `mariadb://` / `gaussdb-m://`
+/// → MySql；`postgres://` / `postgresql://` / 不带 scheme → Pg（现状行为）；
+/// 其余 scheme → Err（不静默当 PG——连不上时错误信息指向配置，而不是协议报错）。
 pub fn dialect_of_url(url: &str) -> Result<Dialect, String> {
     let trimmed = url.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("sqlite:") {
+        return Ok(Dialect::Sqlite);
+    }
     let Some((scheme, _)) = trimmed.split_once("://") else {
         return Ok(Dialect::Pg);
     };
@@ -57,14 +63,15 @@ pub fn dialect_of_url(url: &str) -> Result<Dialect, String> {
     match scheme.as_str() {
         "mysql" | "mariadb" | "gaussdb-m" => Ok(Dialect::MySql),
         "postgres" | "postgresql" => Ok(Dialect::Pg),
+        "sqlite" => Ok(Dialect::Sqlite),
         other => Err(format!(
-            "unsupported database_url scheme '{other}://' — expected postgres://, mysql:// or gaussdb-m://"
+            "unsupported database_url scheme '{other}://' — expected postgres://, mysql://, gaussdb-m:// or sqlite://"
         )),
     }
 }
 
 /// 单个 `?` 的重排指令：绑定 `erased[idx]` 整值或其列表第 k 个元素。
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Place {
     /// 整值绑定（StrVec → 单占位符 JSON 文本，对应 TEXT[] 列写）。
     One(usize),
@@ -943,6 +950,641 @@ pub(crate) fn mysql_render(
 ) -> Result<(String, MySqlArguments), sqlx::Error> {
     let (sql, places) = translate(sql, erased)?;
     let args = render_mysql(erased, &places)?;
+    Ok((sql, args))
+}
+
+// ── SQLite 方言翻译与渲染 ──
+
+/// 与 `sqlx-sqlite` 的 `DateTime<Utc>` 编码（RFC 3339 `+00:00`）字典序严格对齐的 `NOW()` 表达式。
+const SQLITE_NOW_EXPR: &str = "strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')";
+
+/// 生成标准 UUIDv4 文本表达式（用于 `gen_random_uuid()` 翻译）。
+const SQLITE_UUID_EXPR: &str = "lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random()) % 4 + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))";
+
+fn fail_sqlite(msg: impl std::fmt::Display) -> sqlx::Error {
+    sqlx::Error::Encode(format!("sqlite dialect translation: {msg}").into())
+}
+
+/// 把 PG 形状 SQL 翻译成 SQLite SQL + 占位符重排指令。
+pub(crate) fn translate_sqlite(
+    sql: &str,
+    erased: &[LazyArg],
+) -> Result<(String, Vec<Place>), sqlx::Error> {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut places = Vec::new();
+    let mut i = 0usize;
+    let mut seg = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' => {
+                out.push_str(&sql[seg..i]);
+                let mut j = i + 1;
+                loop {
+                    match bytes.get(j) {
+                        None => return Err(fail_sqlite("unterminated string literal")),
+                        Some(b'\'') if bytes.get(j + 1) == Some(&b'\'') => j += 2,
+                        Some(b'\'') => break,
+                        Some(_) => j += 1,
+                    }
+                }
+                out.push_str(&sql[i..=j]);
+                i = j + 1;
+                seg = i;
+            }
+            b'"' => {
+                out.push_str(&sql[seg..i]);
+                let mut j = i + 1;
+                loop {
+                    match bytes.get(j) {
+                        None => return Err(fail_sqlite("unterminated quoted identifier")),
+                        Some(b'"') if bytes.get(j + 1) == Some(&b'"') => j += 2,
+                        Some(b'"') => break,
+                        Some(_) => j += 1,
+                    }
+                }
+                out.push_str(&sql[i..=j]);
+                i = j + 1;
+                seg = i;
+            }
+            b'`' => {
+                let mut j = i + 1;
+                loop {
+                    match bytes.get(j) {
+                        None => return Err(fail_sqlite("unterminated backtick-quoted identifier")),
+                        Some(b'`') if bytes.get(j + 1) == Some(&b'`') => j += 2,
+                        Some(b'`') => break,
+                        Some(_) => j += 1,
+                    }
+                }
+                i = j + 1;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                out.push_str(&sql[seg..i]);
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                out.push_str(&sql[i..j]);
+                i = j;
+                seg = i;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                out.push_str(&sql[seg..i]);
+                let mut j = i + 2;
+                let mut depth = 1usize;
+                while j < bytes.len() {
+                    if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'/') {
+                        depth -= 1;
+                        j += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*') {
+                        depth += 1;
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if depth > 0 {
+                    return Err(fail_sqlite("unterminated block comment"));
+                }
+                out.push_str(&sql[i..j]);
+                i = j;
+                seg = i;
+            }
+            b'$' if matches!(bytes.get(i + 1), Some(c) if c.is_ascii_digit()) => {
+                out.push_str(&sql[seg..i]);
+                let mut j = i + 1;
+                while matches!(bytes.get(j), Some(c) if c.is_ascii_digit()) {
+                    j += 1;
+                }
+                let n: usize = sql[i + 1..j]
+                    .parse()
+                    .map_err(|_| fail_sqlite("malformed placeholder"))?;
+                if n == 0 || n > erased.len() {
+                    return Err(fail_sqlite(format!(
+                        "placeholder ${n} out of range ({} bound values)",
+                        erased.len()
+                    )));
+                }
+                out.push('?');
+                places.push(Place::One(n - 1));
+                i = j;
+                seg = i;
+            }
+            b'$' if matches!(bytes.get(i + 1), Some(c) if c.is_ascii_alphabetic() || *c == b'$') => {
+                return Err(fail_sqlite(
+                    "dollar-quoted string ($$ / $tag$) is not supported on the SQLite path",
+                ))
+            }
+            b':' if bytes.get(i + 1) == Some(&b':') => {
+                out.push_str(&sql[seg..i]);
+                i = parse_cast_type(bytes, i + 2)?;
+                seg = i;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'>') => {
+                out.push_str(&sql[seg..i]);
+                i = sqlite_json_arrow_handler(&mut out, bytes, sql, i)?;
+                seg = i;
+            }
+            b'#' if bytes.get(i + 1) == Some(&b'>') => {
+                return Err(fail_sqlite("JSON path operator '#>' is not supported"))
+            }
+            b'~' => return Err(fail_sqlite("regex operator '~' is not supported")),
+            b'!' if bytes.get(i + 1) == Some(&b'~') => {
+                return Err(fail_sqlite("regex operator '!~' is not supported"))
+            }
+            b'@' if bytes.get(i + 1) == Some(&b'>') => {
+                return Err(fail_sqlite("array operator '@>' is not supported"))
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'@') => {
+                return Err(fail_sqlite("array operator '<@' is not supported"))
+            }
+            b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                return Err(fail_sqlite("array overlap operator '&&' is not supported"))
+            }
+            b'?' => return Err(fail_sqlite("bare '?' is not valid in translated SQL")),
+            c if is_word_start(c) => {
+                out.push_str(&sql[seg..i]);
+                let mut j = i + 1;
+                while matches!(bytes.get(j), Some(c) if is_word_cont(*c)) {
+                    j += 1;
+                }
+                let word = &sql[i..j];
+                let upper = word.to_ascii_uppercase();
+                match upper.as_str() {
+                    "ANY" => {
+                        let after = any_handler(&mut out, &mut places, bytes, j, erased)?;
+                        i = after;
+                        seg = i;
+                    }
+                    "E" if bytes.get(j) == Some(&b'\'') => {
+                        return Err(fail_sqlite(
+                            "escape string E'...' is not supported on SQLite",
+                        ))
+                    }
+                    "ILIKE" => {
+                        let after = ilike_handler(&mut out, &mut places, bytes, j, erased)?;
+                        i = after;
+                        seg = i;
+                    }
+                    "NOW" => {
+                        let p = skip_ws(bytes, j);
+                        if bytes.get(p) == Some(&b'(') {
+                            let q = skip_ws(bytes, p + 1);
+                            if bytes.get(q) == Some(&b')') {
+                                out.push_str(SQLITE_NOW_EXPR);
+                                i = q + 1;
+                                seg = i;
+                                continue;
+                            }
+                        }
+                        out.push_str(word);
+                        i = j;
+                        seg = i;
+                    }
+                    "EXTRACT" => {
+                        let after = sqlite_extract_handler(&mut out, &mut places, sql, j, erased)?;
+                        i = after;
+                        seg = i;
+                    }
+                    "INTERVAL" => {
+                        let after = sqlite_interval_handler(&mut out, bytes, sql, j)?;
+                        i = after;
+                        seg = i;
+                    }
+                    "FLOOR" if bytes.get(skip_ws(bytes, j)) == Some(&b'(') => {
+                        let after = sqlite_floor_handler(&mut out, &mut places, sql, j, erased)?;
+                        i = after;
+                        seg = i;
+                    }
+                    "LEAST" if bytes.get(skip_ws(bytes, j)) == Some(&b'(') => {
+                        out.push_str("MIN");
+                        i = j;
+                        seg = i;
+                    }
+                    "GREATEST" if bytes.get(skip_ws(bytes, j)) == Some(&b'(') => {
+                        out.push_str("MAX");
+                        i = j;
+                        seg = i;
+                    }
+                    "FOR" => {
+                        // SQLite serializes writes at transaction level and does not accept
+                        // row-level locking clauses (`FOR UPDATE` / `FOR SHARE`).
+                        let p = skip_ws(bytes, j);
+                        let mut k = p;
+                        while matches!(bytes.get(k), Some(c) if is_word_cont(*c)) {
+                            k += 1;
+                        }
+                        if k > p
+                            && (sql[p..k].eq_ignore_ascii_case("UPDATE")
+                                || sql[p..k].eq_ignore_ascii_case("SHARE"))
+                        {
+                            let mut after = k;
+                            let p2 = skip_ws(bytes, after);
+                            let mut k2 = p2;
+                            while matches!(bytes.get(k2), Some(c) if is_word_cont(*c)) {
+                                k2 += 1;
+                            }
+                            if k2 > p2 && sql[p2..k2].eq_ignore_ascii_case("NOWAIT") {
+                                after = k2;
+                            }
+                            i = after;
+                            seg = i;
+                            continue;
+                        }
+                        out.push_str(word);
+                        i = j;
+                        seg = i;
+                    }
+                    "SIMILAR" => return Err(fail_sqlite("SIMILAR TO is not supported")),
+                    "CURRENT_SCHEMA" => {
+                        return Err(fail_sqlite(
+                            "current_schema() has no SQLite equivalent — use the per-dialect variant",
+                        ))
+                    }
+                    "GEN_RANDOM_UUID" => {
+                        let mut p = skip_ws(bytes, j);
+                        if bytes.get(p) != Some(&b'(') || bytes.get(p + 1) != Some(&b')') {
+                            return Err(fail_sqlite(
+                                "gen_random_uuid must be called as gen_random_uuid()",
+                            ));
+                        }
+                        p += 2;
+                        out.push_str(SQLITE_UUID_EXPR);
+                        i = p;
+                        seg = i;
+                    }
+                    w if w.starts_with("PG_") => {
+                        return Err(fail_sqlite("PG catalog/function reference is not supported"))
+                    }
+                    _ => {
+                        out.push_str(word);
+                        i = j;
+                        seg = i;
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    out.push_str(&sql[seg..]);
+    Ok((out, places))
+}
+
+/// 扫描从 `open_paren` 开始的平衡括号对，返回匹配的 `)` 字节下标。
+fn find_matching_paren(bytes: &[u8], open_paren: usize) -> Result<usize, sqlx::Error> {
+    let mut depth = 1usize;
+    let mut k = open_paren + 1;
+    while k < bytes.len() && depth > 0 {
+        match bytes[k] {
+            b'\'' => {
+                k += 1;
+                while k < bytes.len() {
+                    if bytes[k] == b'\'' {
+                        if bytes.get(k + 1) == Some(&b'\'') {
+                            k += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    k += 1;
+                }
+                k += 1;
+            }
+            b'(' => {
+                depth += 1;
+                k += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(k);
+                }
+                k += 1;
+            }
+            _ => k += 1,
+        }
+    }
+    Err(fail_sqlite("unterminated parenthesized expression"))
+}
+
+/// SQLite `EXTRACT(EPOCH FROM x)` → `unixepoch(x)`；
+/// `EXTRACT(EPOCH FROM (a - b))` → `(unixepoch(a) - unixepoch(b))`。
+fn sqlite_extract_handler(
+    out: &mut String,
+    places: &mut Vec<Place>,
+    sql: &str,
+    j: usize,
+    erased: &[LazyArg],
+) -> Result<usize, sqlx::Error> {
+    let bytes = sql.as_bytes();
+    let mut p = skip_ws(bytes, j);
+    if bytes.get(p) != Some(&b'(') {
+        return Err(fail_sqlite("EXTRACT must be followed by '('"));
+    }
+    let close = find_matching_paren(bytes, p)?;
+    p = skip_ws(bytes, p + 1);
+    let field_start = p;
+    while matches!(bytes.get(p), Some(c) if is_word_cont(*c)) {
+        p += 1;
+    }
+    if !sql[field_start..p].eq_ignore_ascii_case("EPOCH") {
+        return Err(fail_sqlite(format!(
+            "EXTRACT field '{}' is not supported on SQLite (only EPOCH)",
+            &sql[field_start..p]
+        )));
+    }
+    p = skip_ws(bytes, p);
+    let from_start = p;
+    while matches!(bytes.get(p), Some(c) if is_word_cont(*c)) {
+        p += 1;
+    }
+    if !sql[from_start..p].eq_ignore_ascii_case("FROM") {
+        return Err(fail_sqlite("expected FROM after EXTRACT(EPOCH"));
+    }
+    let arg_src = sql[p..close].trim();
+    if let Some((lhs, rhs)) = split_top_level_minus(arg_src) {
+        let (lsql, lplaces) = translate_sqlite(lhs, erased)?;
+        let (rsql, rplaces) = translate_sqlite(rhs, erased)?;
+        out.push_str("(unixepoch(");
+        out.push_str(if lsql == SQLITE_NOW_EXPR { "'now'" } else { &lsql });
+        out.push_str(") - unixepoch(");
+        out.push_str(if rsql == SQLITE_NOW_EXPR { "'now'" } else { &rsql });
+        out.push_str("))");
+        places.extend(lplaces);
+        places.extend(rplaces);
+    } else {
+        let (asql, aplaces) = translate_sqlite(arg_src, erased)?;
+        out.push_str("unixepoch(");
+        out.push_str(if asql == SQLITE_NOW_EXPR { "'now'" } else { &asql });
+        out.push(')');
+        places.extend(aplaces);
+    }
+    Ok(close + 1)
+}
+
+/// SQLite `FLOOR(expr)` → `(CAST((expr) AS INTEGER) - ((expr) < CAST((expr) AS INTEGER)))`
+/// （bundled `libsqlite3-sys` 默认不带 `SQLITE_ENABLE_MATH_FUNCTIONS`）。
+fn sqlite_floor_handler(
+    out: &mut String,
+    places: &mut Vec<Place>,
+    sql: &str,
+    j: usize,
+    erased: &[LazyArg],
+) -> Result<usize, sqlx::Error> {
+    let bytes = sql.as_bytes();
+    let open = skip_ws(bytes, j);
+    if bytes.get(open) != Some(&b'(') {
+        return Err(fail_sqlite("FLOOR must be followed by '('"));
+    }
+    let close = find_matching_paren(bytes, open)?;
+    let arg_src = sql[open + 1..close].trim();
+    let (asql, aplaces) = translate_sqlite(arg_src, erased)?;
+    out.push_str("(CAST((");
+    out.push_str(&asql);
+    out.push_str(") AS INTEGER) - ((");
+    out.push_str(&asql);
+    out.push_str(") < CAST((");
+    out.push_str(&asql);
+    out.push_str(") AS INTEGER)))");
+    places.extend(aplaces.iter().cloned());
+    places.extend(aplaces.iter().cloned());
+    places.extend(aplaces);
+    Ok(close + 1)
+}
+
+fn sqlite_interval_unit(unit: &str) -> Option<(&'static str, i64)> {
+    let u = unit.to_ascii_lowercase();
+    match u.as_str() {
+        "sec" | "secs" | "second" | "seconds" => Some(("seconds", 1)),
+        "min" | "mins" | "minute" | "minutes" => Some(("minutes", 1)),
+        "hour" | "hours" => Some(("hours", 1)),
+        "day" | "days" => Some(("days", 1)),
+        "week" | "weeks" => Some(("days", 7)),
+        "month" | "months" => Some(("months", 1)),
+        "year" | "years" => Some(("years", 1)),
+        _ => None,
+    }
+}
+
+/// SQLite `NOW() +/- INTERVAL 'n unit'` 与 `NOW() +/- ($N * INTERVAL '1 unit')` 翻译。
+fn sqlite_interval_handler(
+    out: &mut String,
+    bytes: &[u8],
+    sql: &str,
+    j: usize,
+) -> Result<usize, sqlx::Error> {
+    let mut p = skip_ws(bytes, j);
+    if bytes.get(p) != Some(&b'\'') {
+        return Err(fail_sqlite("INTERVAL must be followed by an 'n unit' literal"));
+    }
+    p += 1;
+    let num_start = p;
+    while matches!(bytes.get(p), Some(c) if c.is_ascii_digit()) {
+        p += 1;
+    }
+    if num_start == p {
+        return Err(fail_sqlite("INTERVAL literal must start with an integer"));
+    }
+    let count: i64 = sql[num_start..p]
+        .parse()
+        .map_err(|_| fail_sqlite("invalid INTERVAL integer"))?;
+    p = skip_ws(bytes, p);
+    let unit_start = p;
+    while matches!(bytes.get(p), Some(c) if c.is_ascii_alphabetic()) {
+        p += 1;
+    }
+    if unit_start == p {
+        return Err(fail_sqlite("INTERVAL literal missing the unit"));
+    }
+    let unit = &sql[unit_start..p];
+    p = skip_ws(bytes, p);
+    if bytes.get(p) != Some(&b'\'') {
+        return Err(fail_sqlite("unterminated INTERVAL literal"));
+    }
+    p += 1;
+    let (unit_sq, mul) = sqlite_interval_unit(unit)
+        .ok_or_else(|| fail_sqlite(format!("INTERVAL unit '{unit}' is not translatable")))?;
+
+    let trimmed = out.trim_end();
+    // 乘法复合形：`lhs +/- ($N * INTERVAL '1 unit')`
+    if let Some(before_star) = trimmed.strip_suffix('*').map(str::trim_end) {
+        let before_q = before_star
+            .strip_suffix('?')
+            .map(str::trim_end)
+            .ok_or_else(|| fail_sqlite("INTERVAL after '*' in an unhandled expression shape"))?;
+        let before_paren = before_q
+            .strip_suffix('(')
+            .map(str::trim_end)
+            .ok_or_else(|| {
+                fail_sqlite("multiplied INTERVAL must be inside a ($n * INTERVAL '…') group")
+            })?;
+        if count != 1 {
+            return Err(fail_sqlite(
+                "multiplied INTERVAL requires the '1 <unit>' literal",
+            ));
+        }
+        let (before_op, is_minus) = if let Some(b) = before_paren.strip_suffix('-') {
+            (b.trim_end(), true)
+        } else if let Some(b) = before_paren.strip_suffix('+') {
+            (b.trim_end(), false)
+        } else {
+            return Err(fail_sqlite(
+                "expected '+' or '-' before multiplied INTERVAL expression",
+            ));
+        };
+        let q = skip_ws(bytes, p);
+        if bytes.get(q) != Some(&b')') {
+            return Err(fail_sqlite("expected ')' closing ($n * INTERVAL '…')"));
+        }
+        let (base_arg, keep_len) = if let Some(prefix) = before_op.strip_suffix(SQLITE_NOW_EXPR) {
+            ("'now'".to_string(), prefix.len())
+        } else {
+            let mut tmp = before_op.to_string();
+            let lhs = take_operand_tail(&mut tmp)
+                .ok_or_else(|| fail_sqlite("cannot determine left operand for INTERVAL"))?;
+            (lhs, tmp.len())
+        };
+        out.truncate(keep_len);
+        let expr = match (is_minus, mul) {
+            (false, 1) => "?",
+            (true, 1) => "-(?)",
+            (false, m) => return {
+                out.push_str(&format!(
+                    "strftime('%Y-%m-%dT%H:%M:%f+00:00', {base_arg}, printf('%+d {unit_sq}', (?) * {m}))"
+                ));
+                Ok(q + 1)
+            },
+            (true, m) => return {
+                out.push_str(&format!(
+                    "strftime('%Y-%m-%dT%H:%M:%f+00:00', {base_arg}, printf('%+d {unit_sq}', -((?) * {m})))"
+                ));
+                Ok(q + 1)
+            },
+        };
+        out.push_str(&format!(
+            "strftime('%Y-%m-%dT%H:%M:%f+00:00', {base_arg}, printf('%+d {unit_sq}', {expr}))"
+        ));
+        return Ok(q + 1);
+    }
+
+    // 标准形：`lhs +/- INTERVAL 'n unit'`
+    let (before_op, sign) = if let Some(b) = trimmed.strip_suffix('-') {
+        (b.trim_end(), '-')
+    } else if let Some(b) = trimmed.strip_suffix('+') {
+        (b.trim_end(), '+')
+    } else {
+        return Err(fail_sqlite("expected '+' or '-' before INTERVAL literal"));
+    };
+    let (base_arg, keep_len) = if let Some(prefix) = before_op.strip_suffix(SQLITE_NOW_EXPR) {
+        ("'now'".to_string(), prefix.len())
+    } else {
+        let mut tmp = before_op.to_string();
+        let lhs = take_operand_tail(&mut tmp)
+            .ok_or_else(|| fail_sqlite("cannot determine left operand for INTERVAL"))?;
+        (lhs, tmp.len())
+    };
+    let scaled = count * mul;
+    out.truncate(keep_len);
+    out.push_str(&format!(
+        "strftime('%Y-%m-%dT%H:%M:%f+00:00', {base_arg}, '{sign}{scaled} {unit_sq}')"
+    ));
+    Ok(p)
+}
+
+/// SQLite `col->>'key'` → `json_extract(col, '$.key')`（SQLite `json_extract`
+/// 对 JSON 字符串字段已自动去除引号）。
+fn sqlite_json_arrow_handler(
+    out: &mut String,
+    bytes: &[u8],
+    sql: &str,
+    i: usize,
+) -> Result<usize, sqlx::Error> {
+    if bytes.get(i + 2) != Some(&b'>') {
+        return Err(fail_sqlite("JSON operator '->' (non-text) is not translated"));
+    }
+    let mut p = skip_ws(bytes, i + 3);
+    if bytes.get(p) != Some(&b'\'') {
+        return Err(fail_sqlite("->> must be followed by a quoted key"));
+    }
+    p += 1;
+    let key_start = p;
+    while matches!(bytes.get(p), Some(c) if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        p += 1;
+    }
+    if p == key_start {
+        return Err(fail_sqlite("empty JSON key after ->>"));
+    }
+    let key = &sql[key_start..p];
+    p = skip_ws(bytes, p);
+    if bytes.get(p) != Some(&b'\'') {
+        return Err(fail_sqlite("unterminated JSON key after ->>"));
+    }
+    p += 1;
+    let lhs = take_operand_tail(out)
+        .ok_or_else(|| fail_sqlite("cannot determine the ->> left operand"))?;
+    out.push_str("json_extract(");
+    out.push_str(&lhs);
+    out.push_str(", '$.");
+    out.push_str(key);
+    out.push_str("')");
+    Ok(p)
+}
+
+/// 按 [`Place`] 序列渲染 SQLite 参数。
+pub(crate) fn render_sqlite(
+    erased: &[LazyArg],
+    places: &[Place],
+) -> Result<SqliteArguments<'static>, sqlx::Error> {
+    use sqlx::Arguments;
+    let mut args = SqliteArguments::default();
+    for place in places {
+        match place {
+            Place::One(i) => {
+                let v = erased
+                    .get(*i)
+                    .ok_or_else(|| fail_sqlite("placeholder index out of range"))?;
+                v.sqlite_add(&mut args);
+            }
+            Place::Flat(i, k) => {
+                let v = erased
+                    .get(*i)
+                    .ok_or_else(|| fail_sqlite("ANY placeholder index out of range"))?;
+                match v {
+                    LazyArg::StrVec(list) => {
+                        let s = list
+                            .0
+                            .get(*k)
+                            .ok_or_else(|| fail_sqlite("ANY expansion index out of range"))?;
+                        let _ = args.add(s.clone());
+                    }
+                    other => {
+                        return Err(fail_sqlite(format!(
+                            "ANY expansion requires a string-list bind, got {other:?}"
+                        )))
+                    }
+                }
+            }
+        }
+    }
+    Ok(args)
+}
+
+/// 翻译 + 渲染一步到位（门面 SQLite arm 用）。
+pub(crate) fn sqlite_render(
+    sql: &str,
+    erased: &[LazyArg],
+) -> Result<(String, SqliteArguments<'static>), sqlx::Error> {
+    let (sql, places) = translate_sqlite(sql, erased)?;
+    let args = render_sqlite(erased, &places)?;
     Ok((sql, args))
 }
 

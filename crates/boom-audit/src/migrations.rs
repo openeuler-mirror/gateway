@@ -55,6 +55,26 @@ CREATE TABLE IF NOT EXISTS boom_request_log (
     created_at     DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 );
 "#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_request_log (
+    id             BLOB PRIMARY KEY DEFAULT (randomblob(16)),
+    request_id     TEXT,
+    key_hash       TEXT NOT NULL,
+    key_name       TEXT,
+    key_alias      TEXT,
+    team_id        TEXT,
+    model          TEXT NOT NULL,
+    api_path       TEXT NOT NULL,
+    is_stream      BOOLEAN NOT NULL DEFAULT false,
+    status_code    SMALLINT NOT NULL DEFAULT 200,
+    error_type     TEXT,
+    error_message  TEXT,
+    input_tokens   INTEGER,
+    output_tokens  INTEGER,
+    duration_ms    INTEGER,
+    created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+);
+"#,
     }
 }
 
@@ -74,6 +94,7 @@ pub async fn run_request_log_migration(conn: &mut DbConnection) -> Result<(), Db
     match conn.dialect() {
         Dialect::Pg => run_request_log_migration_pg(conn).await,
         Dialect::MySql => run_request_log_migration_mysql(conn).await,
+        Dialect::Sqlite => run_request_log_migration_sqlite(conn).await,
     }
 }
 
@@ -332,6 +353,53 @@ async fn run_request_log_migration_mysql(conn: &mut DbConnection) -> Result<(), 
     Ok(())
 }
 
+/// SQLite arm：CREATE → 探针补列 → `CREATE INDEX IF NOT EXISTS`。
+async fn run_request_log_migration_sqlite(conn: &mut DbConnection) -> Result<(), DbError> {
+    run_ddl(conn, request_log_ddl(Dialect::Sqlite)).await?;
+
+    let add_columns: &[(&str, &str)] = &[
+        ("key_alias", "TEXT"),
+        ("deployment_id", "TEXT"),
+        ("model_name", "TEXT"),
+        ("client_ip", "TEXT"),
+        ("ttft_ms", "INTEGER"),
+        ("cached_tokens", "BIGINT"),
+        ("schedule_policy", "TEXT"),
+        ("kv_hit_blocks", "BIGINT"),
+        ("kv_input_blocks", "BIGINT"),
+        ("trie_blocks", "BIGINT"),
+        ("trie_max_blocks", "BIGINT"),
+        ("request_tokens", "BIGINT"),
+        ("queue_wait_ms", "INTEGER"),
+        ("user_tag1", "TEXT"),
+        ("user_tag2", "TEXT"),
+        ("user_tag3", "TEXT"),
+        ("instance_id", "TEXT"),
+    ];
+    let existing = boom_db::existing_columns(conn, "boom_request_log").await;
+    for (col, decl) in add_columns {
+        if !existing.iter().any(|c| c == col) {
+            let _ = q(format!("ALTER TABLE boom_request_log ADD COLUMN {col} {decl}"))
+                .execute(&mut *conn)
+                .await;
+        }
+    }
+
+    let indexes: &[&str] = &[
+        "CREATE INDEX IF NOT EXISTS idx_request_log_created ON boom_request_log (created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_request_log_key_hash ON boom_request_log (key_hash)",
+        "CREATE INDEX IF NOT EXISTS idx_request_log_model ON boom_request_log (model)",
+        "CREATE INDEX IF NOT EXISTS idx_request_log_model_name ON boom_request_log (model_name)",
+        "CREATE INDEX IF NOT EXISTS idx_request_log_created_apipath ON boom_request_log (created_at DESC, api_path)",
+        "CREATE INDEX IF NOT EXISTS idx_request_log_key_created ON boom_request_log (key_hash, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_request_log_model_created ON boom_request_log (model, created_at DESC)",
+    ];
+    for ddl in indexes {
+        let _ = q(*ddl).execute(&mut *conn).await;
+    }
+    Ok(())
+}
+
 /// DDL for the `boom_user_tag_config` single-row table: the DB-authoritative
 /// copy of the `user_tag_headers` list (header names whose values are recorded
 /// into `boom_request_log.user_tag1/2/3` for per-user attribution on shared
@@ -353,6 +421,11 @@ pub fn user_tag_config_ddl(dialect: Dialect) -> &'static str {
     id         INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     headers    JSON NOT NULL DEFAULT ('[]'),
     updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+)"#,
+        Dialect::Sqlite => r#"CREATE TABLE IF NOT EXISTS boom_user_tag_config (
+    id         INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    headers    TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
 )"#,
     }
 }
