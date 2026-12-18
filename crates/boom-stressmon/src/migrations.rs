@@ -12,7 +12,7 @@ use boom_db::{
 /// `index_missing` 探针先行（MySQL 无 `CREATE INDEX IF NOT EXISTS`）。
 pub fn stress_sample_ddl(dialect: Dialect) -> &'static str {
     match dialect {
-        Dialect::Pg => r#"
+        Dialect::Pg | Dialect::Sqlite => r#"
 CREATE TABLE IF NOT EXISTS boom_stress_sample (
     instance_id           TEXT   NOT NULL,
     ts_secs               BIGINT NOT NULL,
@@ -62,9 +62,8 @@ pub async fn run(pool: &DbPool) -> Result<(), DbError> {
                     .await?;
             }
         }
-        Dialect::MySql => {
-            // MySQL 8 无 ADD COLUMN IF NOT EXISTS（MariaDB 才有）——
-            // information_schema 探针先行，同 index_missing 模式。
+        Dialect::MySql | Dialect::Sqlite => {
+            // MySQL 8 / SQLite 无 ADD COLUMN IF NOT EXISTS——探针先行。
             let existing = existing_columns(&mut conn, "boom_stress_sample").await;
             if !existing.iter().any(|c| c == "fc_queue") {
                 q("ALTER TABLE boom_stress_sample ADD COLUMN fc_queue INT NOT NULL DEFAULT 0")

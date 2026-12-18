@@ -43,6 +43,10 @@ pub async fn prepare_migration_conn(pool: &Db) -> Result<DbConnection, sqlx::Err
             }
             Ok(DbConnection::MySql(conn))
         }
+        Db::Sqlite(p) => {
+            let conn = p.acquire().await?;
+            Ok(DbConnection::Sqlite(conn))
+        }
     }
 }
 
@@ -76,6 +80,9 @@ pub async fn run_ddl(conn: &mut DbConnection, ddl: &str) -> Result<(), sqlx::Err
         DbConnection::MySql(c) => {
             sqlx::raw_sql(ddl).execute(&mut **c).await?;
         }
+        DbConnection::Sqlite(c) => {
+            sqlx::raw_sql(ddl).execute(&mut **c).await?;
+        }
     }
     Ok(())
 }
@@ -94,6 +101,10 @@ pub async fn table_missing(conn: &mut DbConnection, table: &str) -> bool {
         Dialect::MySql => r#"SELECT EXISTS (
                SELECT 1 FROM information_schema.tables
                WHERE table_schema = DATABASE() AND table_name = $1
+           )"#,
+        Dialect::Sqlite => r#"SELECT EXISTS (
+               SELECT 1 FROM sqlite_master
+               WHERE type = 'table' AND name = $1
            )"#,
     };
     qs::<bool>(sql)
@@ -117,6 +128,8 @@ pub async fn columns_missing(conn: &mut DbConnection, table: &str, columns: &[&s
            WHERE table_schema = DATABASE()
              AND table_name = $1
              AND column_name = ANY($2)"#,
+        Dialect::Sqlite => r#"SELECT COUNT(*) FROM pragma_table_info($1)
+           WHERE name = ANY($2)"#,
     };
     qs::<i64>(sql)
         .bind(table)
@@ -130,6 +143,15 @@ pub async fn columns_missing(conn: &mut DbConnection, table: &str, columns: &[&s
 /// catalog 探测：列缺失或仍为 NOT NULL？true = relax-ALTER 确实需要。
 /// 探测出错语义同 [`table_missing`]。
 pub async fn column_not_nullable(conn: &mut DbConnection, table: &str, column: &str) -> bool {
+    if conn.dialect() == Dialect::Sqlite {
+        return qs::<i64>(r#"SELECT "notnull" FROM pragma_table_info($1) WHERE name = $2"#)
+            .bind(table)
+            .bind(column)
+            .fetch_optional(&mut *conn)
+            .await
+            .map(|notnull| notnull != Some(0))
+            .unwrap_or(true);
+    }
     let sql = match conn.dialect() {
         Dialect::Pg => r#"SELECT is_nullable FROM information_schema.columns
            WHERE table_schema = current_schema()
@@ -139,6 +161,7 @@ pub async fn column_not_nullable(conn: &mut DbConnection, table: &str, column: &
            WHERE table_schema = DATABASE()
              AND table_name = $1
              AND column_name = $2"#,
+        Dialect::Sqlite => unreachable!(),
     };
     qs::<String>(sql)
         .bind(table)
@@ -158,6 +181,7 @@ pub async fn existing_columns(conn: &mut DbConnection, table: &str) -> Vec<Strin
            WHERE table_schema = current_schema() AND table_name = $1"#,
         Dialect::MySql => r#"SELECT column_name FROM information_schema.columns
            WHERE table_schema = DATABASE() AND table_name = $1"#,
+        Dialect::Sqlite => r#"SELECT name FROM pragma_table_info($1)"#,
     };
     qs::<String>(sql)
         .bind(table)
@@ -181,6 +205,8 @@ pub async fn index_missing(conn: &mut DbConnection, table: &str, index: &str) ->
            WHERE schemaname = current_schema() AND tablename = $1 AND indexname = $2"#,
         Dialect::MySql => r#"SELECT COUNT(*) FROM information_schema.statistics
            WHERE table_schema = DATABASE() AND table_name = $1 AND index_name = $2"#,
+        Dialect::Sqlite => r#"SELECT COUNT(*) FROM sqlite_master
+           WHERE type = 'index' AND tbl_name = $1 AND name = $2"#,
     };
     qs::<i64>(sql)
         .bind(table)
@@ -261,6 +287,12 @@ pub async fn ensure_db_meta(conn: &mut DbConnection) -> Result<(), sqlx::Error> 
                 dialect        VARCHAR(32) NOT NULL,
                 schema_version BIGINT NOT NULL,
                 updated_at     DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+            )"#,
+            Dialect::Sqlite => r#"CREATE TABLE IF NOT EXISTS boom_db_meta (
+                id             INTEGER PRIMARY KEY,
+                dialect        TEXT NOT NULL,
+                schema_version BIGINT NOT NULL,
+                updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
             )"#,
         };
         q(ddl).execute(&mut *conn).await?;

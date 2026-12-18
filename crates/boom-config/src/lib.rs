@@ -1350,16 +1350,28 @@ pub fn load_config(path: &str) -> Result<Config, GatewayError> {
 /// `Config::default()`, which would bypass the `#[serde(default = "...")]`
 /// field functions and zero out numeric defaults like kvc max_blocks).
 pub fn bootstrap_from_env() -> Result<Config, GatewayError> {
+    bootstrap_from_env_with_db(None)
+}
+
+/// Same as [`bootstrap_from_env`], allowing a CLI flag (e.g. `--sqlite`) to
+/// supply `database_url` without mutating process environment variables.
+pub fn bootstrap_from_env_with_db(
+    database_url_override: Option<&str>,
+) -> Result<Config, GatewayError> {
     let read_var = |name: &str| env::var(name).ok().filter(|v| !v.trim().is_empty());
     let master_key = read_var("BOOM_MASTER_KEY");
-    let database_url = read_var("BOOM_DATABASE_URL");
+    let database_url = database_url_override
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| read_var("BOOM_DATABASE_URL"));
     let dashboard_session_secret = read_var("BOOM_DASHBOARD_SESSION_SECRET");
 
     if master_key.is_none() || database_url.is_none() {
         return Err(GatewayError::ConfigError(
             "no config file found and environment bootstrap incomplete: starting without \
              a YAML file requires both BOOM_MASTER_KEY and BOOM_DATABASE_URL to be set \
-             (or pass --config <path>)"
+             (or pass --config <path>, or --sqlite [path] with BOOM_MASTER_KEY)"
                 .to_string(),
         ));
     }

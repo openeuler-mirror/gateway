@@ -26,13 +26,21 @@ use boom_db::{q, qs, DbConnection, DbError, Dialect};
 /// 条件性 legacy-KV DROP 的镜像，方向相反）。Section 行属于已回退的
 /// 实验线，当前代码无任何读者。
 pub async fn ensure_config_kv_table(conn: &mut DbConnection) -> Result<(), DbError> {
-    let section_shaped: Option<String> = qs(
-        r#"SELECT column_name FROM information_schema.columns
-           WHERE table_name = 'boom_config' AND column_name = 'section'"#,
-    )
-    .fetch_optional(&mut *conn)
-    .await?;
-    if section_shaped.is_some() {
+    let is_section_shaped = if conn.dialect() == Dialect::Sqlite {
+        boom_db::existing_columns(conn, "boom_config")
+            .await
+            .iter()
+            .any(|c| c == "section")
+    } else {
+        let section_shaped: Option<String> = qs(
+            r#"SELECT column_name FROM information_schema.columns
+               WHERE table_name = 'boom_config' AND column_name = 'section'"#,
+        )
+        .fetch_optional(&mut *conn)
+        .await?;
+        section_shaped.is_some()
+    };
+    if is_section_shaped {
         q("DROP TABLE boom_config").execute(&mut *conn).await?;
         tracing::info!(
             "Dropped section-shaped boom_config (reverted config-db-authority experiment leftover)"
@@ -55,6 +63,11 @@ fn config_kv_ddl(dialect: Dialect) -> &'static str {
             `key`       VARCHAR(255) PRIMARY KEY,
             value       JSON NOT NULL,
             updated_at  DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+        )"#,
+        Dialect::Sqlite => r#"CREATE TABLE IF NOT EXISTS boom_config (
+            key         TEXT PRIMARY KEY,
+            value       TEXT NOT NULL,
+            updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
         )"#,
     }
 }
@@ -84,6 +97,13 @@ fn team_table_ddl(dialect: Dialect) -> &'static str {
             created_at  DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             updated_at  DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
         )"#,
+        Dialect::Sqlite => r#"CREATE TABLE IF NOT EXISTS boom_team_table (
+            team_id     TEXT PRIMARY KEY,
+            team_alias  TEXT,
+            models      TEXT DEFAULT '[]',
+            created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')),
+            updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+        )"#,
     }
 }
 
@@ -109,11 +129,10 @@ pub async fn ensure_verification_token_table(conn: &mut DbConnection) -> Result<
             .execute(&mut *conn)
             .await;
         }
-        Dialect::MySql => {
+        Dialect::MySql | Dialect::Sqlite => {
             let existing = boom_db::existing_columns(conn, "boom_verification_token").await;
             for (col, decl) in [("key_prefix", "TEXT"), ("tag", "TEXT")] {
                 if !existing.iter().any(|c| c == col) {
-                    // MySQL 默认把双引号解析为字符串字面量——标识符去引号。
                     let _ = q(format!(
                         "ALTER TABLE boom_verification_token ADD COLUMN {col} {decl}"
                     ))
@@ -197,6 +216,39 @@ CREATE TABLE IF NOT EXISTS boom_verification_token (
     created_at DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6),
     created_by TEXT,
     updated_at DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6)
+)
+"#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_verification_token (
+    token TEXT PRIMARY KEY,
+    key_name TEXT,
+    key_alias TEXT,
+    key_prefix TEXT,
+    tag TEXT,
+    user_id TEXT,
+    team_id TEXT,
+    models TEXT DEFAULT '[]',
+    aliases TEXT,
+    config TEXT,
+    spend REAL DEFAULT 0.0,
+    expires TEXT,
+    blocked BOOLEAN DEFAULT false,
+    max_parallel_requests INTEGER,
+    tpm_limit BIGINT,
+    rpm_limit BIGINT,
+    max_budget REAL,
+    budget_duration TEXT,
+    budget_reset_at TEXT,
+    allowed_cache_controls TEXT DEFAULT '[]',
+    allowed_routes TEXT DEFAULT '[]',
+    metadata TEXT DEFAULT '{}',
+    model_spend TEXT,
+    model_max_budget TEXT,
+    budget_id TEXT,
+    organization_id TEXT,
+    created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')),
+    created_by TEXT,
+    updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
 )
 "#,
     }

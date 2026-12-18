@@ -68,17 +68,19 @@ pub async fn seed_if_empty(pool: &DbPool, config: &Config) -> anyhow::Result<See
         .await
         .map_err(|e| anyhow::anyhow!("seed: begin transaction: {}", e))?;
 
-    if let Err(e) = boom_db::probe_savepoint_tx!(
-        &mut tx,
-        q("SELECT pg_advisory_xact_lock($1)")
-            .bind(SEED_ADVISORY_LOCK_KEY)
-            .execute(&mut tx)
-            .await
-    ) {
-        tracing::warn!(
-            "pg_advisory_xact_lock unavailable — seeding without lock (single-instance safe): {}",
-            e
-        );
+    if pool.dialect() == boom_db::Dialect::Pg {
+        if let Err(e) = boom_db::probe_savepoint_tx!(
+            &mut tx,
+            q("SELECT pg_advisory_xact_lock($1)")
+                .bind(SEED_ADVISORY_LOCK_KEY)
+                .execute(&mut tx)
+                .await
+        ) {
+            tracing::warn!(
+                "pg_advisory_xact_lock unavailable — seeding without lock (single-instance safe): {}",
+                e
+            );
+        }
     }
 
     let marker: Option<serde_json::Value> = qs("SELECT value FROM boom_config_meta WHERE key = $1")
