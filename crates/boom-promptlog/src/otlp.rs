@@ -281,6 +281,9 @@ pub fn convert_entry_to_log_record(
     if let Some(t) = &entry.team_alias {
         attrs.push(otlp_kv_string("prompt_log.team_alias", t));
     }
+    if let Some(alias) = &entry.key_alias {
+        attrs.push(otlp_kv_string("prompt_log.key_alias", alias));
+    }
     attrs.push(otlp_kv_string("prompt_log.model", &entry.model));
     attrs.push(otlp_kv_bool("prompt_log.is_stream", entry.is_stream));
     if let Some(c) = &entry.error_code {
@@ -593,6 +596,46 @@ mod tests {
             attributes: vec![otlp_kv_string("service.name", "boom-gateway")],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn convert_exports_key_alias_in_both_phases() {
+        let req = make_request_entry("req-acct", None);
+        assert_eq!(req.key_alias.as_deref(), Some("acct bob"));
+
+        let resource = test_resource();
+        for (phase, entry) in [
+            ("request", req.clone()),
+            ("response", PromptLogEntry::new_response_from(&req)),
+        ] {
+            let rl = convert_entry_to_log_records(&entry, &resource, 4096);
+            let rec = &rl.scope_logs[0].log_records[0];
+            let attr = rec
+                .attributes
+                .iter()
+                .find(|a| a.key == "prompt_log.key_alias")
+                .and_then(|a| a.value.as_ref())
+                .and_then(|v| v.value.as_ref())
+                .unwrap_or_else(|| panic!("{phase} entry must export prompt_log.key_alias"));
+            let OtlpAnyValue::StringValue(s) = attr else {
+                panic!("{phase} key_alias must be a string attribute");
+            };
+            assert_eq!(s, "acct bob", "{phase} entry carries the key alias");
+        }
+    }
+
+    #[test]
+    fn convert_omits_key_alias_when_absent() {
+        let mut entry = make_request_entry("req-noalias", None);
+        entry.key_alias = None;
+        let rl = convert_entry_to_log_records(&entry, &test_resource(), 4096);
+        let rec = &rl.scope_logs[0].log_records[0];
+        assert!(
+            rec.attributes
+                .iter()
+                .all(|a| a.key != "prompt_log.key_alias"),
+            "absent key_alias must not emit an empty attribute"
+        );
     }
 
     #[test]

@@ -24,7 +24,7 @@ pub enum LogPhase {
 /// - `Response` phase: `response` is set (assembled full body for streams, not
 ///   chunk arrays), plus `status_code` / `duration_ms` / `error_code`. The
 ///   shared identity fields (`request_id` / `key_hash` / `team_alias` / `model`
-///   / `api_path` / `is_stream` / `client_ip` / `domain_account` / `headers`)
+///   / `api_path` / `is_stream` / `client_ip` / `key_alias` / `headers`)
 ///   are duplicated into both phases so each phase can be indexed independently.
 ///
 /// `trace_id` links the two phases for downstream correlation. If the inbound
@@ -45,9 +45,9 @@ pub struct PromptLogEntry {
     pub is_stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_ip: Option<String>,
-    /// Domain account derived from key_alias (last space-separated segment).
+    /// User-visible API key alias, carried in both phases for correlation.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub domain_account: Option<String>,
+    pub key_alias: Option<String>,
     /// Whitelisted request headers snapshot (keys lowercased). Populated only
     /// when `prompt_log.record_headers` is non-empty. Carried in BOTH phases
     /// so a response entry can be correlated by user-supplied headers (e.g.
@@ -199,8 +199,6 @@ impl PromptLogEntry {
         client_ip: Option<&str>,
         headers: Option<HashMap<String, String>>,
     ) -> Self {
-        let domain_account = key_alias
-            .and_then(|a| a.rsplit_once(' ').map(|(_, last)| last.to_string()));
         Self {
             phase: LogPhase::Request,
             request_id: request_id.to_string(),
@@ -212,7 +210,7 @@ impl PromptLogEntry {
             api_path: api_path.to_string(),
             is_stream,
             client_ip: client_ip.map(|s| s.to_string()),
-            domain_account,
+            key_alias: key_alias.map(|s| s.to_string()),
             headers,
             request: Some(request_body),
             status_code: None,
@@ -242,7 +240,7 @@ impl PromptLogEntry {
             api_path: request_entry.api_path.clone(),
             is_stream: request_entry.is_stream,
             client_ip: request_entry.client_ip.clone(),
-            domain_account: request_entry.domain_account.clone(),
+            key_alias: request_entry.key_alias.clone(),
             headers: request_entry.headers.clone(),
             request: None,
             status_code: None,
@@ -311,7 +309,7 @@ mod tests {
         assert_eq!(entry.phase, LogPhase::Request);
         assert_eq!(entry.request_id, "req-1");
         assert_eq!(entry.trace_id.as_deref(), Some("trace-abc"));
-        assert_eq!(entry.domain_account.as_deref(), Some("foo"));
+        assert_eq!(entry.key_alias.as_deref(), Some("team foo"));
         assert!(entry.request.is_some());
         assert!(entry.response.is_none());
         assert!(entry.status_code.is_none());
@@ -339,6 +337,7 @@ mod tests {
         assert_eq!(resp.trace_id.as_deref(), Some("trace-xyz"));
         assert_eq!(resp.key_hash, "kh");
         assert_eq!(resp.team_alias.as_deref(), Some("team-b"));
+        assert_eq!(resp.key_alias.as_deref(), Some("acct bar"));
         assert_eq!(resp.model, "claude-3");
         assert!(resp.is_stream);
         assert_eq!(
