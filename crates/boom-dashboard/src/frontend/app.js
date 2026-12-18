@@ -6200,18 +6200,22 @@
       },
       {
         key: "limited", value: String(s.limited_now ?? 0), title: String(s.limited_now ?? 0),
-        foot: t("keys.summary.limited_foot", { window: s.limited_by_window ?? 0, budget: s.limited_by_budget ?? 0 }),
+        foot: t("keys.summary.limited_foot", { window: s.limited_by_window ?? 0, total: s.limited_by_total ?? 0, budget: s.limited_by_budget ?? 0 }),
+        clickable: true,
         icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>',
       },
     ];
-    wrap.innerHTML = cards.map((c, i) =>
-      '<section class="ps-card ps-card-' + ["blue", "violet", "orange"][i] + '">' +
+    wrap.innerHTML = cards.map((c, i) => {
+      const attrs = c.clickable
+        ? ' role="button" tabindex="0" onclick="window._openLimitedKeysModal()" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();window._openLimitedKeysModal();}"'
+        : "";
+      return '<section class="ps-card ps-card-' + ["blue", "violet", "orange"][i] + (c.clickable ? " ps-card-clickable" : "") + '"' + attrs + ">" +
         '<div class="ps-card-main"><span>' + esc(t("keys.summary." + c.key)) + '</span>' +
         '<strong title="' + esc(c.title || c.value) + '">' + esc(c.value) + "</strong></div>" +
         '<div class="ps-card-icon" aria-hidden="true">' + c.icon + "</div>" +
         "<small>" + esc(c.foot) + "</small>" +
-      "</section>"
-    ).join("");
+      "</section>";
+    }).join("");
   }
 
   // Render the plan cell for a key row. Three kinds:
@@ -6254,7 +6258,7 @@
         <td>${renderKeyPlanCell(k)}</td>
         <td class="num">${k.usage_count == null
               ? '<span class="mono">-/-/-</span>'
-              : `<span class="mono">${k.usage_count}/${fmtTokens(k.usage_tokens)}/${fmtCost(k.usage_cost)}</span><br><span class="muted" style="font-size:11px">${formatCountdown(k.usage_reset_secs || 0)}</span>`}</td>
+              : `<span class="mono">${k.usage_count}/${fmtTokens(k.usage_tokens)}/${fmtCost(k.usage_cost)}</span><br><span class="muted" style="font-size:11px">${esc(usageScopeLabel(k.usage_scope, k.usage_model, k.usage_window_secs))} · ${formatCountdown(k.usage_reset_secs || 0)}</span>`}</td>
         <td class="num">${fmtCost(k.spend)}</td>
         <td class="num">${k.max_budget > 0
               ? `<span title="${esc(k.budget_scope || "lifetime")}">${fmtCost(k.budget_period_spend != null ? k.budget_period_spend : k.spend)} / $${k.max_budget}</span>`
@@ -6334,8 +6338,143 @@
     loadKeys();
   };
   window._resetKeyLimits = async (hash) => {
-    const r = await api(`/admin/limits/reset/${encodeURIComponent(hash)}`, { method: "POST" });
-    alert(r.message || t("alert.done"));
+    try {
+      const r = await api(`/admin/limits/reset/${encodeURIComponent(hash)}`, { method: "POST" });
+      await loadKeys();
+      alert(r.message || t("alert.done"));
+    } catch (err) {
+      alert(t("common.error_prefix", { message: err.message || String(err) }));
+    }
+  };
+
+  // ── Limited-keys modal ────────────────────────────────
+  function usageScopeLabel(scope, model, windowSecs) {
+    if (!scope) return "-";
+    let label;
+    if (scope === "key_plan") label = t("keys.limited_modal.scope_key");
+    else if (scope === "team_plan") label = t("keys.limited_modal.scope_team");
+    else if (model) label = t("keys.limited_modal.scope_legacy_model", { model });
+    else label = t("keys.limited_modal.scope_legacy");
+    return windowSecs ? formatDuration(windowSecs) + " · " + label : label;
+  }
+
+  let limitedKeysCache = [];
+
+  function renderLimitedKeysModal() {
+    const keys = limitedKeysCache;
+    const fmtTokens = (n) => {
+      const v = Number(n) || 0;
+      if (v >= 1e9) return (v / 1e9).toFixed(2) + "B";
+      if (v >= 1e6) return (v / 1e6).toFixed(2) + "M";
+      if (v >= 1e3) return (v / 1e3).toFixed(2) + "K";
+      return String(v);
+    };
+    const reasonBadge = (r) =>
+      `<span class="badge badge-limit-${esc(r)}">${esc(t("keys.limited_modal.reason_" + r))}</span>`;
+    let body;
+    if (!keys.length) {
+      body = `<p class="muted" style="padding:12px 0">${esc(t("keys.limited_modal.empty"))}</p>`;
+    } else {
+      body = keys.map((k) => {
+        const reasons = (k.limited_reasons || []).map(reasonBadge).join(" ");
+        const rows = (k.windows || []).map((w) => {
+          const scopeTxt = usageScopeLabel(w.scope, w.model, w.window_secs);
+          const cntEx = w.exceeded && w.limit_counts != null && w.counts >= w.limit_counts;
+          const tokEx = w.exceeded && w.limit_tokens != null && w.tokens >= w.limit_tokens;
+          const costEx = w.exceeded && w.limit_cost != null && Number(w.cost) >= Number(w.limit_cost);
+          return `<tr class="${w.exceeded ? "lk-row-exceeded" : ""}">
+            <td>${esc(scopeTxt)}</td>
+            <td class="mono">${esc(formatDuration(w.window_secs))}</td>
+            <td class="num mono${cntEx ? " lk-exceeded" : ""}">${w.counts} / ${w.limit_counts != null ? w.limit_counts : "—"}</td>
+            <td class="num mono${tokEx ? " lk-exceeded" : ""}">${fmtTokens(w.tokens)} / ${w.limit_tokens != null ? fmtTokens(w.limit_tokens) : "—"}</td>
+            <td class="num mono${costEx ? " lk-exceeded" : ""}">${fmtCost(w.cost)} / ${w.limit_cost != null ? fmtCost(w.limit_cost) : "—"}</td>
+            <td class="num mono">${esc(formatCountdown(w.remaining_secs || 0))}</td>
+          </tr>`;
+        }).join("");
+        const windowsTable = k.windows && k.windows.length
+          ? `<table class="modal-table">
+              <tr><th>${t("keys.limited_modal.col_scope")}</th><th>${t("keys.limited_modal.col_window")}</th><th class="num">${t("keys.limited_modal.col_counts")}</th><th class="num">${t("keys.limited_modal.col_tokens")}</th><th class="num">${t("keys.limited_modal.col_cost")}</th><th class="num">${t("keys.limited_modal.col_reset_in")}</th></tr>
+              ${rows}
+            </table>`
+          : "";
+        let extras = "";
+        const pt = k.plan_total;
+        if (pt) {
+          const lines = [];
+          if (pt.key_token_limit != null) lines.push(`<span class="${pt.key_token_exceeded ? "lk-exceeded" : ""}">${t("keys.limited_modal.plan_total_key_tokens")} ${fmtTokens(pt.key_tokens)} / ${fmtTokens(pt.key_token_limit)}</span>`);
+          if (pt.key_cost_limit != null) lines.push(`<span class="${pt.key_cost_exceeded ? "lk-exceeded" : ""}">${t("keys.limited_modal.plan_total_key_cost")} ${fmtCost(pt.key_cost)} / ${fmtCost(pt.key_cost_limit)}</span>`);
+          if (pt.team_token_limit != null) lines.push(`<span class="${pt.team_token_exceeded ? "lk-exceeded" : ""}">${t("keys.limited_modal.plan_total_team_tokens")} ${fmtTokens(pt.team_tokens)} / ${fmtTokens(pt.team_token_limit)}</span>`);
+          if (pt.team_cost_limit != null) lines.push(`<span class="${pt.team_cost_exceeded ? "lk-exceeded" : ""}">${t("keys.limited_modal.plan_total_team_cost")} ${fmtCost(pt.team_cost)} / ${fmtCost(pt.team_cost_limit)}</span>`);
+          if (lines.length) extras += `<div class="lk-extra"><span class="muted">${t("keys.limited_modal.plan_total")}</span> ${lines.join(" · ")}</div>`;
+        }
+        if (k.budget) {
+          extras += `<div class="lk-extra"><span class="muted">${t("keys.limited_modal.budget_line")}</span> <span class="${k.budget.exceeded ? "lk-exceeded" : ""}">${fmtCost(k.budget.spend)} / $${k.budget.max_budget}</span> <span class="muted">(${esc(k.budget.scope)})</span></div>`;
+        }
+        const planBits = [];
+        if (k.plan_name) planBits.push(`<span class="badge badge-plan">${esc(k.plan_name)}</span>`);
+        if (k.team_plan_name) planBits.push(`<span class="badge badge-plan">${esc(k.team_plan_name)}</span>`);
+        return `<div class="lk-item">
+          <div class="lk-head">
+            <div class="lk-ident">
+              <strong>${esc(k.key_alias || k.key_name || k.token_prefix)}</strong>
+              <span class="mono muted">${esc(k.token_prefix)}</span>
+              ${k.user_id ? `<span class="muted">${esc(k.user_id)}</span>` : ""}
+              ${k.team_id ? `<span class="muted">${esc(k.team_id)}</span>` : ""}
+              ${planBits.join(" ")}
+              ${reasons}
+            </div>
+            <button class="btn-small" onclick="window._resetLimitedKey('${esc(k.token_hash)}')">${t("action.reset_limits")}</button>
+          </div>
+          ${windowsTable}
+          ${extras}
+        </div>`;
+      }).join("");
+    }
+    const html = `<h3>${t("keys.limited_modal.title")} <span class="muted" style="font-weight:400;font-size:13px">(${keys.length})</span></h3>
+      <p class="muted lk-hint">${esc(t("keys.limited_modal.hint"))}</p>
+      <div class="lk-list">${body}</div>
+      <div class="modal-actions">
+        <button class="btn-danger btn-small" ${keys.length ? "" : "disabled"} onclick="window._resetAllLimitedKeys()">${t("keys.limited_modal.reset_all")}</button>
+        <button class="btn-secondary btn-inline" onclick="hideModal()">${t("action.close")}</button>
+      </div>`;
+    showModal(html, { xwide: true });
+  }
+
+  async function refreshLimitedKeysModal() {
+    const data = await api("/admin/limits/limited");
+    limitedKeysCache = data.keys || [];
+    renderLimitedKeysModal();
+  }
+  window._openLimitedKeysModal = async () => {
+    showModal('<div style="text-align:center;padding:40px">' + t("common.loading") + "</div>", { xwide: true });
+    try {
+      await refreshLimitedKeysModal();
+    } catch (err) {
+      showModal(
+        '<div style="padding:20px;color:var(--danger)">' + esc(err.message || String(err)) + '</div>' +
+        '<div class="modal-actions"><button class="btn-secondary btn-inline" onclick="hideModal()">' + t("action.close") + "</button></div>",
+        { xwide: true }
+      );
+    }
+  };
+  window._resetLimitedKey = async (hash) => {
+    try {
+      await api(`/admin/limits/reset/${encodeURIComponent(hash)}`, { method: "POST" });
+      await refreshLimitedKeysModal();
+      loadKeys();
+    } catch (err) {
+      alert(t("common.error_prefix", { message: err.message || String(err) }));
+    }
+  };
+  window._resetAllLimitedKeys = async () => {
+    if (!confirm(t("keys.limited_modal.confirm_reset_all"))) return;
+    try {
+      await api("/admin/limits/reset-limited", { method: "POST" });
+      await refreshLimitedKeysModal();
+      loadKeys();
+    } catch (err) {
+      alert(t("common.error_prefix", { message: err.message || String(err) }));
+    }
   };
   window._deleteKey = async (hash, alias) => {
     try {

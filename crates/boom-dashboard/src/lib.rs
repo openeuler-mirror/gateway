@@ -277,6 +277,14 @@ pub fn build_router<S: Clone + Send + Sync + 'static>(state: DashboardState) -> 
             "/dashboard/api/admin/limits/reset",
             post(handlers_admin::reset_limits_all),
         )
+        .route(
+            "/dashboard/api/admin/limits/limited",
+            get(handlers_admin::get_limited_keys),
+        )
+        .route(
+            "/dashboard/api/admin/limits/reset-limited",
+            post(handlers_admin::reset_limited_keys),
+        )
         // Admin — Teams (POST only; listing is via quota_overview).
         .route(
             "/dashboard/api/admin/teams",

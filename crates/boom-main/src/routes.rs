@@ -427,81 +427,28 @@ fn effective_key_limits(
     identity: &AuthIdentity,
     cfg: &boom_limiter::RateLimitFallback,
 ) -> (Option<u64>, Option<u64>) {
-    if !cfg.enabled {
-        return (
-            identity.rpm_limit.filter(|v| *v > 0),
-            identity.tpm_limit.filter(|v| *v > 0),
-        );
-    }
-    let rpm = identity
-        .rpm_limit
-        .or(Some(cfg.default_rpm))
-        .filter(|v| *v > 0);
-    let tpm = identity.tpm_limit.or(cfg.default_tpm).filter(|v| *v > 0);
-    (rpm, tpm)
+    cfg.effective_rpm_tpm(identity.rpm_limit, identity.tpm_limit)
 }
 
 /// Materialize the fallback `window_limits` list. Empty when the fallback
 /// switch is off — operator explicitly opted out, so the section's custom
 /// windows must not constrain traffic either.
 fn effective_window_limits(
-    raw: &[Vec<u64>],
+    _raw: &[Vec<u64>],
     cfg: &boom_limiter::RateLimitFallback,
 ) -> Vec<boom_core::types::WindowLimit> {
-    if !cfg.enabled {
-        return Vec::new();
-    }
-    raw.iter()
-        .filter_map(|w| {
-            if w.len() >= 2 {
-                Some(boom_core::types::WindowLimit {
-                    counts: Some(w[0]),
-                    tokens: None,
-                    costs: None,
-                    window_secs: w[1],
-                })
-            } else {
-                None
-            }
-        })
-        .collect()
+    cfg.effective_window_limits()
 }
 
 /// Fold rpm/tpm shorthand into the 60s slot of an existing window list.
-///
-/// Rules:
-/// - If a 60s counts window already exists (from explicit `window_limits`),
-///   leave its `counts` alone (user config wins over shorthand) but attach
-///   `tpm` to its `tokens` dimension when unset — so a single window admits
-///   both caps instead of spawning a parallel 60s window.
-/// - Otherwise push a new 60s window carrying whichever of rpm/tpm is set.
-/// - No-op when both are None.
+/// Shared with dashboard display via boom-limiter so the legacy window list
+/// has a single source of truth.
 fn fold_rpm_tpm_into_60s(
     windows: &mut Vec<boom_core::types::WindowLimit>,
     rpm: Option<u64>,
     tpm: Option<u64>,
 ) {
-    if rpm.is_none() && tpm.is_none() {
-        return;
-    }
-    let has_60s_counts = windows
-        .iter()
-        .any(|w| w.window_secs == 60 && w.counts.is_some());
-    if !has_60s_counts {
-        windows.push(boom_core::types::WindowLimit {
-            counts: rpm,
-            tokens: tpm,
-            costs: None,
-            window_secs: 60,
-        });
-    } else if tpm.is_some() {
-        if let Some(slot) = windows
-            .iter_mut()
-            .find(|w| w.window_secs == 60 && w.counts.is_some() && w.tokens.is_none())
-        {
-            slot.tokens = tpm;
-        }
-    }
+    boom_limiter::fold_rpm_tpm_into_60s(windows, rpm, tpm);
 }
 
 // ═══════════════════════════════════════════════════════════

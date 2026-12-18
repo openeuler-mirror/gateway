@@ -1856,6 +1856,111 @@ pub async fn peek_plan_windows_db(
     Ok(out)
 }
 
+/// Batched team-plan window read (`__team__{tid}:__plan__:{secs}` current
+/// generations) for many teams — one `LIKE ANY` query, non-expired rows only.
+/// Rows are attributed to their team id (team ids cannot contain
+/// `:__plan__:`).
+pub async fn peek_team_plan_windows_db(
+    pool: &boom_db::DbPool,
+    team_ids: &[String],
+) -> Result<HashMap<String, Vec<WindowUsage>>, DbError> {
+    if team_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let now = now_epoch_secs();
+    let patterns: Vec<String> = team_ids
+        .iter()
+        .map(|t| format!("__team__{}:__plan__:%", t))
+        .collect();
+    let rows = qa::<(String, i64, Option<i64>, Option<i64>, i64, i64)>(
+        r#"SELECT cache_key, count, tokens, costs_micros, window_start, window_secs
+           FROM boom_rate_limit_state
+           WHERE cache_key LIKE ANY($1)
+             AND window_start + window_secs > EXTRACT(EPOCH FROM NOW())::BIGINT"#,
+    )
+    .bind(&patterns)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out: HashMap<String, Vec<WindowUsage>> = HashMap::new();
+    for (cache_key, counts, tokens, costs_micros, window_start, window_secs) in rows {
+        let Some((owner, _)) = cache_key.split_once(":__plan__:") else {
+            continue;
+        };
+        let Some(team_id) = owner.strip_prefix("__team__") else {
+            continue;
+        };
+        out.entry(team_id.to_string()).or_default().push(WindowUsage {
+            cache_key,
+            counts: counts.max(0) as u64,
+            tokens: tokens.unwrap_or(0).max(0) as u64,
+            costs_micros: costs_micros.unwrap_or(0).max(0) as u64,
+            window_secs: window_secs.max(0) as u64,
+            elapsed_secs: now.saturating_sub(window_start.max(0) as u64),
+        });
+    }
+    Ok(out)
+}
+
+/// One legacy per-model window row (`{key_hash}:{model}:{window_secs}`).
+#[derive(Debug, Clone, Serialize)]
+pub struct LegacyWindowUsage {
+    pub model: String,
+    pub counts: u64,
+    pub tokens: u64,
+    pub costs_micros: u64,
+    pub window_secs: u64,
+    pub elapsed_secs: u64,
+}
+
+/// Batched legacy per-model window read for many keys — non-expired
+/// `{key_hash}:{model}:{window_secs}` rows, excluding the `__plan__` namespace
+/// (served by [`peek_plan_windows_db`]). Key hashes are hex (no colon), so the
+/// first `:` separates the owner and the last `:` separates window_secs.
+pub async fn peek_legacy_windows_db(
+    pool: &boom_db::DbPool,
+    key_hashes: &[String],
+) -> Result<HashMap<String, Vec<LegacyWindowUsage>>, DbError> {
+    if key_hashes.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let now = now_epoch_secs();
+    let patterns: Vec<String> = key_hashes.iter().map(|h| format!("{}:%", h)).collect();
+    let rows = qa::<(String, i64, Option<i64>, Option<i64>, i64, i64)>(
+        r#"SELECT cache_key, count, tokens, costs_micros, window_start, window_secs
+           FROM boom_rate_limit_state
+           WHERE cache_key LIKE ANY($1)
+             AND window_start + window_secs > EXTRACT(EPOCH FROM NOW())::BIGINT"#,
+    )
+    .bind(&patterns)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out: HashMap<String, Vec<LegacyWindowUsage>> = HashMap::new();
+    for (cache_key, counts, tokens, costs_micros, window_start, window_secs) in rows {
+        let Some((owner, rest)) = cache_key.split_once(':') else {
+            continue;
+        };
+        let Some((model, _)) = rest.rsplit_once(':') else {
+            continue;
+        };
+        if model == "__plan__" {
+            continue;
+        }
+        out.entry(owner.to_string())
+            .or_default()
+            .push(LegacyWindowUsage {
+                model: model.to_string(),
+                counts: counts.max(0) as u64,
+                tokens: tokens.unwrap_or(0).max(0) as u64,
+                costs_micros: costs_micros.unwrap_or(0).max(0) as u64,
+                window_secs: window_secs.max(0) as u64,
+                elapsed_secs: now.saturating_sub(window_start.max(0) as u64),
+            });
+    }
+    Ok(out)
+}
+
 // ═══════════════════════════════════════════════════════════
 // Reset operations (DB-backed, cascade-aware)
 // ═══════════════════════════════════════════════════════════
@@ -2026,6 +2131,40 @@ impl SlidingWindowLimiter {
         )
         .await;
         Ok((deleted, local))
+    }
+
+    /// Cluster-wide admin window reset for a batch of keys plus optional
+    /// team-plan namespaces (`__team__{tid}:__plan__:*`). Deletes the shared
+    /// DB rows, clears local memory, bumps `CATEGORY_WINDOW_RESET` once.
+    /// Cumulative metering is deliberately untouched.
+    pub async fn reset_windows_for_keys_db(
+        &self,
+        pool: &boom_db::DbPool,
+        key_hashes: &[String],
+        team_ids: &[String],
+    ) -> Result<(u64, usize), DbError> {
+        let mut patterns: Vec<String> = key_hashes.iter().map(|h| format!("{}:%", h)).collect();
+        patterns.extend(team_ids.iter().map(|t| format!("__team__{}:__plan__:%", t)));
+        if patterns.is_empty() {
+            return Ok((0, 0));
+        }
+        let res = q(r#"DELETE FROM boom_rate_limit_state WHERE cache_key LIKE ANY($1)"#)
+            .bind(&patterns)
+            .execute(pool)
+            .await?;
+        let mut local = 0usize;
+        for kh in key_hashes {
+            local += self.clear_for_key(kh);
+        }
+        for tid in team_ids {
+            local += self.clear_for_key(&format!("__team__{}", tid));
+        }
+        boom_state::revision::bump_best_effort(
+            pool,
+            boom_state::revision::CATEGORY_WINDOW_RESET,
+        )
+        .await;
+        Ok((res.rows_affected(), local))
     }
 
     /// Cluster-wide admin window reset for every key. Returns (DB rows

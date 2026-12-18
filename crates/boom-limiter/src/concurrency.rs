@@ -325,6 +325,95 @@ impl Default for RateLimitFallback {
     }
 }
 
+impl RateLimitFallback {
+    /// Effective legacy `(rpm, tpm)` for a key's own columns. Shared by the
+    /// request path and dashboard display so both derive identical limits.
+    pub fn effective_rpm_tpm(
+        &self,
+        rpm_limit: Option<u64>,
+        tpm_limit: Option<u64>,
+    ) -> (Option<u64>, Option<u64>) {
+        if !self.enabled {
+            return (rpm_limit.filter(|v| *v > 0), tpm_limit.filter(|v| *v > 0));
+        }
+        let rpm = rpm_limit.or(Some(self.default_rpm)).filter(|v| *v > 0);
+        let tpm = tpm_limit.or(self.default_tpm).filter(|v| *v > 0);
+        (rpm, tpm)
+    }
+
+    /// Materialize the fallback `window_limits` list. Empty when the fallback
+    /// switch is off — operator opted out, so custom windows are inert.
+    pub fn effective_window_limits(&self) -> Vec<WindowLimit> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.window_limits
+            .iter()
+            .filter_map(|w| {
+                if w.len() >= 2 {
+                    Some(WindowLimit {
+                        counts: Some(w[0]),
+                        tokens: None,
+                        costs: None,
+                        window_secs: w[1],
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Complete legacy window list for a plan-less key: fallback windows plus
+    /// the key's rpm/tpm shorthand folded into the 60s slot. Exact list the
+    /// request path charges for legacy (no-plan / team-only) keys.
+    pub fn legacy_windows(
+        &self,
+        rpm_limit: Option<u64>,
+        tpm_limit: Option<u64>,
+    ) -> Vec<WindowLimit> {
+        let mut windows = self.effective_window_limits();
+        let (rpm, tpm) = self.effective_rpm_tpm(rpm_limit, tpm_limit);
+        fold_rpm_tpm_into_60s(&mut windows, rpm, tpm);
+        windows
+    }
+}
+
+/// Fold rpm/tpm shorthand into the 60s slot of an existing window list.
+///
+/// Rules:
+/// - If a 60s counts window already exists, leave its `counts` alone (explicit
+///   config wins) but attach `tpm` to its `tokens` dimension when unset.
+/// - Otherwise push a new 60s window carrying whichever of rpm/tpm is set.
+/// - No-op when both are None.
+pub fn fold_rpm_tpm_into_60s(
+    windows: &mut Vec<WindowLimit>,
+    rpm: Option<u64>,
+    tpm: Option<u64>,
+) {
+    if rpm.is_none() && tpm.is_none() {
+        return;
+    }
+    let has_60s_counts = windows
+        .iter()
+        .any(|w| w.window_secs == 60 && w.counts.is_some());
+    if !has_60s_counts {
+        windows.push(WindowLimit {
+            counts: rpm,
+            tokens: tpm,
+            costs: None,
+            window_secs: 60,
+        });
+    } else if tpm.is_some() {
+        if let Some(slot) = windows
+            .iter_mut()
+            .find(|w| w.window_secs == 60 && w.counts.is_some() && w.tokens.is_none())
+        {
+            slot.tokens = tpm;
+        }
+    }
+}
+
 /// In-memory store for rate limit plans and key/team assignments.
 /// Survives config reloads.
 #[derive(Debug)]
