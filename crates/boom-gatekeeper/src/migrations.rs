@@ -27,6 +27,14 @@ pub fn block_rule_ddl(dialect: boom_db::Dialect) -> &'static str {
     source     VARCHAR(64) NOT NULL DEFAULT 'db',
     updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 )"#,
+        boom_db::Dialect::Sqlite => r#"CREATE TABLE IF NOT EXISTS boom_client_block_rule (
+    rule_name  TEXT PRIMARY KEY,
+    enabled    BOOLEAN NOT NULL DEFAULT true,
+    conditions TEXT NOT NULL,
+    action     TEXT NOT NULL,
+    source     TEXT NOT NULL DEFAULT 'db',
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+)"#,
     }
 }
 
@@ -46,6 +54,11 @@ pub fn blocklist_state_ddl(dialect: boom_db::Dialect) -> &'static str {
     id         INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     enabled    BOOLEAN NOT NULL DEFAULT false,
     updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+)"#,
+        boom_db::Dialect::Sqlite => r#"CREATE TABLE IF NOT EXISTS boom_client_blocklist_state (
+    id         INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    enabled    BOOLEAN NOT NULL DEFAULT false,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
 )"#,
     }
 }

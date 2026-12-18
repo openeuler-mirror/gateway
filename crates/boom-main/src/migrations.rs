@@ -353,6 +353,13 @@ pub async fn ensure_config_meta_table(pool: &DbPool) -> Result<(), DbError> {
         updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
     )"#
         }
+        Dialect::Sqlite => {
+            r#"CREATE TABLE IF NOT EXISTS boom_config_meta (
+        key        TEXT PRIMARY KEY,
+        value      TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+    )"#
+        }
     };
     q(sql).execute(pool).await?;
     Ok(())

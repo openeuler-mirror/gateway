@@ -68,6 +68,35 @@ CREATE TABLE IF NOT EXISTS boom_response_item (
         FOREIGN KEY (response_id) REFERENCES boom_response (id) ON DELETE CASCADE
 );
 "#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_response (
+    id                   TEXT PRIMARY KEY,
+    previous_response_id TEXT,
+    key_hash             TEXT NOT NULL,
+    model                TEXT NOT NULL,
+    instructions         TEXT,
+    tools_json           TEXT,
+    history_item_ids     TEXT NOT NULL,
+    status               TEXT NOT NULL,
+    response_json        TEXT NOT NULL,
+    created_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')),
+    expires_at           TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_boom_response_expires ON boom_response (expires_at);
+CREATE INDEX IF NOT EXISTS idx_boom_response_key_hash ON boom_response (key_hash);
+
+CREATE TABLE IF NOT EXISTS boom_response_item (
+    id          TEXT NOT NULL,
+    response_id TEXT NOT NULL REFERENCES boom_response(id) ON DELETE CASCADE,
+    seq         INTEGER NOT NULL,
+    data        TEXT NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')),
+    PRIMARY KEY (response_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_boom_response_item_resp ON boom_response_item (response_id, seq);
+"#,
     }
 }
 
@@ -85,6 +114,7 @@ pub async fn run(pool: &boom_db::DbPool) -> Result<(), boom_db::DbError> {
 async fn run_on_conn(conn: &mut DbConnection) -> Result<(), DbError> {
     match conn.dialect() {
         Dialect::Pg => run_ddl(conn, response_store_ddl(Dialect::Pg)).await,
+        Dialect::Sqlite => run_ddl(conn, response_store_ddl(Dialect::Sqlite)).await,
         Dialect::MySql => {
             run_ddl(conn, response_store_ddl(Dialect::MySql)).await?;
             let indexes: &[(&str, &str, &str)] = &[

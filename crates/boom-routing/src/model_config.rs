@@ -67,6 +67,16 @@ CREATE TABLE IF NOT EXISTS boom_model_config (
     updated_at        DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 )
 "#,
+        Dialect::Sqlite => r#"
+CREATE TABLE IF NOT EXISTS boom_model_config (
+    model_name        TEXT PRIMARY KEY,
+    visibility        TEXT NOT NULL DEFAULT 'normal',
+    allowed_teams     TEXT,
+    quota_count_ratio BIGINT,
+    cost_template     TEXT,
+    updated_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+)
+"#,
     }
 }
 

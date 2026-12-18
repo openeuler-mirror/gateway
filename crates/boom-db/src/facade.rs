@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use sqlx::mysql::{MySql, MySqlArguments, MySqlPool, MySqlQueryResult, MySqlRow};
 use sqlx::postgres::{PgArguments, PgQueryResult, PgRow, Postgres};
+use sqlx::sqlite::{Sqlite, SqliteArguments, SqlitePool, SqliteQueryResult, SqliteRow};
 use sqlx::{Arguments, Encode, FromRow, Type};
 
 use crate::args::{BiArgCapture, LazyArg};
@@ -37,11 +38,14 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// 双后端行映射 bound。`#[derive(FromRow)]` 是行泛型的（`R: Row`），
-/// 业务结构体对两个后端同时满足，无需任何额外实现。
-pub trait BiFromRow: for<'r> FromRow<'r, PgRow> + for<'r> FromRow<'r, MySqlRow> {}
+/// 多后端行映射 bound。`#[derive(FromRow)]` 是行泛型的（`R: Row`），
+/// 业务结构体对 PG / MySQL / SQLite 同时满足，无需任何额外实现。
+pub trait BiFromRow:
+    for<'r> FromRow<'r, PgRow> + for<'r> FromRow<'r, MySqlRow> + for<'r> FromRow<'r, SqliteRow>
+{
+}
 impl<T> BiFromRow for T where
-    T: for<'r> FromRow<'r, PgRow> + for<'r> FromRow<'r, MySqlRow>
+    T: for<'r> FromRow<'r, PgRow> + for<'r> FromRow<'r, MySqlRow> + for<'r> FromRow<'r, SqliteRow>
 {
 }
 
@@ -57,6 +61,7 @@ pub enum Db {
         /// 收紧后、事务终结时恢复的目标值。
         stmt_timeout_ms: u32,
     },
+    Sqlite(SqlitePool),
 }
 
 impl Db {
@@ -64,7 +69,9 @@ impl Db {
     pub fn pg(&self) -> &sqlx::PgPool {
         match self {
             Db::Pg(pool) => pool,
-            Db::GaussM(_) | Db::MySql { .. } => panic!("pg() called on a MySql-backed Db"),
+            Db::GaussM(_) | Db::MySql { .. } | Db::Sqlite(_) => {
+                panic!("pg() called on a non-PG Db")
+            }
         }
     }
 
@@ -72,6 +79,7 @@ impl Db {
         match self {
             Db::Pg(_) => Dialect::Pg,
             Db::GaussM(_) | Db::MySql { .. } => Dialect::MySql,
+            Db::Sqlite(_) => Dialect::Sqlite,
         }
     }
 
@@ -85,6 +93,7 @@ impl Db {
                 tx: pool.begin().await?,
                 restore_ms: None,
             }),
+            Db::Sqlite(pool) => Ok(DbTransaction::Sqlite(pool.begin().await?)),
         }
     }
 
@@ -93,6 +102,7 @@ impl Db {
         match self {
             Db::Pg(pool) => pool.close().await,
             Db::GaussM(pool) | Db::MySql { pool, .. } => pool.close().await,
+            Db::Sqlite(pool) => pool.close().await,
         }
     }
 
@@ -103,17 +113,19 @@ impl Db {
             Db::Pg(pool) => Ok(DbConnection::Pg(pool.acquire().await?)),
             Db::GaussM(pool) => Ok(DbConnection::GaussM(pool.acquire().await?)),
             Db::MySql { pool, .. } => Ok(DbConnection::MySql(pool.acquire().await?)),
+            Db::Sqlite(pool) => Ok(DbConnection::Sqlite(pool.acquire().await?)),
         }
     }
 }
 
-/// 池化连接（双 arm）。迁移连接（`prepare_migration_conn`）与
+/// 池化连接（多 arm）。迁移连接（`prepare_migration_conn`）与
 /// `Db::acquire` 返回本类型。
 #[derive(Debug)]
 pub enum DbConnection {
     Pg(sqlx::pool::PoolConnection<Postgres>),
     GaussM(sqlx::pool::PoolConnection<MySql>),
     MySql(sqlx::pool::PoolConnection<MySql>),
+    Sqlite(sqlx::pool::PoolConnection<Sqlite>),
 }
 
 impl DbConnection {
@@ -121,11 +133,12 @@ impl DbConnection {
         match self {
             DbConnection::Pg(_) => Dialect::Pg,
             DbConnection::GaussM(_) | DbConnection::MySql(_) => Dialect::MySql,
+            DbConnection::Sqlite(_) => Dialect::Sqlite,
         }
     }
 }
 
-/// 事务（双 arm）。
+/// 事务（多 arm）。
 ///
 /// MySql arm 的 `restore_ms`：`begin_with_timeout` 用 `SET SESSION`
 /// 收紧语句超时（MySQL 无事务级等价物），commit/rollback 时恢复池
@@ -140,6 +153,7 @@ pub enum DbTransaction<'c> {
         tx: sqlx::Transaction<'c, MySql>,
         restore_ms: Option<u32>,
     },
+    Sqlite(sqlx::Transaction<'c, Sqlite>),
 }
 
 impl DbTransaction<'_> {
@@ -155,6 +169,7 @@ impl DbTransaction<'_> {
                 }
                 tx.commit().await
             }
+            DbTransaction::Sqlite(tx) => tx.commit().await,
         }
     }
 
@@ -170,15 +185,17 @@ impl DbTransaction<'_> {
                 }
                 tx.rollback().await
             }
+            DbTransaction::Sqlite(tx) => tx.rollback().await,
         }
     }
 }
 
-/// 执行结果（双 arm）。业务侧只用 `rows_affected`。
+/// 执行结果（多 arm）。业务侧只用 `rows_affected`。
 #[derive(Debug)]
 pub enum DbQueryResult {
     Pg(PgQueryResult),
     MySql(MySqlQueryResult),
+    Sqlite(SqliteQueryResult),
 }
 
 impl DbQueryResult {
@@ -186,6 +203,7 @@ impl DbQueryResult {
         match self {
             DbQueryResult::Pg(r) => r.rows_affected(),
             DbQueryResult::MySql(r) => r.rows_affected(),
+            DbQueryResult::Sqlite(r) => r.rows_affected(),
         }
     }
 }
@@ -265,6 +283,12 @@ impl BiExec for &Db {
                     let text = crate::gauss_m::render(sql, &args.erased)?;
                     Ok(DbQueryResult::MySql(sqlx::Executor::execute(&*c, text.as_str()).await?))
                 }
+                Db::Sqlite(pool) => {
+                    let (ssql, sargs) = dialect::sqlite_render(sql, args.mysql_erased()?)?;
+                    Ok(DbQueryResult::Sqlite(
+                        sqlx::query_with(&ssql, sargs).execute(pool).await?,
+                    ))
+                }
             }
         })
     }
@@ -293,6 +317,14 @@ impl BiExec for &Db {
                 Db::GaussM(c) => {
                     let text = crate::gauss_m::render(sql, &args.erased)?;
                     sqlx::Executor::fetch_all(&*c, text.as_str()).await?.iter().map(T::from_row).collect()
+                }
+                Db::Sqlite(pool) => {
+                    let (ssql, sargs) = dialect::sqlite_render(sql, args.mysql_erased()?)?;
+                    Ok(
+                        sqlx::query_as_with::<Sqlite, T, SqliteArguments<'_>>(&ssql, sargs)
+                            .fetch_all(pool)
+                            .await?,
+                    )
                 }
             }
         })
@@ -323,6 +355,12 @@ impl BiExec for &Db {
                     let text = crate::gauss_m::render(sql, &args.erased)?;
                     T::from_row(&sqlx::Executor::fetch_one(&*c, text.as_str()).await?)
                 }
+                Db::Sqlite(pool) => {
+                    let (ssql, sargs) = dialect::sqlite_render(sql, args.mysql_erased()?)?;
+                    sqlx::query_as_with::<Sqlite, T, SqliteArguments<'_>>(&ssql, sargs)
+                        .fetch_one(pool)
+                        .await
+                }
             }
         })
     }
@@ -351,6 +389,12 @@ impl BiExec for &Db {
                 Db::GaussM(c) => {
                     let text = crate::gauss_m::render(sql, &args.erased)?;
                     sqlx::Executor::fetch_optional(&*c, text.as_str()).await?.as_ref().map(T::from_row).transpose()
+                }
+                Db::Sqlite(pool) => {
+                    let (ssql, sargs) = dialect::sqlite_render(sql, args.mysql_erased()?)?;
+                    sqlx::query_as_with::<Sqlite, T, SqliteArguments<'_>>(&ssql, sargs)
+                        .fetch_optional(pool)
+                        .await
                 }
             }
         })
@@ -385,6 +429,12 @@ impl BiExec for DbConnection {
                     let text = crate::gauss_m::render(sql, &args.erased)?;
                     Ok(DbQueryResult::MySql(sqlx::Executor::execute(&mut **c, text.as_str()).await?))
                 }
+                DbConnection::Sqlite(c) => {
+                    let (ssql, sargs) = dialect::sqlite_render(sql, args.mysql_erased()?)?;
+                    Ok(DbQueryResult::Sqlite(
+                        sqlx::query_with(&ssql, sargs).execute(&mut **c).await?,
+                    ))
+                }
             }
         })
     }
@@ -413,6 +463,12 @@ impl BiExec for DbConnection {
                 DbConnection::GaussM(c) => {
                     let text = crate::gauss_m::render(sql, &args.erased)?;
                     sqlx::Executor::fetch_all(&mut **c, text.as_str()).await?.iter().map(T::from_row).collect()
+                }
+                DbConnection::Sqlite(c) => {
+                    let (ssql, sargs) = dialect::sqlite_render(sql, args.mysql_erased()?)?;
+                    sqlx::query_as_with::<Sqlite, T, SqliteArguments<'_>>(&ssql, sargs)
+                        .fetch_all(&mut **c)
+                        .await
                 }
             }
         })
@@ -443,6 +499,12 @@ impl BiExec for DbConnection {
                     let text = crate::gauss_m::render(sql, &args.erased)?;
                     T::from_row(&sqlx::Executor::fetch_one(&mut **c, text.as_str()).await?)
                 }
+                DbConnection::Sqlite(c) => {
+                    let (ssql, sargs) = dialect::sqlite_render(sql, args.mysql_erased()?)?;
+                    sqlx::query_as_with::<Sqlite, T, SqliteArguments<'_>>(&ssql, sargs)
+                        .fetch_one(&mut **c)
+                        .await
+                }
             }
         })
     }
@@ -472,6 +534,12 @@ impl BiExec for DbConnection {
                     let text = crate::gauss_m::render(sql, &args.erased)?;
                     sqlx::Executor::fetch_optional(&mut **c, text.as_str()).await?.as_ref().map(T::from_row).transpose()
                 }
+                DbConnection::Sqlite(c) => {
+                    let (ssql, sargs) = dialect::sqlite_render(sql, args.mysql_erased()?)?;
+                    sqlx::query_as_with::<Sqlite, T, SqliteArguments<'_>>(&ssql, sargs)
+                        .fetch_optional(&mut **c)
+                        .await
+                }
             }
         })
     }
@@ -483,6 +551,7 @@ impl<'c> BiExec for DbTransaction<'c> {
         match self {
             DbTransaction::Pg(_) => Dialect::Pg,
             DbTransaction::GaussM(_) | DbTransaction::MySql { .. } => Dialect::MySql,
+            DbTransaction::Sqlite(_) => Dialect::Sqlite,
         }
     }
 
@@ -507,6 +576,12 @@ impl<'c> BiExec for DbTransaction<'c> {
                 DbTransaction::GaussM(c) => {
                     let text = crate::gauss_m::render(sql, &args.erased)?;
                     Ok(DbQueryResult::MySql(sqlx::Executor::execute(&mut *c.conn, text.as_str()).await?))
+                }
+                DbTransaction::Sqlite(tx) => {
+                    let (ssql, sargs) = dialect::sqlite_render(sql, args.mysql_erased()?)?;
+                    Ok(DbQueryResult::Sqlite(
+                        sqlx::query_with(&ssql, sargs).execute(&mut **tx).await?,
+                    ))
                 }
             }
         })
@@ -537,6 +612,12 @@ impl<'c> BiExec for DbTransaction<'c> {
                     let text = crate::gauss_m::render(sql, &args.erased)?;
                     sqlx::Executor::fetch_all(&mut *c.conn, text.as_str()).await?.iter().map(T::from_row).collect()
                 }
+                DbTransaction::Sqlite(tx) => {
+                    let (ssql, sargs) = dialect::sqlite_render(sql, args.mysql_erased()?)?;
+                    sqlx::query_as_with::<Sqlite, T, SqliteArguments<'_>>(&ssql, sargs)
+                        .fetch_all(&mut **tx)
+                        .await
+                }
             }
         })
     }
@@ -566,6 +647,12 @@ impl<'c> BiExec for DbTransaction<'c> {
                     let text = crate::gauss_m::render(sql, &args.erased)?;
                     T::from_row(&sqlx::Executor::fetch_one(&mut *c.conn, text.as_str()).await?)
                 }
+                DbTransaction::Sqlite(tx) => {
+                    let (ssql, sargs) = dialect::sqlite_render(sql, args.mysql_erased()?)?;
+                    sqlx::query_as_with::<Sqlite, T, SqliteArguments<'_>>(&ssql, sargs)
+                        .fetch_one(&mut **tx)
+                        .await
+                }
             }
         })
     }
@@ -594,6 +681,12 @@ impl<'c> BiExec for DbTransaction<'c> {
                 DbTransaction::GaussM(c) => {
                     let text = crate::gauss_m::render(sql, &args.erased)?;
                     sqlx::Executor::fetch_optional(&mut *c.conn, text.as_str()).await?.as_ref().map(T::from_row).transpose()
+                }
+                DbTransaction::Sqlite(tx) => {
+                    let (ssql, sargs) = dialect::sqlite_render(sql, args.mysql_erased()?)?;
+                    sqlx::query_as_with::<Sqlite, T, SqliteArguments<'_>>(&ssql, sargs)
+                        .fetch_optional(&mut **tx)
+                        .await
                 }
             }
         })
@@ -671,7 +764,7 @@ pub(crate) fn note_connected_dialect(dialect: Dialect) {
                 Ordering::Relaxed,
             );
         }
-        Dialect::MySql => {
+        Dialect::MySql | Dialect::Sqlite => {
             ARG_CAPTURE_MODE.store(CAPTURE_MYSQL_ACTIVE, Ordering::Relaxed);
         }
     }

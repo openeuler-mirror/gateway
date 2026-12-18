@@ -311,8 +311,8 @@ fn deployment_insert_sql(source_literal: &'static str, dialect: Dialect) -> Stri
                 src = source_literal,
             )
         }
-        // MySQL：id 列显式在最前（$1），业务列顺延 $2..$29。
-        Dialect::MySql => {
+        // MySQL / SQLite：id 列显式在最前（$1），业务列顺延 $2..$29。
+        Dialect::MySql | Dialect::Sqlite => {
             let placeholders = (2..=DEPLOYMENT_CORE_COLUMNS.len() + 1)
                 .map(|i| format!("${}", i))
                 .collect::<Vec<_>>()
@@ -1012,7 +1012,7 @@ impl DeploymentStore {
             // MySql arm 的 INSERT 以 (id, …) 开头——$1 是行主键（客户端
             // 生成 v4；BINARY(16) 非自增，LAST_INSERT_ID 不可用）。
             let mut query = q(insert_sql.as_str());
-            if dialect == Dialect::MySql {
+            if matches!(dialect, Dialect::MySql | Dialect::Sqlite) {
                 query = query.bind(uuid::Uuid::new_v4());
             }
             query
@@ -1225,9 +1225,9 @@ impl DeploymentStore {
                     .await?;
                 Ok(id)
             }
-            Dialect::MySql => {
+            d @ (Dialect::MySql | Dialect::Sqlite) => {
                 let id = uuid::Uuid::new_v4();
-                q(deployment_insert_sql(source, Dialect::MySql))
+                q(deployment_insert_sql(source, d))
                     .bind(id)
                     .bind(&input.model_name)
                     .bind(&input.litellm_model)
@@ -1347,14 +1347,15 @@ impl DeploymentStore {
         id: uuid::Uuid,
         input: &DeploymentInput,
     ) -> Result<Option<String>, DbError> {
-        if conn.dialect() == Dialect::MySql {
-            // MySQL 无 CTE+RETURNING 形状：先 FOR UPDATE 锁行取旧名再
-            // UPDATE（调用方传入事务连接，两步同事务原子——锁保持到
-            // commit；池直连时存在窗口，生产调用点全为事务）。
-            let old: Option<(Option<String>,)> =
-                qa::<(Option<String>,)>(
-                    "SELECT model_name FROM boom_model_deployment WHERE id = $1 FOR UPDATE",
-                )
+        if matches!(conn.dialect(), Dialect::MySql | Dialect::Sqlite) {
+            // MySQL/SQLite 无 CTE+RETURNING 形状：先取旧名再 UPDATE
+            // （SQLite 无 FOR UPDATE 语法，事务写锁本身保证原子性）。
+            let select_sql = if conn.dialect() == Dialect::MySql {
+                "SELECT model_name FROM boom_model_deployment WHERE id = $1 FOR UPDATE"
+            } else {
+                "SELECT model_name FROM boom_model_deployment WHERE id = $1"
+            };
+            let old: Option<(Option<String>,)> = qa::<(Option<String>,)>(select_sql)
                 .bind(id)
                 .fetch_optional(&mut conn)
                 .await?;

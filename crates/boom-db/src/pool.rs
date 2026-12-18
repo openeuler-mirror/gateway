@@ -28,6 +28,8 @@ use crate::facade::Db;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 use sqlx::postgres::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use std::str::FromStr;
 
 /// 双池 profile。
 ///
@@ -122,6 +124,10 @@ async fn connect_profiled(url: &str, profile: PoolProfile) -> Result<Db, sqlx::E
             crate::facade::note_connected_dialect(Dialect::MySql);
             connect_mysql_pool(url, profile).await
         }
+        Ok(Dialect::Sqlite) => {
+            crate::facade::note_connected_dialect(Dialect::Sqlite);
+            connect_sqlite_pool(url, profile).await
+        }
         Err(msg) => Err(sqlx::Error::Configuration(msg.into())),
     }
 }
@@ -161,6 +167,83 @@ async fn connect_mysql_pool(url: &str, profile: PoolProfile) -> Result<Db, sqlx:
         pool,
         stmt_timeout_ms,
     })
+}
+
+/// SQLite 单机嵌入式池：WAL + foreign_keys + busy_timeout，自动创建缺失的父目录与库文件。
+async fn connect_sqlite_pool(url: &str, profile: PoolProfile) -> Result<Db, sqlx::Error> {
+    let trimmed = url.trim();
+    let is_memory = trimmed.eq_ignore_ascii_case("sqlite::memory:")
+        || trimmed.contains("mode=memory");
+
+    if !is_memory {
+        ensure_sqlite_parent_dir(trimmed)?;
+    }
+
+    let mut connect_opts = SqliteConnectOptions::from_str(trimmed)?
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .busy_timeout(std::time::Duration::from_secs(10));
+
+    if !is_memory {
+        connect_opts = connect_opts
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal);
+    }
+
+    let max_conns = if is_memory {
+        1
+    } else {
+        match profile {
+            PoolProfile::Main => 8,
+            PoolProfile::Dashboard => 2,
+            PoolProfile::LogWriter => 1,
+            PoolProfile::LogsQuery => 2,
+        }
+    };
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(max_conns)
+        .acquire_timeout(std::time::Duration::from_secs(profile.acquire_timeout_secs()))
+        .idle_timeout(if is_memory {
+            None
+        } else {
+            Some(std::time::Duration::from_secs(600))
+        })
+        .max_lifetime(if is_memory {
+            None
+        } else {
+            Some(std::time::Duration::from_secs(1800))
+        })
+        .connect_with(connect_opts)
+        .await?;
+
+    Ok(Db::Sqlite(pool))
+}
+
+/// 若 SQLite URL 指向磁盘文件路径，自动创建尚不存在的父目录（单机开箱即用）。
+fn ensure_sqlite_parent_dir(url: &str) -> Result<(), sqlx::Error> {
+    let rest = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("SQLITE://"))
+        .or_else(|| url.strip_prefix("sqlite:"))
+        .or_else(|| url.strip_prefix("SQLITE:"))
+        .unwrap_or(url);
+    let path_part = rest.split('?').next().unwrap_or(rest);
+    if path_part.is_empty() || path_part == ":memory:" || path_part.starts_with("file:") {
+        return Ok(());
+    }
+    let path = std::path::Path::new(path_part);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                sqlx::Error::Configuration(
+                    format!("failed to create sqlite parent directory '{}': {e}", parent.display())
+                        .into(),
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// 给 PG 池构建器挂上 per-connection 超时守卫。

@@ -43,6 +43,12 @@ struct Args {
     #[arg(long)]
     port: Option<u16>,
 
+    /// Standalone single-node SQLite mode: use a local SQLite database file
+    /// (defaults to ./data/boom.db when the flag is given without a path).
+    /// Overrides general_settings.database_url / BOOM_DATABASE_URL.
+    #[arg(long, num_args = 0..=1, default_missing_value = "./data/boom.db", value_name = "PATH")]
+    sqlite: Option<String>,
+
     /// Gracefully stop any running boom-gateway instance before starting.
     /// Probes /health endpoint: if the old process is frozen (no response),
     /// force-kills it immediately instead of waiting for a fixed timeout.
@@ -85,10 +91,22 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
-    let config = match &config_path {
+    let sqlite_url = args.sqlite.as_deref().map(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("sqlite:") {
+            trimmed.to_string()
+        } else {
+            format!("sqlite://{trimmed}")
+        }
+    });
+
+    let mut config = match &config_path {
         Some(p) => boom_config::load_config(p)?,
-        None => boom_config::bootstrap_from_env()?,
+        None => boom_config::bootstrap_from_env_with_db(sqlite_url.as_deref())?,
     };
+    if let Some(url) = sqlite_url {
+        config.general_settings.database_url = Some(url);
+    }
     let worker_count = config.server.workers.max(1);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

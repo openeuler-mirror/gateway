@@ -342,7 +342,8 @@ pub async fn query_anomaly_scan(
     // so the CASE-wrapped hit-rate ratio skips rows without input_tokens.
     // MySQL arm：无 percentile_cont 聚合——ROW_NUMBER 锚点线性插值变体
     // （[`anomaly_center_sql_mysql`]）。
-    let center_sql: std::borrow::Cow<'_, str> = if pool.dialect() == Dialect::MySql {
+    let center_sql: std::borrow::Cow<'_, str> =
+        if matches!(pool.dialect(), Dialect::MySql | Dialect::Sqlite) {
         anomaly_center_sql_mysql().into()
     } else {
         r#"SELECT
@@ -425,7 +426,7 @@ fn anomaly_center_sql_mysql() -> String {
         ("i", "input_tokens", "input_tokens IS NOT NULL", "input"),
         (
             "h",
-            "cached_tokens / input_tokens",
+            "cached_tokens * 1.0 / input_tokens",
             "cached_tokens IS NOT NULL AND input_tokens > 0",
             "hit_rate",
         ),
@@ -461,7 +462,7 @@ fn anomaly_center_sql_mysql() -> String {
 
     let [d, t, w, i, h] = bodies.try_into().expect("exactly 5 metric bodies");
     format!(
-        "WITH {ctes} \
+        "WITH {ctes}, \
          e AS (\
            SELECT AVG(CASE WHEN status_code != 200 THEN 1.0 ELSE 0.0 END) AS err_rate_avg \
            FROM boom_request_log \
