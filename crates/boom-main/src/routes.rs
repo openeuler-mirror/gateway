@@ -1435,8 +1435,11 @@ async fn chat_completions_inner(
             let im = state.router.resolve_model_name(&resolved_model);
             // Policy label via the shared helper (HEAD's c0db6e55 and the
             // upstream PR131 inline mapping are the same fix — keep the
-            // helper; kvc_aware normalizes to "kvc"). Empty prepared card:
-            // the kvc orchestrator fills it when it computes a prefix.
+            // helper; kvc_aware normalizes to "kvc"). Single-candidate /
+            // kvc-off fast path computes no prefix card; keep the cheap
+            // trie gauge (blocks/capacity) for the DFX page without any
+            // prefix work. request_bytes stays None (would need serialisation).
+            let trie_dfx = state.kvc_orchestrator.trie_dfx_snapshot();
             (
                 selection.provider,
                 did,
@@ -1444,8 +1447,8 @@ async fn chat_completions_inner(
                 Some(routing_policy_label(&state.router)),
                 None,
                 None,
-                None,
-                None,
+                trie_dfx.map(|(b, _)| b),
+                trie_dfx.map(|(_, c)| c),
                 None,
                 PreparedPrefix::default(),
             )
@@ -1758,10 +1761,15 @@ async fn chat_completions_inner(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
+        // Single-candidate pools produce no route-time card (zero-cost fast
+        // path); if a retry hop selected over a multi-candidate pool the
+        // card was computed lazily and rides AttemptOk.lazy_prepared.
+        // record_success itself no-ops on an empty card.
+        let prepared_for_record = ok.lazy_prepared.unwrap_or(prepared);
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            prepared,
+            prepared_for_record,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
@@ -2054,10 +2062,15 @@ async fn chat_completions_inner(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
+        // Single-candidate pools produce no route-time card (zero-cost fast
+        // path); if a retry hop selected over a multi-candidate pool the
+        // card was computed lazily and rides AttemptOk.lazy_prepared.
+        // record_success itself no-ops on an empty card.
+        let prepared_for_record = ok.lazy_prepared.unwrap_or(prepared);
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            prepared,
+            prepared_for_record,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
@@ -4775,8 +4788,11 @@ pub async fn messages(
             let im = state.router.resolve_model_name(&resolved_model);
             // Policy label via the shared helper (HEAD's c0db6e55 and the
             // upstream PR131 inline mapping are the same fix — keep the
-            // helper; kvc_aware normalizes to "kvc"). Empty prepared card:
-            // the kvc orchestrator fills it when it computes a prefix.
+            // helper; kvc_aware normalizes to "kvc"). Single-candidate /
+            // kvc-off fast path computes no prefix card; keep the cheap
+            // trie gauge (blocks/capacity) for the DFX page without any
+            // prefix work. request_bytes stays None (would need serialisation).
+            let trie_dfx = state.kvc_orchestrator.trie_dfx_snapshot();
             (
                 selection.provider,
                 did,
@@ -4784,8 +4800,8 @@ pub async fn messages(
                 Some(routing_policy_label(&state.router)),
                 None,
                 None,
-                None,
-                None,
+                trie_dfx.map(|(b, _)| b),
+                trie_dfx.map(|(_, c)| c),
                 None,
                 PreparedPrefix::default(),
             )
@@ -5053,10 +5069,15 @@ pub async fn messages(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
+        // Single-candidate pools produce no route-time card (zero-cost fast
+        // path); if a retry hop selected over a multi-candidate pool the
+        // card was computed lazily and rides AttemptOk.lazy_prepared.
+        // record_success itself no-ops on an empty card.
+        let prepared_for_record = ok.lazy_prepared.unwrap_or(prepared);
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            prepared,
+            prepared_for_record,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
@@ -5312,10 +5333,15 @@ pub async fn messages(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
+        // Single-candidate pools produce no route-time card (zero-cost fast
+        // path); if a retry hop selected over a multi-candidate pool the
+        // card was computed lazily and rides AttemptOk.lazy_prepared.
+        // record_success itself no-ops on an empty card.
+        let prepared_for_record = ok.lazy_prepared.unwrap_or(prepared);
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            prepared,
+            prepared_for_record,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
@@ -6201,8 +6227,11 @@ pub async fn responses(
             let im = state.router.resolve_model_name(&resolved_model);
             // Policy label via the shared helper (HEAD's c0db6e55 and the
             // upstream PR131 inline mapping are the same fix — keep the
-            // helper; kvc_aware normalizes to "kvc"). Empty prepared card:
-            // the kvc orchestrator fills it when it computes a prefix.
+            // helper; kvc_aware normalizes to "kvc"). Single-candidate /
+            // kvc-off fast path computes no prefix card; keep the cheap
+            // trie gauge (blocks/capacity) for the DFX page without any
+            // prefix work. request_bytes stays None (would need serialisation).
+            let trie_dfx = state.kvc_orchestrator.trie_dfx_snapshot();
             (
                 selection.provider,
                 did,
@@ -6210,8 +6239,8 @@ pub async fn responses(
                 Some(routing_policy_label(&state.router)),
                 None,
                 None,
-                None,
-                None,
+                trie_dfx.map(|(b, _)| b),
+                trie_dfx.map(|(_, c)| c),
                 None,
                 PreparedPrefix::default(),
             )
@@ -6540,10 +6569,15 @@ pub async fn responses(
         // reset_request_failure moved INTO attempt (Ok hop → reset).
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
+        // Single-candidate pools produce no route-time card (zero-cost fast
+        // path); if a retry hop selected over a multi-candidate pool the
+        // card was computed lazily and rides AttemptOk.lazy_prepared.
+        // record_success itself no-ops on an empty card.
+        let prepared_for_record = ok.lazy_prepared.unwrap_or(prepared);
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            prepared,
+            prepared_for_record,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
@@ -6814,10 +6848,15 @@ pub async fn responses(
         crate::health_monitor::reset_request_failure(&state, &deployment_id);
         // Trie learning: admission success is the "it fits" proof — record
         // only on the Ok path (Err prefixes must never learn, design §7).
+        // Single-candidate pools produce no route-time card (zero-cost fast
+        // path); if a retry hop selected over a multi-candidate pool the
+        // card was computed lazily and rides AttemptOk.lazy_prepared.
+        // record_success itself no-ops on an empty card.
+        let prepared_for_record = ok.lazy_prepared.unwrap_or(prepared);
         state.kvc_orchestrator.record_success(
             &rollback_serving_model,
             provider.kv_worker_id(),
-            prepared,
+            prepared_for_record,
         );
         // ── Rollback bookkeeping (design §6) — shared single copy. ──
         rb_success_bookkeeping(
