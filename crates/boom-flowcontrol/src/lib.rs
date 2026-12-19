@@ -1,4 +1,4 @@
-use boom_core::DeploymentQueueInfo;
+use boom_core::{DeploymentQueueInfo, QueueSlotSnapshot};
 pub use boom_core::InflightScope;
 use dashmap::DashMap;
 use futures::Stream;
@@ -207,9 +207,10 @@ pub enum UserRequestStage {
 
 /// All state for a single deployment's flow control slot.
 ///
-/// NO separate counters — the queue IS the source of truth.
-/// `dispatched == true` means in-flight; `dispatched == false` means waiting.
-/// This makes counter leaks structurally impossible.
+/// The queue remains the source of truth; `waiting_count` and
+/// `total_context_chars` are maintained exclusively through `SlotInner`'s
+/// mutation primitives (`push_waiting`, `mark_dispatched`, `remove_at`,
+/// `remove_by_id`) so hot-path scheduling reads stay O(1) without counter drift.
 struct SlotInner {
     /// Effective local max concurrent in-flight requests. 0 = unlimited.
     max_inflight: u32,
@@ -220,7 +221,96 @@ struct SlotInner {
     max_context: u64,
     vip_queue: VecDeque<QueuedRequest>,
     normal_queue: VecDeque<QueuedRequest>,
+    /// O(1) count of entries with `dispatched == false` across both queues.
+    waiting_count: u64,
+    /// O(1) sum of `context_chars` across all entries (dispatched + waiting).
+    total_context_chars: u64,
     next_id: u64,
+}
+
+impl SlotInner {
+    fn queue_mut(&mut self, is_vip: bool) -> &mut VecDeque<QueuedRequest> {
+        if is_vip {
+            &mut self.vip_queue
+        } else {
+            &mut self.normal_queue
+        }
+    }
+
+    fn push_waiting(&mut self, is_vip: bool, req: QueuedRequest) {
+        debug_assert!(!req.dispatched);
+        self.waiting_count += 1;
+        self.total_context_chars = self.total_context_chars.saturating_add(req.context_chars);
+        self.queue_mut(is_vip).push_back(req);
+        self.debug_assert_counters();
+    }
+
+    /// Transition an undispatched entry at `idx` to dispatched and return its
+    /// grant sender. Callers that observe a closed receiver should remove the
+    /// entry via `remove_at`.
+    fn mark_dispatched(
+        &mut self,
+        is_vip: bool,
+        idx: usize,
+    ) -> tokio::sync::oneshot::Sender<()> {
+        let sender = {
+            let entry = &mut self.queue_mut(is_vip)[idx];
+            debug_assert!(!entry.dispatched);
+            entry.dispatched = true;
+            entry.dispatched_at = Some(Instant::now());
+            entry.grant.take().unwrap()
+        };
+        self.waiting_count -= 1;
+        self.debug_assert_counters();
+        sender
+    }
+
+    fn remove_at(&mut self, is_vip: bool, idx: usize) -> QueuedRequest {
+        let removed = self.queue_mut(is_vip).remove(idx).unwrap();
+        if !removed.dispatched {
+            self.waiting_count -= 1;
+        }
+        self.total_context_chars = self
+            .total_context_chars
+            .saturating_sub(removed.context_chars);
+        self.debug_assert_counters();
+        removed
+    }
+
+    fn remove_by_id(&mut self, is_vip: bool, request_id: u64) -> bool {
+        let idx = {
+            let q = if is_vip {
+                &self.vip_queue
+            } else {
+                &self.normal_queue
+            };
+            q.iter().position(|r| r.id == request_id)
+        };
+        if let Some(idx) = idx {
+            self.remove_at(is_vip, idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn debug_assert_counters(&self) {
+        debug_assert_eq!(
+            self.waiting_count,
+            self.vip_queue
+                .iter()
+                .chain(self.normal_queue.iter())
+                .filter(|r| !r.dispatched)
+                .count() as u64
+        );
+        debug_assert_eq!(
+            self.total_context_chars,
+            self.vip_queue
+                .iter()
+                .chain(self.normal_queue.iter())
+                .fold(0u64, |acc, r| acc.saturating_add(r.context_chars))
+        );
+    }
 }
 
 /// A request in the flow control queue.
@@ -268,13 +358,7 @@ impl Drop for AcquireCleanup {
             None => return,
         };
         let mut inner = slot.inner.lock().unwrap();
-        let queue = if self.is_vip {
-            &mut inner.vip_queue
-        } else {
-            &mut inner.normal_queue
-        };
-        if let Some(idx) = queue.iter().position(|r| r.id == self.request_id) {
-            queue.remove(idx);
+        if inner.remove_by_id(self.is_vip, self.request_id) {
             FlowControlSlot::dispatch(&mut inner);
         }
         if let Some(ref kh) = self.key_hash {
@@ -331,41 +415,44 @@ impl FlowControlSlot {
     /// Scan a queue and dispatch the first waiting request that fits.
     /// Also cleans up cancelled requests (grant sender already dropped).
     fn try_dispatch_fitting(inner: &mut SlotInner, used_ctx: u64, vip: bool) -> bool {
-        let queue = if vip {
-            &mut inner.vip_queue
-        } else {
-            &mut inner.normal_queue
-        };
-
         let mut idx = 0;
-        while idx < queue.len() {
-            let req = &queue[idx];
+        loop {
+            let (dispatched, has_grant, context_chars) = {
+                let queue = if vip {
+                    &inner.vip_queue
+                } else {
+                    &inner.normal_queue
+                };
+                if idx >= queue.len() {
+                    break;
+                }
+                let req = &queue[idx];
+                (req.dispatched, req.grant.is_some(), req.context_chars)
+            };
 
-            if req.dispatched {
+            if dispatched {
                 idx += 1;
                 continue;
             }
 
             // Check if grant sender is still alive (client connected).
-            if req.grant.is_none() {
-                queue.remove(idx);
+            if !has_grant {
+                inner.remove_at(vip, idx);
                 continue;
             }
 
             // Context check: skip if current load + this request exceeds budget.
             // Safe to skip because enqueue-time check guarantees context <= max_context,
             // so this request WILL fit when load drops.
-            if inner.max_context > 0 && used_ctx + req.context_chars > inner.max_context {
+            if inner.max_context > 0 && used_ctx + context_chars > inner.max_context {
                 idx += 1;
                 continue;
             }
 
             // Dispatch: mark in-flight and notify waiter.
-            queue[idx].dispatched = true;
-            queue[idx].dispatched_at = Some(Instant::now());
-            let sender = queue[idx].grant.take().unwrap();
+            let sender = inner.mark_dispatched(vip, idx);
             if sender.send(()).is_err() {
-                queue.remove(idx);
+                inner.remove_at(vip, idx);
                 continue;
             }
             return true;
@@ -510,6 +597,8 @@ impl FlowController {
                         max_context: config.max_context,
                         vip_queue: VecDeque::new(),
                         normal_queue: VecDeque::new(),
+                        waiting_count: 0,
+                        total_context_chars: 0,
                         next_id: 0,
                     }),
                 }
@@ -592,11 +681,7 @@ impl FlowController {
                 grant: Some(grant_tx),
             };
 
-            if is_vip {
-                inner.vip_queue.push_back(req);
-            } else {
-                inner.normal_queue.push_back(req);
-            }
+            inner.push_waiting(is_vip, req);
 
             FlowControlSlot::dispatch(&mut inner);
         }
@@ -666,17 +751,23 @@ impl FlowController {
                     match slot {
                         Some(slot) => {
                             let mut inner = slot.inner.lock().unwrap();
-                            let queue = if is_vip {
-                                &mut inner.vip_queue
-                            } else {
-                                &mut inner.normal_queue
+                            let found = {
+                                let queue = if is_vip {
+                                    &inner.vip_queue
+                                } else {
+                                    &inner.normal_queue
+                                };
+                                queue
+                                    .iter()
+                                    .position(|r| r.id == request_id)
+                                    .map(|idx| (idx, queue[idx].dispatched, queue[idx].dispatched_at))
                             };
-                            match queue.iter().position(|r| r.id == request_id) {
-                                Some(idx) => {
-                                    if queue[idx].dispatched {
-                                        (true, queue[idx].dispatched_at)
+                            match found {
+                                Some((idx, dispatched, dispatched_at)) => {
+                                    if dispatched {
+                                        (true, dispatched_at)
                                     } else {
-                                        queue.remove(idx);
+                                        inner.remove_at(is_vip, idx);
                                         (false, None)
                                     }
                                 }
@@ -722,15 +813,7 @@ impl FlowController {
 
     fn total_waiters_for(&self, deployment_id: &str) -> usize {
         match self.slots.get(deployment_id) {
-            Some(slot) => {
-                let inner = slot.inner.lock().unwrap();
-                inner
-                    .vip_queue
-                    .iter()
-                    .chain(inner.normal_queue.iter())
-                    .filter(|r| !r.dispatched)
-                    .count()
-            }
+            Some(slot) => slot.inner.lock().unwrap().waiting_count as usize,
             None => 0,
         }
     }
@@ -743,18 +826,12 @@ impl FlowController {
     }
 
     /// Total waiting requests (normal + VIP) across all deployment slots.
-    /// Zero-allocation alternative to [`Self::get_stats`] for 1 Hz pressure
-    /// sampling (avoids allocating a `Vec<FlowControlStat>` and cloning every
-    /// `deployment_id`).
+    /// Zero-allocation O(1)-per-slot alternative to [`Self::get_stats`] for 1 Hz
+    /// pressure sampling.
     pub fn total_waiting(&self) -> usize {
         self.slots
             .iter()
-            .map(|r| {
-                let inner = r.value().inner.lock().unwrap();
-                let vip_waiting = inner.vip_queue.iter().filter(|e| !e.dispatched).count();
-                let normal_waiting = inner.normal_queue.iter().filter(|e| !e.dispatched).count();
-                vip_waiting + normal_waiting
-            })
+            .map(|r| r.value().inner.lock().unwrap().waiting_count as usize)
             .sum()
     }
 
@@ -971,6 +1048,22 @@ impl DeploymentQueueInfo for FlowController {
             .map(|s| s.inner.lock().unwrap().max_inflight)
             .unwrap_or(0)
     }
+
+    fn slot_snapshot(&self, deployment_id: &str) -> QueueSlotSnapshot {
+        match self.slots.get(deployment_id) {
+            Some(slot) => {
+                let inner = slot.inner.lock().unwrap();
+                QueueSlotSnapshot {
+                    total_load: inner.vip_queue.len() as u64 + inner.normal_queue.len() as u64,
+                    max_inflight: inner.max_inflight,
+                    waiting: Some(inner.waiting_count),
+                    max_context: inner.max_context,
+                    total_context_chars: inner.total_context_chars,
+                }
+            }
+            None => QueueSlotSnapshot::default(),
+        }
+    }
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -1017,13 +1110,7 @@ impl Drop for FlowControlGuard {
     fn drop(&mut self) {
         if let Some(slot) = self.slots.get(&self.deployment_id) {
             let mut inner = slot.inner.lock().unwrap();
-            let queue = if self.is_vip {
-                &mut inner.vip_queue
-            } else {
-                &mut inner.normal_queue
-            };
-            if let Some(idx) = queue.iter().position(|r| r.id == self.request_id) {
-                queue.remove(idx);
+            if inner.remove_by_id(self.is_vip, self.request_id) {
                 FlowControlSlot::dispatch(&mut inner);
             }
         }
@@ -1500,5 +1587,100 @@ mod tests {
         let g1 = w1.await.unwrap().unwrap();
         assert_eq!(fc.total_waiting(), 0);
         drop(g1);
+    }
+
+    #[tokio::test]
+    async fn test_slot_snapshot_o1_counters_across_lifecycle() {
+        let fc = Arc::new(FlowController::new());
+        fc.ensure_slot(
+            "dep-a",
+            &FlowControlConfig {
+                max_inflight: 2,
+                max_context: 100_000,
+                ..Default::default()
+            },
+        );
+
+        // 1. Two dispatched permits (30k + 40k context) → waiting = Some(0).
+        let g1 = fc
+            .acquire("dep-a", 30_000, Duration::from_secs(5), false, None, None, None)
+            .await
+            .unwrap();
+        let g2 = fc
+            .acquire("dep-a", 40_000, Duration::from_secs(5), false, None, None, None)
+            .await
+            .unwrap();
+        let snap = fc.slot_snapshot("dep-a");
+        assert_eq!(snap.total_load, 2);
+        assert_eq!(snap.max_inflight, 2);
+        assert_eq!(snap.waiting, Some(0));
+        assert_eq!(snap.max_context, 100_000);
+        assert_eq!(snap.total_context_chars, 70_000);
+
+        // 2. Dynamic quota shrink (max_inflight 2 -> 1): 2 remain in-flight,
+        //    real waiting MUST stay Some(0) (never fabricated as 1).
+        fc.ensure_slot(
+            "dep-a",
+            &FlowControlConfig {
+                max_inflight: 1,
+                max_context: 100_000,
+                ..Default::default()
+            },
+        );
+        let snap_shrunk = fc.slot_snapshot("dep-a");
+        assert_eq!(snap_shrunk.total_load, 2);
+        assert_eq!(snap_shrunk.max_inflight, 1);
+        assert_eq!(snap_shrunk.waiting, Some(0));
+
+        // 3. Enqueue a waiter that times out and another waiter that gets cancelled.
+        let fc_to = fc.clone();
+        let timeout_task = tokio::spawn(async move {
+            fc_to
+                .acquire(
+                    "dep-a",
+                    10_000,
+                    Duration::from_millis(40),
+                    false,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+        });
+        let fc_cancel = fc.clone();
+        let cancel_task = tokio::spawn(async move {
+            fc_cancel
+                .acquire("dep-a", 20_000, Duration::from_secs(5), true, None, None, None)
+                .await
+        });
+        for _ in 0..50 {
+            if fc.slot_snapshot("dep-a").waiting == Some(2) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let snap_q = fc.slot_snapshot("dep-a");
+        assert_eq!(snap_q.waiting, Some(2));
+        assert_eq!(snap_q.total_context_chars, 100_000);
+
+        // Cancel VIP waiter and wait for normal waiter to time out.
+        cancel_task.abort();
+        let _ = cancel_task.await;
+        let timeout_res = timeout_task.await.unwrap();
+        assert!(matches!(timeout_res, Err(FlowControlError::Timeout { .. })));
+
+        // Both removed cleanly: counters return to exact in-flight state.
+        let snap_after = fc.slot_snapshot("dep-a");
+        assert_eq!(snap_after.total_load, 2);
+        assert_eq!(snap_after.waiting, Some(0));
+        assert_eq!(snap_after.total_context_chars, 70_000);
+
+        // Release both guards → everything drains to 0.
+        drop(g1);
+        drop(g2);
+        let snap_empty = fc.slot_snapshot("dep-a");
+        assert_eq!(snap_empty.total_load, 0);
+        assert_eq!(snap_empty.waiting, Some(0));
+        assert_eq!(snap_empty.total_context_chars, 0);
     }
 }
