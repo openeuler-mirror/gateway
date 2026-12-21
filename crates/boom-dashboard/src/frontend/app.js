@@ -390,15 +390,31 @@
 
   function showLogin() {
     currentUser = null;
+    // Drop every poller along with the session — they'd otherwise keep
+    // firing against a 401-ing API behind the login screen.
+    stopAllPollers();
+    document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
+    document.getElementById("page-login").classList.add("active");
+  }
+
+  // Single teardown point for logout / 401 / failed session check. Keep this
+  // list in sync with every setInterval poller in this file (admin sections,
+  // topbar roster, nav dot, user usage, chat queue).
+  function stopAllPollers() {
     clearUsageRefresh();
     stopTopbarInstancesPoll();
-    // Drop admin-section polls along with the session — they'd otherwise
-    // keep firing against a 401-ing API behind the login screen.
+    stopNavDotPoll();
+    stopAlertsPoll();
+    stopAnalyticsPoll();
+    stopModelPoll();
+    stopConsumptionPoll();
+    stopSchedulePoll();
+    stopInflightPoll();
+    stopStressPoll();
     stopTracePanePoll();
     stopOtlpStatusPoll();
     stopTraceOtlpStatusPoll();
-    document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
-    document.getElementById("page-login").classList.add("active");
+    stopQueuePolling();
   }
 
   function navigateToDashboard(role) {
@@ -2338,6 +2354,13 @@
     if (navDotTimer) return;
     updateAlertNavDot();
     navDotTimer = setInterval(updateAlertNavDot, 30000);
+  }
+
+  function stopNavDotPoll() {
+    if (navDotTimer) {
+      clearInterval(navDotTimer);
+      navDotTimer = null;
+    }
   }
 
   async function fetchAlerts() {
