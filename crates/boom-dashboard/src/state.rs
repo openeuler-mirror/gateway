@@ -244,8 +244,6 @@ pub struct DashboardState {
     /// `dashboard_session_secret` or a random per-process key; see
     /// `resolve_jwt_secret`).
     pub jwt_secret: String,
-    /// Master key for admin login (constant-time comparison).
-    pub master_key: Option<String>,
     /// Login rate-limit state per client IP.
     pub login_attempts: Arc<DashMap<String, LoginAttempt>>,
     /// Debug error store — shared with boom-main for recording upstream errors.
@@ -367,7 +365,6 @@ impl DashboardState {
             instance_id,
             admin_tx,
             jwt_secret,
-            master_key,
             login_attempts: Arc::new(DashMap::new()),
             debug_store,
             prompt_log_query,
@@ -389,6 +386,13 @@ impl DashboardState {
             config_view,
             analytics: Arc::new(boom_audit::AnalyticsHub::new()),
         }
+    }
+
+    /// Current master key for admin login (constant-time comparison) and
+    /// cross-instance peer auth. Reads through `ConfigViewApi` so hot-reload
+    /// rotations are visible without restarting.
+    pub fn master_key(&self) -> Option<String> {
+        self.config_view.master_key()
     }
 
     /// Attach a dedicated DB pool for interactive log queries, isolating them

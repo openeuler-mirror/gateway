@@ -7271,7 +7271,7 @@ async fn proxy_prompt_log_entry(
     let Some(pool) = &state.db_pool else {
         return prompt_log_proxy_error("no DB pool — cannot locate peer instance".into());
     };
-    let Some(master_key) = &state.master_key else {
+    let Some(master_key) = state.master_key() else {
         return prompt_log_proxy_error("master key not configured".into());
     };
     let instances = match boom_state::registry::live_instances(
@@ -7318,7 +7318,7 @@ async fn proxy_prompt_log_entry(
         Ok(c) => c,
         Err(e) => return prompt_log_proxy_error(format!("http client build failed: {e}")),
     };
-    match client.get(url).bearer_auth(master_key).send().await {
+    match client.get(url).bearer_auth(&master_key).send().await {
         Ok(resp) => {
             let status =
                 StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);

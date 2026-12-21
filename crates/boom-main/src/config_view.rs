@@ -55,6 +55,19 @@ impl ConfigViewApi for ConfigView {
         json
     }
 
+    fn master_key(&self) -> Option<String> {
+        // Read from the ArcSwap-backed live config on every call so a
+        // hot-reload master_key rotation is visible to the dashboard without
+        // rebuilding DashboardState.
+        self.state
+            .inner
+            .load()
+            .config
+            .general_settings
+            .master_key
+            .clone()
+    }
+
     fn config_schema_json(&self) -> Value {
         json!({
             "model_deployments": boom_config::manifest::model_deployment_fields(),
