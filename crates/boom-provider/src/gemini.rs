@@ -7,6 +7,18 @@ use futures::stream::StreamExt;
 use reqwest::Client;
 use tokio_stream::wrappers::ReceiverStream;
 
+/// Map Gemini's finishReason to the OpenAI-style finish_reason used by both
+/// the non-streaming and SSE paths. Keep the two paths on one mapping so a
+/// SAFETY/RECITATION stop reports the same content_filter in both.
+fn map_finish_reason(reason: &str) -> String {
+    match reason {
+        "STOP" => "stop".to_string(),
+        "MAX_TOKENS" => "length".to_string(),
+        "SAFETY" | "RECITATION" => "content_filter".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Google Gemini provider.
 ///
 /// Gemini uses a very different API format from OpenAI.
@@ -275,14 +287,7 @@ impl GeminiProvider {
             .and_then(|c| c.get(0))
             .and_then(|c| c.get("finishReason"))
             .and_then(|r| r.as_str())
-            .map(|r| match r {
-                "STOP" => "stop",
-                "MAX_TOKENS" => "length",
-                "SAFETY" => "content_filter",
-                "RECITATION" => "content_filter",
-                other => other,
-            })
-            .map(String::from)
+            .map(map_finish_reason)
             .or_else(|| Some("stop".to_string()));
 
         let usage_meta = resp.get("usageMetadata");
@@ -465,11 +470,7 @@ impl Provider for GeminiProvider {
                                             .and_then(|c| c.get(0))
                                             .and_then(|c| c.get("finishReason"))
                                             .and_then(|r| r.as_str())
-                                            .map(|r| match r {
-                                                "STOP" => "stop".to_string(),
-                                                "MAX_TOKENS" => "length".to_string(),
-                                                _ => r.to_string(),
-                                            });
+                                            .map(map_finish_reason);
 
                                         // Extract parts.
                                         let parts = gemini_resp
@@ -647,5 +648,19 @@ impl Provider for GeminiProvider {
 
     fn custom_headers(&self) -> &[(String, String)] {
         &self.custom_headers
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_reason_mapping_is_shared_by_streaming_and_non_streaming() {
+        assert_eq!(map_finish_reason("STOP"), "stop");
+        assert_eq!(map_finish_reason("MAX_TOKENS"), "length");
+        assert_eq!(map_finish_reason("SAFETY"), "content_filter");
+        assert_eq!(map_finish_reason("RECITATION"), "content_filter");
+        assert_eq!(map_finish_reason("OTHER"), "OTHER");
     }
 }
