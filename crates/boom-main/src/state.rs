@@ -1150,8 +1150,14 @@ impl AppState {
             return None;
         }
         let kv_settings = &config.router_settings.kvc_aware;
-        let index: Arc<dyn KvIndexBackend> =
-            Arc::new(TokenPrefixIndex::new(KV_BLOCK_SIZE, kv_settings.max_blocks));
+        let index = TokenPrefixIndex::new(KV_BLOCK_SIZE, kv_settings.max_blocks);
+        // TTL=0/NaN → no TTL bookkeeping at all: in that mode the prune task
+        // only sweeps stale shells and never drains the timers/heap, so
+        // recording entries would grow without bound.
+        let ttl_enabled =
+            kv_settings.router_ttl_secs.is_finite() && kv_settings.router_ttl_secs > 0.0;
+        index.set_ttl_enabled(ttl_enabled);
+        let index: Arc<dyn KvIndexBackend> = Arc::new(index);
         tracing::info!(
             block_size = KV_BLOCK_SIZE,
             max_blocks = kv_settings.max_blocks,
@@ -1172,6 +1178,17 @@ impl AppState {
             return;
         }
         let ttl_secs = config.router_settings.kvc_aware.router_ttl_secs;
+        // Sync the backend's TTL-maintenance flag to the CURRENT config
+        // value — covers startup, reload (trie-preserved branch) and
+        // apply_router_policy (no policy flip). Disabling also releases any
+        // accumulated TTL metadata; re-enabling records timers for NEW
+        // blocks only (old ones keep running under LRU alone, bounded by
+        // max_blocks — no unbounded growth either way).
+        let ttl_enabled = ttl_secs.is_finite() && ttl_secs > 0.0;
+        let g = self.kv_index.load();
+        if let Some(idx) = (**g).as_ref() {
+            idx.set_ttl_enabled(ttl_enabled);
+        }
         // 0 = TTL prune disabled: rely on LRU (max_blocks) alone. The task is
         // still spawned so stale-shell sweeping (sweep_stale) keeps running —
         // LRU eviction also leaves shells behind. It throttles internally, so
