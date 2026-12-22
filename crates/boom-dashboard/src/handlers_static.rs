@@ -62,13 +62,12 @@ pub async fn redirect_root() -> Response {
 }
 
 pub async fn index() -> Response {
-    // Always show the Debug nav entry — the KVC DFX table no longer requires
-    // the `debug-tools` compile feature (it only reads /admin/logs, always up).
-    let body = INDEX_HTML.replace(r#"nav-admin-debug" style="display:none"#, r#"nav-admin-debug""#);
+    // index.html no longer carries display:none on the Debug nav — both
+    // this handler and spa_fallback() serve the same unmodified INDEX_HTML.
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8"),
          (header::CACHE_CONTROL, "no-cache")],
-        body,
+        INDEX_HTML,
     ).into_response()
 }
 
@@ -81,13 +80,12 @@ pub async fn style_css() -> Response {
 }
 
 pub async fn app_js() -> Response {
-    // KVC DFX is always enabled — the table reads /admin/logs (always
-    // registered), so the `debug-tools` compile gate is unnecessary.
-    let body = format!("window.__KVC_DEBUG=true;\n{}", APP_JS);
+    // No __KVC_DEBUG injection — the frontend no longer reads it (the KVC
+    // DFX table renders unconditionally from /admin/logs).
     (
         [(header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
          (header::CACHE_CONTROL, "no-cache")],
-        body,
+        APP_JS,
     )
         .into_response()
 }

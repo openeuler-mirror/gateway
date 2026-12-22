@@ -10096,9 +10096,8 @@
       updateDebugButton(btn);
     } catch {
       // Debug status endpoint unreachable (network/probe failure) — hide the
-      // toggle button only. The standalone Debug nav-link is gated solely by
-      // window.__KVC_DEBUG (set at HTML injection time by handlers_static),
-      // independent of this endpoint's availability.
+      // toggle button only. The standalone Debug nav-link is always visible
+      // (no compile-time gate), independent of this endpoint's availability.
       btn.style.display = "none";
     }
   }
