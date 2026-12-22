@@ -19,6 +19,7 @@ boom-promptlog = { path = "../boom-promptlog" }
 boom-gatekeeper = { path = "../boom-gatekeeper" }
 boom-state = { path = "../boom-state" }
 axum = { workspace = true }
+arc-swap = { workspace = true }
 # FromRow derive 生成代码引用 ::sqlx 绝对路径——仅链接用途，源码零 sqlx 引用
 # （cargo-machete 看不见宏展开，须在 metadata 里忽略）
 sqlx = { workspace = true }

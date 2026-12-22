@@ -1,4 +1,7 @@
-use boom_core::kv_event::{GatewayKvEvent, KvMatchResult, PreparedPrefix, StorageTier};
+use boom_core::kv_event::{
+    GatewayKvEvent, KvIndexStatsSnapshot, KvMatchResult, KvModelIndexStats, PreparedPrefix,
+    StorageTier,
+};
 use dashmap::DashMap;
 use lru::LruCache;
 use parking_lot::{Mutex, RwLock};
@@ -454,6 +457,44 @@ impl KvIndexBackend for TokenPrefixIndex {
 
     fn block_count(&self) -> usize {
         self.blocks.load(Ordering::Relaxed)
+    }
+
+    fn stats_snapshot(&self) -> KvIndexStatsSnapshot {
+        let blocks = self.blocks.load(Ordering::Relaxed);
+        let nodes = self.nodes.load(Ordering::Relaxed);
+        let last_sweep_ms = self.last_sweep_ms.load(Ordering::Relaxed);
+        // Per-model claim counts from block_lookup (key = (model, worker,
+        // hash)); tries keys seed zero rows so models whose claims were all
+        // evicted still show up. Debug-only path — O(claims) iteration is
+        // fine here but not on the routing hot path.
+        let mut per_model: HashMap<String, usize> =
+            self.tries.iter().map(|e| (e.key().clone(), 0)).collect();
+        for e in self.block_lookup.iter() {
+            *per_model.entry(e.key().0.clone()).or_insert(0) += 1;
+        }
+        let mut models: Vec<KvModelIndexStats> = per_model
+            .into_iter()
+            .map(|(model, blocks)| KvModelIndexStats { model, blocks })
+            .collect();
+        models.sort_by(|a, b| b.blocks.cmp(&a.blocks).then(a.model.cmp(&b.model)));
+        let sweep_ever_ran = last_sweep_ms != u64::MAX;
+        KvIndexStatsSnapshot {
+            block_size: self.block_size,
+            blocks,
+            max_blocks: self.block_capacity(),
+            nodes,
+            shells: nodes.saturating_sub(blocks),
+            ttl_pending: self.prune_timers.lock().timers.len(),
+            models,
+            sweep_attempts: self.sweep_attempts.load(Ordering::Relaxed),
+            sweep_pending: self.sweep_pending.load(Ordering::Relaxed),
+            sweep_ever_ran,
+            sweep_since_last_ms: if sweep_ever_ran {
+                (self.sweep_clock.elapsed().as_millis() as u64).saturating_sub(last_sweep_ms)
+            } else {
+                0
+            },
+        }
     }
 
     fn prefix_block_count(&self, prefix_bytes: &[u8]) -> u64 {
@@ -1126,6 +1167,53 @@ mod tests {
         // Insert-time eviction still works at the new capacity.
         idx.apply_event(&store_event("m", "w0", 0, None, vec![9u8; 4]));
         assert!(idx.block_count() <= 3);
+    }
+
+    #[test]
+    fn test_stats_snapshot_counts_and_per_model_blocks() {
+        let idx = TokenPrefixIndex::new(4, 1_000_000);
+        // Model "a": three distinct first blocks, one claim each.
+        idx.record_request_prefix("a", "w0", &[1, 1, 1, 1], StorageTier::Gpu);
+        idx.record_request_prefix("a", "w1", &[2, 2, 2, 2], StorageTier::Gpu);
+        idx.record_request_prefix("a", "w2", &[3, 3, 3, 3], StorageTier::Gpu);
+        // Model "b": two workers claiming the SAME block → 2 claims, 1 node.
+        idx.record_request_prefix("b", "w0", &[9, 9, 9, 9], StorageTier::Gpu);
+        idx.record_request_prefix("b", "w1", &[9, 9, 9, 9], StorageTier::Gpu);
+
+        let snap = idx.stats_snapshot();
+        assert_eq!(snap.block_size, 4);
+        assert_eq!(snap.max_blocks, 1_000_000);
+        assert_eq!(snap.blocks, 5, "per-claim count, not per-node");
+        // 4 block nodes + 2 roots; roots are always claim-less shells.
+        assert_eq!(snap.nodes, 6);
+        assert_eq!(snap.shells, snap.nodes.saturating_sub(snap.blocks));
+        assert_eq!(snap.shells, 1, "the two roots (b's shared node has 2 claims)");
+        // Models sorted by blocks descending; claims, so b counts 2 not 1.
+        assert_eq!(snap.models.len(), 2);
+        assert_eq!(snap.models[0], KvModelIndexStats { model: "a".into(), blocks: 3 });
+        assert_eq!(snap.models[1], KvModelIndexStats { model: "b".into(), blocks: 2 });
+        assert_eq!(snap.models.iter().map(|m| m.blocks).sum::<usize>(), snap.blocks);
+        // Fresh index: sweep never ran, nothing pending.
+        assert!(!snap.sweep_ever_ran);
+        assert_eq!(snap.sweep_attempts, 0);
+        assert!(!snap.sweep_pending);
+        assert_eq!(snap.sweep_since_last_ms, 0);
+        // One timer per claim still under TTL.
+        assert_eq!(snap.ttl_pending, 5);
+    }
+
+    #[test]
+    fn test_stats_snapshot_shells_after_lru_eviction() {
+        // Capacity 1 with a 2-block chained prefix: the evicted head leaves
+        // a shell behind — nodes stays, blocks drops.
+        let idx = TokenPrefixIndex::new(4, 1);
+        idx.record_request_prefix("m", "w0", &[1, 2, 3, 4, 5, 6, 7, 8], StorageTier::Gpu);
+        assert_eq!(idx.block_count(), 1);
+        let snap = idx.stats_snapshot();
+        assert_eq!(snap.nodes, 3, "root + both block nodes survive eviction");
+        assert_eq!(snap.blocks, 1);
+        assert_eq!(snap.shells, 2);
+        assert!(snap.sweep_pending, "eviction must set the sweep gate");
     }
 
     #[test]

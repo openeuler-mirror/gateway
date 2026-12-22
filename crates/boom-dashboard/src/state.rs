@@ -1,5 +1,6 @@
+use arc_swap::ArcSwap;
 use boom_core::provider::KeyAliasLookup;
-use boom_core::DebugErrorStore;
+use boom_core::{DebugErrorStore, KvIndexBackend};
 use boom_flowcontrol::FlowController;
 use boom_limiter::{PlanStore, SlidingWindowLimiter};
 use boom_promptlog::PromptLogConfig;
@@ -257,6 +258,11 @@ pub struct DashboardState {
     /// Global kvc_aware scheduling counters (total / affinity / cold /
     /// lowest-load fallback / rebalance) for dashboard debug page.
     pub kvc_stats: Arc<KvcSchedulerStats>,
+    /// KV prefix-index handle (AppState top-level ArcSwap — survives reloads;
+    /// None = kvc_aware disabled). Read-only here: backs the debug page's
+    /// "KVC Index (trie memory)" snapshot endpoint. The trie itself lives in
+    /// boom-kvindex behind the boom-core trait — no dependency needed.
+    pub kv_index: Arc<ArcSwap<Option<Arc<dyn KvIndexBackend>>>>,
     /// Rollback observability counters (debug page `GET /admin/stats/rollback`).
     pub rollback_stats: Arc<boom_core::context_error::RollbackStats>,
     /// Current context-rollback identification patterns (YAML home —
@@ -327,6 +333,7 @@ impl DashboardState {
         prompt_log_query: Arc<dyn PromptLogQueryApi>,
         rebalance_move_tracker: Arc<RebalanceMoveTracker>,
         kvc_stats: Arc<KvcSchedulerStats>,
+        kv_index: Arc<ArcSwap<Option<Arc<dyn KvIndexBackend>>>>,
         rollback_stats: Arc<boom_core::context_error::RollbackStats>,
         rollback_patterns: Arc<std::sync::RwLock<Vec<String>>>,
         request_rate: Arc<RequestRateTracker>,
@@ -366,6 +373,7 @@ impl DashboardState {
             prompt_log_query,
             rebalance_move_tracker,
             kvc_stats,
+            kv_index,
             rollback_stats,
             rollback_patterns,
             request_rate,

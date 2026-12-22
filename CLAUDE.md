@@ -10,16 +10,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Commit 规范
 
-提交代码时必须使用 `git commit -s`，这会自动添加作者的 `Signed-off-by` 签名行。同时 Claude Code 在 commit message 末尾添加 `Co-Authored-By` 信息。典型 commit message 格式：
+提交代码时必须使用 `git commit -s`，这会自动添加作者的 `Signed-off-by` 签名行。Claude Code 在 commit message 末尾添加 `Co-Authored-By: <模型名>`——模型名必须是当次开发实际驱动的模型（以会话环境信息标注为准，如 `GLM-5.3`、`DeepSeek-V4.1-Flash-1214`），不带邮箱地址；不要套用内置模板的 `Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>`。典型 commit message 格式：
 
 ```
 fix: capture streaming response content in prompt log
 
 描述改动的目的和原因...
 
-Signed-off-by: 作者 <email>
-Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+Co-Authored-By: GLM-5.3
+Signed-off-by: liqiang <liqiang64@huawei.com>
 ```
+
+heredoc 中只手写正文与 `Co-Authored-By` 行，`Signed-off-by` 由 `-s` 追加在末尾——git 的 `-s` 去重只识别位于最后一行的签名行，手写签名且其后还有 `Co-Authored-By` 时会产生重复 trailer。
 
 ## PR Review
 
