@@ -1006,6 +1006,474 @@ fn kvc_aware_rebalance_when_winner_overloaded() {
         .any(|m| m.deployment_id == "d1" && m.out_count > 0));
 }
 
+/// Issue #110 / 突发仿真辅助结果。
+struct KvcSimMetrics {
+    burst_moved: usize,
+    tail_ab: usize,
+    tail_ba: usize,
+    tail_hit_pct: f64,
+    burst_queue_p95_secs: f64,
+    burst_comp_p95_secs: f64,
+    waiting_at_end: usize,
+    total_requests: usize,
+    stats_total: u64,
+}
+
+/// 用真实 KvcAwarePolicy + TokenPrefixIndex + FlowController + InFlightTracker
+/// 驱动确定性虚拟时间事件模拟（复用在防振荡、不同突发规模与异构配额回归用例中）。
+async fn run_kvc_feedback_sim(
+    cold_secs: usize,
+    tail_rate: usize,
+    burst: usize,
+    tail_duration_secs: usize,
+    caps: [u32; 2],
+) -> KvcSimMetrics {
+    use boom_flowcontrol::{FlowControlConfig, FlowControlError, FlowControlGuard, FlowController};
+    use boom_routing::KvcSchedulerStats;
+    use futures::FutureExt;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::time::Duration;
+
+    let tick_rate = tail_rate.max(20);
+    let sec = 40 * tick_rate;
+    let names = ["A", "B"];
+    let providers: Vec<Arc<dyn Provider>> = names.iter().map(|w| p(w, w)).collect();
+
+    let fc = Arc::new(FlowController::new());
+    for (idx, w) in names.iter().enumerate() {
+        fc.ensure_slot(
+            w,
+            &FlowControlConfig {
+                max_inflight: caps[idx],
+                ..Default::default()
+            },
+        );
+    }
+
+    let kv = Arc::new(TokenPrefixIndex::new(512, 500_000));
+    let tracker = Arc::new(InFlightTracker::new());
+    let stats = Arc::new(KvcSchedulerStats::new());
+    let mut policy = KvcAwarePolicy::new(kv.clone(), tracker.clone(), None, Some(stats.clone()));
+    policy.set_queue_info(fc.clone());
+    policy.set_rebalance_threshold(20);
+
+    // Warm up both instances to full capacity over (0, sec], interleaved so
+    // equal-cap [20, 20] matches Issue #110's exact alternating warmup ticks.
+    let mut arrivals: Vec<(usize, usize)> = Vec::new();
+    for (d, &cap) in caps.iter().enumerate() {
+        for s in 0..cap as usize {
+            let t = ((2 * s + 1 + d) * sec / (2 * cap as usize)).max(1);
+            arrivals.push((t, d));
+        }
+    }
+    arrivals.sort_by_key(|&(t, d)| (t, d));
+    let warmup_len = arrivals.len();
+    for _ in 0..burst {
+        arrivals.push((sec, 0));
+    }
+    if tail_rate > 0 && tail_duration_secs > 0 {
+        for i in 0..tail_duration_secs * tail_rate {
+            arrivals.push((sec + (i + 1) * (sec / tail_rate), i % 2));
+        }
+    }
+
+    let mut bytes = vec![b'x'; 128 * 512];
+    let mut cards = Vec::with_capacity(arrivals.len());
+    for (i, &(_, home)) in arrivals.iter().enumerate() {
+        bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        kv.record_request_prefix("m", names[home], &bytes[..126 * 512], StorageTier::Gpu);
+        cards.push(kv.prepare_prefix(&bytes));
+    }
+
+    let mut active: BTreeMap<(usize, usize), (usize, FlowControlGuard, InFlightGuard)> =
+        BTreeMap::new();
+    type Waiter<'a> = futures::future::LocalBoxFuture<'a, Result<FlowControlGuard, FlowControlError>>;
+    let mut pending: [VecDeque<(usize, Waiter<'_>)>; 2] = [VecDeque::new(), VecDeque::new()];
+    let mut rows = vec![[0usize; 6]; arrivals.len()]; // [arrival, home, dest, hit, start, end]
+    let mut i = 0;
+
+    while i < arrivals.len() || !active.is_empty() {
+        let next = arrivals.get(i).map_or(usize::MAX, |a| a.0);
+        let mut now = next;
+        let (d, id, permit) = if active.first_key_value().is_some_and(|(&(t, _), _)| t <= next) {
+            let ((end, done), (d, guard, inflight)) = active.pop_first().unwrap();
+            now = end;
+            kv.record_prepared("m", names[d], &cards[done], StorageTier::Gpu);
+            drop((guard, inflight));
+            let Some((id, waiter)) = pending[d].pop_front() else {
+                continue;
+            };
+            (
+                d,
+                id,
+                FutureExt::now_or_never(waiter)
+                    .expect("next FIFO permit")
+                    .unwrap(),
+            )
+        } else {
+            let id = i;
+            i += 1;
+            let home = arrivals[id].1;
+            let sel = policy
+                .select_with_context("m", &providers, None, 65536, &cards[id])
+                .unwrap();
+            let d = usize::from(sel.provider.deployment_id() == Some("B"));
+            rows[id] = [now, home, d, sel.kv_hit_blocks as usize, 0, 0];
+            let mut fut = Box::pin(tokio::task::unconstrained(fc.acquire(
+                names[d],
+                65536,
+                Duration::from_secs(1200),
+                false,
+                None,
+                None,
+                None,
+            )));
+            if let Some(result) = fut.as_mut().now_or_never() {
+                (d, id, result.unwrap())
+            } else {
+                pending[d].push_back((id, fut));
+                continue;
+            }
+        };
+        let end = now + sec * if rows[id][3] == 0 { cold_secs } else { 1 };
+        rows[id][4] = now;
+        rows[id][5] = end;
+        let inflight = InFlightGuard::new_for_deployment(tracker.clone(), "m", names[d], 65536);
+        active.insert((end, id), (d, permit, inflight));
+    }
+
+    let burst_rows = &rows[warmup_len..warmup_len + burst];
+    let burst_moved = burst_rows.iter().filter(|r| r[1] != r[2]).count();
+    let (burst_queue_p95_secs, burst_comp_p95_secs) = if burst_rows.is_empty() {
+        (0.0, 0.0)
+    } else {
+        let mut q_waits: Vec<usize> = burst_rows.iter().map(|r| r[4] - r[0]).collect();
+        let mut comps: Vec<usize> = burst_rows.iter().map(|r| r[5] - r[0]).collect();
+        q_waits.sort_unstable();
+        comps.sort_unstable();
+        let p95_idx = (burst_rows.len() * 95).div_ceil(100) - 1;
+        (
+            q_waits[p95_idx] as f64 / sec as f64,
+            comps[p95_idx] as f64 / sec as f64,
+        )
+    };
+
+    let tail = &rows[warmup_len + burst..];
+    let tail_ab = tail.iter().filter(|r| r[1] == 0 && r[2] == 1).count();
+    let tail_ba = tail.iter().filter(|r| r[1] == 1 && r[2] == 0).count();
+    let tail_hit_pct = if tail.is_empty() {
+        100.0
+    } else {
+        tail.iter().map(|r| r[3]).sum::<usize>() as f64 * 100.0 / (128 * tail.len()) as f64
+    };
+    let end_time = (1 + tail_duration_secs) * sec;
+    let waiting_at_end = rows.iter().filter(|r| r[4] > end_time).count();
+
+    KvcSimMetrics {
+        burst_moved,
+        tail_ab,
+        tail_ba,
+        tail_hit_pct,
+        burst_queue_p95_secs,
+        burst_comp_p95_secs,
+        waiting_at_end,
+        total_requests: rows.len(),
+        stats_total: stats.snapshot().total,
+    }
+}
+
+/// 回归（issue #110）：双满载高并发 + 偏向 A 突发 + 后续 A/B 对称到达（冷 5s、热 1s、
+/// 阈值 20）不得形成“跨实例改派 → KV 命中下降 → 双向乒乓 → 队列持续发散”的恶性循环。
+#[tokio::test(flavor = "current_thread")]
+async fn kvc_aware_dual_full_prevents_ping_pong_feedback_loop() {
+    let m = run_kvc_feedback_sim(5, 36, 20, 60, [20, 20]).await;
+    assert_eq!(m.tail_ba, 0, "must not bounce B→A after A-only burst");
+    assert!(m.tail_ab <= 4, "excessive A→B rebalance: {}", m.tail_ab);
+    assert_eq!(m.waiting_at_end, 0, "queue must drain to 0 at 60s");
+    assert!(
+        m.tail_hit_pct >= 98.0,
+        "warm hit ratio degraded: {:.2}%",
+        m.tail_hit_pct
+    );
+    assert_eq!(m.stats_total as usize, m.total_requests);
+}
+
+/// 回归（三实例场景）：A(20+20, 126/128)、B(20+0, 0/128)、C(20+1, 125/128) 下
+/// 必须全候选独立评估，选中仅损 1 块且仅排 1 条的 C，而非卡死在 A 或改派到冷 B。
+#[test]
+fn kvc_aware_three_instances_selects_low_loss_peer() {
+    let kv = Arc::new(TokenPrefixIndex::new(512, 100_000));
+    let mut prefix = vec![b'a'; 128 * 512];
+    prefix[..8].copy_from_slice(&42u64.to_le_bytes());
+    kv.record_request_prefix("m", "A", &prefix[..126 * 512], StorageTier::Gpu);
+    kv.record_request_prefix("m", "C", &prefix[..125 * 512], StorageTier::Gpu);
+    let card = kv.prepare_prefix(&prefix);
+
+    let tracker = Arc::new(InFlightTracker::new());
+    let qi = Arc::new(MockQueueInfo::new());
+    qi.set("A", 40, 20);
+    qi.set("B", 20, 20);
+    qi.set("C", 21, 20);
+
+    let mut pol = KvcAwarePolicy::new(kv, tracker, None, None);
+    pol.set_queue_info(qi);
+    pol.set_rebalance_threshold(20);
+
+    let cands = vec![p("A", "A"), p("B", "B"), p("C", "C")];
+    let sel = pol
+        .select_with_context("m", &cands, None, 65536, &card)
+        .unwrap();
+    assert_eq!(sel.provider.deployment_id(), Some("C"));
+    assert_eq!(sel.kv_hit_blocks, 125);
+}
+
+/// 回归（严重单侧突发 + 不同冷耗时 + 异构配额）：
+/// - 240 条突发冷 1s：退出保护分流，排队/完成 P95 优于硬禁止（11.4s / 12.4s）；
+/// - 240/480 条突发冷 5s：负载加权自动节流，避免把满载目标灌爆（完成 P95 均优于硬禁止与固定阈值）；
+/// - 异构配额 20/100 突发：小槽向大槽按比例溢出，不饿死也不灌爆。
+#[tokio::test(flavor = "current_thread")]
+async fn kvc_aware_severe_burst_exits_and_throttles_across_cold_costs() {
+    let b240_c1 = run_kvc_feedback_sim(1, 0, 240, 0, [20, 20]).await;
+    assert!(
+        b240_c1.burst_moved >= 30,
+        "240-burst cold=1s should spill over, moved={}",
+        b240_c1.burst_moved
+    );
+    assert!(
+        b240_c1.burst_queue_p95_secs < 10.5 && b240_c1.burst_comp_p95_secs < 11.5,
+        "240-burst cold=1s latency regressed: q_p95={:.3}s comp_p95={:.3}s",
+        b240_c1.burst_queue_p95_secs,
+        b240_c1.burst_comp_p95_secs
+    );
+
+    let b240_c5 = run_kvc_feedback_sim(5, 0, 240, 0, [20, 20]).await;
+    assert!(
+        b240_c5.burst_moved > 0 && b240_c5.burst_moved <= 50,
+        "240-burst cold=5s should throttle spillover, moved={}",
+        b240_c5.burst_moved
+    );
+    assert!(
+        b240_c5.burst_comp_p95_secs <= 11.5,
+        "240-burst cold=5s completion P95 regressed: {:.3}s",
+        b240_c5.burst_comp_p95_secs
+    );
+
+    let b480_c5 = run_kvc_feedback_sim(5, 0, 480, 0, [20, 20]).await;
+    assert!(
+        b480_c5.burst_moved > 0 && b480_c5.burst_moved <= 110,
+        "480-burst cold=5s should throttle spillover, moved={}",
+        b480_c5.burst_moved
+    );
+    assert!(
+        b480_c5.burst_comp_p95_secs <= 21.5,
+        "480-burst cold=5s completion P95 regressed: {:.3}s",
+        b480_c5.burst_comp_p95_secs
+    );
+
+    let hetero = run_kvc_feedback_sim(5, 0, 120, 0, [20, 100]).await;
+    assert!(hetero.burst_moved > 0, "heterogeneous 20/100 should spill over");
+    assert!(
+        hetero.burst_comp_p95_secs <= 6.0,
+        "heterogeneous 20/100 completion P95 regressed: {:.3}s",
+        hetero.burst_comp_p95_secs
+    );
+}
+
+/// 回归（max_context 限流满载）：并发数远低于 max_inflight，但双方均因 max_context
+/// 达到上限并进入排队时，FlowController 通过 slot_snapshot 暴露饱和状态，
+/// KvcAwarePolicy 触发双满载保护，不把长前缀热请求踢给同样因上下文排队的实例。
+#[tokio::test(flavor = "current_thread")]
+async fn kvc_aware_respects_flowcontrol_max_context_saturation() {
+    use boom_flowcontrol::{FlowControlConfig, FlowController};
+    use futures::FutureExt;
+    use std::time::Duration;
+
+    let fc = Arc::new(FlowController::new());
+    for w in ["A", "B"] {
+        fc.ensure_slot(
+            w,
+            &FlowControlConfig {
+                max_inflight: 20,
+                max_context: 100_000,
+                ..Default::default()
+            },
+        );
+    }
+
+    // Fill A with 100k in-flight + 60k queued (160% context, only 3/20 inflight)
+    // and B with 100k in-flight + 20k queued (120% context, only 2/20 inflight).
+    let _ga1 = fc
+        .acquire("A", 100_000, Duration::from_secs(60), false, None, None, None)
+        .await
+        .unwrap();
+    let mut qa1 = Box::pin(tokio::task::unconstrained(fc.acquire(
+        "A",
+        30_000,
+        Duration::from_secs(60),
+        false,
+        None,
+        None,
+        None,
+    )));
+    assert!(qa1.as_mut().now_or_never().is_none());
+    let mut qa2 = Box::pin(tokio::task::unconstrained(fc.acquire(
+        "A",
+        30_000,
+        Duration::from_secs(60),
+        false,
+        None,
+        None,
+        None,
+    )));
+    assert!(qa2.as_mut().now_or_never().is_none());
+
+    let _gb1 = fc
+        .acquire("B", 100_000, Duration::from_secs(60), false, None, None, None)
+        .await
+        .unwrap();
+    let mut qb1 = Box::pin(tokio::task::unconstrained(fc.acquire(
+        "B",
+        20_000,
+        Duration::from_secs(60),
+        false,
+        None,
+        None,
+        None,
+    )));
+    assert!(qb1.as_mut().now_or_never().is_none());
+
+    let snap_a = fc.slot_snapshot("A");
+    let snap_b = fc.slot_snapshot("B");
+    assert_eq!(snap_a.waiting, Some(2));
+    assert_eq!(snap_a.total_context_chars, 160_000);
+    assert_eq!(snap_b.waiting, Some(1));
+    assert_eq!(snap_b.total_context_chars, 120_000);
+
+    let kv = Arc::new(TokenPrefixIndex::new(512, 100_000));
+    let prefix = vec![b'z'; 128 * 512];
+    kv.record_request_prefix("m", "A", &prefix[..126 * 512], StorageTier::Gpu);
+    let card = kv.prepare_prefix(&prefix);
+
+    let tracker = Arc::new(InFlightTracker::new());
+    let mut pol = KvcAwarePolicy::new(kv, tracker, None, None);
+    pol.set_queue_info(fc.clone());
+    pol.set_rebalance_threshold(20);
+
+    // Raw context gap is 160% - 120% = 40% (> base 20%), but both are context-
+    // saturated; load-weighted protection keeps the 126-block warm prefix on A.
+    let cands = vec![p("A", "A"), p("B", "B")];
+    let sel = pol
+        .select_with_context("m", &cands, None, 65536, &card)
+        .unwrap();
+    assert_eq!(sel.provider.deployment_id(), Some("A"));
+}
+
+/// 回归（P1）：不得将请求改派到 max_context < input_chars 的不可容纳实例。
+#[tokio::test(flavor = "current_thread")]
+async fn kvc_aware_does_not_rebalance_to_insufficient_max_context_peer() {
+    use boom_flowcontrol::{FlowControlConfig, FlowController};
+    use std::time::Duration;
+
+    let fc = Arc::new(FlowController::new());
+    fc.ensure_slot(
+        "A",
+        &FlowControlConfig {
+            max_inflight: 20,
+            max_context: 200_000,
+            ..Default::default()
+        },
+    );
+    fc.ensure_slot(
+        "B",
+        &FlowControlConfig {
+            max_inflight: 20,
+            max_context: 50_000,
+            ..Default::default()
+        },
+    );
+
+    // Occupy 130k chars on A (65% context utilization, 1/20 inflight).
+    let _ga = fc
+        .acquire("A", 130_000, Duration::from_secs(60), false, None, None, None)
+        .await
+        .unwrap();
+
+    let kv = Arc::new(TokenPrefixIndex::new(512, 100_000));
+    let prefix = vec![b'p'; 128 * 512];
+    kv.record_request_prefix("m", "A", &prefix[..126 * 512], StorageTier::Gpu);
+    let card = kv.prepare_prefix(&prefix);
+
+    let tracker = Arc::new(InFlightTracker::new());
+    let mut pol = KvcAwarePolicy::new(kv, tracker, None, None);
+    pol.set_queue_info(fc.clone());
+    pol.set_rebalance_threshold(20);
+
+    let cands = vec![p("A", "A"), p("B", "B")];
+    let sel = pol
+        .select_with_context("m", &cands, None, 65_536, &card)
+        .unwrap();
+    assert_eq!(sel.provider.deployment_id(), Some("A"));
+    // Chosen instance must actually accept the request under FlowController.
+    let _gb_ok = fc
+        .acquire(
+            sel.provider.deployment_id().unwrap(),
+            65_536,
+            Duration::from_secs(60),
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("selected instance must fit 65,536 chars");
+}
+
+/// 回归（P2）：配额动态缩减时，在途许可数超过新上限但实际无等待者，
+/// deployment_load_snapshot().waiting() 必须如实报告 0，不能虚报 raw_load - capacity。
+#[tokio::test(flavor = "current_thread")]
+async fn flowcontrol_dynamic_shrink_reports_zero_waiting_in_load_snapshot() {
+    use boom_flowcontrol::{FlowControlConfig, FlowController};
+    use boom_routing::load_helpers::{deployment_load, deployment_load_snapshot};
+    use std::time::Duration;
+
+    let fc = Arc::new(FlowController::new());
+    fc.ensure_slot(
+        "A",
+        &FlowControlConfig {
+            max_inflight: 20,
+            ..Default::default()
+        },
+    );
+    let mut guards = Vec::with_capacity(20);
+    for _ in 0..20 {
+        guards.push(
+            fc.acquire("A", 0, Duration::from_secs(60), false, None, None, None)
+                .await
+                .unwrap(),
+        );
+    }
+
+    let tracker = Arc::new(InFlightTracker::new());
+    let qi: Option<Arc<dyn DeploymentQueueInfo>> = Some(fc.clone());
+    let provider = p("A", "A");
+
+    for (new_cap, expected_pct) in [(10u32, 200u64), (5, 400), (30, 66)] {
+        fc.ensure_slot(
+            "A",
+            &FlowControlConfig {
+                max_inflight: new_cap,
+                ..Default::default()
+            },
+        );
+        let snap = deployment_load_snapshot(&tracker, &qi, "m", provider.as_ref());
+        assert_eq!(snap.raw_load, 20);
+        assert_eq!(snap.waiting(), 0, "cap={new_cap} must report 0 actual waiters");
+        assert_eq!(deployment_load(&tracker, &qi, "m", provider.as_ref()), expected_pct);
+    }
+
+    drop(guards);
+}
+
 // ═════════════════════════════════════════════════════════════════
 // load_helpers
 // ═════════════════════════════════════════════════════════════════

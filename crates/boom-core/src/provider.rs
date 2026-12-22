@@ -422,6 +422,23 @@ pub struct Deployment {
     pub priority: u32,
 }
 
+/// Point-in-time queue and capacity snapshot for a single deployment, read in
+/// one lock acquisition on the routing hot path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueueSlotSnapshot {
+    /// Total active requests (in-flight + waiting).
+    pub total_load: u64,
+    /// Configured `max_inflight` (0 = unlimited).
+    pub max_inflight: u32,
+    /// Exact number of requests currently waiting (not yet dispatched), or
+    /// `None` when the backend does not track exact waiting counts separately.
+    pub waiting: Option<u64>,
+    /// Configured `max_context` in chars (0 = unlimited).
+    pub max_context: u64,
+    /// Aggregate `context_chars` across all in-flight and queued requests.
+    pub total_context_chars: u64,
+}
+
 /// Provider of per-deployment queue depth for scheduling decisions.
 /// Implemented by flow control to expose total load (in-flight + queued).
 pub trait DeploymentQueueInfo: Send + Sync + 'static {
@@ -432,6 +449,19 @@ pub trait DeploymentQueueInfo: Send + Sync + 'static {
     /// Maximum concurrent capacity (max_inflight) for a deployment.
     /// Returns 0 if the deployment has no flow control configured (unlimited).
     fn max_capacity(&self, deployment_id: &str) -> u32;
+
+    /// Atomic point-in-time snapshot of a deployment's queue state.
+    /// Defaults to combining `total_load` and `max_capacity` with `waiting: None`
+    /// and unlimited context so lightweight test doubles stay minimal.
+    fn slot_snapshot(&self, deployment_id: &str) -> QueueSlotSnapshot {
+        QueueSlotSnapshot {
+            total_load: self.total_load(deployment_id),
+            max_inflight: self.max_capacity(deployment_id),
+            waiting: None,
+            max_context: 0,
+            total_context_chars: 0,
+        }
+    }
 }
 
 #[cfg(test)]

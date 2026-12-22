@@ -4,10 +4,175 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use super::load_helpers::{deployment_load, should_rebalance};
+use super::load_helpers::{
+    deployment_load_snapshot, select_lowest_load_for_context, should_rebalance,
+    DeploymentLoadSnapshot,
+};
 use super::{SchedulePolicy, Selection};
 use crate::inflight::InFlightTracker;
 use crate::rebalance::RebalanceMoveTracker;
+use std::cmp::Reverse;
+
+/// Net matched-prefix bytes lost at which the under-capacity cache-loss
+/// penalty reaches its ceiling (32 KiB = 64 × 512B blocks).
+const IDLE_PENALTY_FULL_BYTES: u64 = 32 * 1024;
+/// Maximum extra load-gap percentage points required before handing off a
+/// warm prefix to an under-capacity target.
+const IDLE_MAX_CACHE_PENALTY_PCT: u64 = 40;
+/// Net matched-prefix bytes lost at which the dual-full base cache-loss
+/// penalty reaches its ceiling (64 KiB = 128 × 512B blocks).
+const DUAL_FULL_PENALTY_FULL_BYTES: u64 = 64 * 1024;
+/// Base dual-full penalty (percentage points at 100% target utilization),
+/// scaled by the target's overload ratio (`raw_load / capacity`, or
+/// `load_pct / 100` when context-limited) so severe skew retains an exit path
+/// while preventing cold floods into an already-queued peer.
+const DUAL_FULL_BASE_PENALTY_PCT: u64 = 300;
+
+struct Scored {
+    score: f64,
+    provider: Arc<dyn Provider>,
+    hit: f64,
+    depth: u64,
+    load: DeploymentLoadSnapshot,
+}
+
+enum RebalanceSelection<'a> {
+    /// Hand off to the lowest-effective-cost eligible target.
+    Handoff {
+        target: &'a Scored,
+        effective_cost: u64,
+        effective_threshold: u64,
+        lost_blocks: u64,
+    },
+    /// At least one candidate cleared `base_threshold` on raw `load_pct`, but
+    /// none cleared its cache-loss-adjusted threshold.
+    Suppressed {
+        target: &'a Scored,
+        reason: &'static str,
+        effective_cost: u64,
+        effective_threshold: u64,
+        lost_blocks: u64,
+    },
+    /// No candidate had a raw load gap exceeding `base_threshold`.
+    Stay,
+}
+
+/// Compute the cache-loss penalty (in load percentage points) for handing off
+/// from `winner` to `target`, along with `lost_blocks` and a diagnostic tag.
+fn rebalance_penalty_pct(
+    winner: &Scored,
+    target: &Scored,
+    block_size: usize,
+) -> (u64, u64, &'static str) {
+    let lost_blocks = winner.depth.saturating_sub(target.depth);
+    let effective_block_size = if block_size > 0 {
+        block_size as u64
+    } else {
+        512
+    };
+    let lost_bytes = lost_blocks.saturating_mul(effective_block_size);
+
+    // Cold requests, zero-loss handoffs, or mixed/unlimited capacities (where
+    // `load_pct` is not a common percentage scale) keep the base threshold.
+    if lost_bytes == 0 || !winner.load.has_capacity() || !target.load.has_capacity() {
+        return (0, lost_blocks, "none");
+    }
+
+    // Both instances saturated: scale base penalty by lost prefix fraction
+    // (capped at 64 KiB) and by target's overload ratio so severe single-sided
+    // bursts can still spill over while naturally throttling as the target queues.
+    if winner.load.is_at_capacity() && target.load.is_at_capacity() {
+        let clamped = lost_bytes.min(DUAL_FULL_PENALTY_FULL_BYTES);
+        let base_penalty = (DUAL_FULL_BASE_PENALTY_PCT * clamped
+            + DUAL_FULL_PENALTY_FULL_BYTES / 2)
+            / DUAL_FULL_PENALTY_FULL_BYTES;
+        let penalty = target.load.scale_dual_full_penalty(base_penalty);
+        return (penalty, lost_blocks, "dual_full_load_weighted");
+    }
+
+    // Under-capacity target (or winner not yet saturated): smooth cache-loss
+    // penalty up to +40 pct pts to damp near-saturation jitter without blocking
+    // genuine idle spillover.
+    let clamped = lost_bytes.min(IDLE_PENALTY_FULL_BYTES);
+    let penalty = (IDLE_MAX_CACHE_PENALTY_PCT * clamped + IDLE_PENALTY_FULL_BYTES / 2)
+        / IDLE_PENALTY_FULL_BYTES;
+    (penalty, lost_blocks, "cache_loss_penalty")
+}
+
+/// Evaluate every candidate other than `winner` independently and pick the
+/// eligible handoff target with the lowest effective cost
+/// (`target.load_pct + cache_penalty`, tie-breaking by higher `depth`, then
+/// lower raw `load_pct`).
+fn select_rebalance_decision<'a>(
+    scored: &'a [Scored],
+    winner: &Scored,
+    block_size: usize,
+    base_threshold: u64,
+) -> RebalanceSelection<'a> {
+    let load_winner = winner.load.load_pct;
+    let mut best_handoff: Option<(&'a Scored, u64, u64, u64)> = None;
+    let mut best_suppressed: Option<(&'a Scored, &'static str, u64, u64, u64)> = None;
+
+    for cand in scored {
+        if std::ptr::eq(cand, winner) {
+            continue;
+        }
+        let load_cand = cand.load.load_pct;
+        if !should_rebalance(load_winner, load_cand, base_threshold) {
+            continue;
+        }
+
+        let (penalty, lost_blocks, reason) = rebalance_penalty_pct(winner, cand, block_size);
+        let effective_cost = load_cand.saturating_add(penalty);
+        let effective_threshold = base_threshold.saturating_add(penalty);
+
+        if should_rebalance(load_winner, effective_cost, base_threshold) {
+            let key = (effective_cost, Reverse(cand.depth), load_cand);
+            let replace = match best_handoff {
+                Some((prev, prev_cost, _, _)) => {
+                    key < (prev_cost, Reverse(prev.depth), prev.load.load_pct)
+                }
+                None => true,
+            };
+            if replace {
+                best_handoff = Some((cand, effective_cost, effective_threshold, lost_blocks));
+            }
+        } else {
+            let key = (effective_cost, Reverse(cand.depth), load_cand);
+            let replace = match best_suppressed {
+                Some((prev, _, prev_cost, _, _)) => {
+                    key < (prev_cost, Reverse(prev.depth), prev.load.load_pct)
+                }
+                None => true,
+            };
+            if replace {
+                best_suppressed =
+                    Some((cand, reason, effective_cost, effective_threshold, lost_blocks));
+            }
+        }
+    }
+
+    if let Some((target, effective_cost, effective_threshold, lost_blocks)) = best_handoff {
+        RebalanceSelection::Handoff {
+            target,
+            effective_cost,
+            effective_threshold,
+            lost_blocks,
+        }
+    } else if let Some((target, reason, effective_cost, effective_threshold, lost_blocks)) =
+        best_suppressed
+    {
+        RebalanceSelection::Suppressed {
+            target,
+            reason,
+            effective_cost,
+            effective_threshold,
+            lost_blocks,
+        }
+    } else {
+        RebalanceSelection::Stay
+    }
+}
 
 // ── Global scheduling counters (debug page) ───────────────────────────────
 
@@ -163,10 +328,16 @@ impl SchedulePolicy for KvcAwarePolicy {
         model: &str,
         candidates: &[Arc<dyn Provider>],
         _key_hash: Option<&str>,
-        _input_chars: u64,
+        input_chars: u64,
     ) -> Option<Arc<dyn Provider>> {
-        // Without prefix context, fall back to lowest-load.
-        select_lowest_load(&self.tracker, &self.queue_info, model, candidates)
+        // Without prefix context, fall back to lowest-load among eligible candidates.
+        select_lowest_load_for_context(
+            &self.tracker,
+            &self.queue_info,
+            model,
+            candidates,
+            input_chars,
+        )
     }
 
     fn select_with_context(
@@ -174,7 +345,7 @@ impl SchedulePolicy for KvcAwarePolicy {
         model: &str,
         candidates: &[Arc<dyn Provider>],
         _key_hash: Option<&str>,
-        _input_chars: u64,
+        input_chars: u64,
         prepared: &PreparedPrefix,
     ) -> Option<Selection> {
         if candidates.is_empty() {
@@ -206,7 +377,13 @@ impl SchedulePolicy for KvcAwarePolicy {
             if let Some(ref stats) = self.stats {
                 stats.record_lowest_load();
             }
-            let provider = select_lowest_load(&self.tracker, &self.queue_info, model, candidates);
+            let provider = select_lowest_load_for_context(
+                &self.tracker,
+                &self.queue_info,
+                model,
+                candidates,
+                input_chars,
+            );
             tracing::info!(
                 model,
                 routed_worker = ?provider.as_ref().and_then(|p| p.kv_worker_id().map(|s| s.to_string())),
@@ -237,8 +414,14 @@ impl SchedulePolicy for KvcAwarePolicy {
                 model,
                 "no kv_worker_id on candidates, fallback to lowest-load"
             );
-            return select_lowest_load(&self.tracker, &self.queue_info, model, candidates).map(
-                |provider| Selection {
+            return select_lowest_load_for_context(
+                &self.tracker,
+                &self.queue_info,
+                model,
+                candidates,
+                input_chars,
+            )
+            .map(|provider| Selection {
                     provider,
                     kv_hit_ratio: 0.0,
                     kv_hit_blocks: 0,
@@ -290,13 +473,6 @@ impl SchedulePolicy for KvcAwarePolicy {
         // get hit = 0 — all-cold requests tie at 0 and are spread by the
         // round-robin below. Load is not part of the score; the rebalance
         // stage below is the only load-based intervention.
-        struct Scored {
-            score: f64,
-            provider: Arc<dyn Provider>,
-            hit: f64,
-            depth: u64,
-            load_pct: u64,
-        }
         // Score one candidate: pure prefix hit_ratio.
         let score_cand = |cand: &Arc<dyn Provider>| -> Scored {
             // Effective hit/depth = max across the candidate's own worker and
@@ -316,17 +492,26 @@ impl SchedulePolicy for KvcAwarePolicy {
                     (best_hit, best_depth)
                 })
                 .unwrap_or((0.0, 0));
-            let load_pct = deployment_load(&self.tracker, &self.queue_info, model, cand.as_ref());
+            let load = deployment_load_snapshot(&self.tracker, &self.queue_info, model, cand.as_ref());
             Scored {
                 score: hit,
                 provider: cand.clone(),
                 hit,
                 depth,
-                load_pct,
+                load,
             }
         };
 
-        let scored: Vec<Scored> = candidates.iter().map(score_cand).collect();
+        let mut scored: Vec<Scored> = candidates.iter().map(score_cand).collect();
+
+        // Exclude candidates whose total `max_context` cannot ever accommodate
+        // `input_chars` (candidates that only exceed *remaining* context stay
+        // eligible and may queue). If every candidate is too small, keep the
+        // full list so flow control returns an explicit ContextExceeded error
+        // rather than silently dropping the request here.
+        if scored.iter().any(|s| s.load.can_fit_context(input_chars)) {
+            scored.retain(|s| s.load.can_fit_context(input_chars));
+        }
 
         // Pick the top score; round-robin among exact ties so equal-score
         // candidates (e.g. both cold + equally idle) split traffic evenly.
@@ -342,12 +527,107 @@ impl SchedulePolicy for KvcAwarePolicy {
         };
         let winner = ties[idx];
 
+        // No candidate had any KV-cache hit for this request (winner.hit == 0):
+        // the trie hasn't learned this prefix yet (cold). The orchestrator
+        // records the chosen winner after routing, so the next request with the
+        // same prefix will hit. No key_affinity fallback — all-cold candidates
+        // tie at score 0 and the round-robin above spreads them; the record
+        // step then makes subsequent requests sticky to the winner.
+
+        // Trie fill for diagnostics. `trie_nodes` (live trie nodes) vs
+        // `trie_blocks` (claims): the gap is the shell population — nodes
+        // left by non-cascading eviction, awaiting sweep_stale reclaim.
+        // Watch `trie_nodes` across pressure rounds: plateau = sweep keeps
+        // up; linear growth = node accumulation.
+        let trie_blocks = self.kv_index.block_count();
+        let trie_capacity = self.kv_index.block_capacity();
+        let trie_nodes = self.kv_index.node_count();
+
+        // Rebalance: evaluate every other candidate on combined load + cache-loss
+        // penalty (`effective_cost`) and hand off to the lowest-cost eligible
+        // target when `winner.load_pct > effective_cost + rebalance_threshold`.
+        // Disabled when rebalance_threshold >= 100. Only runs on the
+        // non-degraded path (degraded = empty prefix → lowest_load, returns
+        // early before this stage).
+        let mut rebalanced = false;
+        let winner = if self.rebalance_threshold < 100 {
+            match select_rebalance_decision(
+                &scored,
+                winner,
+                prepared.block_size,
+                self.rebalance_threshold,
+            ) {
+                RebalanceSelection::Handoff {
+                    target,
+                    effective_cost,
+                    effective_threshold,
+                    lost_blocks,
+                } => {
+                    rebalanced = true;
+                    if let Some(ref tracker) = self.rebalance_move_tracker {
+                        tracker.record_move(
+                            winner.provider.deployment_id(),
+                            target.provider.deployment_id(),
+                        );
+                    }
+                    tracing::info!(
+                        model,
+                        from_worker = ?winner.provider.kv_worker_id(),
+                        to_worker = ?target.provider.kv_worker_id(),
+                        load_winner = winner.load.load_pct,
+                        load_min = target.load.load_pct,
+                        effective_cost,
+                        from_raw_load = winner.load.raw_load,
+                        to_raw_load = target.load.raw_load,
+                        from_waiting = winner.load.waiting(),
+                        to_waiting = target.load.waiting(),
+                        from_hit_blocks = winner.depth,
+                        to_hit_blocks = target.depth,
+                        input_blocks = request_total_blocks,
+                        lost_blocks,
+                        threshold = self.rebalance_threshold,
+                        effective_threshold,
+                        "KVC rebalance: winner too loaded, routing to best low-cost target"
+                    );
+                    target
+                }
+                RebalanceSelection::Suppressed {
+                    target,
+                    reason,
+                    effective_cost,
+                    effective_threshold,
+                    lost_blocks,
+                } => {
+                    tracing::debug!(
+                        model,
+                        reason,
+                        from_worker = ?winner.provider.kv_worker_id(),
+                        to_worker = ?target.provider.kv_worker_id(),
+                        load_winner = winner.load.load_pct,
+                        load_min = target.load.load_pct,
+                        effective_cost,
+                        from_waiting = winner.load.waiting(),
+                        to_waiting = target.load.waiting(),
+                        from_hit_blocks = winner.depth,
+                        to_hit_blocks = target.depth,
+                        input_blocks = request_total_blocks,
+                        lost_blocks,
+                        threshold = self.rebalance_threshold,
+                        effective_threshold,
+                        "KVC rebalance suppressed to protect warm prefix"
+                    );
+                    winner
+                }
+                RebalanceSelection::Stay => winner,
+            }
+        } else {
+            winner
+        };
+
         // For the selection log only (does not affect scoring/routing): which
-        // worker reported the matched prefix? In PD-disaggregated setups the
-        // routed deployment (winner.provider) may differ from the worker whose
-        // KV events populated the trie for this prefix — e.g. routed to 202 but
-        // the hit came from 131's events because they share a KV pool. Look up
-        // the routed worker and its KV-sharing peers, pick the one with a hit.
+        // worker reported the matched prefix for the FINAL routed winner?
+        // Computed after rebalance so a handoff to a cold target never carries
+        // the pre-rebalance worker in `reported_by`.
         let reported_by = if winner.hit > 0.0 {
             winner
                 .provider
@@ -369,62 +649,6 @@ impl SchedulePolicy for KvcAwarePolicy {
             String::new()
         };
 
-        // No candidate had any KV-cache hit for this request (winner.hit == 0):
-        // the trie hasn't learned this prefix yet (cold). The orchestrator
-        // records the chosen winner after routing, so the next request with the
-        // same prefix will hit. No key_affinity fallback — all-cold candidates
-        // tie at score 0 and the round-robin above spreads them; the record
-        // step then makes subsequent requests sticky to the winner.
-
-        // Trie fill for diagnostics. `trie_nodes` (live trie nodes) vs
-        // `trie_blocks` (claims): the gap is the shell population — nodes
-        // left by non-cascading eviction, awaiting sweep_stale reclaim.
-        // Watch `trie_nodes` across pressure rounds: plateau = sweep keeps
-        // up; linear growth = node accumulation.
-        let trie_blocks = self.kv_index.block_count();
-        let trie_capacity = self.kv_index.block_capacity();
-        let trie_nodes = self.kv_index.node_count();
-
-        // Rebalance: when the winner is markedly more loaded than the least-
-        // loaded candidate, hand off to the least-loaded so traffic spreads
-        // by capacity — same policy as key_affinity (pure load balancing;
-        // target is NOT picked by cache score). This is the ONLY load-based
-        // intervention left (no overload gate, no load term in the score).
-        // Disabled when rebalance_threshold >= 100. Only runs on the
-        // non-degraded path (degraded = empty prefix → lowest_load, returns
-        // early before this stage).
-        let mut rebalanced = false;
-        let winner = if self.rebalance_threshold < 100 {
-            let load_winner = winner.load_pct;
-            let least_loaded = scored
-                .iter()
-                .min_by_key(|s| s.load_pct)
-                .expect("scored non-empty (overload fallback returns earlier)");
-            if should_rebalance(load_winner, least_loaded.load_pct, self.rebalance_threshold) {
-                rebalanced = true;
-                if let Some(ref tracker) = self.rebalance_move_tracker {
-                    tracker.record_move(
-                        winner.provider.deployment_id(),
-                        least_loaded.provider.deployment_id(),
-                    );
-                }
-                tracing::info!(
-                    model,
-                    from_worker = ?winner.provider.kv_worker_id(),
-                    to_worker = ?least_loaded.provider.kv_worker_id(),
-                    load_winner,
-                    load_min = least_loaded.load_pct,
-                    threshold = self.rebalance_threshold,
-                    "KVC rebalance: winner too loaded, routing to least-loaded (aligned with key_affinity)"
-                );
-                least_loaded
-            } else {
-                winner
-            }
-        } else {
-            winner
-        };
-
         // Global counters (debug page): classify the final pick. The invariant
         // total == affinity + cold + lowest_load + rebalance holds because the
         // two lowest-load exits above return early and each count exactly one
@@ -439,44 +663,33 @@ impl SchedulePolicy for KvcAwarePolicy {
             }
         }
 
-        // Distinguish an affinity pick (some prefix matched) from a cold/load
-        // pick (no candidate had any cache for this request) — same selection
-        // path, but the label makes the routing intent obvious in logs.
-        if winner.hit > 0.0 {
-            tracing::info!(
-                model,
-                routed_worker = ?winner.provider.kv_worker_id(),
-                reported_by = %reported_by,
-                match_depth = winner.depth,
-                hit_ratio = format!("{:.2}", winner.hit),
-                load_pct = winner.load_pct,
-                score = format!("{:.3}", winner.score),
-                candidates = candidates.len(),
-                ties = ties.len(),
-                trie_blocks,
-                trie_capacity,
-                trie_nodes,
-                request_bytes = prepared.total_bytes,
-                "KVC selected (affinity)"
-            );
+        // Distinguish rebalance handoff, affinity pick, and cold round-robin
+        // pick in logs so operators can separate beneficial balancing from
+        // cache-losing handoffs.
+        let selection_label = if rebalanced {
+            "KVC selected (rebalanced)"
+        } else if winner.hit > 0.0 {
+            "KVC selected (affinity)"
         } else {
-            tracing::info!(
-                model,
-                routed_worker = ?winner.provider.kv_worker_id(),
-                reported_by = %reported_by,
-                match_depth = winner.depth,
-                hit_ratio = format!("{:.2}", winner.hit),
-                load_pct = winner.load_pct,
-                score = format!("{:.3}", winner.score),
-                candidates = candidates.len(),
-                ties = ties.len(),
-                trie_blocks,
-                trie_capacity,
-                trie_nodes,
-                request_bytes = prepared.total_bytes,
-                "KVC selected (cold, round-robin)"
-            );
-        }
+            "KVC selected (cold, round-robin)"
+        };
+        tracing::info!(
+            model,
+            routed_worker = ?winner.provider.kv_worker_id(),
+            reported_by = %reported_by,
+            match_depth = winner.depth,
+            hit_ratio = format!("{:.2}", winner.hit),
+            load_pct = winner.load.load_pct,
+            score = format!("{:.3}", winner.score),
+            candidates = candidates.len(),
+            ties = ties.len(),
+            trie_blocks,
+            trie_capacity,
+            trie_nodes,
+            request_bytes = prepared.total_bytes,
+            "{}",
+            selection_label
+        );
         Some(Selection {
             provider: winner.provider.clone(),
             kv_hit_ratio: winner.hit,
@@ -492,8 +705,6 @@ impl SchedulePolicy for KvcAwarePolicy {
     }
 }
 
-use super::load_helpers::select_lowest_load;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,6 +712,7 @@ mod tests {
     use crate::rebalance::RebalanceMoveTracker;
     use async_trait::async_trait;
     use boom_core::kv_event::{GatewayKvEvent, KvMatchResult};
+    use boom_core::provider::QueueSlotSnapshot;
     use boom_core::types::{ChatCompletionRequest, ChatCompletionResponse};
     use boom_core::GatewayError;
     use std::collections::HashMap;
@@ -732,5 +944,431 @@ mod tests {
         assert_eq!(sel.kv_input_blocks, 0, "single candidate: no KV query");
         assert_eq!(sel.kv_hit_blocks, 0, "single candidate: no KV query");
         assert_eq!(sel.kv_hit_ratio, 0.0);
+    }
+
+    struct FakeQueueInfo(HashMap<String, (u64, u32)>);
+
+    impl DeploymentQueueInfo for FakeQueueInfo {
+        fn total_load(&self, deployment_id: &str) -> u64 {
+            self.0.get(deployment_id).map(|(l, _)| *l).unwrap_or(0)
+        }
+        fn max_capacity(&self, deployment_id: &str) -> u32 {
+            self.0.get(deployment_id).map(|(_, c)| *c).unwrap_or(0)
+        }
+    }
+
+    fn three_candidates() -> Vec<Arc<dyn Provider>> {
+        vec![
+            Arc::new(FakeProvider {
+                dep: "d1",
+                worker: "w1",
+            }) as Arc<dyn Provider>,
+            Arc::new(FakeProvider {
+                dep: "d2",
+                worker: "w2",
+            }) as Arc<dyn Provider>,
+            Arc::new(FakeProvider {
+                dep: "d3",
+                worker: "w3",
+            }) as Arc<dyn Provider>,
+        ]
+    }
+
+    fn prefix_blocks(n: usize) -> PreparedPrefix {
+        let hashes: Vec<u64> = (1..=n as u64).collect();
+        PreparedPrefix {
+            content_hashes: hashes.clone(),
+            chain_hashes: hashes,
+            total_bytes: n * 512,
+            block_size: 512,
+        }
+    }
+
+    fn make_policy_with_queue(
+        hits: HashMap<String, (f64, u64)>,
+        queue: HashMap<String, (u64, u32)>,
+        threshold: u64,
+    ) -> (KvcAwarePolicy, Arc<KvcSchedulerStats>) {
+        let (mut policy, _tracker, stats) = make_policy(hits, threshold);
+        policy.set_queue_info(Arc::new(FakeQueueInfo(queue)));
+        (policy, stats)
+    }
+
+    #[test]
+    fn test_dual_full_blocks_long_prefix_rebalance() {
+        // Both instances are full (d1: 25/20 = 125%, d2: 20/20 = 100%).
+        // d1 holds 126/128 blocks (63 KiB >= 16 KiB). Must stay on d1 instead
+        // of handing off to saturated d2.
+        let (policy, stats) = make_policy_with_queue(
+            HashMap::from([("w1".into(), (126.0 / 128.0, 126))]),
+            HashMap::from([("d1".into(), (25, 20)), ("d2".into(), (20, 20))]),
+            20,
+        );
+        let sel = policy
+            .select_with_context("m", &two_candidates(), None, 0, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel.provider.deployment_id(), Some("d1"));
+        assert_eq!(sel.kv_hit_blocks, 126);
+        let s = stats.snapshot();
+        assert_eq!((s.affinity, s.rebalance), (1, 0));
+    }
+
+    #[test]
+    fn test_dual_full_still_rebalances_cold_and_short_prefix() {
+        // Cold request (hit == 0 on both) under dual-full 130% vs 100%:
+        // round-robin picks d1 first, rebalance hands off to d2 (lost_blocks == 0).
+        let (policy, stats) = make_policy_with_queue(
+            HashMap::new(),
+            HashMap::from([("d1".into(), (26, 20)), ("d2".into(), (20, 20))]),
+            20,
+        );
+        let sel = policy
+            .select_with_context("m", &two_candidates(), None, 0, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel.provider.deployment_id(), Some("d2"));
+        assert_eq!(stats.snapshot().rebalance, 1);
+
+        // Short prefix (4 blocks = 2 KiB < 16 KiB) under dual-full 130% vs 100%:
+        // small penalty (+3 -> eff 23), 130 > 100 + 23 → still rebalances.
+        let (policy_short, stats_short) = make_policy_with_queue(
+            HashMap::from([("w1".into(), (0.5, 4))]),
+            HashMap::from([("d1".into(), (26, 20)), ("d2".into(), (20, 20))]),
+            20,
+        );
+        let sel_short = policy_short
+            .select_with_context("m", &two_candidates(), None, 0, &prefix_blocks(8))
+            .expect("selection");
+        assert_eq!(sel_short.provider.deployment_id(), Some("d2"));
+        assert_eq!(stats_short.snapshot().rebalance, 1);
+    }
+
+    #[test]
+    fn test_idle_target_applies_cache_loss_penalty() {
+        // Near-saturation edge jitter: d1 24/20 (120%) vs d2 19/20 (95%),
+        // gap = 25 > base 20, but long prefix (126 blocks) adds +40 penalty
+        // (eff = 60) → stay on d1.
+        let (policy_edge, stats_edge) = make_policy_with_queue(
+            HashMap::from([("w1".into(), (126.0 / 128.0, 126))]),
+            HashMap::from([("d1".into(), (24, 20)), ("d2".into(), (19, 20))]),
+            20,
+        );
+        let sel_edge = policy_edge
+            .select_with_context("m", &two_candidates(), None, 0, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel_edge.provider.deployment_id(), Some("d1"));
+        assert_eq!(stats_edge.snapshot().rebalance, 0);
+
+        // Genuine idle peer: d1 18/20 (90%) vs d2 4/20 (20%), gap = 70 > eff 60
+        // → hand off to idle d2.
+        let (policy_idle, stats_idle) = make_policy_with_queue(
+            HashMap::from([("w1".into(), (126.0 / 128.0, 126))]),
+            HashMap::from([("d1".into(), (18, 20)), ("d2".into(), (4, 20))]),
+            20,
+        );
+        let sel_idle = policy_idle
+            .select_with_context("m", &two_candidates(), None, 0, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel_idle.provider.deployment_id(), Some("d2"));
+        assert_eq!(stats_idle.snapshot().rebalance, 1);
+    }
+
+    #[test]
+    fn test_rebalance_prefers_partial_hit_among_equal_min_load() {
+        // d1 has 126/128 blocks and is overloaded (100%); d2 (0 blocks) and
+        // d3 (96 blocks) share the same low load (20%). Target selection must
+        // pick d3 (partial hit, lost_blocks = 30) instead of d2 (cold).
+        let (policy, stats) = make_policy_with_queue(
+            HashMap::from([
+                ("w1".into(), (126.0 / 128.0, 126)),
+                ("w3".into(), (96.0 / 128.0, 96)),
+            ]),
+            HashMap::from([
+                ("d1".into(), (20, 20)),
+                ("d2".into(), (4, 20)),
+                ("d3".into(), (4, 20)),
+            ]),
+            20,
+        );
+        let sel = policy
+            .select_with_context("m", &three_candidates(), None, 0, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel.provider.deployment_id(), Some("d3"));
+        assert_eq!(sel.kv_hit_blocks, 96);
+        assert_eq!(stats.snapshot().rebalance, 1);
+    }
+
+    #[test]
+    fn test_rebalance_zero_loss_keeps_base_threshold_even_when_dual_full() {
+        // Both d1 and d2 hold the same 126 blocks (lost_blocks == 0). Even when
+        // dual-full (125% vs 100%), handing off loses zero KV cache so base
+        // threshold (20) still applies.
+        let (policy, stats) = make_policy_with_queue(
+            HashMap::from([
+                ("w1".into(), (126.0 / 128.0, 126)),
+                ("w2".into(), (126.0 / 128.0, 126)),
+            ]),
+            HashMap::from([("d1".into(), (25, 20)), ("d2".into(), (20, 20))]),
+            20,
+        );
+        let sel = policy
+            .select_with_context("m", &two_candidates(), None, 0, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel.provider.deployment_id(), Some("d2"));
+        assert_eq!(stats.snapshot().rebalance, 1);
+    }
+
+    #[test]
+    fn test_unlimited_capacity_keeps_legacy_threshold() {
+        // Without flow-control capacity (capacity == 0), load_pct is raw
+        // inflight count. Even above 100 raw inflight and with a long prefix,
+        // percentage-based dual-full protection must not misfire.
+        let (policy, tracker, stats) = make_policy(
+            HashMap::from([("w1".into(), (126.0 / 128.0, 126))]),
+            20,
+        );
+        let _d1: Vec<_> = (0..130)
+            .map(|_| InFlightGuard::new_for_deployment(tracker.clone(), "m", "d1", 0))
+            .collect();
+        let _d2: Vec<_> = (0..105)
+            .map(|_| InFlightGuard::new_for_deployment(tracker.clone(), "m", "d2", 0))
+            .collect();
+        let sel = policy
+            .select_with_context("m", &two_candidates(), None, 0, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel.provider.deployment_id(), Some("d2"));
+        assert_eq!(stats.snapshot().rebalance, 1);
+    }
+
+    #[test]
+    fn test_three_instances_picks_near_hit_over_cold_lowest_load() {
+        // Counterexample #1:
+        //   d1: 20 inflight + 20 waiting (40/20 = 200%), 126/128 blocks
+        //   d2: 20 inflight +  0 waiting (20/20 = 100%),   0/128 blocks (cold)
+        //   d3: 20 inflight +  1 waiting (21/20 = 105%), 125/128 blocks
+        // d2 loses 126 blocks (effective_cost = 100 + 295 = 395, blocked),
+        // while d3 loses only 1 block (effective_cost = 105 + 2 = 107).
+        // Evaluating every candidate independently must select d3.
+        let (policy, stats) = make_policy_with_queue(
+            HashMap::from([
+                ("w1".into(), (126.0 / 128.0, 126)),
+                ("w3".into(), (125.0 / 128.0, 125)),
+            ]),
+            HashMap::from([
+                ("d1".into(), (40, 20)),
+                ("d2".into(), (20, 20)),
+                ("d3".into(), (21, 20)),
+            ]),
+            20,
+        );
+        let sel = policy
+            .select_with_context("m", &three_candidates(), None, 0, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel.provider.deployment_id(), Some("d3"));
+        assert_eq!(sel.kv_hit_blocks, 125);
+        assert_eq!(stats.snapshot().rebalance, 1);
+    }
+
+    #[test]
+    fn test_dual_full_exits_on_severe_skew_and_throttles_as_target_queues() {
+        // Severe single-sided burst: d1 has 180 waiting (200/20 = 1000%),
+        // d2 is just full (20/20 = 100%). Effective cost of d2 is ~395, so
+        // 1000 > 395 + 20 → protection exits and spills over to d2.
+        let (policy_exit, stats_exit) = make_policy_with_queue(
+            HashMap::from([("w1".into(), (126.0 / 128.0, 126))]),
+            HashMap::from([("d1".into(), (200, 20)), ("d2".into(), (20, 20))]),
+            20,
+        );
+        let sel_exit = policy_exit
+            .select_with_context("m", &two_candidates(), None, 0, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel_exit.provider.deployment_id(), Some("d2"));
+        assert_eq!(stats_exit.snapshot().rebalance, 1);
+
+        // Once d2 itself builds up 40 waiters (60/20 = 300%), load-weighted
+        // penalty scales 3x (~885 → effective_cost = 1185 > 1000), throttling
+        // further cold spillover into the already-queued peer.
+        let (policy_throttle, stats_throttle) = make_policy_with_queue(
+            HashMap::from([("w1".into(), (126.0 / 128.0, 126))]),
+            HashMap::from([("d1".into(), (200, 20)), ("d2".into(), (60, 20))]),
+            20,
+        );
+        let sel_throttle = policy_throttle
+            .select_with_context("m", &two_candidates(), None, 0, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel_throttle.provider.deployment_id(), Some("d1"));
+        assert_eq!(stats_throttle.snapshot().rebalance, 0);
+    }
+
+    #[test]
+    fn test_mixed_unlimited_and_bounded_capacity_uses_base_threshold() {
+        // d1 has unlimited capacity (capacity == 0, raw load = 150) while d2
+        // is bounded and full (20/20 = 100%). Since the two load values are
+        // not on a shared percentage scale, fall back to base_threshold (20).
+        let (policy, stats) = make_policy_with_queue(
+            HashMap::from([("w1".into(), (126.0 / 128.0, 126))]),
+            HashMap::from([("d1".into(), (150, 0)), ("d2".into(), (20, 20))]),
+            20,
+        );
+        let sel = policy
+            .select_with_context("m", &two_candidates(), None, 0, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel.provider.deployment_id(), Some("d2"));
+        assert_eq!(stats.snapshot().rebalance, 1);
+    }
+
+    struct FakeContextQueueInfo(HashMap<String, QueueSlotSnapshot>);
+
+    impl DeploymentQueueInfo for FakeContextQueueInfo {
+        fn total_load(&self, deployment_id: &str) -> u64 {
+            self.0.get(deployment_id).map(|v| v.total_load).unwrap_or(0)
+        }
+        fn max_capacity(&self, deployment_id: &str) -> u32 {
+            self.0
+                .get(deployment_id)
+                .map(|v| v.max_inflight)
+                .unwrap_or(0)
+        }
+        fn slot_snapshot(&self, deployment_id: &str) -> QueueSlotSnapshot {
+            self.0.get(deployment_id).copied().unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn test_context_limit_saturation_triggers_dual_full_protection() {
+        // Both instances are well below max_inflight (8/20 and 6/20), but both
+        // are saturated by max_context (180% vs 150%) and actively queuing.
+        // Dual-full load-weighted protection must recognize context saturation
+        // and keep the 126-block warm request on d1.
+        let (mut policy, _tracker, stats) =
+            make_policy(HashMap::from([("w1".into(), (126.0 / 128.0, 126))]), 20);
+        policy.set_queue_info(Arc::new(FakeContextQueueInfo(HashMap::from([
+            (
+                "d1".into(),
+                QueueSlotSnapshot {
+                    total_load: 8,
+                    max_inflight: 20,
+                    waiting: Some(3),
+                    max_context: 100_000,
+                    total_context_chars: 180_000,
+                },
+            ),
+            (
+                "d2".into(),
+                QueueSlotSnapshot {
+                    total_load: 6,
+                    max_inflight: 20,
+                    waiting: Some(2),
+                    max_context: 100_000,
+                    total_context_chars: 150_000,
+                },
+            ),
+        ]))));
+        let sel = policy
+            .select_with_context("m", &two_candidates(), None, 65_536, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel.provider.deployment_id(), Some("d1"));
+        assert_eq!(stats.snapshot().rebalance, 0);
+    }
+
+    #[test]
+    fn test_excludes_candidate_whose_max_context_cannot_fit_request() {
+        // P1 counterexample:
+        //   d1: max_inflight=20, load=1, max_context=200k, used=130k (65%), hit=126
+        //   d2: max_inflight=20, load=0, max_context=50k,  used=0    (0%),  hit=0
+        // Request has 65,536 chars (> d2.max_context=50k, <= d1.max_context=200k).
+        // Even though d1 load_pct (65%) > d2 (0%) + eff_threshold (60%), d2
+        // must be excluded so the request stays on d1.
+        let (mut policy, _tracker, stats) =
+            make_policy(HashMap::from([("w1".into(), (126.0 / 128.0, 126))]), 20);
+        policy.set_queue_info(Arc::new(FakeContextQueueInfo(HashMap::from([
+            (
+                "d1".into(),
+                QueueSlotSnapshot {
+                    total_load: 1,
+                    max_inflight: 20,
+                    waiting: Some(0),
+                    max_context: 200_000,
+                    total_context_chars: 130_000,
+                },
+            ),
+            (
+                "d2".into(),
+                QueueSlotSnapshot {
+                    total_load: 0,
+                    max_inflight: 20,
+                    waiting: Some(0),
+                    max_context: 50_000,
+                    total_context_chars: 0,
+                },
+            ),
+        ]))));
+        let sel = policy
+            .select_with_context("m", &two_candidates(), None, 65_536, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel.provider.deployment_id(), Some("d1"));
+        assert_eq!(sel.kv_hit_blocks, 126);
+        assert_eq!(stats.snapshot().rebalance, 0);
+
+        // Exceeding *remaining* context (only 10k free out of 200k) must NOT
+        // exclude d1: it can queue until context drops.
+        let (mut policy_queue, _tracker_q, stats_q) =
+            make_policy(HashMap::from([("w1".into(), (126.0 / 128.0, 126))]), 20);
+        policy_queue.set_queue_info(Arc::new(FakeContextQueueInfo(HashMap::from([
+            (
+                "d1".into(),
+                QueueSlotSnapshot {
+                    total_load: 1,
+                    max_inflight: 20,
+                    waiting: Some(0),
+                    max_context: 200_000,
+                    total_context_chars: 190_000,
+                },
+            ),
+            (
+                "d2".into(),
+                QueueSlotSnapshot {
+                    total_load: 0,
+                    max_inflight: 20,
+                    waiting: Some(0),
+                    max_context: 50_000,
+                    total_context_chars: 0,
+                },
+            ),
+        ]))));
+        let sel_queue = policy_queue
+            .select_with_context("m", &two_candidates(), None, 65_536, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel_queue.provider.deployment_id(), Some("d1"));
+        assert_eq!(stats_q.snapshot().rebalance, 0);
+    }
+
+    #[test]
+    fn test_all_candidates_exceed_max_context_still_returns_selection() {
+        let (mut policy, _tracker, _stats) =
+            make_policy(HashMap::from([("w1".into(), (126.0 / 128.0, 126))]), 20);
+        policy.set_queue_info(Arc::new(FakeContextQueueInfo(HashMap::from([
+            (
+                "d1".into(),
+                QueueSlotSnapshot {
+                    total_load: 0,
+                    max_inflight: 20,
+                    waiting: Some(0),
+                    max_context: 40_000,
+                    total_context_chars: 0,
+                },
+            ),
+            (
+                "d2".into(),
+                QueueSlotSnapshot {
+                    total_load: 0,
+                    max_inflight: 20,
+                    waiting: Some(0),
+                    max_context: 50_000,
+                    total_context_chars: 0,
+                },
+            ),
+        ]))));
+        let sel = policy.select_with_context("m", &two_candidates(), None, 65_536, &prefix_blocks(128));
+        assert!(sel.is_some(), "must not return None when all candidates exceed max_context");
     }
 }
