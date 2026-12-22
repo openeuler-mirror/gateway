@@ -9268,6 +9268,8 @@
         <div class="form-card-grid">
           ${fieldNum("cfg-kvc-max-blocks", t("config.field.max_blocks"), (r.kvc_aware || {}).max_blocks, { min: 1 })}
           ${fieldNum("cfg-kvc-ttl", t("config.field.router_ttl_secs"), (r.kvc_aware || {}).router_ttl_secs, { min: 0, step: 1, unit: "config.unit.seconds" })}
+          ${fieldNum("cfg-kvc-idle-penalty", t("config.field.idle_cache_penalty_pct"), (r.kvc_aware || {}).idle_cache_penalty_pct ?? 40, { min: 0, step: 1, tip: t("tip.config.idle_cache_penalty_pct") })}
+          ${fieldNum("cfg-kvc-dual-full-penalty", t("config.field.dual_full_base_penalty_pct"), (r.kvc_aware || {}).dual_full_base_penalty_pct ?? 300, { min: 0, step: 1, tip: t("tip.config.dual_full_base_penalty_pct") })}
         </div>
       </details>
     </div>`;
@@ -10120,6 +10122,8 @@
           rebalance_threshold: numOr($("cfg-rs-affinity-rebal"), 20),
           kvc_router_ttl_secs: numOr($("cfg-kvc-ttl"), 1200),
           kvc_max_blocks: numOr($("cfg-kvc-max-blocks"), 500000),
+          kvc_idle_cache_penalty_pct: numOr($("cfg-kvc-idle-penalty"), 40),
+          kvc_dual_full_base_penalty_pct: numOr($("cfg-kvc-dual-full-penalty"), 300),
         };
         try {
           await api("/admin/router-policy", {
@@ -10139,6 +10143,8 @@
           ["router_settings.flow_control_queue_timeout_secs", numOr($("cfg-rs-flow-timeout"), 1200)],
           ["router_settings.kvc_aware.max_blocks", dbPolicy.kvc_max_blocks],
           ["router_settings.kvc_aware.router_ttl_secs", dbPolicy.kvc_router_ttl_secs],
+          ["router_settings.kvc_aware.idle_cache_penalty_pct", dbPolicy.kvc_idle_cache_penalty_pct],
+          ["router_settings.kvc_aware.dual_full_base_penalty_pct", dbPolicy.kvc_dual_full_base_penalty_pct],
         ], { skipConfirm: true });
       }
     } catch (err) { alert(t("common.error_prefix", { message: err.message })); }

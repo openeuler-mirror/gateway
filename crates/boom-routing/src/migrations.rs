@@ -669,6 +669,8 @@ CREATE TABLE IF NOT EXISTS boom_router_policy (
     rebalance_threshold             SMALLINT NOT NULL DEFAULT 20,
     kvc_router_ttl_secs             DOUBLE PRECISION NOT NULL DEFAULT 1200,
     kvc_max_blocks                  BIGINT,
+    kvc_idle_cache_penalty_pct      BIGINT,
+    kvc_dual_full_base_penalty_pct  BIGINT,
     updated_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 "#,
@@ -681,6 +683,8 @@ CREATE TABLE IF NOT EXISTS boom_router_policy (
     rebalance_threshold             SMALLINT NOT NULL DEFAULT 20,
     kvc_router_ttl_secs             DOUBLE PRECISION NOT NULL DEFAULT 1200,
     kvc_max_blocks                  BIGINT,
+    kvc_idle_cache_penalty_pct      BIGINT,
+    kvc_dual_full_base_penalty_pct  BIGINT,
     updated_at                      DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 );
 "#,
@@ -693,6 +697,8 @@ CREATE TABLE IF NOT EXISTS boom_router_policy (
     rebalance_threshold             SMALLINT NOT NULL DEFAULT 20,
     kvc_router_ttl_secs             REAL NOT NULL DEFAULT 1200,
     kvc_max_blocks                  BIGINT,
+    kvc_idle_cache_penalty_pct      BIGINT,
+    kvc_dual_full_base_penalty_pct  BIGINT,
     updated_at                      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
 );
 "#,
@@ -721,6 +727,35 @@ ALTER TABLE boom_router_policy ADD COLUMN IF NOT EXISTS kvc_max_blocks BIGINT;
                 q("ALTER TABLE boom_router_policy ADD COLUMN kvc_max_blocks BIGINT")
                     .execute(&mut *conn)
                     .await?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Add `kvc_idle_cache_penalty_pct` and `kvc_dual_full_base_penalty_pct` to
+/// pre-existing `boom_router_policy` tables.
+pub async fn ensure_router_policy_kvc_penalties(conn: &mut DbConnection) -> Result<(), DbError> {
+    match conn.dialect() {
+        Dialect::Pg => {
+            run_ddl(
+                conn,
+                r#"
+ALTER TABLE boom_router_policy ADD COLUMN IF NOT EXISTS kvc_idle_cache_penalty_pct BIGINT;
+ALTER TABLE boom_router_policy ADD COLUMN IF NOT EXISTS kvc_dual_full_base_penalty_pct BIGINT;
+"#,
+            )
+            .await
+        }
+        Dialect::MySql | Dialect::Sqlite => {
+            for col in [
+                "kvc_idle_cache_penalty_pct",
+                "kvc_dual_full_base_penalty_pct",
+            ] {
+                if columns_missing(conn, "boom_router_policy", &[col]).await {
+                    let sql = format!("ALTER TABLE boom_router_policy ADD COLUMN {col} BIGINT");
+                    q(&sql).execute(&mut *conn).await?;
+                }
             }
             Ok(())
         }

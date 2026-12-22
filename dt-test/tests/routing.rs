@@ -1474,6 +1474,127 @@ async fn flowcontrol_dynamic_shrink_reports_zero_waiting_in_load_snapshot() {
     drop(guards);
 }
 
+/// DT-RT-60f：kvc_aware 惩罚参数可配置（idle / dual_full）按设定值改变调度决策。
+#[tokio::test]
+async fn kvc_aware_configurable_penalties_affect_routing_decisions() {
+    use boom_flowcontrol::{FlowControlConfig, FlowController};
+    use boom_kvindex::TokenPrefixIndex;
+    use std::time::Duration;
+
+    let fc = Arc::new(FlowController::new());
+    for id in ["A", "B"] {
+        fc.ensure_slot(
+            id,
+            &FlowControlConfig {
+                max_inflight: 20,
+                ..Default::default()
+            },
+        );
+    }
+    let idx = Arc::new(TokenPrefixIndex::new(512, 10_000));
+    let prefix = idx.prepare_prefix(&vec![b'p'; 128 * 512]);
+    idx.record_prepared("m", "A", &prefix, boom_core::kv_event::StorageTier::Gpu);
+
+    let tracker = Arc::new(InFlightTracker::new());
+    let cands = vec![p("A", "A"), p("B", "B")];
+
+    // 1. Under-capacity target: A=20/20 (100%), B=0/20 (0%), rebalance_threshold=20.
+    let mut guards_a = Vec::new();
+    for _ in 0..20 {
+        guards_a.push(
+            fc.acquire("A", 0, Duration::from_secs(60), false, None, None, None)
+                .await
+                .unwrap(),
+        );
+    }
+    let mut pol_idle_zero = KvcAwarePolicy::new(idx.clone(), tracker.clone(), None, None);
+    pol_idle_zero.set_queue_info(fc.clone());
+    pol_idle_zero.set_rebalance_threshold(20);
+    pol_idle_zero.set_idle_cache_penalty_pct(0);
+    assert_eq!(
+        pol_idle_zero
+            .select_with_context("m", &cands, None, 1000, &prefix)
+            .unwrap()
+            .provider
+            .deployment_id(),
+        Some("B"),
+        "idle penalty 0 must allow spillover to idle B"
+    );
+
+    let mut pol_idle_high = KvcAwarePolicy::new(idx.clone(), tracker.clone(), None, None);
+    pol_idle_high.set_queue_info(fc.clone());
+    pol_idle_high.set_rebalance_threshold(20);
+    pol_idle_high.set_idle_cache_penalty_pct(120);
+    assert_eq!(
+        pol_idle_high
+            .select_with_context("m", &cands, None, 1000, &prefix)
+            .unwrap()
+            .provider
+            .deployment_id(),
+        Some("A"),
+        "idle penalty 120 must keep 100%-loaded warm A without waiting"
+    );
+
+    // 2. Dual-full: B=20/20 (100%), A=20/20 + 40 waiting (300%).
+    let mut guards_b = Vec::new();
+    for _ in 0..20 {
+        guards_b.push(
+            fc.acquire("B", 0, Duration::from_secs(60), false, None, None, None)
+                .await
+                .unwrap(),
+        );
+    }
+    let mut waiters_a = Vec::new();
+    for _ in 0..40 {
+        let fc_c = fc.clone();
+        waiters_a.push(tokio::spawn(async move {
+            let _ = fc_c
+                .acquire("A", 0, Duration::from_secs(60), false, None, None, None)
+                .await;
+        }));
+    }
+    // Wait until all 40 waiters enqueue on A.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while fc.total_waiting() < 40 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fc.total_waiting(), 40);
+
+    let mut pol_dual_zero = KvcAwarePolicy::new(idx.clone(), tracker.clone(), None, None);
+    pol_dual_zero.set_queue_info(fc.clone());
+    pol_dual_zero.set_rebalance_threshold(20);
+    pol_dual_zero.set_dual_full_base_penalty_pct(0);
+    assert_eq!(
+        pol_dual_zero
+            .select_with_context("m", &cands, None, 1000, &prefix)
+            .unwrap()
+            .provider
+            .deployment_id(),
+        Some("B"),
+        "dual-full penalty 0 must allow handoff at 300% vs 100%"
+    );
+
+    let mut pol_dual_high = KvcAwarePolicy::new(idx, tracker, None, None);
+    pol_dual_high.set_queue_info(fc);
+    pol_dual_high.set_rebalance_threshold(20);
+    pol_dual_high.set_dual_full_base_penalty_pct(600);
+    assert_eq!(
+        pol_dual_high
+            .select_with_context("m", &cands, None, 1000, &prefix)
+            .unwrap()
+            .provider
+            .deployment_id(),
+        Some("A"),
+        "dual-full penalty 600 must keep warm A at 300% vs 100%"
+    );
+
+    for w in waiters_a {
+        w.abort();
+    }
+    drop(guards_a);
+    drop(guards_b);
+}
+
 // ═════════════════════════════════════════════════════════════════
 // load_helpers
 // ═════════════════════════════════════════════════════════════════

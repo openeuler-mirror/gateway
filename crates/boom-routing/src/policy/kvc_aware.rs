@@ -1,3 +1,4 @@
+use boom_config::{DEFAULT_KVC_DUAL_FULL_BASE_PENALTY_PCT, DEFAULT_KVC_IDLE_CACHE_PENALTY_PCT};
 use boom_core::kv_event::{KvIndexBackend, PreparedPrefix};
 use boom_core::provider::{DeploymentQueueInfo, Provider};
 use std::collections::HashMap;
@@ -16,17 +17,9 @@ use std::cmp::Reverse;
 /// Net matched-prefix bytes lost at which the under-capacity cache-loss
 /// penalty reaches its ceiling (32 KiB = 64 × 512B blocks).
 const IDLE_PENALTY_FULL_BYTES: u64 = 32 * 1024;
-/// Maximum extra load-gap percentage points required before handing off a
-/// warm prefix to an under-capacity target.
-const IDLE_MAX_CACHE_PENALTY_PCT: u64 = 40;
 /// Net matched-prefix bytes lost at which the dual-full base cache-loss
 /// penalty reaches its ceiling (64 KiB = 128 × 512B blocks).
 const DUAL_FULL_PENALTY_FULL_BYTES: u64 = 64 * 1024;
-/// Base dual-full penalty (percentage points at 100% target utilization),
-/// scaled by the target's overload ratio (`raw_load / capacity`, or
-/// `load_pct / 100` when context-limited) so severe skew retains an exit path
-/// while preventing cold floods into an already-queued peer.
-const DUAL_FULL_BASE_PENALTY_PCT: u64 = 300;
 
 struct Scored {
     score: f64,
@@ -63,6 +56,8 @@ fn rebalance_penalty_pct(
     winner: &Scored,
     target: &Scored,
     block_size: usize,
+    idle_cache_penalty_pct: u64,
+    dual_full_base_penalty_pct: u64,
 ) -> (u64, u64, &'static str) {
     let lost_blocks = winner.depth.saturating_sub(target.depth);
     let effective_block_size = if block_size > 0 {
@@ -83,18 +78,21 @@ fn rebalance_penalty_pct(
     // bursts can still spill over while naturally throttling as the target queues.
     if winner.load.is_at_capacity() && target.load.is_at_capacity() {
         let clamped = lost_bytes.min(DUAL_FULL_PENALTY_FULL_BYTES);
-        let base_penalty = (DUAL_FULL_BASE_PENALTY_PCT * clamped
-            + DUAL_FULL_PENALTY_FULL_BYTES / 2)
+        let base_penalty = dual_full_base_penalty_pct
+            .saturating_mul(clamped)
+            .saturating_add(DUAL_FULL_PENALTY_FULL_BYTES / 2)
             / DUAL_FULL_PENALTY_FULL_BYTES;
         let penalty = target.load.scale_dual_full_penalty(base_penalty);
         return (penalty, lost_blocks, "dual_full_load_weighted");
     }
 
     // Under-capacity target (or winner not yet saturated): smooth cache-loss
-    // penalty up to +40 pct pts to damp near-saturation jitter without blocking
-    // genuine idle spillover.
+    // penalty up to `idle_cache_penalty_pct` (default +40 pct pts) to damp
+    // near-saturation jitter without blocking genuine idle spillover.
     let clamped = lost_bytes.min(IDLE_PENALTY_FULL_BYTES);
-    let penalty = (IDLE_MAX_CACHE_PENALTY_PCT * clamped + IDLE_PENALTY_FULL_BYTES / 2)
+    let penalty = idle_cache_penalty_pct
+        .saturating_mul(clamped)
+        .saturating_add(IDLE_PENALTY_FULL_BYTES / 2)
         / IDLE_PENALTY_FULL_BYTES;
     (penalty, lost_blocks, "cache_loss_penalty")
 }
@@ -108,6 +106,8 @@ fn select_rebalance_decision<'a>(
     winner: &Scored,
     block_size: usize,
     base_threshold: u64,
+    idle_cache_penalty_pct: u64,
+    dual_full_base_penalty_pct: u64,
 ) -> RebalanceSelection<'a> {
     let load_winner = winner.load.load_pct;
     let mut best_handoff: Option<(&'a Scored, u64, u64, u64)> = None;
@@ -122,7 +122,13 @@ fn select_rebalance_decision<'a>(
             continue;
         }
 
-        let (penalty, lost_blocks, reason) = rebalance_penalty_pct(winner, cand, block_size);
+        let (penalty, lost_blocks, reason) = rebalance_penalty_pct(
+            winner,
+            cand,
+            block_size,
+            idle_cache_penalty_pct,
+            dual_full_base_penalty_pct,
+        );
         let effective_cost = load_cand.saturating_add(penalty);
         let effective_threshold = base_threshold.saturating_add(penalty);
 
@@ -276,6 +282,12 @@ pub struct KvcAwarePolicy {
     /// candidate's load_pct by more than this, hand off to the least-loaded
     /// candidate. 100 = disabled.
     rebalance_threshold: u64,
+    /// Maximum extra load-gap percentage points required before handing off a
+    /// warm prefix to an under-capacity target.
+    idle_cache_penalty_pct: u64,
+    /// Base dual-full penalty (percentage points at 100% target utilization),
+    /// scaled by lost prefix fraction and target overload ratio.
+    dual_full_base_penalty_pct: u64,
     /// Round-robin counter for tie-breaking among equal top scores (LB).
     tie_counter: AtomicU64,
     /// Optional tracker for rebalance-move counters (Debug page "Rebalance Moves").
@@ -298,6 +310,8 @@ impl KvcAwarePolicy {
             tracker,
             queue_info: None,
             rebalance_threshold: 100,
+            idle_cache_penalty_pct: DEFAULT_KVC_IDLE_CACHE_PENALTY_PCT,
+            dual_full_base_penalty_pct: DEFAULT_KVC_DUAL_FULL_BASE_PENALTY_PCT,
             tie_counter: AtomicU64::new(0),
             rebalance_move_tracker,
             stats,
@@ -308,6 +322,18 @@ impl KvcAwarePolicy {
     /// shared with key_affinity; 100 = disabled).
     pub fn set_rebalance_threshold(&mut self, rebalance_threshold: u64) {
         self.rebalance_threshold = rebalance_threshold;
+    }
+
+    /// Configure the maximum cache-loss penalty for handing off to an
+    /// under-capacity target (0 disables the penalty).
+    pub fn set_idle_cache_penalty_pct(&mut self, penalty_pct: u64) {
+        self.idle_cache_penalty_pct = penalty_pct;
+    }
+
+    /// Configure the base dual-full cache-loss penalty at 100% target
+    /// utilization (0 disables the penalty).
+    pub fn set_dual_full_base_penalty_pct(&mut self, penalty_pct: u64) {
+        self.dual_full_base_penalty_pct = penalty_pct;
     }
 
     /// Inject flow control queue info for total load queries.
@@ -556,6 +582,8 @@ impl SchedulePolicy for KvcAwarePolicy {
                 winner,
                 prepared.block_size,
                 self.rebalance_threshold,
+                self.idle_cache_penalty_pct,
+                self.dual_full_base_penalty_pct,
             ) {
                 RebalanceSelection::Handoff {
                     target,
@@ -1370,5 +1398,133 @@ mod tests {
         ]))));
         let sel = policy.select_with_context("m", &two_candidates(), None, 65_536, &prefix_blocks(128));
         assert!(sel.is_some(), "must not return None when all candidates exceed max_context");
+    }
+
+    #[test]
+    fn test_configurable_idle_cache_penalty_pct() {
+        let queue_info = Arc::new(FakeContextQueueInfo(HashMap::from([
+            (
+                "d1".into(),
+                QueueSlotSnapshot {
+                    total_load: 20,
+                    max_inflight: 20,
+                    waiting: Some(0),
+                    max_context: 0,
+                    total_context_chars: 0,
+                },
+            ),
+            (
+                "d2".into(),
+                QueueSlotSnapshot {
+                    total_load: 0,
+                    max_inflight: 20,
+                    waiting: Some(0),
+                    max_context: 0,
+                    total_context_chars: 0,
+                },
+            ),
+        ])));
+
+        // With idle penalty disabled (0): 100 > 0 + 20 → hands off to d2.
+        let (mut p_zero, _t0, s0) =
+            make_policy(HashMap::from([("w1".into(), (1.0, 128))]), 20);
+        p_zero.set_queue_info(queue_info.clone());
+        p_zero.set_idle_cache_penalty_pct(0);
+        let sel_zero = p_zero
+            .select_with_context("m", &two_candidates(), None, 65_536, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel_zero.provider.deployment_id(), Some("d2"));
+        assert_eq!(s0.snapshot().rebalance, 1);
+
+        // With default idle penalty (40): 100 > 0 + 40 + 20 (60) → hands off to d2.
+        let (mut p_def, _t1, s1) =
+            make_policy(HashMap::from([("w1".into(), (1.0, 128))]), 20);
+        p_def.set_queue_info(queue_info.clone());
+        let sel_def = p_def
+            .select_with_context("m", &two_candidates(), None, 65_536, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel_def.provider.deployment_id(), Some("d2"));
+        assert_eq!(s1.snapshot().rebalance, 1);
+
+        // With idle penalty raised to 120: 100 <= 0 + 120 + 20 (140) → stays on d1.
+        let (mut p_high, _t2, s2) =
+            make_policy(HashMap::from([("w1".into(), (1.0, 128))]), 20);
+        p_high.set_queue_info(queue_info);
+        p_high.set_idle_cache_penalty_pct(120);
+        let sel_high = p_high
+            .select_with_context("m", &two_candidates(), None, 65_536, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel_high.provider.deployment_id(), Some("d1"));
+        assert_eq!(s2.snapshot().rebalance, 0);
+    }
+
+    #[test]
+    fn test_configurable_dual_full_base_penalty_pct() {
+        // Both instances at capacity: d1 = 20/20 + 40 waiting (300%), d2 = 20/20 + 0 waiting (100%).
+        let queue_info = Arc::new(FakeContextQueueInfo(HashMap::from([
+            (
+                "d1".into(),
+                QueueSlotSnapshot {
+                    total_load: 60,
+                    max_inflight: 20,
+                    waiting: Some(40),
+                    max_context: 0,
+                    total_context_chars: 0,
+                },
+            ),
+            (
+                "d2".into(),
+                QueueSlotSnapshot {
+                    total_load: 20,
+                    max_inflight: 20,
+                    waiting: Some(0),
+                    max_context: 0,
+                    total_context_chars: 0,
+                },
+            ),
+        ])));
+
+        // Base penalty 0: 300 > 100 + 20 → hands off to d2.
+        let (mut p_zero, _t0, s0) =
+            make_policy(HashMap::from([("w1".into(), (1.0, 128))]), 20);
+        p_zero.set_queue_info(queue_info.clone());
+        p_zero.set_dual_full_base_penalty_pct(0);
+        let sel_zero = p_zero
+            .select_with_context("m", &two_candidates(), None, 65_536, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel_zero.provider.deployment_id(), Some("d2"));
+        assert_eq!(s0.snapshot().rebalance, 1);
+
+        // Base penalty 100: 300 > 100 + 100 + 20 (220) → hands off to d2.
+        let (mut p_low, _t1, s1) =
+            make_policy(HashMap::from([("w1".into(), (1.0, 128))]), 20);
+        p_low.set_queue_info(queue_info.clone());
+        p_low.set_dual_full_base_penalty_pct(100);
+        let sel_low = p_low
+            .select_with_context("m", &two_candidates(), None, 65_536, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel_low.provider.deployment_id(), Some("d2"));
+        assert_eq!(s1.snapshot().rebalance, 1);
+
+        // Base penalty 300 (default): 300 <= 100 + 300 + 20 (420) → stays on d1.
+        let (mut p_def, _t2, s2) =
+            make_policy(HashMap::from([("w1".into(), (1.0, 128))]), 20);
+        p_def.set_queue_info(queue_info.clone());
+        let sel_def = p_def
+            .select_with_context("m", &two_candidates(), None, 65_536, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel_def.provider.deployment_id(), Some("d1"));
+        assert_eq!(s2.snapshot().rebalance, 0);
+
+        // Base penalty 600: 300 <= 100 + 600 + 20 (720) → stays on d1.
+        let (mut p_high, _t3, s3) =
+            make_policy(HashMap::from([("w1".into(), (1.0, 128))]), 20);
+        p_high.set_queue_info(queue_info);
+        p_high.set_dual_full_base_penalty_pct(600);
+        let sel_high = p_high
+            .select_with_context("m", &two_candidates(), None, 65_536, &prefix_blocks(128))
+            .expect("selection");
+        assert_eq!(sel_high.provider.deployment_id(), Some("d1"));
+        assert_eq!(s3.snapshot().rebalance, 0);
     }
 }

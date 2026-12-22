@@ -1053,7 +1053,8 @@ pub fn warn_inert_router_policy_group(rs: &boom_config::RouterSettings) {
     if boom_routing::RouterPolicy::from_settings(rs) != boom_routing::RouterPolicy::default() {
         tracing::warn!(
             "router_settings scheduling group (schedule_policy / key_affinity_* / \
-             rebalance_threshold / kvc_aware.router_ttl_secs / kvc_aware.max_blocks) in \
+             rebalance_threshold / kvc_aware.router_ttl_secs / kvc_aware.max_blocks / \
+             kvc_aware.idle_cache_penalty_pct / kvc_aware.dual_full_base_penalty_pct) in \
              YAML is inert (seed-only) — the cluster policy group is managed in the DB \
              via the Dashboard (Config page) or PUT /dashboard/api/admin/router-policy"
         );

@@ -460,6 +460,22 @@ pub fn router_settings_fields() -> &'static [FieldMeta] {
             tip_key: "",
             home: ConfigHome::Db,
         },
+        FieldMeta {
+            field: "kvc_aware.idle_cache_penalty_pct",
+            section: "kvc",
+            input_type: "number",
+            label_key: "config.field.idle_cache_penalty_pct",
+            tip_key: "tip.config.idle_cache_penalty_pct",
+            home: ConfigHome::Db,
+        },
+        FieldMeta {
+            field: "kvc_aware.dual_full_base_penalty_pct",
+            section: "kvc",
+            input_type: "number",
+            label_key: "config.field.dual_full_base_penalty_pct",
+            tip_key: "tip.config.dual_full_base_penalty_pct",
+            home: ConfigHome::Db,
+        },
     ]
 }
 
@@ -1496,6 +1512,8 @@ mod tests {
                         | "rebalance_threshold"
                         | "kvc_aware.router_ttl_secs"
                         | "kvc_aware.max_blocks"
+                        | "kvc_aware.idle_cache_penalty_pct"
+                        | "kvc_aware.dual_full_base_penalty_pct"
                         | "enable_priority_header"
                         | "strip_claude_code_attribution"
                         | "forward_client_headers"
@@ -1523,6 +1541,8 @@ mod tests {
                     | "rebalance_threshold"
                     | "kvc_aware.router_ttl_secs"
                     | "kvc_aware.max_blocks"
+                    | "kvc_aware.idle_cache_penalty_pct"
+                    | "kvc_aware.dual_full_base_penalty_pct"
             )
         }) {
             assert_eq!(
