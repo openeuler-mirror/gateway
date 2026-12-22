@@ -6471,10 +6471,7 @@ pub async fn reset_limited_keys(
 // ═══════════════════════════════════════════════════════════
 // Debug Error Recording
 // ═══════════════════════════════════════════════════════════
-// Always compiled — the log page's "debug toggle" + "view error detail"
-// workflow must work without the `debug-tools` feature. The feature only
-// gates the standalone Debug page (nav link + /dashboard/debug entry, see
-// handlers_static.rs).
+// Always compiled — no compile-time gate on the debug workflow.
 
 pub async fn get_debug_status(
     _session: AdminSession,

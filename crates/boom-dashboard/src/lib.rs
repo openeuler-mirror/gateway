@@ -344,9 +344,8 @@ pub fn build_router<S: Clone + Send + Sync + 'static>(state: DashboardState) -> 
             "/dashboard/api/admin/quota/reset/team/{team_id}/windows",
             post(handlers_admin::quota_reset_team_windows),
         )
-        // Admin — Debug error recording (conditional on `debug-tools` feature).
-        // Routes are merged via `debug_router()` below — only compiled in when
-        // the feature is on.
+        // Admin — Debug error recording.
+        // Routes are merged via `debug_router()` below — always registered.
         // Admin — Prompt log controls.
         .route(
             "/dashboard/api/admin/prompt-log/status",
@@ -487,16 +486,14 @@ pub fn build_router<S: Clone + Send + Sync + 'static>(state: DashboardState) -> 
         .route("/dashboard/{*path}", get(handlers_static::spa_fallback))
         // Inject state via Extension layer.
         .layer(axum::Extension(state_arc.clone()))
-        // Merge debug-only routes (compiled out unless `debug-tools` feature is on).
+        // Merge debug routes (always registered).
         .merge(debug_router(state_arc));
 
     main_router
 }
 
 /// Debug routes for the log page's "debug toggle" + "view error detail"
-/// workflow. Always registered — these endpoints must work without the
-/// `debug-tools` feature. The standalone Debug page (nav link + entry) is
-/// the only thing still gated by the feature (see handlers_static.rs).
+/// workflow. Always registered — no compile-time gate.
 ///
 /// State is injected via the same Extension layer used by the main router.
 fn debug_router<S: Clone + Send + Sync + 'static>(
