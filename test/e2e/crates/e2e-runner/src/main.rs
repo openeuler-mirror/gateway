@@ -113,12 +113,8 @@ fn build_gateway() -> anyhow::Result<()> {
         .arg("build")
         .arg("--manifest-path")
         .arg(&manifest)
-        .arg("--features")
-        // 2026-12-16 定稿（playbook 顶部编译规范）：e2e 构建一律带
-        // debug-tools——KVC DFX/Debug 页门控。裸 build 会把 target 里
-        // 的 feature 版本静默覆盖（踩坑两次：先编 feature 版再被 runner
-        // 的裸 build 打回原形，页面上"Compile with --features…"占位）。
-        .arg("boom-dashboard/debug-tools")
+        // 2026-12-22：debug-tools feature 已移除门控——KVC DFX 表
+        // 无条件渲染，裸 build 即可。
         .arg("--bin")
         .arg("boom-gateway")
         .status()?;

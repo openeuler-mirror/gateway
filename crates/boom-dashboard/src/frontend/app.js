@@ -12695,13 +12695,9 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
   window._loadLogsPage = (p) => loadLogs(p);
 
   // ── Debug page: KVC DFX table ─────────────────────
-  // Show the Debug nav link unconditionally — trace pane is useful at
-  // runtime regardless of whether the binary was compiled with KVC
-  // debug-tools. KVC DFX section still gates its content behind the
-  // feature flag (renders a "compile with --features debug-tools" hint
-  // when off), so hiding the nav is no longer warranted.
-  var navDebug = document.getElementById("nav-admin-debug");
-  if (navDebug) navDebug.style.display = "";
+  // The KVC DFX table no longer requires the `debug-tools` compile
+  // feature — it reads the standard /admin/logs endpoint which is
+  // always registered. Both nav entry and table render unconditionally.
 
   // Filter state for the KVC DFX table (mirrors the Logs page filter pattern).
   var kvcFilters = {};
@@ -12822,10 +12818,6 @@ ci-runner,,ci,automation,,,gpt-4,30,,,,,,`;
     if (page !== undefined) kvcPage = page;
     var wrap = document.getElementById("kvc-dfx-wrap");
     if (!wrap) return;
-    if (!window.__KVC_DEBUG) {
-      wrap.innerHTML = '<p class="muted">Compile with --features boom-dashboard/debug-tools to enable.</p>';
-      return;
-    }
     if (!document.getElementById("kvc-dfx-table")) {
       wrap.innerHTML = kvcDfxShellHtml();
       setupKvcFilters();
