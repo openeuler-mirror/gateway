@@ -947,14 +947,24 @@ impl RouterSettings {
     }
 }
 
+/// Default maximum cache-loss penalty (percentage points) when handing off a
+/// warm prefix to an under-capacity target in `kvc_aware` mode.
+pub const DEFAULT_KVC_IDLE_CACHE_PENALTY_PCT: u64 = 40;
+/// Default base cache-loss penalty (percentage points at 100% target
+/// utilization) when both winner and target are saturated in `kvc_aware` mode.
+pub const DEFAULT_KVC_DUAL_FULL_BASE_PENALTY_PCT: u64 = 300;
+/// Upper bound for configurable `kvc_aware` cache-loss penalty percentages.
+pub const MAX_KVC_CACHE_PENALTY_PCT: u64 = 10_000;
+
 /// Settings for KV-cache aware routing.
 ///
 /// Deliberately minimal: the prefix trie's chunking granularity (block size
 /// 512B) is a code constant, not a knob — misconfigured tiny blocks (e.g. 1B)
 /// turn every request into ~100k trie nodes and fragment the allocator
 /// (observed: RSS pinned ~1.4G above live heap). Scoring is pure prefix
-/// affinity (hit_ratio); load balancing is handled by round-robin tie-breaks
-/// and the router-level rebalance_threshold, not by a weight here.
+/// affinity (hit_ratio); load balancing is handled by round-robin tie-breaks,
+/// the router-level rebalance_threshold, and the optional cache-loss penalty
+/// caps below.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct KvcAwareSettings {
     /// Maximum number of indexed blocks across all models/workers.
@@ -967,6 +977,16 @@ pub struct KvcAwareSettings {
     /// background sweep prunes blocks older than this TTL. Default: 1200.0.
     #[serde(default = "default_router_ttl_secs")]
     pub router_ttl_secs: f64,
+    /// Maximum extra load-gap percentage points required before handing off a
+    /// warm prefix to an under-capacity target (0 disables the penalty;
+    /// scaled linearly up to 32 KiB of lost prefix). Default: 40.
+    #[serde(default = "default_idle_cache_penalty_pct")]
+    pub idle_cache_penalty_pct: u64,
+    /// Base dual-full cache-loss penalty in percentage points at 100% target
+    /// utilization (0 disables the penalty; scaled by lost prefix up to 64 KiB
+    /// and target overload ratio). Default: 300.
+    #[serde(default = "default_dual_full_base_penalty_pct")]
+    pub dual_full_base_penalty_pct: u64,
 }
 
 impl Default for KvcAwareSettings {
@@ -974,6 +994,8 @@ impl Default for KvcAwareSettings {
         Self {
             max_blocks: default_max_blocks(),
             router_ttl_secs: default_router_ttl_secs(),
+            idle_cache_penalty_pct: default_idle_cache_penalty_pct(),
+            dual_full_base_penalty_pct: default_dual_full_base_penalty_pct(),
         }
     }
 }
@@ -997,6 +1019,18 @@ impl KvcAwareSettings {
                 "router_settings.kvc_aware.max_blocks must be > 0".to_string(),
             ));
         }
+        if self.idle_cache_penalty_pct > MAX_KVC_CACHE_PENALTY_PCT {
+            return Err(GatewayError::ConfigError(format!(
+                "router_settings.kvc_aware.idle_cache_penalty_pct must be 0..={MAX_KVC_CACHE_PENALTY_PCT}, got {}",
+                self.idle_cache_penalty_pct
+            )));
+        }
+        if self.dual_full_base_penalty_pct > MAX_KVC_CACHE_PENALTY_PCT {
+            return Err(GatewayError::ConfigError(format!(
+                "router_settings.kvc_aware.dual_full_base_penalty_pct must be 0..={MAX_KVC_CACHE_PENALTY_PCT}, got {}",
+                self.dual_full_base_penalty_pct
+            )));
+        }
         Ok(())
     }
 }
@@ -1007,6 +1041,14 @@ fn default_router_ttl_secs() -> f64 {
 
 fn default_max_blocks() -> usize {
     500_000
+}
+
+fn default_idle_cache_penalty_pct() -> u64 {
+    DEFAULT_KVC_IDLE_CACHE_PENALTY_PCT
+}
+
+fn default_dual_full_base_penalty_pct() -> u64 {
+    DEFAULT_KVC_DUAL_FULL_BASE_PENALTY_PCT
 }
 
 fn default_schedule_policy() -> String {
@@ -2131,6 +2173,36 @@ mod tests {
             "max_blocks=0 should be rejected"
         );
         config.router_settings.kvc_aware.max_blocks = 500_000;
+
+        // cache-loss penalties: defaults 40 / 300; 0..=MAX valid; > MAX rejected.
+        assert_eq!(
+            config.router_settings.kvc_aware.idle_cache_penalty_pct,
+            DEFAULT_KVC_IDLE_CACHE_PENALTY_PCT
+        );
+        assert_eq!(
+            config.router_settings.kvc_aware.dual_full_base_penalty_pct,
+            DEFAULT_KVC_DUAL_FULL_BASE_PENALTY_PCT
+        );
+        config.router_settings.kvc_aware.idle_cache_penalty_pct = 0;
+        config.router_settings.kvc_aware.dual_full_base_penalty_pct = 0;
+        assert!(config.validate().is_ok(), "zero penalties should be valid");
+        config.router_settings.kvc_aware.idle_cache_penalty_pct = MAX_KVC_CACHE_PENALTY_PCT;
+        config.router_settings.kvc_aware.dual_full_base_penalty_pct = MAX_KVC_CACHE_PENALTY_PCT;
+        assert!(config.validate().is_ok(), "max penalties should be valid");
+        config.router_settings.kvc_aware.idle_cache_penalty_pct = MAX_KVC_CACHE_PENALTY_PCT + 1;
+        assert!(
+            config.validate().is_err(),
+            "idle_cache_penalty_pct above max should be rejected"
+        );
+        config.router_settings.kvc_aware.idle_cache_penalty_pct =
+            DEFAULT_KVC_IDLE_CACHE_PENALTY_PCT;
+        config.router_settings.kvc_aware.dual_full_base_penalty_pct = MAX_KVC_CACHE_PENALTY_PCT + 1;
+        assert!(
+            config.validate().is_err(),
+            "dual_full_base_penalty_pct above max should be rejected"
+        );
+        config.router_settings.kvc_aware.dual_full_base_penalty_pct =
+            DEFAULT_KVC_DUAL_FULL_BASE_PENALTY_PCT;
     }
 
     #[test]

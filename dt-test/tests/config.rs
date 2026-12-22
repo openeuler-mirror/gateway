@@ -191,6 +191,7 @@ fn kvc_aware_valid_passes() {
     let s = KvcAwareSettings {
         max_blocks: 1000,
         router_ttl_secs: 600.0,
+        ..Default::default()
     };
     assert!(s.validate().is_ok());
 }
@@ -201,18 +202,21 @@ fn kvc_aware_invalid_ttl_rejected() {
     let neg = KvcAwareSettings {
         max_blocks: 1000,
         router_ttl_secs: -1.0,
+        ..Default::default()
     };
     assert!(neg.validate().is_err());
 
     let nan = KvcAwareSettings {
         max_blocks: 1000,
         router_ttl_secs: f64::NAN,
+        ..Default::default()
     };
     assert!(nan.validate().is_err());
 
     let inf = KvcAwareSettings {
         max_blocks: 1000,
         router_ttl_secs: f64::INFINITY,
+        ..Default::default()
     };
     assert!(inf.validate().is_err());
 }
@@ -223,6 +227,7 @@ fn kvc_aware_zero_max_blocks_rejected() {
     let s = KvcAwareSettings {
         max_blocks: 0,
         router_ttl_secs: 600.0,
+        ..Default::default()
     };
     assert!(s.validate().is_err());
 }
@@ -233,8 +238,44 @@ fn kvc_aware_zero_ttl_is_valid() {
     let s = KvcAwareSettings {
         max_blocks: 1000,
         router_ttl_secs: 0.0,
+        ..Default::default()
     };
     assert!(s.validate().is_ok());
+}
+
+/// DT-CFG-10b：cache-loss 惩罚参数边界校验与默认回落。
+#[test]
+fn kvc_aware_penalty_bounds_and_defaults() {
+    let d = KvcAwareSettings::default();
+    assert_eq!(d.idle_cache_penalty_pct, 40);
+    assert_eq!(d.dual_full_base_penalty_pct, 300);
+    assert!(d.validate().is_ok());
+
+    let zero = KvcAwareSettings {
+        idle_cache_penalty_pct: 0,
+        dual_full_base_penalty_pct: 0,
+        ..Default::default()
+    };
+    assert!(zero.validate().is_ok());
+
+    let max = KvcAwareSettings {
+        idle_cache_penalty_pct: boom_config::MAX_KVC_CACHE_PENALTY_PCT,
+        dual_full_base_penalty_pct: boom_config::MAX_KVC_CACHE_PENALTY_PCT,
+        ..Default::default()
+    };
+    assert!(max.validate().is_ok());
+
+    let bad_idle = KvcAwareSettings {
+        idle_cache_penalty_pct: boom_config::MAX_KVC_CACHE_PENALTY_PCT + 1,
+        ..Default::default()
+    };
+    assert!(bad_idle.validate().is_err());
+
+    let bad_dual = KvcAwareSettings {
+        dual_full_base_penalty_pct: boom_config::MAX_KVC_CACHE_PENALTY_PCT + 1,
+        ..Default::default()
+    };
+    assert!(bad_dual.validate().is_err());
 }
 
 // ── RouterSettings::flow_control_queue_timeout_secs ──

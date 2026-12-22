@@ -294,6 +294,11 @@ pub async fn run_all_migrations(pool: &DbPool) -> Result<(), DbError> {
     boom_routing::migrations::ensure_router_policy_max_blocks(&mut conn).await?;
     tracing::info!("Migration 17: done");
 
+    // 14. kvc cache-loss penalty columns for pre-existing router_policy tables.
+    tracing::info!("Migration 18: router_policy kvc cache penalties...");
+    boom_routing::migrations::ensure_router_policy_kvc_penalties(&mut conn).await?;
+    tracing::info!("Migration 18: done");
+
     // Connection returns to pool on drop.
     drop(conn);
 

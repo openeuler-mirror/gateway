@@ -184,6 +184,12 @@ router_settings:
   #   # 0 = 禁用 TTL 扫描（只用 LRU 淘汰）；>0 = 秒数，后台扫描周期为
   #   # min(ttl/2, 60s)。默认 1200。
   #   router_ttl_secs: 1200.0
+  #   # 目标未满载时的最大缓存损失惩罚（百分点，0..=10000，默认 40）。
+  #   # 按丢失前缀在 0~32 KiB 间线性放缩；0 表示关闭该项惩罚。
+  #   idle_cache_penalty_pct: 40
+  #   # 双方均满载时的基础缓存损失惩罚（百分点，0..=10000，默认 300）。
+  #   # 按丢失前缀 0~64 KiB 与目标过载比例放缩；0 表示关闭该项惩罚。
+  #   dual_full_base_penalty_pct: 300
 
   # 剥离 Claude Code 注入的 x-anthropic-billing-header 块（仅 /v1/messages）。
   # Claude Code 会在 system prompt 开头注入一个独立 text block：

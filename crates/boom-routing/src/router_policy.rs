@@ -42,6 +42,14 @@ pub struct RouterPolicy {
     /// validation: must be > 0.
     #[serde(default = "default_kvc_max_blocks")]
     pub kvc_max_blocks: usize,
+    /// Maximum under-capacity cache-loss penalty in percentage points.
+    /// Mirrors `kvc_aware.idle_cache_penalty_pct` (0 disables the penalty).
+    #[serde(default = "default_kvc_idle_cache_penalty_pct")]
+    pub kvc_idle_cache_penalty_pct: u64,
+    /// Base dual-full cache-loss penalty in percentage points at 100% target
+    /// utilization. Mirrors `kvc_aware.dual_full_base_penalty_pct`.
+    #[serde(default = "default_kvc_dual_full_base_penalty_pct")]
+    pub kvc_dual_full_base_penalty_pct: u64,
 }
 
 fn default_schedule_policy() -> String {
@@ -60,6 +68,14 @@ fn default_kvc_max_blocks() -> usize {
     500_000
 }
 
+fn default_kvc_idle_cache_penalty_pct() -> u64 {
+    boom_config::DEFAULT_KVC_IDLE_CACHE_PENALTY_PCT
+}
+
+fn default_kvc_dual_full_base_penalty_pct() -> u64 {
+    boom_config::DEFAULT_KVC_DUAL_FULL_BASE_PENALTY_PCT
+}
+
 impl Default for RouterPolicy {
     fn default() -> Self {
         Self {
@@ -69,6 +85,8 @@ impl Default for RouterPolicy {
             rebalance_threshold: default_rebalance_threshold(),
             kvc_router_ttl_secs: default_router_ttl_secs(),
             kvc_max_blocks: default_kvc_max_blocks(),
+            kvc_idle_cache_penalty_pct: default_kvc_idle_cache_penalty_pct(),
+            kvc_dual_full_base_penalty_pct: default_kvc_dual_full_base_penalty_pct(),
         }
     }
 }
@@ -84,10 +102,12 @@ impl RouterPolicy {
             rebalance_threshold: rs.rebalance_threshold,
             kvc_router_ttl_secs: rs.kvc_aware.router_ttl_secs,
             kvc_max_blocks: rs.kvc_aware.max_blocks,
+            kvc_idle_cache_penalty_pct: rs.kvc_aware.idle_cache_penalty_pct,
+            kvc_dual_full_base_penalty_pct: rs.kvc_aware.dual_full_base_penalty_pct,
         }
     }
 
-    /// Overlay the group onto YAML-side settings (only these six fields —
+    /// Overlay the group onto YAML-side settings (only these eight fields —
     /// the rest of `RouterSettings` stays instance-owned).
     pub fn apply_to(&self, rs: &mut boom_config::RouterSettings) {
         rs.schedule_policy = self.schedule_policy.clone();
@@ -96,6 +116,8 @@ impl RouterPolicy {
         rs.rebalance_threshold = self.rebalance_threshold;
         rs.kvc_aware.router_ttl_secs = self.kvc_router_ttl_secs;
         rs.kvc_aware.max_blocks = self.kvc_max_blocks;
+        rs.kvc_aware.idle_cache_penalty_pct = self.kvc_idle_cache_penalty_pct;
+        rs.kvc_aware.dual_full_base_penalty_pct = self.kvc_dual_full_base_penalty_pct;
     }
 
     /// API-boundary validation, stricter than the YAML path (which warns and
@@ -127,7 +149,52 @@ impl RouterPolicy {
                 self.kvc_max_blocks
             ));
         }
+        let max_penalty = boom_config::MAX_KVC_CACHE_PENALTY_PCT;
+        if self.kvc_idle_cache_penalty_pct > max_penalty {
+            return Err(format!(
+                "kvc_idle_cache_penalty_pct must be 0..={max_penalty}, got {}",
+                self.kvc_idle_cache_penalty_pct
+            ));
+        }
+        if self.kvc_dual_full_base_penalty_pct > max_penalty {
+            return Err(format!(
+                "kvc_dual_full_base_penalty_pct must be 0..={max_penalty}, got {}",
+                self.kvc_dual_full_base_penalty_pct
+            ));
+        }
         Ok(())
+    }
+}
+
+/// Resolve a nullable positive/bounded column: keep valid values, backfill
+/// `None` from the YAML seed once, and heal out-of-range dirty rows to default.
+fn resolve_nullable_u64_col(
+    name: &str,
+    raw: Option<i64>,
+    seed: u64,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> (u64, bool) {
+    match raw {
+        Some(v) if v >= 0 && (v as u64) >= min && (v as u64) <= max => (v as u64, false),
+        None => {
+            tracing::info!(
+                column = name,
+                value = seed,
+                "Backfilled boom_router_policy column from pre-migration value"
+            );
+            (seed, true)
+        }
+        Some(bad) => {
+            tracing::warn!(
+                column = name,
+                dirty_value = bad,
+                default_value = default,
+                "Healed dirty boom_router_policy column to default"
+            );
+            (default, true)
+        }
     }
 }
 
@@ -137,38 +204,52 @@ impl RouterPolicy {
 /// race with a concurrently-booting instance is resolved by re-reading the
 /// winner's row, same tolerance as `boom_db::gaussdb_upsert!`.
 ///
-/// A row whose `kvc_max_blocks` is NULL predates the column (one-time
-/// migration window): backfill it from the seed's value so the operator's
-/// pre-migration setting survives instead of being reset to the default.
+/// Columns added after the initial table creation (`kvc_max_blocks`,
+/// `kvc_idle_cache_penalty_pct`, `kvc_dual_full_base_penalty_pct`) are
+/// nullable: `NULL` rows backfill once from the YAML seed, and dirty
+/// out-of-range values heal to defaults in a single UPDATE.
 pub async fn read_or_seed(pool: &DbPool, seed: &RouterPolicy) -> Result<RouterPolicy, DbError> {
-    if let Some((row, max_blocks_raw)) = read_row_with_raw_max_blocks(pool).await? {
-        return match max_blocks_raw {
-            Some(v) if v > 0 => Ok(row),
-            // NULL = pre-column row: backfill the pre-migration (YAML) value.
-            None => {
-                backfill_max_blocks_db(pool, seed.kvc_max_blocks).await?;
-                tracing::info!(
-                    kvc_max_blocks = seed.kvc_max_blocks,
-                    "Backfilled boom_router_policy.kvc_max_blocks from pre-migration value"
-                );
-                Ok(RouterPolicy {
-                    kvc_max_blocks: seed.kvc_max_blocks,
-                    ..row
-                })
-            }
-            // Dirty (<= 0): heal to the default, not the seed.
-            Some(_) => {
-                backfill_max_blocks_db(pool, default_kvc_max_blocks()).await?;
-                tracing::warn!(
-                    kvc_max_blocks = default_kvc_max_blocks(),
-                    "Healed dirty boom_router_policy.kvc_max_blocks to default"
-                );
-                Ok(RouterPolicy {
-                    kvc_max_blocks: default_kvc_max_blocks(),
-                    ..row
-                })
-            }
+    if let Some((row, raw)) = read_row_with_raw_nullable_kvc(pool).await? {
+        let (kvc_max_blocks, dirty_max) = resolve_nullable_u64_col(
+            "kvc_max_blocks",
+            raw.max_blocks,
+            seed.kvc_max_blocks as u64,
+            default_kvc_max_blocks() as u64,
+            1,
+            u64::MAX,
+        );
+        let (kvc_idle_cache_penalty_pct, dirty_idle) = resolve_nullable_u64_col(
+            "kvc_idle_cache_penalty_pct",
+            raw.idle_cache_penalty_pct,
+            seed.kvc_idle_cache_penalty_pct,
+            default_kvc_idle_cache_penalty_pct(),
+            0,
+            boom_config::MAX_KVC_CACHE_PENALTY_PCT,
+        );
+        let (kvc_dual_full_base_penalty_pct, dirty_dual) = resolve_nullable_u64_col(
+            "kvc_dual_full_base_penalty_pct",
+            raw.dual_full_base_penalty_pct,
+            seed.kvc_dual_full_base_penalty_pct,
+            default_kvc_dual_full_base_penalty_pct(),
+            0,
+            boom_config::MAX_KVC_CACHE_PENALTY_PCT,
+        );
+        let resolved = RouterPolicy {
+            kvc_max_blocks: kvc_max_blocks as usize,
+            kvc_idle_cache_penalty_pct,
+            kvc_dual_full_base_penalty_pct,
+            ..row
         };
+        if dirty_max || dirty_idle || dirty_dual {
+            backfill_nullable_kvc_db(
+                pool,
+                resolved.kvc_max_blocks,
+                resolved.kvc_idle_cache_penalty_pct,
+                resolved.kvc_dual_full_base_penalty_pct,
+            )
+            .await?;
+        }
+        return Ok(resolved);
     }
     match insert_row(pool, seed).await {
         Ok(()) => {
@@ -179,15 +260,29 @@ pub async fn read_or_seed(pool: &DbPool, seed: &RouterPolicy) -> Result<RouterPo
             Ok(seed.clone())
         }
         // Lost the race — adopt whatever the winner wrote.
-        Err(_) => read_row_with_raw_max_blocks(pool)
+        Err(_) => read_row_with_raw_nullable_kvc(pool)
             .await?
             .map(|(row, raw)| {
                 let kvc_max_blocks = raw
+                    .max_blocks
                     .filter(|v| *v > 0)
                     .map(|v| v as usize)
                     .unwrap_or(seed.kvc_max_blocks);
+                let max_penalty = boom_config::MAX_KVC_CACHE_PENALTY_PCT;
+                let kvc_idle_cache_penalty_pct = raw
+                    .idle_cache_penalty_pct
+                    .filter(|v| *v >= 0 && (*v as u64) <= max_penalty)
+                    .map(|v| v as u64)
+                    .unwrap_or(seed.kvc_idle_cache_penalty_pct);
+                let kvc_dual_full_base_penalty_pct = raw
+                    .dual_full_base_penalty_pct
+                    .filter(|v| *v >= 0 && (*v as u64) <= max_penalty)
+                    .map(|v| v as u64)
+                    .unwrap_or(seed.kvc_dual_full_base_penalty_pct);
                 RouterPolicy {
                     kvc_max_blocks,
+                    kvc_idle_cache_penalty_pct,
+                    kvc_dual_full_base_penalty_pct,
                     ..row
                 }
             })
@@ -195,11 +290,24 @@ pub async fn read_or_seed(pool: &DbPool, seed: &RouterPolicy) -> Result<RouterPo
     }
 }
 
-async fn backfill_max_blocks_db(pool: &DbPool, kvc_max_blocks: usize) -> Result<(), DbError> {
-    q(r#"UPDATE boom_router_policy SET kvc_max_blocks = $1 WHERE id = 1"#)
-        .bind(kvc_max_blocks as i64)
-        .execute(pool)
-        .await?;
+async fn backfill_nullable_kvc_db(
+    pool: &DbPool,
+    kvc_max_blocks: usize,
+    kvc_idle_cache_penalty_pct: u64,
+    kvc_dual_full_base_penalty_pct: u64,
+) -> Result<(), DbError> {
+    q(
+        r#"UPDATE boom_router_policy
+           SET kvc_max_blocks = $1,
+               kvc_idle_cache_penalty_pct = $2,
+               kvc_dual_full_base_penalty_pct = $3
+           WHERE id = 1"#,
+    )
+    .bind(kvc_max_blocks as i64)
+    .bind(kvc_idle_cache_penalty_pct as i64)
+    .bind(kvc_dual_full_base_penalty_pct as i64)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -222,6 +330,8 @@ pub async fn write_policy_db(pool: &DbPool, policy: &RouterPolicy) -> Result<(),
                            rebalance_threshold = $4,
                            kvc_router_ttl_secs = $5,
                            kvc_max_blocks = $6,
+                           kvc_idle_cache_penalty_pct = $7,
+                           kvc_dual_full_base_penalty_pct = $8,
                            updated_at = NOW()
                        WHERE id = 1"#,
                 )
@@ -231,14 +341,17 @@ pub async fn write_policy_db(pool: &DbPool, policy: &RouterPolicy) -> Result<(),
                 .bind(policy.rebalance_threshold as i16)
                 .bind(policy.kvc_router_ttl_secs)
                 .bind(policy.kvc_max_blocks as i64)
+                .bind(policy.kvc_idle_cache_penalty_pct as i64)
+                .bind(policy.kvc_dual_full_base_penalty_pct as i64)
             },
             || {
                 q(
                     r#"INSERT INTO boom_router_policy
                        (id, schedule_policy, key_affinity_context_threshold,
                         key_affinity_ttl_secs, rebalance_threshold, kvc_router_ttl_secs,
-                        kvc_max_blocks)
-                       VALUES (1, $1, $2, $3, $4, $5, $6)"#,
+                        kvc_max_blocks, kvc_idle_cache_penalty_pct,
+                        kvc_dual_full_base_penalty_pct)
+                       VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8)"#,
                 )
                 .bind(&policy.schedule_policy)
                 .bind(policy.key_affinity_context_threshold as i64)
@@ -246,6 +359,8 @@ pub async fn write_policy_db(pool: &DbPool, policy: &RouterPolicy) -> Result<(),
                 .bind(policy.rebalance_threshold as i16)
                 .bind(policy.kvc_router_ttl_secs)
                 .bind(policy.kvc_max_blocks as i64)
+                .bind(policy.kvc_idle_cache_penalty_pct as i64)
+                .bind(policy.kvc_dual_full_base_penalty_pct as i64)
             }
         )?;
         boom_state::revision::bump_best_effort(pool, boom_state::revision::CATEGORY_ROUTER_POLICY)
@@ -257,27 +372,59 @@ pub async fn write_policy_db(pool: &DbPool, policy: &RouterPolicy) -> Result<(),
         .map_err(|e| format!("write boom_router_policy: {e}"))
 }
 
-/// Read the row plus the raw (possibly NULL/dirty) `kvc_max_blocks` column,
-/// so the caller can distinguish "column not yet migrated" from a value.
-/// The returned `RouterPolicy` carries the sanitized max_blocks (default on
-/// NULL/dirty); the raw value is authoritative for the backfill decision.
-async fn read_row_with_raw_max_blocks(
+struct RawNullableKvcCols {
+    max_blocks: Option<i64>,
+    idle_cache_penalty_pct: Option<i64>,
+    dual_full_base_penalty_pct: Option<i64>,
+}
+
+/// Read the row plus the raw (possibly NULL/dirty) nullable KVC columns,
+/// so the caller can distinguish pre-migration NULLs from explicit values.
+async fn read_row_with_raw_nullable_kvc(
     pool: &DbPool,
-) -> Result<Option<(RouterPolicy, Option<i64>)>, DbError> {
-    let row = qa::<(String, i64, Option<i64>, i16, f64, Option<i64>)>(
+) -> Result<Option<(RouterPolicy, RawNullableKvcCols)>, DbError> {
+    let row = qa::<(
+        String,
+        i64,
+        Option<i64>,
+        i16,
+        f64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    )>(
         r#"SELECT schedule_policy, key_affinity_context_threshold,
                   key_affinity_ttl_secs, rebalance_threshold, kvc_router_ttl_secs,
-                  kvc_max_blocks
+                  kvc_max_blocks, kvc_idle_cache_penalty_pct,
+                  kvc_dual_full_base_penalty_pct
            FROM boom_router_policy WHERE id = 1"#,
     )
     .fetch_optional(pool)
     .await?;
     Ok(row.map(
-        |(schedule_policy, ctx, ttl, rebalance, kvc_ttl, max_blocks_raw)| {
+        |(
+            schedule_policy,
+            ctx,
+            ttl,
+            rebalance,
+            kvc_ttl,
+            max_blocks_raw,
+            idle_penalty_raw,
+            dual_penalty_raw,
+        )| {
+            let max_penalty = boom_config::MAX_KVC_CACHE_PENALTY_PCT;
             let kvc_max_blocks = max_blocks_raw
                 .filter(|v| *v > 0)
                 .map(|v| v as usize)
                 .unwrap_or_else(default_kvc_max_blocks);
+            let kvc_idle_cache_penalty_pct = idle_penalty_raw
+                .filter(|v| *v >= 0 && (*v as u64) <= max_penalty)
+                .map(|v| v as u64)
+                .unwrap_or_else(default_kvc_idle_cache_penalty_pct);
+            let kvc_dual_full_base_penalty_pct = dual_penalty_raw
+                .filter(|v| *v >= 0 && (*v as u64) <= max_penalty)
+                .map(|v| v as u64)
+                .unwrap_or_else(default_kvc_dual_full_base_penalty_pct);
             (
                 RouterPolicy {
                     schedule_policy,
@@ -290,8 +437,14 @@ async fn read_row_with_raw_max_blocks(
                         default_router_ttl_secs()
                     },
                     kvc_max_blocks,
+                    kvc_idle_cache_penalty_pct,
+                    kvc_dual_full_base_penalty_pct,
                 },
-                max_blocks_raw,
+                RawNullableKvcCols {
+                    max_blocks: max_blocks_raw,
+                    idle_cache_penalty_pct: idle_penalty_raw,
+                    dual_full_base_penalty_pct: dual_penalty_raw,
+                },
             )
         },
     ))
@@ -302,8 +455,9 @@ async fn insert_row(pool: &DbPool, policy: &RouterPolicy) -> Result<(), DbError>
         r#"INSERT INTO boom_router_policy
            (id, schedule_policy, key_affinity_context_threshold,
             key_affinity_ttl_secs, rebalance_threshold, kvc_router_ttl_secs,
-            kvc_max_blocks)
-           VALUES (1, $1, $2, $3, $4, $5, $6)"#,
+            kvc_max_blocks, kvc_idle_cache_penalty_pct,
+            kvc_dual_full_base_penalty_pct)
+           VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8)"#,
     )
     .bind(&policy.schedule_policy)
     .bind(policy.key_affinity_context_threshold as i64)
@@ -311,6 +465,8 @@ async fn insert_row(pool: &DbPool, policy: &RouterPolicy) -> Result<(), DbError>
     .bind(policy.rebalance_threshold as i16)
     .bind(policy.kvc_router_ttl_secs)
     .bind(policy.kvc_max_blocks as i64)
+    .bind(policy.kvc_idle_cache_penalty_pct as i64)
+    .bind(policy.kvc_dual_full_base_penalty_pct as i64)
     .execute(pool)
     .await?;
     Ok(())
@@ -320,7 +476,7 @@ async fn insert_row(pool: &DbPool, policy: &RouterPolicy) -> Result<(), DbError>
 mod tests {
     use super::*;
 
-    /// The DB columns and the manifest must describe the same six-field
+    /// The DB columns and the manifest must describe the same eight-field
     /// group (CLAUDE.md §9 single-source-of-truth, cross-crate half).
     #[test]
     fn router_policy_group_matches_manifest_db_homes() {
@@ -332,6 +488,8 @@ mod tests {
             "rebalance_threshold",
             "kvc_aware.router_ttl_secs",
             "kvc_aware.max_blocks",
+            "kvc_aware.idle_cache_penalty_pct",
+            "kvc_aware.dual_full_base_penalty_pct",
         ];
         for f in &expect_db {
             let m = manifest
@@ -340,19 +498,23 @@ mod tests {
                 .unwrap_or_else(|| panic!("manifest missing router field {f}"));
             assert!(
                 matches!(m.home, boom_config::manifest::ConfigHome::Db),
-                "{f} should be home: Db (kvc_aware.max_blocks joined the group)"
+                "{f} should be home: Db"
             );
         }
     }
 
-    /// The serde default here must mirror the YAML default in boom-config,
-    /// or a PUT omitting the field would silently reset clusters to a
-    /// different capacity than fresh YAML installs get.
+    /// The serde defaults here must mirror the YAML defaults in boom-config.
     #[test]
-    fn kvc_max_blocks_default_matches_config_default() {
+    fn kvc_defaults_match_config_defaults() {
+        let cfg = boom_config::KvcAwareSettings::default();
+        assert_eq!(default_kvc_max_blocks(), cfg.max_blocks);
         assert_eq!(
-            default_kvc_max_blocks(),
-            boom_config::KvcAwareSettings::default().max_blocks
+            default_kvc_idle_cache_penalty_pct(),
+            cfg.idle_cache_penalty_pct
+        );
+        assert_eq!(
+            default_kvc_dual_full_base_penalty_pct(),
+            cfg.dual_full_base_penalty_pct
         );
     }
 
@@ -376,6 +538,18 @@ mod tests {
         p = RouterPolicy::default();
         p.kvc_max_blocks = 0;
         assert!(p.validate().is_err());
+        p = RouterPolicy::default();
+        p.kvc_idle_cache_penalty_pct = 0;
+        p.kvc_dual_full_base_penalty_pct = 0;
+        assert!(p.validate().is_ok());
+        p.kvc_idle_cache_penalty_pct = boom_config::MAX_KVC_CACHE_PENALTY_PCT;
+        p.kvc_dual_full_base_penalty_pct = boom_config::MAX_KVC_CACHE_PENALTY_PCT;
+        assert!(p.validate().is_ok());
+        p.kvc_idle_cache_penalty_pct = boom_config::MAX_KVC_CACHE_PENALTY_PCT + 1;
+        assert!(p.validate().is_err());
+        p = RouterPolicy::default();
+        p.kvc_dual_full_base_penalty_pct = boom_config::MAX_KVC_CACHE_PENALTY_PCT + 1;
+        assert!(p.validate().is_err());
     }
 
     #[test]
@@ -388,6 +562,8 @@ mod tests {
             kvc_aware: boom_config::KvcAwareSettings {
                 router_ttl_secs: 600.0,
                 max_blocks: 123_456,
+                idle_cache_penalty_pct: 80,
+                dual_full_base_penalty_pct: 450,
             },
             // Unrelated fields must survive the overlay untouched.
             flow_control_queue_timeout_secs: Some(900),
@@ -403,6 +579,8 @@ mod tests {
         assert_eq!(out.rebalance_threshold, 35);
         assert_eq!(out.kvc_aware.router_ttl_secs, 600.0);
         assert_eq!(out.kvc_aware.max_blocks, 123_456);
+        assert_eq!(out.kvc_aware.idle_cache_penalty_pct, 80);
+        assert_eq!(out.kvc_aware.dual_full_base_penalty_pct, 450);
         assert_eq!(out.flow_control_queue_timeout_secs, None);
     }
 }

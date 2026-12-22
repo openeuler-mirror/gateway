@@ -1871,6 +1871,16 @@ fn merge_runtime_sections(
             "kvc_max_blocks",
             &["router_settings", "kvc_aware", "max_blocks"],
         )?;
+        set_rp(
+            root,
+            "kvc_idle_cache_penalty_pct",
+            &["router_settings", "kvc_aware", "idle_cache_penalty_pct"],
+        )?;
+        set_rp(
+            root,
+            "kvc_dual_full_base_penalty_pct",
+            &["router_settings", "kvc_aware", "dual_full_base_penalty_pct"],
+        )?;
     }
 
     // Router behavior trio is DB-owned runtime state (boom_config KV
@@ -2450,9 +2460,16 @@ fn create_policy(
                 Some(kvc_stats.clone()),
             );
             policy.set_queue_info(flow_controller.clone());
-            // Pure-affinity scoring (hit_ratio); the router-level
-            // rebalance_threshold is the only load-based intervention.
+            // Pure-affinity scoring (hit_ratio); load balancing uses the
+            // router-level rebalance_threshold plus configurable cache-loss
+            // penalties.
             policy.set_rebalance_threshold(config.router_settings.rebalance_threshold as u64);
+            policy.set_idle_cache_penalty_pct(
+                config.router_settings.kvc_aware.idle_cache_penalty_pct,
+            );
+            policy.set_dual_full_base_penalty_pct(
+                config.router_settings.kvc_aware.dual_full_base_penalty_pct,
+            );
             Arc::new(policy)
         }
         other => {
@@ -2997,7 +3014,9 @@ mod merge_runtime_sections_tests {
                 "key_affinity_ttl_secs": null,
                 "rebalance_threshold": 20,
                 "kvc_router_ttl_secs": 1200.0,
-                "kvc_max_blocks": 500000
+                "kvc_max_blocks": 500000,
+                "kvc_idle_cache_penalty_pct": 40,
+                "kvc_dual_full_base_penalty_pct": 300
             }),
             &serde_json::json!({}),
         )
@@ -3036,7 +3055,9 @@ mod merge_runtime_sections_tests {
                 "key_affinity_ttl_secs": null,
                 "rebalance_threshold": 35,
                 "kvc_router_ttl_secs": 1200.0,
-                "kvc_max_blocks": 500000
+                "kvc_max_blocks": 500000,
+                "kvc_idle_cache_penalty_pct": 40,
+                "kvc_dual_full_base_penalty_pct": 300
             }),
             &serde_json::json!({}),
         )
@@ -3185,6 +3206,8 @@ mod merge_runtime_sections_tests {
                 "rebalance_threshold": 35,
                 "kvc_router_ttl_secs": 600.0,
                 "kvc_max_blocks": 200000,
+                "kvc_idle_cache_penalty_pct": 80,
+                "kvc_dual_full_base_penalty_pct": 450,
             }),
             &serde_json::json!({}),
         )
@@ -3218,6 +3241,18 @@ mod merge_runtime_sections_tests {
                 .and_then(|k| k.get("max_blocks"))
                 .and_then(|v| v.as_u64()),
             Some(200000)
+        );
+        assert_eq!(
+            rs.get("kvc_aware")
+                .and_then(|k| k.get("idle_cache_penalty_pct"))
+                .and_then(|v| v.as_u64()),
+            Some(80)
+        );
+        assert_eq!(
+            rs.get("kvc_aware")
+                .and_then(|k| k.get("dual_full_base_penalty_pct"))
+                .and_then(|v| v.as_u64()),
+            Some(450)
         );
         // YAML-homed neighbors untouched.
         assert_eq!(
