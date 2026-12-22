@@ -181,6 +181,45 @@ impl PreparedPrefix {
     }
 }
 
+/// Per-model entry of [`KvIndexStatsSnapshot`]: claim blocks held by that
+/// model's trie (worker-claim count, LRU-capped — same unit as the global
+/// `blocks` counter, so per-model values sum to it).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct KvModelIndexStats {
+    pub model: String,
+    pub blocks: usize,
+}
+
+/// Point-in-time memory-state snapshot of the prefix index. Backs
+/// `GET /admin/stats/kvc-index` (dashboard Debug page "KVC Index" block).
+/// All fields are O(1)/O(models) reads — no hot-path cost, on-demand only.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct KvIndexStatsSnapshot {
+    /// Bytes per trie block (the chunking constant, e.g. 512).
+    pub block_size: usize,
+    /// Claim blocks held (LRU-capped by `max_blocks`).
+    pub blocks: usize,
+    /// LRU capacity.
+    pub max_blocks: usize,
+    /// Live trie nodes (roots + interior + leaves) — NOT capped by config.
+    pub nodes: usize,
+    /// `nodes - blocks` (saturating): shell nodes whose claims were evicted
+    /// but whose skeleton still links the tree.
+    pub shells: usize,
+    /// Blocks whose TTL timer is still pending.
+    pub ttl_pending: usize,
+    /// Per-model claim-block counts, sorted by `blocks` descending.
+    pub models: Vec<KvModelIndexStats>,
+    /// Full-tree stale sweeps that actually ran (gate passed).
+    pub sweep_attempts: u64,
+    /// A shell-producing eviction happened after the last completed sweep.
+    pub sweep_pending: bool,
+    /// Whether a sweep ever ran (`since_last_ms` is meaningful only then).
+    pub sweep_ever_ran: bool,
+    /// Milliseconds since the last completed sweep.
+    pub sweep_since_last_ms: u64,
+}
+
 /// Backend interface for the KV-cache prefix index.
 ///
 /// Implemented by TokenPrefixIndex (in boom-kvindex) and consumed by KvcAwarePolicy
@@ -303,5 +342,13 @@ pub trait KvIndexBackend: Send + Sync {
     /// node-based structure).
     fn node_count(&self) -> usize {
         0
+    }
+
+    /// Global memory-state snapshot for the debug dashboard
+    /// (`GET /admin/stats/kvc-index`). On-demand only — never called on the
+    /// routing path. Default: all-zero snapshot for backends without a trie
+    /// structure.
+    fn stats_snapshot(&self) -> KvIndexStatsSnapshot {
+        KvIndexStatsSnapshot::default()
     }
 }

@@ -3761,6 +3761,101 @@
       }) + '</p>';
   }
 
+  // ── KVC Index (trie memory snapshot, debug pane) ─────────────────
+  async function loadKvcIndex() {
+    const wrap = document.getElementById("kvc-index-wrap");
+    if (!wrap) return; // pane not rendered
+    try {
+      const data = await api("/admin/stats/kvc-index");
+      renderKvcIndex(data || {});
+    } catch (err) {
+      console.error("loadKvcIndex error:", err);
+      wrap.innerHTML = '<p class="muted">' + esc(String(err.message || err)) + "</p>";
+    }
+  }
+
+  function renderKvcIndex(data) {
+    const wrap = document.getElementById("kvc-index-wrap");
+    if (!wrap) return;
+    if (!data.enabled) {
+      wrap.innerHTML = '<p class="muted">' + t("debug.kvc_index.disabled") + "</p>";
+      return;
+    }
+    const blocks = Number(data.blocks || 0);
+    const maxBlocks = Number(data.max_blocks || 0);
+    const nodes = Number(data.nodes || 0);
+    const shells = Number(data.shells || 0);
+    const models = Array.isArray(data.models) ? data.models : [];
+    const fillPct = maxBlocks > 0 ? Math.min(100, (blocks / maxBlocks) * 100) : 0;
+    const fillCls = fillPct >= 90 ? " danger" : fillPct >= 70 ? " warn" : "";
+    const shellPct = nodes > 0 ? (shells / nodes) * 100 : 0;
+    const sub = (html) => '<div class="kcs-label" style="margin-top:2px">' + html + "</div>";
+
+    const fillCard =
+      '<div class="kcs-cell">' +
+        '<div class="kcs-value">' + fillPct.toFixed(1) + "%</div>" +
+        '<div class="kcs-label">' + esc(t("debug.kvc_index.fill")) + "</div>" +
+        '<div class="progress-bar" style="margin-top:8px">' +
+          '<div class="progress-fill' + fillCls + '" style="width:' + fillPct.toFixed(1) + '%"></div>' +
+        "</div>" +
+        sub(t("debug.kvc_index.fill_sub", {
+          blocks: blocks.toLocaleString(),
+          max: maxBlocks.toLocaleString(),
+        })) +
+      "</div>";
+
+    const since = data.sweep_ever_ran
+      ? fmtSweepAge(Number(data.sweep_since_last_ms || 0))
+      : t("debug.kvc_index.sweep_never");
+    const ttl = data.ttl_secs != null ? data.ttl_secs + " s" : "–";
+    const metaLine =
+      '<p class="kcs-breakdown">' + esc(t("debug.kvc_index.meta", {
+        bs: Number(data.block_size || 0).toLocaleString(),
+        ttl: ttl,
+        tpending: Number(data.ttl_pending || 0).toLocaleString(),
+        shells: shells.toLocaleString(),
+        pct: shellPct.toFixed(1) + "%",
+        runs: Number(data.sweep_attempts || 0).toLocaleString(),
+        since: since,
+        spending: data.sweep_pending ? t("common.yes") : t("common.no"),
+      })) + "</p>";
+
+    let modelsHtml = "";
+    if (models.length) {
+      const rows = models.map(function (m) {
+        const b = Number(m.blocks || 0);
+        const share = blocks > 0 ? ((b / blocks) * 100).toFixed(1) + "%" : "–";
+        return "<tr><td>" + esc(String(m.model || "")) + "</td><td>" +
+          b.toLocaleString() + "</td><td>" + share + "</td></tr>";
+      }).join("");
+      modelsHtml =
+        '<div class="section-header" style="margin-top:1.5rem">' +
+          '<h3 data-i18n="debug.kvc_index.models_title">' + esc(t("debug.kvc_index.models_title")) + "</h3>" +
+        "</div>" +
+        '<table class="data-table"><thead><tr>' +
+          "<th>" + esc(t("debug.kvc_index.model_col")) + "</th>" +
+          "<th>" + esc(t("debug.kvc_index.blocks_col")) + "</th>" +
+          "<th>" + esc(t("debug.kvc_index.share_col")) + "</th>" +
+        "</tr></thead><tbody>" + rows + "</tbody></table>";
+    }
+
+    const emptyNote = blocks === 0
+      ? '<p class="muted" style="margin-top:8px">' + esc(t("debug.kvc_index.no_data")) + "</p>"
+      : "";
+
+    wrap.innerHTML =
+      '<div class="kcs-grid">' + fillCard + "</div>" +
+      metaLine + emptyNote + modelsHtml;
+  }
+
+  function fmtSweepAge(ms) {
+    if (ms < 1000) return ms + " ms";
+    const s = ms / 1000;
+    if (s < 90) return Math.round(s) + " s";
+    if (s < 5400) return (s / 60).toFixed(1) + " min";
+    return (s / 3600).toFixed(1) + " h";
+  }
+
   // ── Rollback Stats (debug pane) ─────────────────────────────
   async function loadRollbackStats() {
     try {
@@ -4130,6 +4225,7 @@
   // on language re-render while the pane is visible; nothing is polled.
   function loadKvcAwarePane() {
     loadKvcStats();
+    loadKvcIndex();
     loadRebalanceMoves();
     loadKvcCalibration();
     loadKvcDfx();

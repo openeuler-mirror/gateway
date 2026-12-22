@@ -503,6 +503,7 @@ fn build_router(state: AppState) -> Router {
         state.prompt_log_query.clone(),
         state.rebalance_move_tracker.clone(),
         state.kvc_stats.clone(),
+        state.kv_index.clone(),
         state.rollback_stats.clone(),
         state.rollback_patterns.clone(),
         state.request_rate.clone(),

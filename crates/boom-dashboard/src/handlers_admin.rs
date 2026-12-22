@@ -5610,6 +5610,42 @@ pub async fn get_kvc_scheduler_stats(
 }
 
 // ═══════════════════════════════════════════════════════════
+// KVC Index (trie memory-state snapshot, point-in-time)
+// ═══════════════════════════════════════════════════════════
+
+pub async fn get_kvc_index_stats(
+    _session: AdminSession,
+    Extension(state): Extension<Arc<DashboardState>>,
+) -> Response {
+    // kv_index is an ArcSwap<Option<...>>: None = schedule_policy ≠ kvc_aware
+    // (or no subsystem built). stats_snapshot() collects owned data — the
+    // guard is dropped before the async config read below.
+    let mut snap = {
+        let guard = state.kv_index.load();
+        let Some(idx) = (**guard).as_ref() else {
+            return Json(json!({"enabled": false})).into_response();
+        };
+        serde_json::to_value(idx.stats_snapshot()).unwrap_or_else(|_| json!({}))
+    };
+    // TTL is process config (router_settings), not trie-owned state — merge
+    // it here so the dashboard sees one coherent object. Config stores it as
+    // f64 (whole seconds in practice) — emit integers for clean display.
+    if let Ok(cfg) = state.config_view.config_json().await {
+        if let Some(ttl) = cfg["router_settings"]["kvc_aware"]["router_ttl_secs"].as_f64() {
+            snap["ttl_secs"] = if ttl.fract() == 0.0 {
+                json!(ttl as u64)
+            } else {
+                json!(ttl)
+            };
+        }
+    }
+    if let Some(obj) = snap.as_object_mut() {
+        obj.insert("enabled".to_string(), json!(true));
+    }
+    Json(snap).into_response()
+}
+
+// ═══════════════════════════════════════════════════════════
 // KVC Hit Calibration (predicted trie hit vs actual cached_tokens)
 // ═══════════════════════════════════════════════════════════
 

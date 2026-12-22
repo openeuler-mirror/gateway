@@ -243,6 +243,11 @@ pub fn build_router<S: Clone + Send + Sync + 'static>(state: DashboardState) -> 
             "/dashboard/api/admin/stats/kvc-scheduler",
             get(handlers_admin::get_kvc_scheduler_stats),
         )
+        // Admin — KVC Index (trie memory-state snapshot, point-in-time).
+        .route(
+            "/dashboard/api/admin/stats/kvc-index",
+            get(handlers_admin::get_kvc_index_stats),
+        )
         // Admin — KVC Hit Calibration (predicted trie hit vs actual cached_tokens).
         .route(
             "/dashboard/api/admin/stats/kvc-calibration",
