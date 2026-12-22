@@ -16,6 +16,7 @@ use futures::future::BoxFuture;
 /// ≥2 块（2KB）的固定消息基串：同一基串 = 同一序列化前缀。
 const P1: &str = "kv-affinity-prefix-alpha shared system preamble. ";
 const P2: &str = "kv-affinity-prefix-bravo shared system preamble. ";
+const P3: &str = "kv-ttl0-prefix-charlie shared system preamble. ";
 
 fn content(base: &str) -> String {
     base.repeat(48)
@@ -1165,6 +1166,125 @@ fn kv007<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<Str
     })
 }
 
+/// KV-008：TTL=0 策略组行为不变式（set_ttl_enabled 开关化）——
+/// 运行期 PUT kvc_router_ttl_secs=0 关闭 TTL 元数据后学习/亲和照常收敛，
+/// 0→1200 重开后路由继续。PUT 是整行替换（serde 默认值会重置未发字段，
+/// 漏发 schedule_policy 会把策略打回 round_robin 并清 trie）——先读 DB
+/// 行、仅改 TTL 字段回写。内存不泄漏断言归 boom-kvindex 单测 + stress
+/// 台架 A/B（黑盒 RSS 噪声大，不进 e2e）。
+fn kv008<'a>(env: &'a e2e_envs::TestEnv) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+    Box::pin(async move {
+        let c = client(env);
+        let admin = e2e_tools::AdminClient::login(
+            &env.gateway("gw-a").base_url,
+            &env.master_key,
+        )
+        .await?;
+        let msg = content(P3);
+        let baseline = row_count(env).await?;
+
+        // 读整行（单值拼接取回，避免多条 scalar 查询间的行漂移窗口）。
+        let row = env
+            .db
+            .scalar_opt(
+                "SELECT schedule_policy || '|' \
+                   || key_affinity_context_threshold || '|' \
+                   || COALESCE(key_affinity_ttl_secs::text, '') || '|' \
+                   || rebalance_threshold || '|' \
+                   || COALESCE(kvc_max_blocks::text, '500000') \
+                 FROM boom_router_policy",
+                &[],
+            )
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let parts: Vec<&str> = row.split('|').collect();
+        anyhow::ensure!(
+            parts.len() == 5 && parts[0] == "kvc_aware",
+            "boom_router_policy row unexpected: {row:?}"
+        );
+        let katt: Option<u64> = parts[2].parse().ok();
+        let body_for = |ttl: f64| {
+            serde_json::json!({
+                "schedule_policy": parts[0],
+                "key_affinity_context_threshold": parts[1].parse::<i64>().unwrap_or(0),
+                "key_affinity_ttl_secs": katt,
+                "rebalance_threshold": parts[3].parse::<i64>().unwrap_or(20),
+                "kvc_router_ttl_secs": ttl,
+                "kvc_max_blocks": parts[4].parse::<i64>().unwrap_or(500000),
+            })
+        };
+
+        // ── 阶段 1：关闭 TTL（运行期 >0→0，set_ttl_enabled(false) 清空并停写）
+        let (st, v) = admin
+            .put_json(
+                "/dashboard/api/admin/router-policy",
+                &body_for(0.0),
+            )
+            .await?;
+        anyhow::ensure!(st == 200 && v["ok"] == true, "PUT ttl=0 failed: {st} {v}");
+        let db_ttl = env
+            .db
+            .scalar_opt("SELECT kvc_router_ttl_secs FROM boom_router_policy", &[])
+            .await?
+            .and_then(|x| x.as_f64())
+            .unwrap_or(-1.0);
+        anyhow::ensure!(db_ttl == 0.0, "DB ttl must be 0 after PUT, got {db_ttl}");
+
+        // ── 阶段 2：TTL=0 下新前缀 warmup + ×8 → 收敛 + trie 命中可观察
+        let w = c.chat_with_content("kvc-model", &msg, "kv008-warmup").await?;
+        anyhow::ensure!(w.status == 200, "warmup must be 200, got {}", w.status);
+        wait_rows_since(env, baseline, 1).await?;
+        for i in 0..8 {
+            let out = c
+                .chat_with_content("kvc-model", &msg, &format!("kv008-ttl0-{i}"))
+                .await?;
+            anyhow::ensure!(out.status == 200, "ttl0 req {i} got {}", out.status);
+        }
+        wait_rows_since(env, baseline, 9).await?;
+        let d0 = recent_distinct_deployments(env, 6).await?;
+        let (dep0, hit0) = latest_row_hit(env).await?;
+        anyhow::ensure!(
+            d0 == 1,
+            "TTL=0 last-6 must converge to ONE deployment (got {d0}) — \
+             TTL metadata off must not disable learning"
+        );
+        anyhow::ensure!(
+            hit0 > 0,
+            "TTL=0 latest row kv_hit_blocks={hit0} — trie query must stay live"
+        );
+
+        // ── 阶段 3：重开 TTL（运行期 0→>0，prune task 重生、无时间戳回填）
+        let (st, v) = admin
+            .put_json(
+                "/dashboard/api/admin/router-policy",
+                &body_for(1200.0),
+            )
+            .await?;
+        anyhow::ensure!(st == 200 && v["ok"] == true, "PUT ttl=1200 failed: {st} {v}");
+
+        // ── 阶段 4：同前缀 ×4 → 收敛保持（trie 跨翻转保留）
+        for i in 0..4 {
+            let out = c
+                .chat_with_content("kvc-model", &msg, &format!("kv008-reenabled-{i}"))
+                .await?;
+            anyhow::ensure!(out.status == 200, "reenabled req {i} got {}", out.status);
+        }
+        wait_rows_since(env, baseline, 13).await?;
+        let d1 = recent_distinct_deployments(env, 4).await?;
+        anyhow::ensure!(
+            d1 == 1,
+            "post-reenable last-4 must stay converged (got {d1} distinct)"
+        );
+
+        Ok(vec![
+            format!("policy row: {row} → ttl 0 → 1200 (both PUT ok, DB followed)"),
+            format!("TTL=0: warmup+8 rows, last-6 DISTINCT dep = {d0}, winner {dep0}, kv_hit_blocks={hit0}"),
+            format!("re-enabled: +4 rows, last-4 DISTINCT dep = {d1} (trie preserved across flips)"),
+        ])
+    })
+}
+
 pub const ALL: &[CaseEntry] = &[
     CaseEntry {
         id: "KV-001",
@@ -1221,5 +1341,13 @@ pub const ALL: &[CaseEntry] = &[
         severity: "P1",
         decision_base_shared: false,
         run: kv007,
+    },
+    CaseEntry {
+        id: "KV-008",
+        title: "kvc TTL=0 策略组行为不变式：关闭态学习/照常收敛 + 0→>0 运行期重开路由保持",
+        env_group: EnvGroup::GKvc,
+        severity: "P1",
+        decision_base_shared: false,
+        run: kv008,
     },
 ];
