@@ -19,6 +19,13 @@ struct PruneTimers {
     expirations: std::collections::BinaryHeap<
         std::cmp::Reverse<(std::time::Instant, (String, String, u64))>,
     >,
+    /// Whether TTL metadata is maintained at all. `false` when
+    /// `router_ttl_secs <= 0`: the prune task only sweeps stale shells in
+    /// that mode and never drains the heap, so recording bookkeeping would
+    /// grow without bound. Always accessed under this mutex — a plain bool
+    /// suffices (the flag MUST be read only while holding the lock, so a
+    /// concurrent disable-clear cannot be overtaken by an in-flight insert).
+    ttl_enabled: bool,
 }
 
 impl PruneTimers {
@@ -26,6 +33,7 @@ impl PruneTimers {
         Self {
             timers: HashMap::new(),
             expirations: std::collections::BinaryHeap::new(),
+            ttl_enabled: true,
         }
     }
     fn insert(&mut self, key: (String, String, u64), now: std::time::Instant) {
@@ -151,6 +159,38 @@ impl TokenPrefixIndex {
             sweep_attempts: AtomicU64::new(0),
             block_size,
         }
+    }
+
+    /// Enable or disable TTL metadata maintenance (timers map + expiration
+    /// heap). Holding the `prune_timers` lock for the whole flag update +
+    /// clear means a concurrent record either completes its timer/heap write
+    /// BEFORE this clear, or reads the new flag AFTER it — no interleaving
+    /// can leave an entry behind in freshly emptied containers.
+    ///
+    /// Disabling REPLACES the containers (not `clear()`) so HashMap bucket
+    /// storage and BinaryHeap Vec capacity are actually released; the O(N)
+    /// drop of the old containers runs AFTER the lock is released so
+    /// concurrent records are not blocked on it. Trie claims, block_lookup
+    /// and the LRU queue are untouched — LRU eviction keeps working.
+    pub fn set_ttl_enabled(&self, enabled: bool) {
+        let drained: Option<(
+            HashMap<(String, String, u64), std::time::Instant>,
+            std::collections::BinaryHeap<
+                std::cmp::Reverse<(std::time::Instant, (String, String, u64))>,
+            >,
+        )> = {
+            let mut timers = self.prune_timers.lock();
+            timers.ttl_enabled = enabled;
+            if enabled {
+                None
+            } else {
+                Some((
+                    std::mem::take(&mut timers.timers),
+                    std::mem::take(&mut timers.expirations),
+                ))
+            }
+        }; // lock released
+        drop(drained); // O(N) free outside the lock
     }
 
     // ── Eviction: O(1) via block_lookup, NON-CASCADING ─────────────────────
@@ -308,7 +348,12 @@ impl KvIndexBackend for TokenPrefixIndex {
                 {
                     let mut timers = self.prune_timers.lock();
                     let mut lru = self.lru_queue.lock();
-                    timers.insert(key.clone(), now);
+                    // Flag read UNDER the lock: a concurrent set_ttl_enabled
+                    // cannot interleave between the read and the insert.
+                    let ttl_on = timers.ttl_enabled;
+                    if ttl_on {
+                        timers.insert(key.clone(), now);
+                    }
                     if lru.get(&key).is_none() {
                         if let Some(((m, w, h), _)) = lru.push(key, ()) {
                             lru_evicted_key = Some((m, w, h));
@@ -600,6 +645,12 @@ impl KvIndexBackend for TokenPrefixIndex {
                 lru.pop(&(model.clone(), worker.clone(), *hash));
             }
         }
+    }
+
+    fn set_ttl_enabled(&self, enabled: bool) {
+        // Explicit inherent call — same name in both impls, avoid recursion
+        // ambiguity through the trait object.
+        TokenPrefixIndex::set_ttl_enabled(self, enabled);
     }
 
     /// Reclaim stale shells left by non-cascading eviction: nodes with no
@@ -966,9 +1017,15 @@ impl TokenPrefixIndex {
         {
             let mut timers = self.prune_timers.lock();
             let mut lru = self.lru_queue.lock();
+            // Flag read UNDER the lock (see apply_event's Store branch).
+            // When off, `key` moves straight into the LRU — no clone, no
+            // timer/heap entry.
+            let ttl_on = timers.ttl_enabled;
             for &(_trie_key, effective_hash, _) in &prepared {
                 let key = (model.to_string(), worker_id.to_string(), effective_hash);
-                timers.insert(key.clone(), now);
+                if ttl_on {
+                    timers.insert(key.clone(), now);
+                }
                 if lru.get(&key).is_none() {
                     if let Some(evicted) = lru.push(key, ()) {
                         lru_evicted.push(evicted);
@@ -1135,6 +1192,151 @@ mod tests {
         }
         // Only the last 4 blocks should survive (LRU capacity)
         assert!(idx.block_count() <= 4);
+    }
+
+    #[test]
+    fn test_ttl_disabled_does_not_populate_timers() {
+        let idx = TokenPrefixIndex::new(4, 100);
+        idx.set_ttl_enabled(false);
+        // Record multiple prefixes, some repeatedly — nothing may land in
+        // the TTL containers regardless of how many records happen.
+        for _ in 0..3 {
+            idx.record_request_prefix("m", "w0", &[1, 2, 3, 4, 5, 6, 7, 8], StorageTier::Gpu);
+            idx.record_request_prefix("m", "w0", &[9, 10, 11, 12], StorageTier::Gpu);
+        }
+        {
+            let t = idx.prune_timers.lock();
+            assert!(t.timers.is_empty(), "timers must stay empty with TTL off");
+            assert!(
+                t.expirations.is_empty(),
+                "expirations heap must stay empty with TTL off"
+            );
+            assert!(!t.ttl_enabled);
+        }
+        // Routing functionality is unaffected.
+        assert_eq!(idx.block_count(), 3);
+        let matches = idx.find_matches("m", &[1, 2, 3, 4, 5, 6, 7, 8], &["w0".to_string()]);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].match_depth, 2);
+    }
+
+    #[test]
+    fn test_ttl_disabled_lru_eviction_keeps_ttl_containers_empty() {
+        // max_blocks=3: 10 distinct single blocks must cycle the LRU out.
+        let idx = TokenPrefixIndex::new(4, 3);
+        idx.set_ttl_enabled(false);
+        for i in 0..10u64 {
+            let chunk: Vec<u8> = vec![i as u8, (i + 1) as u8, (i + 2) as u8, (i + 3) as u8];
+            idx.apply_event(&store_event("m", "w0", 0, None, chunk));
+        }
+        assert_eq!(idx.block_count(), 3, "LRU capacity must still bind");
+        {
+            let t = idx.prune_timers.lock();
+            assert!(t.timers.is_empty());
+            assert!(t.expirations.is_empty());
+        }
+        // Shells left by LRU eviction are reclaimed as usual: first
+        // sweep_stale runs immediately (never-swept sentinel).
+        idx.sweep_stale();
+        // 3 surviving blocks + 1 model root.
+        assert_eq!(idx.node_count(), 4);
+    }
+
+    #[test]
+    fn test_ttl_disable_clears_metadata_without_evicting_claims() {
+        let idx = TokenPrefixIndex::new(4, 100);
+        idx.record_request_prefix("m", "w0", &[1, 2, 3, 4, 5, 6, 7, 8], StorageTier::Gpu);
+        assert_eq!(idx.block_count(), 2);
+        {
+            let t = idx.prune_timers.lock();
+            assert_eq!(t.timers.len(), 2);
+            assert_eq!(t.expirations.len(), 2);
+            assert!(t.ttl_enabled);
+        }
+        idx.set_ttl_enabled(false);
+        // Claims, lookup and LRU survive the clear — only TTL metadata goes.
+        assert_eq!(idx.block_count(), 2);
+        {
+            let t = idx.prune_timers.lock();
+            assert!(t.timers.is_empty());
+            assert!(t.expirations.is_empty());
+        }
+        let matches = idx.find_matches("m", &[1, 2, 3, 4, 5, 6, 7, 8], &["w0".to_string()]);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].match_depth, 2);
+    }
+
+    #[test]
+    fn test_ttl_reenable_old_blocks_survive_new_blocks_expire() {
+        let idx = TokenPrefixIndex::new(4, 100);
+        // Key A recorded under TTL-on.
+        idx.record_request_prefix("m", "w0", &[1, 2, 3, 4], StorageTier::Gpu);
+        assert_eq!(idx.block_count(), 1);
+        // Off → on: A's timer entry was cleared and is NOT backfilled.
+        idx.set_ttl_enabled(false);
+        idx.set_ttl_enabled(true);
+        idx.prune_expired(std::time::Duration::ZERO);
+        assert_eq!(idx.block_count(), 1, "old block A must survive (no timer)");
+        // Key B recorded after re-enable gets a fresh timer.
+        idx.record_request_prefix("m", "w0", &[5, 6, 7, 8], StorageTier::Gpu);
+        assert_eq!(idx.block_count(), 2);
+        idx.prune_expired(std::time::Duration::ZERO);
+        assert_eq!(
+            idx.block_count(),
+            1,
+            "B (fresh timer) evicted by TTL, A (no timer) kept"
+        );
+        let matches = idx.find_matches("m", &[1, 2, 3, 4], &["w0".to_string()]);
+        assert_eq!(matches.len(), 1);
+    }
+
+    #[test]
+    fn test_concurrent_ttl_flip_and_record_consistent() {
+        // Smoke: recorders hammer both record paths while a flipper cycles
+        // the flag. Completion = no deadlock; the per-cycle assert pins the
+        // §5 invariant — after a disable returns, the containers must be
+        // empty (the flag is read under the prune_timers lock, so no insert
+        // can slip in between the clear and a later lock acquisition).
+        let idx = std::sync::Arc::new(TokenPrefixIndex::new(4, 1000));
+        let mut handles = Vec::new();
+        for t in 0..4u64 {
+            let idx = idx.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..200u64 {
+                    // Distinct single blocks via the event path ...
+                    let chunk: Vec<u8> = vec![t as u8, i as u8, (i >> 8) as u8, (t + i) as u8];
+                    idx.apply_event(&store_event("m", &format!("w{t}"), 0, None, chunk));
+                    // ... and the prepared/record path with a shared prefix.
+                    idx.record_request_prefix(
+                        "m",
+                        &format!("w{t}"),
+                        &[1, 2, 3, 4, t as u8, i as u8, 0, 0],
+                        StorageTier::Gpu,
+                    );
+                }
+            }));
+        }
+        let flip_idx = idx.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..100 {
+                flip_idx.set_ttl_enabled(true);
+                std::thread::sleep(std::time::Duration::from_micros(50));
+                flip_idx.set_ttl_enabled(false);
+                let t = flip_idx.prune_timers.lock();
+                assert!(
+                    t.timers.is_empty(),
+                    "timer entry raced past a disable-clear"
+                );
+                assert!(
+                    t.expirations.is_empty(),
+                    "heap entry raced past a disable-clear"
+                );
+            }
+        }));
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(idx.block_count() > 0, "records must have landed");
     }
 
     #[test]
