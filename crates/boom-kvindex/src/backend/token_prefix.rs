@@ -209,6 +209,15 @@ impl Children {
                 let removed = map.remove(key);
                 if map.is_empty() {
                     *self = Children::Empty;
+                } else if map.len() == 1 {
+                    // Shrink back to the inline representation once fanout
+                    // drops to one (keeps the memory win for nodes that
+                    // briefly branched).
+                    let (k, v) = {
+                        let (&k, v) = map.iter().next().unwrap();
+                        (k, v.clone())
+                    };
+                    *self = Children::One(k, v);
                 }
                 removed
             }
@@ -699,11 +708,11 @@ impl KvIndexBackend for TokenPrefixIndex {
         prefix_bytes: &[u8],
         candidate_worker_ids: &[String],
     ) -> Vec<KvMatchResult> {
-        if prefix_bytes.is_empty() || candidate_worker_ids.is_empty() {
+        if prefix_bytes.is_empty() || candidate_worker_ids.is_empty() || self.block_size == 0 {
             return Vec::new();
         }
         let n_full = prefix_bytes.len() / self.block_size;
-        if n_full == 0 || self.block_size == 0 {
+        if n_full == 0 {
             return Vec::new();
         }
         let request_hashes: Vec<u64> = (0..n_full)
@@ -2253,6 +2262,39 @@ mod tests {
         // Gate consumed and no further evictions → back to O(1) skip.
         idx.sweep_stale();
         assert_eq!(idx.sweep_attempts.load(Ordering::Relaxed), 1);
+    }
+    #[test]
+    fn test_zero_block_size_is_inert_not_panic() {
+        let idx = TokenPrefixIndex::new(0, 100);
+        assert!(idx.find_matches("m", &[1, 2, 3], &["w0".to_string()]).is_empty());
+        let prepared = idx.prepare_prefix(&[1, 2, 3, 4]);
+        assert!(idx
+            .find_matches_prepared("m", &prepared, &["w0".to_string()])
+            .is_empty());
+        idx.record_request_prefix("m", "w0", &[1, 2, 3, 4], StorageTier::Gpu);
+        assert_eq!(idx.block_count(), 0);
+    }
+
+    #[test]
+    fn test_children_remove_downgrades_many_to_one_and_empty() {
+        let mut children = Children::Empty;
+        let a: SharedBlock = Arc::new(RwLock::new(Block::default()));
+        let b: SharedBlock = Arc::new(RwLock::new(Block::default()));
+        let _ = children.get_or_create(1, || a.clone());
+        let _ = children.get_or_create(2, || b.clone());
+        assert!(matches!(children, Children::Many(_)));
+        let removed = children.remove(&1);
+        assert!(removed.is_some());
+        match &children {
+            Children::One(k, v) => {
+                assert_eq!(*k, 2);
+                assert!(Arc::ptr_eq(v, &b));
+            }
+            _ => panic!("Many with one remaining child must downgrade to One"),
+        }
+        let removed = children.remove(&2);
+        assert!(removed.is_some());
+        assert!(children.is_empty());
     }
 }
 
