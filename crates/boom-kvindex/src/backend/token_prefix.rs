@@ -6,60 +6,117 @@ use dashmap::DashMap;
 use lru::LruCache;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use super::KvIndexBackend;
 
-// ── TTL prune timers (priority-heap, O(k log n) pop) ─────────────────────
+// ── Hashing (Fx-style: zero-sized build state, cheap for numeric IDs) ─────
 
-struct PruneTimers {
-    timers: HashMap<(String, String, u64), std::time::Instant>,
-    expirations: std::collections::BinaryHeap<
-        std::cmp::Reverse<(std::time::Instant, (String, String, u64))>,
-    >,
-    /// Whether TTL metadata is maintained at all. `false` when
-    /// `router_ttl_secs <= 0`: the prune task only sweeps stale shells in
-    /// that mode and never drains the heap, so recording bookkeeping would
-    /// grow without bound. Always accessed under this mutex — a plain bool
-    /// suffices (the flag MUST be read only while holding the lock, so a
-    /// concurrent disable-clear cannot be overtaken by an in-flight insert).
-    ttl_enabled: bool,
+const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
 }
 
-impl PruneTimers {
-    fn new() -> Self {
-        Self {
-            timers: HashMap::new(),
-            expirations: std::collections::BinaryHeap::new(),
-            ttl_enabled: true,
+impl FxHasher {
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(c);
+            self.add_word(u64::from_le_bytes(b));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut b = [0u8; 8];
+            b[..rest.len()].copy_from_slice(rest);
+            self.add_word(u64::from_le_bytes(b));
         }
     }
-    fn insert(&mut self, key: (String, String, u64), now: std::time::Instant) {
-        self.timers.insert(key.clone(), now);
-        self.expirations.push(std::cmp::Reverse((now, key)));
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_word(i as u64);
     }
-    fn remove(&mut self, key: &(String, String, u64)) {
-        self.timers.remove(key);
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
     }
-    fn remove_worker(&mut self, worker_id: &str) {
-        self.timers.retain(|k, _| k.1 != worker_id);
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
     }
-    fn pop_expired(&mut self, ttl: std::time::Duration) -> Vec<(String, String, u64)> {
-        let now = std::time::Instant::now();
-        let mut expired = Vec::new();
-        while let Some(std::cmp::Reverse((store_time, _))) = self.expirations.peek() {
-            if now.duration_since(*store_time) < ttl {
-                break;
-            }
-            let std::cmp::Reverse((store_time, key)) = self.expirations.pop().unwrap();
-            if self.timers.get(&key) == Some(&store_time) {
-                self.timers.remove(&key);
-                expired.push(key);
-            }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FxBuildHasher;
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher::default()
+    }
+}
+
+// ── Compact ID key: 16 bytes, Copy (zero allocations) ────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct BlockKey {
+    model: u32,
+    worker: u32,
+    hash: u64,
+}
+
+/// Dense name → small-integer registry. Model/worker names are a tiny closed
+/// set (config-scale), so storing one `u32` id per block instead of copying
+/// 1–3B strings into every map eliminates the small-allocation overhead that
+/// dominated per-block RSS. IDs are never reused (stale lookups return None).
+#[derive(Default)]
+struct NameRegistry {
+    by_name: HashMap<String, u32>,
+    by_id: Vec<String>,
+}
+
+impl NameRegistry {
+    fn intern(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.by_name.get(name) {
+            return id;
         }
-        expired
+        let id = self.by_id.len() as u32;
+        self.by_id.push(name.to_owned());
+        self.by_name.insert(name.to_owned(), id);
+        id
+    }
+
+    #[inline]
+    fn id_of(&self, name: &str) -> Option<u32> {
+        self.by_name.get(name).copied()
+    }
+
+    #[inline]
+    fn name_of(&self, id: u32) -> Option<&str> {
+        self.by_id.get(id as usize).map(|s| s.as_str())
     }
 }
 
@@ -67,26 +124,251 @@ impl PruneTimers {
 
 type SharedBlock = Arc<RwLock<Block>>;
 
+/// Children inline the overwhelmingly common single-child chain node
+/// (16B inline) and only allocate a hash map on the second child. Boxed so
+/// the enum stays 24B; the HashMap header is 32B (ZST FxBuildHasher) once
+/// promoted.
+#[allow(clippy::box_collection)] // Boxed to keep the enum small (24B); see doc above.
+#[derive(Default)]
+enum Children {
+    #[default]
+    Empty,
+    One(u64, SharedBlock),
+    Many(Box<HashMap<u64, SharedBlock, FxBuildHasher>>),
+}
+
+impl Children {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Children::Empty => true,
+            Children::One(..) => false,
+            Children::Many(map) => map.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn get_cloned(&self, key: u64) -> Option<SharedBlock> {
+        match self {
+            Children::Empty => None,
+            Children::One(k, v) => {
+                if *k == key {
+                    Some(v.clone())
+                } else {
+                    None
+                }
+            }
+            Children::Many(m) => m.get(&key).cloned(),
+        }
+    }
+
+    /// Returns `(child, created)`; `create` runs only when the edge is new.
+    fn get_or_create(&mut self, key: u64, create: impl FnOnce() -> SharedBlock) -> (SharedBlock, bool) {
+        match self {
+            Children::Empty => {
+                let child = create();
+                *self = Children::One(key, child.clone());
+                (child, true)
+            }
+            Children::One(k, v) => {
+                if *k == key {
+                    return (v.clone(), false);
+                }
+                let mut map: HashMap<u64, SharedBlock, FxBuildHasher> =
+                    HashMap::with_hasher(FxBuildHasher);
+                map.insert(*k, v.clone());
+                let child = create();
+                map.insert(key, child.clone());
+                *self = Children::Many(Box::new(map));
+                (child, true)
+            }
+            Children::Many(map) => {
+                if let Some(existing) = map.get(&key) {
+                    return (existing.clone(), false);
+                }
+                let child = create();
+                map.insert(key, child.clone());
+                (child, true)
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &u64) -> Option<SharedBlock> {
+        match self {
+            Children::Empty => None,
+            Children::One(k, v) => {
+                if k == key {
+                    let old = v.clone();
+                    *self = Children::Empty;
+                    Some(old)
+                } else {
+                    None
+                }
+            }
+            Children::Many(map) => {
+                let removed = map.remove(key);
+                if map.is_empty() {
+                    *self = Children::Empty;
+                }
+                removed
+            }
+        }
+    }
+
+    /// Snapshot all edges as `(key, child)` pairs (sweep / debug walks).
+    fn iter_collect(&self) -> Vec<(u64, SharedBlock)> {
+        match self {
+            Children::Empty => Vec::new(),
+            Children::One(k, v) => vec![(*k, v.clone())],
+            Children::Many(map) => map.iter().map(|(&k, v)| (k, v.clone())).collect(),
+        }
+    }
+
+    /// Drain all children (iterative Drop).
+    fn drain_all(&mut self) -> Vec<SharedBlock> {
+        match std::mem::take(self) {
+            Children::Empty => Vec::new(),
+            Children::One(_, v) => vec![v],
+            Children::Many(map) => map.into_values().collect(),
+        }
+    }
+}
+
+/// Worker claims inline the single-worker case (8B) and promote to a boxed
+/// Vec only when a node is shared by multiple workers (deployment count,
+/// single digits).
+#[allow(clippy::box_collection)] // Boxed to keep the enum small (16B) on every node.
+#[derive(Default)]
+enum Workers {
+    #[default]
+    Empty,
+    One(u32, StorageTier),
+    Many(Box<Vec<(u32, StorageTier)>>),
+}
+
+impl Workers {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Workers::Empty)
+    }
+
+    fn insert(&mut self, worker: u32, tier: StorageTier) {
+        match self {
+            Workers::Empty => *self = Workers::One(worker, tier),
+            Workers::One(w, t) => {
+                if *w == worker {
+                    *t = tier;
+                } else {
+                    let old = (*w, *t);
+                    *self = Workers::Many(Box::new(vec![old, (worker, tier)]));
+                }
+            }
+            Workers::Many(v) => {
+                if let Some(entry) = v.iter_mut().find(|(w, _)| *w == worker) {
+                    entry.1 = tier;
+                } else {
+                    v.push((worker, tier));
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, worker: u32) -> bool {
+        match self {
+            Workers::Empty => false,
+            Workers::One(w, _) => {
+                if *w == worker {
+                    *self = Workers::Empty;
+                    true
+                } else {
+                    false
+                }
+            }
+            Workers::Many(v) => {
+                let Some(pos) = v.iter().position(|(w, _)| *w == worker) else {
+                    return false;
+                };
+                v.swap_remove(pos);
+                if v.len() == 1 {
+                    let (w, t) = v[0];
+                    *self = Workers::One(w, t);
+                }
+                true
+            }
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> WorkersIter<'_> {
+        match self {
+            Workers::Empty => WorkersIter::Empty,
+            Workers::One(w, t) => WorkersIter::One(Some((*w, *t))),
+            Workers::Many(v) => WorkersIter::Many(v.iter()),
+        }
+    }
+
+    fn max_tier(&self) -> Option<StorageTier> {
+        match self {
+            Workers::Empty => None,
+            Workers::One(_, t) => Some(*t),
+            Workers::Many(v) => v
+                .iter()
+                .map(|&(_, t)| t)
+                .max_by(|a, b| {
+                    a.priority_score()
+                        .partial_cmp(&b.priority_score())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }),
+        }
+    }
+}
+
+enum WorkersIter<'a> {
+    Empty,
+    One(Option<(u32, StorageTier)>),
+    Many(std::slice::Iter<'a, (u32, StorageTier)>),
+}
+
+impl Iterator for WorkersIter<'_> {
+    type Item = (u32, StorageTier);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            WorkersIter::Empty => None,
+            WorkersIter::One(slot) => slot.take(),
+            WorkersIter::Many(it) => it.next().copied(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Block {
-    children: HashMap<u64, SharedBlock>,
-    workers: HashMap<String, StorageTier>,
+    children: Children,
+    workers: Workers,
 }
 
 // ── TokenPrefixIndex ──────────────────────────────────────────────────────
 
 pub struct TokenPrefixIndex {
-    /// Per-model trie root. Each root is an Arc<RwLock<Block>> — per-node
-    /// locking, not per-model. find_matches on model A doesn't block
-    /// StoreBatch on model A's sibling branches.
-    tries: DashMap<String, SharedBlock>,
-    /// Per-block reverse lookup: (model, worker_id, hash) → SharedBlock.
-    /// O(1) eviction — no BFS needed. Mirrors dynamo's WorkerLookup.
-    block_lookup: DashMap<(String, String, u64), SharedBlock>,
-    /// LRU capacity management. Key = (model, worker_id, effective_hash).
-    lru_queue: Mutex<LruCache<(String, String, u64), ()>>,
-    /// TTL prune timers (priority-heap).
-    prune_timers: Mutex<PruneTimers>,
+    /// Per-model trie root (keyed by interned model id). Each root is an
+    /// Arc<RwLock<Block>> — per-node locking, not per-model. find_matches on
+    /// model A doesn't block StoreBatch on model A's sibling branches.
+    tries: DashMap<u32, SharedBlock>,
+    /// Per-block reverse lookup: interned key → SharedBlock. O(1) eviction —
+    /// no BFS needed. Mirrors dynamo's WorkerLookup.
+    block_lookup: DashMap<BlockKey, SharedBlock, FxBuildHasher>,
+    /// LRU capacity management + TTL timestamp. Value = last-record time in
+    /// ms since `epoch`. LRU order == timestamp order (both only refreshed
+    /// under this lock), so TTL pruning is "pop from the LRU tail while
+    /// expired" — no separate timer map/heap (which used to grow one stale
+    /// entry per record until expiry).
+    lru_queue: Mutex<LruCache<BlockKey, u64, FxBuildHasher>>,
+    /// Interned model names ↔ ids.
+    models: RwLock<NameRegistry>,
+    /// Interned worker ids ↔ names.
+    workers: RwLock<NameRegistry>,
+    /// Origin for LRU/TTL timestamps (monotonic, u64 millis).
+    epoch: std::time::Instant,
     /// O(1) mirror of block_lookup.len() — read on every routing selection,
     /// so iterating a 300k-entry DashMap per request is not acceptable.
     blocks: AtomicUsize,
@@ -99,11 +381,11 @@ pub struct TokenPrefixIndex {
     /// Stale-sweep throttle state (millis since construction).
     sweep_clock: std::time::Instant,
     last_sweep_ms: AtomicU64,
-    /// Set by every shell-producing path (evict_single_block / remove_worker;
-    /// TTL prune goes through evict_single_block). sweep_stale consumes it as
-    /// an O(1) gate: with no eviction since the last completed sweep there is
-    /// provably nothing to reclaim, so the full-tree BFS is skipped entirely
-    /// (steady-state tries used to pay a whole-tree walk every tick).
+    /// Set by every shell-producing path (evict_claim / remove_worker).
+    /// sweep_stale consumes it as an O(1) gate: with no eviction since the
+    /// last completed sweep there is provably nothing to reclaim, so the
+    /// full-tree BFS is skipped entirely (steady-state tries used to pay a
+    /// whole-tree walk every tick).
     sweep_pending: AtomicBool,
     /// How many full-tree sweeps actually ran (gate passed). Diagnostic:
     /// with the gate this stays flat in steady state and only moves after
@@ -142,9 +424,11 @@ impl TokenPrefixIndex {
         let cap = NonZeroUsize::new(max_blocks).unwrap_or(NonZeroUsize::new(500_000).unwrap());
         Self {
             tries: DashMap::new(),
-            block_lookup: DashMap::new(),
-            lru_queue: Mutex::new(LruCache::new(cap)),
-            prune_timers: Mutex::new(PruneTimers::new()),
+            block_lookup: DashMap::with_hasher(FxBuildHasher),
+            lru_queue: Mutex::new(LruCache::with_hasher(cap, FxBuildHasher)),
+            models: RwLock::new(NameRegistry::default()),
+            workers: RwLock::new(NameRegistry::default()),
+            epoch: std::time::Instant::now(),
             blocks: AtomicUsize::new(0),
             nodes: AtomicUsize::new(0),
             sweep_clock: std::time::Instant::now(),
@@ -161,36 +445,36 @@ impl TokenPrefixIndex {
         }
     }
 
-    /// Enable or disable TTL metadata maintenance (timers map + expiration
-    /// heap). Holding the `prune_timers` lock for the whole flag update +
-    /// clear means a concurrent record either completes its timer/heap write
-    /// BEFORE this clear, or reads the new flag AFTER it — no interleaving
-    /// can leave an entry behind in freshly emptied containers.
-    ///
-    /// Disabling REPLACES the containers (not `clear()`) so HashMap bucket
-    /// storage and BinaryHeap Vec capacity are actually released; the O(N)
-    /// drop of the old containers runs AFTER the lock is released so
-    /// concurrent records are not blocked on it. Trie claims, block_lookup
-    /// and the LRU queue are untouched — LRU eviction keeps working.
-    pub fn set_ttl_enabled(&self, enabled: bool) {
-        let drained: Option<(
-            HashMap<(String, String, u64), std::time::Instant>,
-            std::collections::BinaryHeap<
-                std::cmp::Reverse<(std::time::Instant, (String, String, u64))>,
-            >,
-        )> = {
-            let mut timers = self.prune_timers.lock();
-            timers.ttl_enabled = enabled;
-            if enabled {
-                None
-            } else {
-                Some((
-                    std::mem::take(&mut timers.timers),
-                    std::mem::take(&mut timers.expirations),
-                ))
-            }
-        }; // lock released
-        drop(drained); // O(N) free outside the lock
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    fn intern_model(&self, name: &str) -> u32 {
+        if let Some(id) = self.models.read().id_of(name) {
+            return id;
+        }
+        self.models.write().intern(name)
+    }
+
+    fn intern_worker(&self, name: &str) -> u32 {
+        if let Some(id) = self.workers.read().id_of(name) {
+            return id;
+        }
+        self.workers.write().intern(name)
+    }
+
+    /// Lookup-only resolution (never interns): tests use it to build a key
+    /// by name; production eviction paths resolve ids once per event.
+    #[cfg(test)]
+    fn resolve_key(&self, model: &str, worker: &str, hash: u64) -> Option<BlockKey> {
+        let model_id = self.models.read().id_of(model)?;
+        let worker_id = self.workers.read().id_of(worker)?;
+        Some(BlockKey {
+            model: model_id,
+            worker: worker_id,
+            hash,
+        })
     }
 
     // ── Eviction: O(1) via block_lookup, NON-CASCADING ─────────────────────
@@ -203,23 +487,9 @@ impl TokenPrefixIndex {
     // the prefix-chain length (thousands of blocks for long contexts) and
     // overflowed the 2 MiB tokio worker stack.
 
-    fn lru_evict_block(&self, model: &str, worker_id: &str, hash: u64) {
-        if hash == 0 {
-            return;
-        }
-        self.evict_single_block(model, worker_id, hash);
-        let key = (model.to_string(), worker_id.to_string(), hash);
-        self.prune_timers.lock().remove(&key);
-        if let Some(mut lru) = self.lru_queue.try_lock() {
-            lru.pop(&key);
-        }
-    }
-
-    /// O(1) eviction via block_lookup: remove the worker's claim on the node.
-    /// Does NOT drop or unlink children — stale empty shells are reclaimed by
-    /// `sweep_stale`.
-    fn evict_single_block(&self, model: &str, worker_id: &str, hash: u64) {
-        let key = (model.to_string(), worker_id.to_string(), hash);
+    /// Remove one claim (block_lookup entry + worker on the node). The LRU /
+    /// caller owns dropping the LRU entry itself.
+    fn evict_claim(&self, key: BlockKey) {
         let node = match self.block_lookup.remove(&key) {
             Some((_, n)) => n,
             None => return, // already evicted or never recorded
@@ -231,7 +501,7 @@ impl TokenPrefixIndex {
         // while acquiring the node, so no lock-order cycle is possible.
         {
             let mut guard = node.write();
-            guard.workers.remove(worker_id);
+            guard.workers.remove(key.worker);
         }
         self.blocks.fetch_sub(1, Ordering::Relaxed);
     }
@@ -252,21 +522,35 @@ impl Drop for TokenPrefixIndex {
         self.lru_queue.lock().clear();
         // STEP 2: now the trie edges are the only owners, so try_unwrap
         // succeeds and the drain is genuinely iterative.
+        let mut skipped = 0usize;
         for entry in self.tries.iter() {
             let root = entry.value().clone();
             let mut stack: Vec<SharedBlock> = {
                 let mut guard = root.write();
-                guard.children.drain().map(|(_, v)| v).collect()
+                guard.children.drain_all()
             };
             while let Some(block) = stack.pop() {
                 match Arc::try_unwrap(block) {
                     Ok(rwlock) => {
                         let mut inner = rwlock.into_inner();
-                        stack.extend(inner.children.drain().map(|(_, v)| v));
+                        stack.extend(inner.children.drain_all());
                     }
-                    Err(_) => { /* still referenced — let Arc handle it */ }
+                    Err(_) => {
+                        // Still externally referenced — cannot take ownership.
+                        // This should be unreachable for a normal index teardown
+                        // (block_lookup/LRU cleared above, no live readers), and
+                        // it means the node's subtree may later drop recursively
+                        // on the last holder's stack. Surface it as an error.
+                        skipped += 1;
+                    }
                 }
             }
+        }
+        if skipped > 0 {
+            tracing::error!(
+                skipped,
+                "TokenPrefixIndex::drop: nodes still externally referenced; iterative drain skipped them"
+            );
         }
     }
 }
@@ -295,10 +579,12 @@ impl KvIndexBackend for TokenPrefixIndex {
                 } else {
                     *local_hash
                 };
+                let model_id = self.intern_model(model);
+                let worker_id_num = self.intern_worker(worker_id);
                 // Get root Arc — scope-limit the DashMap RefMut to avoid holding
                 // the shard write lock during LRU eviction (which calls tries.get).
                 let root_arc = {
-                    let entry = self.tries.entry(model.to_string()).or_insert_with(|| {
+                    let entry = self.tries.entry(model_id).or_insert_with(|| {
                         self.nodes.fetch_add(1, Ordering::Relaxed);
                         Arc::new(RwLock::new(Block::default()))
                     });
@@ -308,60 +594,57 @@ impl KvIndexBackend for TokenPrefixIndex {
                 let parent = match parent_hash {
                     None => root_arc.clone(),
                     Some(ph) => {
-                        let key = (model.to_string(), worker_id.clone(), *ph);
+                        let pkey = BlockKey {
+                            model: model_id,
+                            worker: worker_id_num,
+                            hash: *ph,
+                        };
                         self.block_lookup
-                            .get(&key)
+                            .get(&pkey)
                             .map(|r| r.clone())
                             .unwrap_or_else(|| root_arc.clone())
                     }
                 };
                 let child = {
                     let mut guard = parent.write();
-                    if !guard.children.contains_key(&trie_key) {
+                    let (child, created) = guard.children.get_or_create(trie_key, || {
+                        Arc::new(RwLock::new(Block::default()))
+                    });
+                    if created {
                         self.nodes.fetch_add(1, Ordering::Relaxed);
                     }
-                    guard
-                        .children
-                        .entry(trie_key)
-                        .or_insert_with(|| Arc::new(RwLock::new(Block::default())))
-                        .clone()
+                    child
                 };
                 {
                     let mut cguard = child.write();
-                    cguard.workers.insert(worker_id.clone(), *storage_tier);
+                    cguard.workers.insert(worker_id_num, *storage_tier);
                 }
+                let key = BlockKey {
+                    model: model_id,
+                    worker: worker_id_num,
+                    hash: effective_hash,
+                };
                 // Register in block_lookup for O(1) eviction
-                if self
-                    .block_lookup
-                    .insert(
-                        (model.to_string(), worker_id.clone(), effective_hash),
-                        child.clone(),
-                    )
-                    .is_none()
-                {
+                if self.block_lookup.insert(key, child.clone()).is_none() {
                     self.blocks.fetch_add(1, Ordering::Relaxed);
                 }
-                // LRU + prune_timers
-                let key = (model.to_string(), worker_id.clone(), effective_hash);
-                let now = std::time::Instant::now();
-                let mut lru_evicted_key: Option<(String, String, u64)> = None;
+                // LRU touch + timestamp. Timestamp is taken UNDER the lock so
+                // LRU order and timestamp order stay monotonic.
+                let mut lru_evicted_key: Option<BlockKey> = None;
                 {
-                    let mut timers = self.prune_timers.lock();
                     let mut lru = self.lru_queue.lock();
-                    // Flag read UNDER the lock: a concurrent set_ttl_enabled
-                    // cannot interleave between the read and the insert.
-                    let ttl_on = timers.ttl_enabled;
-                    if ttl_on {
-                        timers.insert(key.clone(), now);
-                    }
-                    if lru.get(&key).is_none() {
-                        if let Some(((m, w, h), _)) = lru.push(key, ()) {
-                            lru_evicted_key = Some((m, w, h));
+                    let now = self.now_ms();
+                    match lru.get_mut(&key) {
+                        Some(ts) => *ts = now,
+                        None => {
+                            if let Some((evicted, _)) = lru.push(key, now) {
+                                lru_evicted_key = Some(evicted);
+                            }
                         }
                     }
-                } // timers + lru dropped
-                if let Some((m, w, h)) = lru_evicted_key {
-                    self.lru_evict_block(&m, &w, h);
+                }
+                if let Some(evicted) = lru_evicted_key {
+                    self.evict_claim(evicted);
                 }
             }
 
@@ -375,22 +658,28 @@ impl KvIndexBackend for TokenPrefixIndex {
                 block_hashes,
                 ..
             } => {
+                // Lookup-only resolution: unknown model/worker → nothing to do.
+                let model_id = self.models.read().id_of(model);
+                let worker_id_num = self.workers.read().id_of(worker_id);
+                let (Some(model_id), Some(worker_id_num)) = (model_id, worker_id_num) else {
+                    return;
+                };
+                let mut keys = Vec::with_capacity(block_hashes.len());
                 for &hash in block_hashes {
                     if hash == 0 {
                         continue;
                     }
-                    self.evict_single_block(model, worker_id, hash);
-                    let key = (model.to_string(), worker_id.to_string(), hash);
-                    self.prune_timers.lock().remove(&key);
+                    let key = BlockKey {
+                        model: model_id,
+                        worker: worker_id_num,
+                        hash,
+                    };
+                    self.evict_claim(key);
+                    keys.push(key);
                 }
-                {
-                    let mut lru = self.lru_queue.lock();
-                    for &hash in block_hashes {
-                        if hash == 0 {
-                            continue;
-                        }
-                        lru.pop(&(model.to_string(), worker_id.to_string(), hash));
-                    }
+                let mut lru = self.lru_queue.lock();
+                for key in keys {
+                    lru.pop(&key);
                 }
             }
 
@@ -448,6 +737,10 @@ impl KvIndexBackend for TokenPrefixIndex {
     /// remove_worker_blocks). Empty shells left behind are reclaimed by
     /// `sweep_stale`.
     fn remove_worker(&self, worker_id: &str) {
+        // Lookup-only: an unknown worker has no claims (and never interned).
+        let Some(worker_id_num) = self.workers.read().id_of(worker_id) else {
+            return;
+        };
         // Collect the worker's lookup entries first (pin the nodes), then
         // remove each claim under the node's write lock. Only ever a single
         // node lock held at a time — no lock-order hazard. The counter tracks
@@ -457,9 +750,9 @@ impl KvIndexBackend for TokenPrefixIndex {
             let mut nodes = Vec::new();
             let mut to_remove = Vec::new();
             for entry in self.block_lookup.iter() {
-                if entry.key().1 == worker_id {
+                if entry.key().worker == worker_id_num {
                     nodes.push(entry.value().clone());
-                    to_remove.push(entry.key().clone());
+                    to_remove.push(*entry.key());
                 }
             }
             let mut removed = 0usize;
@@ -472,23 +765,22 @@ impl KvIndexBackend for TokenPrefixIndex {
         };
         for node in nodes {
             let mut guard = node.write();
-            guard.workers.remove(worker_id);
+            guard.workers.remove(worker_id_num);
         }
         self.blocks.fetch_sub(removed, Ordering::Relaxed);
         if removed > 0 {
             // Claims removed → shells may remain under every touched node.
             // Arm the sweep gate (remove_worker doesn't go through
-            // evict_single_block, so it must set the flag itself).
+            // evict_claim, so it must set the flag itself).
             self.sweep_pending.store(true, Ordering::Release);
         }
-        // Clean LRU + prune_timers for this worker
-        self.prune_timers.lock().remove_worker(worker_id);
+        // Clean LRU for this worker
         {
             let mut lru = self.lru_queue.lock();
-            let keys_to_remove: Vec<(String, String, u64)> = lru
+            let keys_to_remove: Vec<BlockKey> = lru
                 .iter()
-                .filter(|((_, wid, _), _)| wid == worker_id)
-                .map(|(k, _)| k.clone())
+                .filter(|(k, _)| k.worker == worker_id_num)
+                .map(|(k, _)| *k)
                 .collect();
             for key in keys_to_remove {
                 lru.pop(&key);
@@ -508,19 +800,26 @@ impl KvIndexBackend for TokenPrefixIndex {
         let blocks = self.blocks.load(Ordering::Relaxed);
         let nodes = self.nodes.load(Ordering::Relaxed);
         let last_sweep_ms = self.last_sweep_ms.load(Ordering::Relaxed);
-        // Per-model claim counts from block_lookup (key = (model, worker,
-        // hash)); tries keys seed zero rows so models whose claims were all
+        // Per-model claim counts from block_lookup (key = model id, worker
+        // id, hash); tries keys seed zero rows so models whose claims were all
         // evicted still show up. Debug-only path — O(claims) iteration is
         // fine here but not on the routing hot path.
-        let mut per_model: HashMap<String, usize> =
-            self.tries.iter().map(|e| (e.key().clone(), 0)).collect();
+        let registry = self.models.read();
+        let mut per_model: HashMap<u32, usize> =
+            self.tries.iter().map(|e| (*e.key(), 0)).collect();
         for e in self.block_lookup.iter() {
-            *per_model.entry(e.key().0.clone()).or_insert(0) += 1;
+            *per_model.entry(e.key().model).or_insert(0) += 1;
         }
         let mut models: Vec<KvModelIndexStats> = per_model
             .into_iter()
-            .map(|(model, blocks)| KvModelIndexStats { model, blocks })
+            .filter_map(|(id, blocks)| {
+                registry.name_of(id).map(|name| KvModelIndexStats {
+                    model: name.to_owned(),
+                    blocks,
+                })
+            })
             .collect();
+        drop(registry);
         models.sort_by(|a, b| b.blocks.cmp(&a.blocks).then(a.model.cmp(&b.model)));
         let sweep_ever_ran = last_sweep_ms != u64::MAX;
         KvIndexStatsSnapshot {
@@ -529,7 +828,7 @@ impl KvIndexBackend for TokenPrefixIndex {
             max_blocks: self.block_capacity(),
             nodes,
             shells: nodes.saturating_sub(blocks),
-            ttl_pending: self.prune_timers.lock().timers.len(),
+            ttl_pending: self.lru_queue.lock().len(),
             models,
             sweep_attempts: self.sweep_attempts.load(Ordering::Relaxed),
             sweep_pending: self.sweep_pending.load(Ordering::Relaxed),
@@ -628,29 +927,27 @@ impl KvIndexBackend for TokenPrefixIndex {
     }
 
     fn prune_expired(&self, ttl: std::time::Duration) {
-        let expired: Vec<(String, String, u64)> = self.prune_timers.lock().pop_expired(ttl);
-        if expired.is_empty() {
-            return;
-        }
-        let mut by_worker: HashMap<(String, String), Vec<u64>> = HashMap::new();
-        for (model, worker, hash) in expired {
-            by_worker.entry((model, worker)).or_default().push(hash);
-        }
-        for ((model, worker), hashes) in by_worker {
-            for hash in &hashes {
-                self.evict_single_block(&model, &worker, *hash);
-            }
+        let ttl_ms: u64 = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let mut expired: Vec<BlockKey> = Vec::new();
+        {
             let mut lru = self.lru_queue.lock();
-            for hash in &hashes {
-                lru.pop(&(model.clone(), worker.clone(), *hash));
+            let now = self.now_ms();
+            // LRU tail = oldest last-record timestamp. Timestamps are taken
+            // under this same lock, so order and time are monotonic together:
+            // pop from the tail until the first non-expired entry.
+            while let Some((key, ts)) = lru.peek_lru() {
+                let key = *key;
+                let ts = *ts;
+                if now.saturating_sub(ts) < ttl_ms {
+                    break;
+                }
+                lru.pop_lru();
+                expired.push(key);
             }
         }
-    }
-
-    fn set_ttl_enabled(&self, enabled: bool) {
-        // Explicit inherent call — same name in both impls, avoid recursion
-        // ambiguity through the trait object.
-        TokenPrefixIndex::set_ttl_enabled(self, enabled);
+        for key in expired {
+            self.evict_claim(key);
+        }
     }
 
     /// Reclaim stale shells left by non-cascading eviction: nodes with no
@@ -666,7 +963,7 @@ impl KvIndexBackend for TokenPrefixIndex {
     /// is held.
     fn sweep_stale(&self) {
         // O(1) gate: shells can ONLY be created by eviction or TTL prune
-        // (both funnel through evict_single_block) or by remove_worker — every
+        // (both funnel through evict_claim) or by remove_worker — every
         // such path sets sweep_pending. If no such event happened since the
         // last completed sweep, there is provably nothing to reclaim: skip
         // the full-tree BFS entirely instead of walking a steady-state trie
@@ -713,11 +1010,7 @@ impl KvIndexBackend for TokenPrefixIndex {
             while let Some((node, depth)) = queue.pop() {
                 let children: Vec<(u64, SharedBlock)> = {
                     let guard = node.read();
-                    guard
-                        .children
-                        .iter()
-                        .map(|(k, v)| (*k, v.clone()))
-                        .collect()
+                    guard.children.iter_collect()
                 };
                 for (k, child) in children {
                     queue.push((child.clone(), depth + 1));
@@ -731,8 +1024,8 @@ impl KvIndexBackend for TokenPrefixIndex {
                 let mut pguard = parent.write();
                 let still_child = pguard
                     .children
-                    .get(&key)
-                    .is_some_and(|c| Arc::ptr_eq(c, &child));
+                    .get_cloned(key)
+                    .is_some_and(|c| Arc::ptr_eq(&c, &child));
                 if !still_child {
                     continue; // edge already gone / replaced
                 }
@@ -757,19 +1050,28 @@ impl KvIndexBackend for TokenPrefixIndex {
     }
 
     fn model_names(&self) -> HashSet<String> {
-        self.tries.iter().map(|e| e.key().clone()).collect()
+        let registry = self.models.read();
+        self.tries
+            .iter()
+            .filter_map(|e| registry.name_of(*e.key()).map(str::to_owned))
+            .collect()
     }
 
     fn debug_dump(&self) -> Vec<(String, u64, Vec<String>, StorageTier, u64)> {
         let mut result = Vec::new();
         // Collect roots first so the DashMap shard read lock is NOT held
         // during the tree walk (same pattern as sweep_stale).
-        let roots: Vec<(String, SharedBlock)> = self
+        let roots: Vec<(u32, SharedBlock)> = self
             .tries
             .iter()
-            .map(|e| (e.key().clone(), e.value().clone()))
+            .map(|e| (*e.key(), e.value().clone()))
             .collect();
-        for (model, root) in roots {
+        let model_names: Vec<String> = self.models.read().by_id.clone();
+        let worker_names: Vec<String> = self.workers.read().by_id.clone();
+        for (model_id, root) in roots {
+            let Some(model_name) = model_names.get(model_id as usize) else {
+                continue;
+            };
             // Iterative DFS with per-node read locks. EVERY node is popped and
             // reported uniformly (root excluded — it carries no trie edge).
             // The previous shape only reported the direct children of stack
@@ -783,23 +1085,18 @@ impl KvIndexBackend for TokenPrefixIndex {
                     Vec<(u64, SharedBlock)>,
                 ) = {
                     let guard = node.read();
-                    let workers: Vec<String> = guard.workers.keys().cloned().collect();
-                    let tier = guard
+                    let workers: Vec<String> = guard
                         .workers
-                        .values()
-                        .max_by_key(|t| t.priority_score().to_bits())
-                        .copied()
-                        .unwrap_or(StorageTier::Gpu);
-                    let cs: Vec<(u64, SharedBlock)> = guard
-                        .children
                         .iter()
-                        .map(|(&k, v)| (k, v.clone()))
+                        .filter_map(|(wid, _)| worker_names.get(wid as usize).cloned())
                         .collect();
+                    let tier = guard.workers.max_tier().unwrap_or(StorageTier::Gpu);
+                    let cs: Vec<(u64, SharedBlock)> = guard.children.iter_collect();
                     (workers, tier, cs)
                 };
                 if let Some(tk) = trie_key {
                     if !workers_list.is_empty() {
-                        result.push((model.clone(), tk, workers_list, tier, depth));
+                        result.push((model_name.clone(), tk, workers_list, tier, depth));
                     }
                 }
                 for (child_key, child) in children {
@@ -821,22 +1118,21 @@ impl KvIndexBackend for TokenPrefixIndex {
         // Pop the excess LRU entries ourselves BEFORE resizing: `resize`
         // silently drops overflow entries without letting us run the trie
         // cleanup, which would leave claims the LRU no longer backs.
-        // Lock discipline mirrors the insert path (:301-313): collect under
-        // the lock, drop it, then evict — `lru_evict_block` re-acquires
-        // locks itself.
-        let mut evicted: Vec<(String, String, u64)> = Vec::new();
+        // Lock discipline mirrors the insert path: collect under the lock,
+        // drop it, then evict.
+        let mut evicted: Vec<BlockKey> = Vec::new();
         {
             let mut lru = self.lru_queue.lock();
             while lru.len() > cap.get() {
                 match lru.pop_lru() {
-                    Some(((m, w, h), _)) => evicted.push((m, w, h)),
+                    Some((key, _)) => evicted.push(key),
                     None => break,
                 }
             }
             lru.resize(cap);
         }
-        for (m, w, h) in evicted {
-            self.lru_evict_block(&m, &w, h);
+        for key in evicted {
+            self.evict_claim(key);
         }
     }
 }
@@ -854,59 +1150,84 @@ impl TokenPrefixIndex {
         request_hashes: &[u64],
         candidate_worker_ids: &[String],
     ) -> Vec<KvMatchResult> {
-        let candidate_set: HashSet<String> = candidate_worker_ids.iter().cloned().collect();
+        // Lookup-only resolution: unknown model/workers can never match.
+        let model_id = match self.models.read().id_of(model) {
+            Some(id) => id,
+            None => return Vec::new(),
+        };
+        let mut matched_workers: Vec<u32> = {
+            let registry = self.workers.read();
+            candidate_worker_ids
+                .iter()
+                .filter_map(|id| registry.id_of(id))
+                .collect()
+        };
+        matched_workers.sort_unstable();
+        matched_workers.dedup();
+        if matched_workers.is_empty() {
+            return Vec::new();
+        }
 
-        let root = match self.tries.get(model) {
+        let root = match self.tries.get(&model_id) {
             Some(r) => r.clone(),
             None => return Vec::new(),
         };
 
         let mut current = root;
-        let mut matched_workers = candidate_set.clone();
-        let mut worker_depth: HashMap<String, u64> = HashMap::new();
+        let mut worker_depth: Vec<(u32, u64)> = Vec::new();
 
         for (depth, &hash_key) in request_hashes.iter().enumerate() {
             // Hand-over-hand read: lock current → clone child Arc → release
             let next = {
                 let guard = current.read();
-                guard.children.get(&hash_key).cloned()
+                guard.children.get_cloned(hash_key)
             };
             let Some(child) = next else { break };
 
-            let mut still_matched = HashSet::new();
+            let mut still_matched: Vec<u32> = Vec::new();
             {
                 let child_guard = child.read();
-                for w in child_guard.workers.keys() {
-                    if matched_workers.contains(w) {
-                        still_matched.insert(w.clone());
-                        worker_depth.insert(w.clone(), (depth + 1) as u64);
+                for (wid, _tier) in child_guard.workers.iter() {
+                    if matched_workers.binary_search(&wid).is_ok() {
+                        still_matched.push(wid);
+                        match worker_depth.iter_mut().find(|(w, _)| *w == wid) {
+                            Some((_, d)) => *d = (depth + 1) as u64,
+                            None => worker_depth.push((wid, (depth + 1) as u64)),
+                        }
                     }
                 }
             }
             if still_matched.is_empty() {
                 break;
             }
+            still_matched.sort_unstable();
             matched_workers = still_matched;
             current = child;
         }
 
         let total_blocks = request_hashes.len() as f64;
         let mut results: Vec<KvMatchResult> = Vec::new();
-        for (wid, depth) in &worker_depth {
-            if *depth == 0 {
-                continue;
+        if !worker_depth.is_empty() {
+            let registry = self.workers.read();
+            for &(wid, depth) in &worker_depth {
+                if depth == 0 {
+                    continue;
+                }
+                let Some(worker_id) = registry.name_of(wid) else {
+                    continue;
+                };
+                let hit_ratio = depth as f64 / total_blocks;
+                results.push(KvMatchResult {
+                    worker_id: worker_id.to_owned(),
+                    match_depth: depth,
+                    total_blocks: total_blocks as u64,
+                    hit_ratio,
+                    load_score: 0.0,
+                    // Pure affinity signal: the policy scores on hit_ratio alone
+                    // (load balancing is handled outside the index).
+                    combined_score: hit_ratio,
+                });
             }
-            let hit_ratio = *depth as f64 / total_blocks;
-            results.push(KvMatchResult {
-                worker_id: wid.clone(),
-                match_depth: *depth,
-                total_blocks: total_blocks as u64,
-                hit_ratio,
-                load_score: 0.0,
-                // Pure affinity signal: the policy scores on hit_ratio alone
-                // (load balancing is handled outside the index).
-                combined_score: hit_ratio,
-            });
         }
         results.sort_by(|a, b| {
             b.combined_score
@@ -953,12 +1274,15 @@ impl TokenPrefixIndex {
         if prepared.is_empty() {
             return;
         }
-        let now = std::time::Instant::now();
+        // Names are resolved once per call (not per block); keys below are
+        // 16-byte Copy BlockKeys — zero allocations.
+        let model_id = self.intern_model(model);
+        let worker_id_num = self.intern_worker(worker_id);
         // Trie walk FIRST: insert ALL blocks into the trie structure.
-        // Then LRU push + eviction — so evict_single_block can find the
-        // nodes in the trie (they exist by this point). If eviction ran
-        // before the trie walk, the nodes wouldn't exist yet and eviction
-        // would silently no-op (trie grows unbounded).
+        // Then LRU push + eviction — so evict_claim can find the nodes in
+        // the trie (they exist by this point). If eviction ran before the
+        // trie walk, the nodes wouldn't exist yet and eviction would
+        // silently no-op (trie grows unbounded).
         //
         // CRITICAL: scope-limit the DashMap entry RefMut — clone the Arc
         // out and drop the guard BEFORE the trie walk. Otherwise the shard
@@ -966,7 +1290,7 @@ impl TokenPrefixIndex {
         // find_matches (tries.get → shard read lock) on the same model →
         // gateway freeze.
         let root_arc = {
-            let entry = self.tries.entry(model.to_string()).or_insert_with(|| {
+            let entry = self.tries.entry(model_id).or_insert_with(|| {
                 self.nodes.fetch_add(1, Ordering::Relaxed);
                 Arc::new(RwLock::new(Block::default()))
             });
@@ -978,64 +1302,60 @@ impl TokenPrefixIndex {
             // Phase A: lock current, find-or-create child, clone Arc
             let child = {
                 let mut guard = current.write();
-                if !guard.children.contains_key(&trie_key) {
+                let (child, created) = guard.children.get_or_create(trie_key, || {
+                    Arc::new(RwLock::new(Block::default()))
+                });
+                if created {
                     self.nodes.fetch_add(1, Ordering::Relaxed);
                 }
-                guard
-                    .children
-                    .entry(trie_key)
-                    .or_insert_with(|| Arc::new(RwLock::new(Block::default())))
-                    .clone()
+                child
             }; // current write released
 
             // Phase B: lock child, insert worker claim + block_lookup
             {
                 let mut child_guard = child.write();
-                child_guard
-                    .workers
-                    .insert(worker_id.to_string(), storage_tier);
+                child_guard.workers.insert(worker_id_num, storage_tier);
             } // child write released
 
             // Phase C: register in block_lookup for O(1) eviction
-            if self
-                .block_lookup
-                .insert(
-                    (model.to_string(), worker_id.to_string(), effective_hash),
-                    child.clone(),
-                )
-                .is_none()
-            {
+            let key = BlockKey {
+                model: model_id,
+                worker: worker_id_num,
+                hash: effective_hash,
+            };
+            if self.block_lookup.insert(key, child.clone()).is_none() {
                 self.blocks.fetch_add(1, Ordering::Relaxed);
             }
 
             current = child;
         }
 
-        // LRU push + prune_timers — AFTER trie walk so evict_single_block
-        // can find nodes in the trie when processing evictions.
-        let mut lru_evicted: Vec<((String, String, u64), ())> = Vec::new();
+        // LRU touch + timestamp — AFTER trie walk so evict_claim can find
+        // nodes in the trie when processing evictions.
+        let mut lru_evicted: Vec<BlockKey> = Vec::new();
         {
-            let mut timers = self.prune_timers.lock();
             let mut lru = self.lru_queue.lock();
-            // Flag read UNDER the lock (see apply_event's Store branch).
-            // When off, `key` moves straight into the LRU — no clone, no
-            // timer/heap entry.
-            let ttl_on = timers.ttl_enabled;
+            // Timestamp taken UNDER the lock: LRU order == timestamp order.
+            let now = self.now_ms();
             for &(_trie_key, effective_hash, _) in &prepared {
-                let key = (model.to_string(), worker_id.to_string(), effective_hash);
-                if ttl_on {
-                    timers.insert(key.clone(), now);
-                }
-                if lru.get(&key).is_none() {
-                    if let Some(evicted) = lru.push(key, ()) {
-                        lru_evicted.push(evicted);
+                let key = BlockKey {
+                    model: model_id,
+                    worker: worker_id_num,
+                    hash: effective_hash,
+                };
+                match lru.get_mut(&key) {
+                    Some(ts) => *ts = now,
+                    None => {
+                        if let Some((evicted, _)) = lru.push(key, now) {
+                            lru_evicted.push(evicted);
+                        }
                     }
                 }
             }
         }
-        // Process LRU evictions (trie nodes exist now → evict_single_block works)
-        for ((m, w, h), _) in lru_evicted {
-            self.lru_evict_block(&m, &w, h);
+        // Process LRU evictions (trie nodes exist now → evict_claim works)
+        for key in lru_evicted {
+            self.evict_claim(key);
         }
     }
 }
@@ -1195,46 +1515,35 @@ mod tests {
     }
 
     #[test]
-    fn test_ttl_disabled_does_not_populate_timers() {
+    fn test_ttl_timestamps_live_in_lru_and_prune_whole_index() {
         let idx = TokenPrefixIndex::new(4, 100);
-        idx.set_ttl_enabled(false);
-        // Record multiple prefixes, some repeatedly — nothing may land in
-        // the TTL containers regardless of how many records happen.
+        // Repeated records must not grow any auxiliary timer structure: the
+        // only TTL bookkeeping is the timestamp inside each LRU entry.
         for _ in 0..3 {
             idx.record_request_prefix("m", "w0", &[1, 2, 3, 4, 5, 6, 7, 8], StorageTier::Gpu);
             idx.record_request_prefix("m", "w0", &[9, 10, 11, 12], StorageTier::Gpu);
         }
-        {
-            let t = idx.prune_timers.lock();
-            assert!(t.timers.is_empty(), "timers must stay empty with TTL off");
-            assert!(
-                t.expirations.is_empty(),
-                "expirations heap must stay empty with TTL off"
-            );
-            assert!(!t.ttl_enabled);
-        }
-        // Routing functionality is unaffected.
         assert_eq!(idx.block_count(), 3);
-        let matches = idx.find_matches("m", &[1, 2, 3, 4, 5, 6, 7, 8], &["w0".to_string()]);
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].match_depth, 2);
+        assert_eq!(idx.lru_queue.lock().len(), 3);
+        assert_eq!(idx.stats_snapshot().ttl_pending, 3);
+        // TTL=0 → everything expired (tail pop loop drains the LRU).
+        idx.prune_expired(std::time::Duration::ZERO);
+        assert_eq!(idx.block_count(), 0);
+        assert_eq!(idx.lru_queue.lock().len(), 0);
+        idx.sweep_stale();
+        assert_eq!(idx.node_count(), 1);
     }
 
     #[test]
-    fn test_ttl_disabled_lru_eviction_keeps_ttl_containers_empty() {
+    fn test_lru_capacity_binds_independently_of_ttl() {
         // max_blocks=3: 10 distinct single blocks must cycle the LRU out.
         let idx = TokenPrefixIndex::new(4, 3);
-        idx.set_ttl_enabled(false);
         for i in 0..10u64 {
             let chunk: Vec<u8> = vec![i as u8, (i + 1) as u8, (i + 2) as u8, (i + 3) as u8];
             idx.apply_event(&store_event("m", "w0", 0, None, chunk));
         }
-        assert_eq!(idx.block_count(), 3, "LRU capacity must still bind");
-        {
-            let t = idx.prune_timers.lock();
-            assert!(t.timers.is_empty());
-            assert!(t.expirations.is_empty());
-        }
+        assert_eq!(idx.block_count(), 3, "LRU capacity must bind");
+        assert_eq!(idx.lru_queue.lock().len(), 3);
         // Shells left by LRU eviction are reclaimed as usual: first
         // sweep_stale runs immediately (never-swept sentinel).
         idx.sweep_stale();
@@ -1242,61 +1551,109 @@ mod tests {
         assert_eq!(idx.node_count(), 4);
     }
 
+    /// Core invariant: recording an EXISTING key goes through `get_mut`,
+    /// which both promotes it to MRU and refreshes its timestamp. A→B→A must
+    /// leave A at the head (MRU) with a refreshed timestamp and B at the tail
+    /// (LRU), so B is the first to expire — not A.
     #[test]
-    fn test_ttl_disable_clears_metadata_without_evicting_claims() {
+    fn test_lru_refresh_promotes_existing_key_and_updates_timestamp() {
         let idx = TokenPrefixIndex::new(4, 100);
-        idx.record_request_prefix("m", "w0", &[1, 2, 3, 4, 5, 6, 7, 8], StorageTier::Gpu);
-        assert_eq!(idx.block_count(), 2);
+        let a_bytes = [1u8, 2, 3, 4];
+        let b_bytes = [5u8, 6, 7, 8];
+        idx.record_request_prefix("m", "w0", &a_bytes, StorageTier::Gpu);
+        idx.record_request_prefix("m", "w0", &b_bytes, StorageTier::Gpu);
+        let key_a = idx
+            .resolve_key("m", "w0", hash_block_bytes(&a_bytes))
+            .unwrap();
+        let key_b = idx
+            .resolve_key("m", "w0", hash_block_bytes(&b_bytes))
+            .unwrap();
+
+        // Age both timestamps with a sentinel without changing LRU order.
+        const SENTINEL: u64 = 0xdead_beef_dead_beef;
         {
-            let t = idx.prune_timers.lock();
-            assert_eq!(t.timers.len(), 2);
-            assert_eq!(t.expirations.len(), 2);
-            assert!(t.ttl_enabled);
+            let mut lru = idx.lru_queue.lock();
+            for (k, ts) in lru.iter_mut() {
+                if *k == key_a || *k == key_b {
+                    *ts = SENTINEL;
+                }
+            }
         }
-        idx.set_ttl_enabled(false);
-        // Claims, lookup and LRU survive the clear — only TTL metadata goes.
-        assert_eq!(idx.block_count(), 2);
-        {
-            let t = idx.prune_timers.lock();
-            assert!(t.timers.is_empty());
-            assert!(t.expirations.is_empty());
-        }
-        let matches = idx.find_matches("m", &[1, 2, 3, 4, 5, 6, 7, 8], &["w0".to_string()]);
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].match_depth, 2);
+
+        // Re-record A: existing key → get_mut refresh path (not push).
+        idx.record_request_prefix("m", "w0", &a_bytes, StorageTier::Gpu);
+
+        let lru = idx.lru_queue.lock();
+        let entries: Vec<(BlockKey, u64)> = lru.iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(entries.len(), 2, "refresh must not add a duplicate entry");
+        assert_eq!(entries[0].0, key_a, "A must be promoted to MRU");
+        assert_eq!(entries[1].0, key_b, "B must fall to LRU tail");
+        let ts_a = entries.iter().find(|(k, _)| *k == key_a).unwrap().1;
+        let ts_b = entries.iter().find(|(k, _)| *k == key_b).unwrap().1;
+        assert_ne!(ts_a, SENTINEL, "A timestamp must be refreshed");
+        assert_eq!(ts_b, SENTINEL, "B timestamp must be untouched");
+        assert_ne!(ts_b, ts_a, "timestamps must be independently tracked");
     }
 
     #[test]
-    fn test_ttl_reenable_old_blocks_survive_new_blocks_expire() {
+    fn test_ttl_prune_evicts_expired_tail_keeps_fresh() {
+        // Deterministic clock control (no sleep-race): stamp A as old (0) and
+        // B as far-future, then verify tail pruning drops only A.
         let idx = TokenPrefixIndex::new(4, 100);
-        // Key A recorded under TTL-on.
-        idx.record_request_prefix("m", "w0", &[1, 2, 3, 4], StorageTier::Gpu);
-        assert_eq!(idx.block_count(), 1);
-        // Off → on: A's timer entry was cleared and is NOT backfilled.
-        idx.set_ttl_enabled(false);
-        idx.set_ttl_enabled(true);
-        idx.prune_expired(std::time::Duration::ZERO);
-        assert_eq!(idx.block_count(), 1, "old block A must survive (no timer)");
-        // Key B recorded after re-enable gets a fresh timer.
-        idx.record_request_prefix("m", "w0", &[5, 6, 7, 8], StorageTier::Gpu);
-        assert_eq!(idx.block_count(), 2);
-        idx.prune_expired(std::time::Duration::ZERO);
+        let a_bytes = [1u8, 2, 3, 4];
+        let b_bytes = [5u8, 6, 7, 8];
+        idx.record_request_prefix("m", "w0", &a_bytes, StorageTier::Gpu);
+        idx.record_request_prefix("m", "w0", &b_bytes, StorageTier::Gpu);
+        let key_a = idx
+            .resolve_key("m", "w0", hash_block_bytes(&a_bytes))
+            .unwrap();
+        let key_b = idx
+            .resolve_key("m", "w0", hash_block_bytes(&b_bytes))
+            .unwrap();
+        {
+            let mut lru = idx.lru_queue.lock();
+            for (k, ts) in lru.iter_mut() {
+                if *k == key_a {
+                    *ts = 0;
+                } else if *k == key_b {
+                    *ts = u64::MAX;
+                }
+            }
+        }
+        // Guarantee now_ms >= 1 so ttl=1ms expires the ts=0 entry; the
+        // u64::MAX entry saturates to age 0 and can never expire.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        idx.prune_expired(std::time::Duration::from_millis(1));
+        assert_eq!(idx.block_count(), 1, "only the expired LRU-tail block goes");
+        assert!(idx
+            .find_matches("m", &a_bytes, &["w0".to_string()])
+            .is_empty());
         assert_eq!(
-            idx.block_count(),
-            1,
-            "B (fresh timer) evicted by TTL, A (no timer) kept"
+            idx.find_matches("m", &b_bytes, &["w0".to_string()])[0].match_depth,
+            1
         );
-        let matches = idx.find_matches("m", &[1, 2, 3, 4], &["w0".to_string()]);
-        assert_eq!(matches.len(), 1);
+        // Recording A again refreshes its timestamp and moves it to MRU.
+        idx.record_request_prefix("m", "w0", &a_bytes, StorageTier::Gpu);
+        assert_eq!(idx.block_count(), 2, "re-recorded block must survive");
+        {
+            let lru = idx.lru_queue.lock();
+            let first = lru.iter().next().map(|(k, _)| *k);
+            assert_eq!(first, Some(key_a), "re-recorded A becomes MRU");
+        }
+        idx.prune_expired(std::time::Duration::from_millis(1));
+        assert_eq!(idx.block_count(), 2, "A refreshed, B never expires");
+        // Whole-index prune (ttl=0) clears everything including the future
+        // timestamp (now - ts saturates to 0, which is not < 0).
+        idx.prune_expired(std::time::Duration::ZERO);
+        assert_eq!(idx.block_count(), 0);
+        assert_eq!(idx.lru_queue.lock().len(), 0);
     }
 
     #[test]
-    fn test_concurrent_ttl_flip_and_record_consistent() {
-        // Smoke: recorders hammer both record paths while a flipper cycles
-        // the flag. Completion = no deadlock; the per-cycle assert pins the
-        // §5 invariant — after a disable returns, the containers must be
-        // empty (the flag is read under the prune_timers lock, so no insert
-        // can slip in between the clear and a later lock acquisition).
+    fn test_concurrent_record_and_prune_consistent() {
+        // Smoke: recorders hammer both record paths while a pruner cycles
+        // tail expiry. Completion = no deadlock; final wholesale prune must
+        // leave claims, LRU and lookups all empty (no leaked timestamp entry).
         let idx = std::sync::Arc::new(TokenPrefixIndex::new(4, 1000));
         let mut handles = Vec::new();
         for t in 0..4u64 {
@@ -1316,27 +1673,21 @@ mod tests {
                 }
             }));
         }
-        let flip_idx = idx.clone();
+        let prune_idx = idx.clone();
         handles.push(std::thread::spawn(move || {
             for _ in 0..100 {
-                flip_idx.set_ttl_enabled(true);
+                prune_idx.prune_expired(std::time::Duration::from_millis(1));
                 std::thread::sleep(std::time::Duration::from_micros(50));
-                flip_idx.set_ttl_enabled(false);
-                let t = flip_idx.prune_timers.lock();
-                assert!(
-                    t.timers.is_empty(),
-                    "timer entry raced past a disable-clear"
-                );
-                assert!(
-                    t.expirations.is_empty(),
-                    "heap entry raced past a disable-clear"
-                );
             }
         }));
         for h in handles {
             h.join().unwrap();
         }
-        assert!(idx.block_count() > 0, "records must have landed");
+        idx.prune_expired(std::time::Duration::ZERO);
+        assert_eq!(idx.block_count(), 0);
+        assert_eq!(idx.lru_queue.lock().len(), 0);
+        idx.sweep_stale();
+        assert_eq!(idx.node_count(), 1, "blocks={} dump={:?}", idx.block_count(), idx.debug_dump());
     }
 
     #[test]
@@ -1532,7 +1883,8 @@ mod tests {
         // (The pre-fix sweep gate made sweep_stale a no-op; this assertion
         // would have caught it, unlike the old dump-only check.)
         idx.sweep_stale();
-        let root = idx.tries.get("m").expect("model root").value().clone();
+        let mid = idx.models.read().id_of("m").expect("model registered");
+        let root = idx.tries.get(&mid).expect("model root").value().clone();
         assert!(root.read().children.is_empty(), "shells should be swept");
         assert!(idx.debug_dump().is_empty());
         // Only the root survives the sweep.
@@ -1554,8 +1906,10 @@ mod tests {
         // Eviction arms the gate; the next sweep runs once and reclaims.
         let h1 = hash_block_bytes(&[1, 2, 3, 4]);
         let h2 = chain_block_hash(h1, hash_block_bytes(&[5, 6, 7, 8]));
-        idx.evict_single_block("m", "w0", h1);
-        idx.evict_single_block("m", "w0", h2);
+        let k1 = idx.resolve_key("m", "w0", h1).unwrap();
+        idx.evict_claim(k1);
+        let k2 = idx.resolve_key("m", "w0", h2).unwrap();
+        idx.evict_claim(k2);
         idx.sweep_stale();
         assert_eq!(idx.sweep_attempts.load(Ordering::Relaxed), 1);
         assert_eq!(idx.node_count(), 1, "both shells reclaimed");
@@ -1571,7 +1925,7 @@ mod tests {
         idx.sweep_stale();
         assert_eq!(idx.sweep_attempts.load(Ordering::Relaxed), 0);
         // remove_worker strips claims without going through
-        // evict_single_block — it must arm the gate itself.
+        // evict_claim — it must arm the gate itself.
         idx.remove_worker("w0");
         idx.sweep_stale();
         assert_eq!(idx.sweep_attempts.load(Ordering::Relaxed), 1);
@@ -1600,7 +1954,7 @@ mod tests {
         assert_eq!(idx.sweep_attempts.load(Ordering::Relaxed), 0);
 
         // Wholesale TTL expiry arms the gate (prune funnels through
-        // evict_single_block). The next sweep must run and unwind the whole
+        // evict_claim). The next sweep must run and unwind the whole
         // 50k-shell chain iteratively (deepest-first edge list, drop depth 1).
         idx.prune_expired(std::time::Duration::ZERO);
         assert_eq!(idx.block_count(), 0);

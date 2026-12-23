@@ -492,6 +492,7 @@ dependencies = [
  "dashmap",
  "lru",
  "parking_lot",
+ "tracing",
  "twox-hash",
 ]
 
