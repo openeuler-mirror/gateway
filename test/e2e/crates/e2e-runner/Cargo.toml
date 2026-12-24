@@ -16,3 +16,4 @@ e2e-impl = { workspace = true }
 e2e-tools = { workspace = true }
 serde_json = { workspace = true }
 libc = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

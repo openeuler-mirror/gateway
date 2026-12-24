@@ -30,6 +30,8 @@
 | `cargo run -p e2e-runner -- bind-check` | 台账 ↔ 实现绑定双向校验 |
 | `cargo run -p e2e-runner -- report <run_id>` | 查看 / 重放某次报告 |
 | `cargo run -p e2e-runner -- clean` | 杀残留子进程、删临时目录 |
+| `cargo run -p e2e-runner -- perf` | 资源基线看护（CPU/内存）：固定 64×100K×120s 负载 → 比对 `perf-baseline.json`（~3min，release 产物） |
+| `cargo run -p e2e-runner -- perf --save-baseline` | 重录 `perf-baseline.json`（首次或合法变更后；PF-001） |
 
 ## 排障 playbook
 
