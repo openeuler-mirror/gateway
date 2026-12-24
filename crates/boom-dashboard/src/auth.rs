@@ -338,7 +338,7 @@ pub async fn login(
 
     // 3. Admin login: user_id == "admin" + constant-time comparison with master_key.
     if user_id == "admin" {
-        let master_key = match &state.master_key {
+        let master_key = match state.master_key() {
             Some(k) => k,
             None => {
                 return json_error_response(

@@ -1225,7 +1225,7 @@ async fn chat_completions_inner(
             Some(client_ip.clone()),
             user_tags.clone(),
         );
-        GatewayErrorReply(e, false)
+        GatewayErrorReply(e, is_stream)
     })?;
 
     // 1b. Resolve the request model through alias mapping.
@@ -1277,7 +1277,7 @@ async fn chat_completions_inner(
             Some(client_ip.clone()),
             user_tags.clone(),
         );
-        GatewayErrorReply(e, false)
+        GatewayErrorReply(e, is_stream)
     })?;
 
     let input_chars: usize = req
@@ -1376,7 +1376,7 @@ async fn chat_completions_inner(
                         Some(client_ip.clone()),
                         user_tags.clone(),
                     );
-                    GatewayErrorReply(e, false)
+                    GatewayErrorReply(e, is_stream)
                 })?;
             let did = selection.provider.deployment_id().map(|s| s.to_string());
             let im = state.router.resolve_model_name(&resolved_model);
@@ -7868,6 +7868,47 @@ mod tests {
             ..Default::default()
         };
         assert!(!trace_export_eligible(&cfg, None));
+    }
+
+    #[tokio::test]
+    async fn streaming_chat_model_access_error_is_sse() {
+        let state = state_from_yaml("server: { port: 18080 }\n").await;
+        let mut identity = test_identity();
+        identity.models = vec!["allowed-model".into()];
+        let auth = crate::extractor::RequiredAuth::from_identity(identity);
+        let req: boom_core::types::ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "forbidden-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }))
+        .unwrap();
+        let result = super::chat_completions_inner(
+            state,
+            auth,
+            &HeaderMap::new(),
+            None,
+            req,
+            "/v1/chat/completions",
+        )
+        .await;
+        let err = match result {
+            Ok(_) => panic!("model access must be denied"),
+            Err(err) => err,
+        };
+        let response = axum::response::IntoResponse::into_response(err);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap(),
+            "text/event-stream"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.starts_with("data: "), "body: {text}");
+        assert!(text.contains("[DONE]"), "body: {text}");
     }
 
     async fn state_from_yaml(yaml: &str) -> crate::state::AppState {

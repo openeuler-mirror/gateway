@@ -1151,12 +1151,6 @@ impl AppState {
         }
         let kv_settings = &config.router_settings.kvc_aware;
         let index = TokenPrefixIndex::new(KV_BLOCK_SIZE, kv_settings.max_blocks);
-        // TTL=0/NaN → no TTL bookkeeping at all: in that mode the prune task
-        // only sweeps stale shells and never drains the timers/heap, so
-        // recording entries would grow without bound.
-        let ttl_enabled =
-            kv_settings.router_ttl_secs.is_finite() && kv_settings.router_ttl_secs > 0.0;
-        index.set_ttl_enabled(ttl_enabled);
         let index: Arc<dyn KvIndexBackend> = Arc::new(index);
         tracing::info!(
             block_size = KV_BLOCK_SIZE,
@@ -1178,17 +1172,6 @@ impl AppState {
             return;
         }
         let ttl_secs = config.router_settings.kvc_aware.router_ttl_secs;
-        // Sync the backend's TTL-maintenance flag to the CURRENT config
-        // value — covers startup, reload (trie-preserved branch) and
-        // apply_router_policy (no policy flip). Disabling also releases any
-        // accumulated TTL metadata; re-enabling records timers for NEW
-        // blocks only (old ones keep running under LRU alone, bounded by
-        // max_blocks — no unbounded growth either way).
-        let ttl_enabled = ttl_secs.is_finite() && ttl_secs > 0.0;
-        let g = self.kv_index.load();
-        if let Some(idx) = (**g).as_ref() {
-            idx.set_ttl_enabled(ttl_enabled);
-        }
         // 0 = TTL prune disabled: rely on LRU (max_blocks) alone. The task is
         // still spawned so stale-shell sweeping (sweep_stale) keeps running —
         // LRU eviction also leaves shells behind. It throttles internally, so
@@ -1227,9 +1210,9 @@ impl AppState {
         // lag), but LRU shells are produced on the record path whenever the
         // trie is at max_blocks — they accumulate between ticks. With a
         // ttl/2-only interval a 1200s TTL would leave LRU shells piling up
-        // for up to 600s under pressure. prune_expired on a not-yet-due heap
-        // is an O(1) peek, so the extra wakeups are free. The tighter tick
-        // also makes TTL expiry more precise (ttl + 60s instead of
+        // for up to 600s under pressure. prune_expired on a not-yet-due
+        // LRU tail is an O(1) peek, so the extra wakeups are free. The tighter
+        // tick also makes TTL expiry more precise (ttl + 60s instead of
         // ttl + ttl/2) — accepted as within the configured window.
         let interval = std::time::Duration::from_secs_f64((ttl_secs / 2.0).clamp(5.0, 60.0));
         let kv_index = self.kv_index.clone();

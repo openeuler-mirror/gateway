@@ -5637,6 +5637,13 @@ pub async fn get_kvc_index_stats(
             } else {
                 json!(ttl)
             };
+            // TTL=0 (or non-finite) disables time-based pruning: timestamps
+            // are still maintained in the LRU, but no block will expire by
+            // TTL under this mode. Report 0 pending instead of leaking the
+            // raw LRU length (which equals the whole block count) to the UI.
+            if !ttl.is_finite() || ttl <= 0.0 {
+                snap["ttl_pending"] = json!(0);
+            }
         }
     }
     if let Some(obj) = snap.as_object_mut() {
@@ -7271,7 +7278,7 @@ async fn proxy_prompt_log_entry(
     let Some(pool) = &state.db_pool else {
         return prompt_log_proxy_error("no DB pool — cannot locate peer instance".into());
     };
-    let Some(master_key) = &state.master_key else {
+    let Some(master_key) = state.master_key() else {
         return prompt_log_proxy_error("master key not configured".into());
     };
     let instances = match boom_state::registry::live_instances(
@@ -7318,7 +7325,7 @@ async fn proxy_prompt_log_entry(
         Ok(c) => c,
         Err(e) => return prompt_log_proxy_error(format!("http client build failed: {e}")),
     };
-    match client.get(url).bearer_auth(master_key).send().await {
+    match client.get(url).bearer_auth(&master_key).send().await {
         Ok(resp) => {
             let status =
                 StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
