@@ -206,7 +206,7 @@ pub struct KvIndexStatsSnapshot {
     /// `nodes - blocks` (saturating): shell nodes whose claims were evicted
     /// but whose skeleton still links the tree.
     pub shells: usize,
-    /// Blocks whose TTL timer is still pending.
+    /// Blocks whose TTL timestamp is still pending (tracked in the LRU).
     pub ttl_pending: usize,
     /// Per-model claim-block counts, sorted by `blocks` descending.
     pub models: Vec<KvModelIndexStats>,
@@ -307,15 +307,6 @@ pub trait KvIndexBackend: Send + Sync {
     /// (nodes with no workers and no children). Throttled internally;
     /// safe to call from a periodic task. Default no-op.
     fn sweep_stale(&self) {}
-
-    /// Enable/disable TTL metadata maintenance (timers map + expiration
-    /// heap). When disabled (`router_ttl_secs <= 0`), the backend must not
-    /// allocate or record TTL bookkeeping that no prune task will ever
-    /// drain. LRU eviction remains fully functional. Disabling releases
-    /// any accumulated TTL metadata; enabling resumes recording for NEW
-    /// blocks only (no backfill of old ones). Default no-op for backends
-    /// that do not keep TTL metadata.
-    fn set_ttl_enabled(&self, _enabled: bool) {}
 
     /// Return all model names currently tracked.
     fn model_names(&self) -> HashSet<String>;

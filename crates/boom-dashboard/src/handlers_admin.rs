@@ -5637,6 +5637,13 @@ pub async fn get_kvc_index_stats(
             } else {
                 json!(ttl)
             };
+            // TTL=0 (or non-finite) disables time-based pruning: timestamps
+            // are still maintained in the LRU, but no block will expire by
+            // TTL under this mode. Report 0 pending instead of leaking the
+            // raw LRU length (which equals the whole block count) to the UI.
+            if !ttl.is_finite() || ttl <= 0.0 {
+                snap["ttl_pending"] = json!(0);
+            }
         }
     }
     if let Some(obj) = snap.as_object_mut() {
