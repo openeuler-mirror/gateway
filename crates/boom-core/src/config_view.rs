@@ -18,6 +18,11 @@ pub trait ConfigViewApi: Send + Sync + 'static {
     /// overlaid and secrets masked. Backs `GET /admin/config`.
     async fn config_json(&self) -> Result<Value, String>;
 
+    /// Current process-level master key (unmasked). Dashboard admin login
+    /// compares against this live value so a YAML hot-reload rotation takes
+    /// effect without a restart; `config_json` still masks the secret.
+    fn master_key(&self) -> Option<String>;
+
     /// Declarative field manifest (CLAUDE.md §9 single source of truth).
     /// Pure computation over `boom_config::manifest` — no state, no await.
     /// Backs `GET /admin/config/schema`.
