@@ -78,6 +78,13 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         shared_prefix: bool,
     },
+    /// 资源基线看护（CPU / 内存）：固定场景压测 → 采集 boom_stress_sample →
+    /// 与 perf-baseline.json 比对。单命令：`cargo run -p e2e-runner -- perf`。
+    Perf {
+        /// 把本次实测写回 perf-baseline.json（首次录基线 / 合法变更后刷新）
+        #[arg(long, default_value_t = false)]
+        save_baseline: bool,
+    },
 }
 
 /// 仓库根：runner crate 目录上四级（crates/e2e-runner → e2e → test → gateway）
@@ -800,6 +807,7 @@ async fn main() -> anyhow::Result<()> {
             })
             .await
         }
+        Cmd::Perf { save_baseline } => perf(save_baseline).await,
     }
 }
 
@@ -1071,6 +1079,818 @@ async fn stress(cmd: StressArgs) -> anyhow::Result<()> {
         "[stress] 现场已回收（runs 目录保留日志：{}）",
         run_root.display()
     );
+    Ok(())
+}
+
+// ---------- perf（资源基线看护：CPU / 内存） ----------
+
+// 固定场景参数：改动任一常量 = 新场景，需重录基线（场景名同步改）。
+const PERF_SCENARIO_NAME: &str = "kvc-shared-64x100k-120s";
+const PERF_CONCURRENCY: usize = 64;
+/// prompt 长度（bench-client --prompt-* 是字符数；ASCII 字符 == 字节）。
+/// 100K 上下文是 LLM 网关的典型长上下文形态。
+const PERF_PROMPT_CHARS: usize = 100_000;
+const PERF_DURATION_SECS: u64 = 120;
+const PERF_MOCK_CHARS: u32 = 64;
+/// 预热丢弃窗口：负载起始后头 10s 的桶不计入统计（连接池/认证缓存预热）。
+const PERF_WARMUP_DISCARD_SECS: i64 = 10;
+/// 测量窗口最少需要的 10s 桶数（不够则判 INVALID，统计无意义）。
+const PERF_MIN_BUCKETS: usize = 5;
+const PERF_MODEL: &str = "kvc-model";
+const PERF_INSTANCE: &str = "gw-perf";
+const PERF_MASTER_KEY: &str = "sk-e2e-master";
+
+fn perf_baseline_path() -> PathBuf {
+    e2e_root().join("perf-baseline.json")
+}
+
+fn release_gateway_bin() -> PathBuf {
+    repo_root().join("target/release/boom-gateway")
+}
+
+fn release_mock_bin() -> PathBuf {
+    repo_root().join("test/mock-backend/target/release/mock-backend")
+}
+
+fn release_bench_bin() -> PathBuf {
+    repo_root().join("test/bench-client/target/release/bench-client")
+}
+
+fn build_release_pkg(manifest: &Path, extra: &[&str], label: &str) -> anyhow::Result<()> {
+    let mut c = std::process::Command::new("cargo");
+    c.arg("build")
+        .arg("--release")
+        .arg("--manifest-path")
+        .arg(manifest);
+    for a in extra {
+        c.arg(a);
+    }
+    let st = c.status()?;
+    if !st.success() {
+        anyhow::bail!("cargo build --release ({label}) 失败");
+    }
+    Ok(())
+}
+
+/// 资源基线必须用 release 二进制：debug 的 CPU / RSS 不具基线意义。
+fn ensure_perf_bins() -> anyhow::Result<()> {
+    let gw = release_gateway_bin();
+    let mock = release_mock_bin();
+    let bench = release_bench_bin();
+    if which_cargo() {
+        println!("[..] 构建 release 产物（网关 / mock / bench-client）…");
+        build_release_pkg(
+            &repo_root().join("Cargo.toml"),
+            &["--bin", "boom-gateway"],
+            "boom-gateway",
+        )?;
+        build_release_pkg(
+            &repo_root().join("test/mock-backend/Cargo.toml"),
+            &[],
+            "mock-backend",
+        )?;
+        build_release_pkg(
+            &repo_root().join("test/bench-client/Cargo.toml"),
+            &[],
+            "bench-client",
+        )?;
+    }
+    for (label, p) in [("网关", &gw), ("mock", &mock), ("bench-client", &bench)] {
+        anyhow::ensure!(
+            p.exists(),
+            "release 产物缺失（{label}）: {}（请先编译 release）",
+            p.display()
+        );
+    }
+    Ok(())
+}
+
+fn now_epoch_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn perf_git_info() -> (String, bool) {
+    let root = repo_root();
+    let sha = std::process::Command::new("git")
+        .current_dir(&root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let dirty = std::process::Command::new("git")
+        .current_dir(&root)
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .output()
+        .ok()
+        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .unwrap_or(false);
+    (sha, dirty)
+}
+
+fn perf_machine_info() -> serde_json::Value {
+    let os = std::process::Command::new("uname")
+        .arg("-srm")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let cpu_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    let cpu_model = if cfg!(target_os = "macos") {
+        std::process::Command::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    } else {
+        std::fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|t| {
+                t.lines()
+                    .find(|l| l.starts_with("model name"))
+                    .and_then(|l| l.split(':').nth(1))
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_default()
+    };
+    let label = if cfg!(target_os = "macos") {
+        format!("mac {}", cpu_model.trim_start_matches("Apple ").trim())
+    } else {
+        format!("linux {cpu_model}").trim().to_string()
+    };
+    serde_json::json!({ "label": label, "os": os, "cpu_model": cpu_model, "cpu_count": cpu_count })
+}
+
+/// 3 部署（kvc 候选集 > 1，亲和路径真活跃）+ kvc_aware 策略。
+fn perf_model_list_yaml() -> String {
+    r#"- model_name: kvc-model
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: a
+- model_name: kvc-model
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: b
+- model_name: kvc-model
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: {mock_url}
+    api_key: sk-e2e-mock
+    headers:
+      x-e2e-instance: k"#
+        .to_string()
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PerfTolerance {
+    rss_pct: f64,
+    cpu_mean_pct: f64,
+    cpu_peak_pct: f64,
+    growth_pp: f64,
+    qps_pct: f64,
+}
+
+impl Default for PerfTolerance {
+    fn default() -> Self {
+        Self {
+            // RSS 在 2 分钟窗口内受分配器/审计写入影响，同机复测噪声 ~12%；
+            // 25% 留出噪声余量，仍能拦住明显劣化（如 +30% 以上）。
+            rss_pct: 0.25,
+            cpu_mean_pct: 0.30,
+            cpu_peak_pct: 0.50,
+            growth_pp: 15.0,
+            qps_pct: 0.15,
+        }
+    }
+}
+
+fn perf_tolerance_from(b: &serde_json::Value) -> PerfTolerance {
+    let d = PerfTolerance::default();
+    let f = |k: &str, def: f64| {
+        b.get("tolerance")
+            .and_then(|t| t.get(k))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(def)
+    };
+    PerfTolerance {
+        rss_pct: f("rss_pct", d.rss_pct),
+        cpu_mean_pct: f("cpu_mean_pct", d.cpu_mean_pct),
+        cpu_peak_pct: f("cpu_peak_pct", d.cpu_peak_pct),
+        growth_pp: f("growth_pp", d.growth_pp),
+        qps_pct: f("qps_pct", d.qps_pct),
+    }
+}
+
+#[derive(Debug)]
+struct PerfMetrics {
+    buckets: usize,
+    rss_peak_mb: f64,
+    rss_mean_mb: f64,
+    rss_growth_pct: f64,
+    cpu_mean_pct: f64,
+    cpu_peak_pct: f64,
+    inflight_mean: f64,
+    sent: u64,
+    ok: u64,
+    err_429: u64,
+    err_5xx: u64,
+    err_4xx: u64,
+    err_timeout: u64,
+    err_connect: u64,
+    err_parse: u64,
+    err_stream: u64,
+    dropped: u64,
+    success_qps: f64,
+    actual_qps: f64,
+    e2e_p50_ms: f64,
+    e2e_p99_ms: f64,
+    ttft_p99_ms: f64,
+}
+
+fn perf_metrics_from(bench: &serde_json::Value, buckets: usize) -> PerfMetrics {
+    let u = |k: &str| bench.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+    let pct = |name: &str, k: &str| -> f64 {
+        bench
+            .get(name)
+            .and_then(|p| p.get(k))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as f64
+            / 1000.0
+    };
+    PerfMetrics {
+        buckets,
+        rss_peak_mb: 0.0,
+        rss_mean_mb: 0.0,
+        rss_growth_pct: 0.0,
+        cpu_mean_pct: 0.0,
+        cpu_peak_pct: 0.0,
+        inflight_mean: 0.0,
+        sent: u("sent"),
+        ok: u("ok"),
+        err_429: u("err_429"),
+        err_5xx: u("err_5xx"),
+        err_4xx: u("err_4xx"),
+        err_timeout: u("err_timeout"),
+        err_connect: u("err_connect"),
+        err_parse: u("err_parse"),
+        err_stream: u("err_stream"),
+        dropped: u("dropped"),
+        success_qps: bench
+            .get("success_qps")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0),
+        actual_qps: bench
+            .get("actual_qps")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0),
+        e2e_p50_ms: pct("e2e", "p50_us"),
+        e2e_p99_ms: pct("e2e", "p99_us"),
+        ttft_p99_ms: pct("ttft", "p99_us"),
+    }
+}
+
+fn perf_apply_bucket_stats(m: &mut PerfMetrics, rows: &[serde_json::Value]) {
+    let f = |r: &serde_json::Value, k: &str| r.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let rss: Vec<f64> = rows.iter().map(|r| f(r, "rss_bytes") / 1_048_576.0).collect();
+    let cpu: Vec<f64> = rows.iter().map(|r| f(r, "cpu_pct")).collect();
+    let infl: Vec<f64> = rows.iter().map(|r| f(r, "inflight")).collect();
+    let mean = |v: &[f64]| {
+        if v.is_empty() {
+            0.0
+        } else {
+            v.iter().sum::<f64>() / v.len() as f64
+        }
+    };
+    let n = rss.len();
+    m.buckets = n;
+    if n == 0 {
+        return;
+    }
+    m.rss_peak_mb = rss.iter().copied().fold(0.0_f64, f64::max);
+    m.rss_mean_mb = mean(&rss);
+    let third = (n / 3).max(1);
+    let first = mean(&rss[..third.min(n)]);
+    let last = mean(&rss[n.saturating_sub(third)..]);
+    m.rss_growth_pct = if first > 0.0 {
+        (last - first) / first * 100.0
+    } else {
+        0.0
+    };
+    m.cpu_mean_pct = mean(&cpu);
+    m.cpu_peak_pct = cpu.iter().copied().fold(0.0_f64, f64::max);
+    m.inflight_mean = mean(&infl);
+}
+
+fn perf_round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+fn load_baseline_scenario(path: &Path, name: &str) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get("scenarios")?.get(name).cloned()
+}
+
+fn write_baseline_entry(
+    path: &Path,
+    name: &str,
+    entry: serde_json::Value,
+) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut root: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|_| serde_json::json!({ "version": 1, "scenarios": {} }));
+    if !root.is_object() {
+        root = serde_json::json!({ "version": 1, "scenarios": {} });
+    }
+    let obj = root.as_object_mut().unwrap();
+    obj.entry("version").or_insert(serde_json::json!(1));
+    let scenarios = obj
+        .entry("scenarios")
+        .or_insert_with(|| serde_json::json!({}));
+    if !scenarios.is_object() {
+        *scenarios = serde_json::json!({});
+    }
+    scenarios
+        .as_object_mut()
+        .unwrap()
+        .insert(name.to_string(), entry);
+    std::fs::write(path, serde_json::to_string_pretty(&root)? + "\n")?;
+    Ok(())
+}
+
+struct PerfVerdict {
+    label: &'static str,
+    measured: f64,
+    baseline: f64,
+    limit: f64,
+    unit: &'static str,
+    /// true = 越大越好（QPS 下限判定）
+    ok: bool,
+    direction: &'static str,
+}
+
+fn perf_verdicts(m: &PerfMetrics, base: &serde_json::Value, tol: PerfTolerance) -> Vec<PerfVerdict> {
+    let b = |k: &str| {
+        base.get("metrics")
+            .and_then(|x| x.get(k))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+    };
+    let mut out = Vec::new();
+    // 越高越差（上限判定）
+    let upper = |label, measured, baseline, frac, unit| {
+        let limit = baseline * (1.0 + frac);
+        PerfVerdict {
+            label,
+            measured,
+            baseline,
+            limit,
+            unit,
+            ok: measured <= limit,
+            direction: "≤",
+        }
+    };
+    // RSS 均值不计判定：峰值时刻与爬坡速度每次不同，均值噪声远超阈值意义。
+    // 看护用峰值（绝对水位）+ 增长（泄漏信号）两条。
+    out.push(upper(
+        "RSS 峰值",
+        m.rss_peak_mb,
+        b("rss_peak_mb"),
+        tol.rss_pct,
+        "MB",
+    ));
+    // RSS 增长（泄漏信号）：基线 + 绝对百分点
+    let g_base = b("rss_growth_pct");
+    out.push(PerfVerdict {
+        label: "RSS 增长(后1/3 vs 前1/3)",
+        measured: m.rss_growth_pct,
+        baseline: g_base,
+        limit: g_base + tol.growth_pp,
+        unit: "%",
+        ok: m.rss_growth_pct <= g_base + tol.growth_pp,
+        direction: "≤",
+    });
+    out.push(upper(
+        "CPU 均值",
+        m.cpu_mean_pct,
+        b("cpu_mean_pct"),
+        tol.cpu_mean_pct,
+        "%",
+    ));
+    out.push(upper(
+        "CPU 峰值",
+        m.cpu_peak_pct,
+        b("cpu_peak_pct"),
+        tol.cpu_peak_pct,
+        "%",
+    ));
+    // QPS 下限：工作量掉下来（说明负载没打满）不算通过
+    let q_base = b("success_qps");
+    let q_limit = q_base * (1.0 - tol.qps_pct);
+    out.push(PerfVerdict {
+        label: "成功 QPS",
+        measured: m.success_qps,
+        baseline: q_base,
+        limit: q_limit,
+        unit: "req/s",
+        ok: m.success_qps >= q_limit,
+        direction: "≥",
+    });
+    out
+}
+
+fn perf_invalid_reasons(m: &PerfMetrics, bench_exit: i32, bench_ok: bool, poll_ok: bool) -> Vec<String> {
+    let mut r = Vec::new();
+    if bench_exit != 0 {
+        r.push(format!("bench-client 退出码 {bench_exit}"));
+    }
+    if !bench_ok {
+        r.push("bench-client 报告缺失/不可解析".to_string());
+    }
+    if !poll_ok {
+        r.push("等待 boom_stress_sample 桶落库超时".to_string());
+    }
+    if m.buckets < PERF_MIN_BUCKETS {
+        r.push(format!(
+            "测量窗口桶数不足（{} < {}）",
+            m.buckets, PERF_MIN_BUCKETS
+        ));
+    }
+    if m.ok == 0 {
+        r.push("无成功请求（ok=0）".to_string());
+    }
+    let errs = m.err_429
+        + m.err_5xx
+        + m.err_4xx
+        + m.err_timeout
+        + m.err_connect
+        + m.err_parse
+        + m.err_stream;
+    if errs > 0 {
+        r.push(format!(
+            "存在错误请求：429={} 5xx={} 4xx={} timeout={} connect={} parse={} stream={}",
+            m.err_429, m.err_5xx, m.err_4xx, m.err_timeout, m.err_connect, m.err_parse, m.err_stream
+        ));
+    }
+    if m.dropped > 0 {
+        r.push(format!("bench dropped={}（聚合器提前退出）", m.dropped));
+    }
+    if m.inflight_mean < 1.0 {
+        r.push(format!(
+            "网关 inflight 均值 {:.2}（负载未落入网关）",
+            m.inflight_mean
+        ));
+    }
+    if !(m.success_qps > 0.0) {
+        r.push("success_qps <= 0".to_string());
+    }
+    r
+}
+
+fn perf_write_report(
+    path: &Path,
+    header: &str,
+    m: &PerfMetrics,
+    verdicts: &[PerfVerdict],
+    invalid: &[String],
+    rows: &[serde_json::Value],
+) {
+    let mut md = String::new();
+    md.push_str(&format!("# 性能基线报告\n\n{header}\n\n"));
+    md.push_str("## 指标\n\n");
+    md.push_str("| 指标 | 实测 | 基线 | 阈值 | 判定 |\n|---|---|---|---|---|\n");
+    for v in verdicts {
+        md.push_str(&format!(
+            "| {} ({}) | {:.2} | {:.2} | {} {:.2} | {} |\n",
+            v.label,
+            v.unit,
+            v.measured,
+            v.baseline,
+            v.direction,
+            v.limit,
+            if v.ok { "PASS" } else { "FAIL" }
+        ));
+    }
+    md.push_str("\n## 负载与资源明细\n\n");
+    md.push_str(&format!(
+        "- 桶数: {}\n- RSS 峰值: {:.2} MB / 均值: {:.2} MB / 增长: {:.2}%\n- CPU 峰值: {:.2}% / 均值: {:.2}%\n- inflight 均值: {:.2}\n- sent={} ok={} actual_qps={:.1} success_qps={:.2}\n- e2e p50={:.1}ms p99={:.1}ms, ttft p99={:.1}ms\n",
+        m.buckets,
+        m.rss_peak_mb,
+        m.rss_mean_mb,
+        m.rss_growth_pct,
+        m.cpu_peak_pct,
+        m.cpu_mean_pct,
+        m.inflight_mean,
+        m.sent,
+        m.ok,
+        m.actual_qps,
+        m.success_qps,
+        m.e2e_p50_ms,
+        m.e2e_p99_ms,
+        m.ttft_p99_ms
+    ));
+    if !rows.is_empty() {
+        md.push_str("\n## 逐桶（10s MAX）\n\n| ts_secs | CPU % | RSS MB | inflight |\n|---|---|---|---|\n");
+        for r in rows {
+            let g = |k: &str| r.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            md.push_str(&format!(
+                "| {} | {:.1} | {:.1} | {} |\n",
+                r.get("ts_secs").and_then(|v| v.as_i64()).unwrap_or(0),
+                g("cpu_pct"),
+                g("rss_bytes") / 1_048_576.0,
+                r.get("inflight").and_then(|v| v.as_i64()).unwrap_or(0)
+            ));
+        }
+    }
+    if !invalid.is_empty() {
+        md.push_str("\n## INVALID 原因\n\n");
+        for x in invalid {
+            md.push_str(&format!("- {x}\n"));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, md);
+}
+
+async fn perf(save_baseline: bool) -> anyhow::Result<()> {
+    ensure_perf_bins()?;
+
+    let params = e2e_envs::EnvParams {
+        gateway_bin: release_gateway_bin(),
+        mock_bin: release_mock_bin(),
+        master_key: PERF_MASTER_KEY.to_string(),
+        model_name: PERF_MODEL.to_string(),
+        instances: vec![e2e_envs::InstanceSpec {
+            name: PERF_INSTANCE,
+            instance_id: PERF_INSTANCE,
+        }],
+        decision_base_shared: false,
+        boot_mode: e2e_envs::BootMode::Sequential,
+        mock_min_chars: PERF_MOCK_CHARS,
+        mock_max_chars: PERF_MOCK_CHARS,
+        model_list_yaml: Some(perf_model_list_yaml()),
+        rollback_targets_yaml: None,
+        schedule_policy: Some("kvc_aware".to_string()),
+        rate_limit_disabled: true,
+        health_check_yaml: None,
+        prompt_log_dir: None,
+    };
+    println!("[perf] 起环境（PG + mock + release 网关）…");
+    let env = e2e_envs::start_env(&e2e_root(), &params).await?;
+    let base_url = env.gateways[0].base_url.clone();
+    let run_root = env.root.clone();
+    let bench_report = run_root.join("bench-perf.json");
+    let bench_log = run_root.join("logs").join("bench-perf.log");
+    println!("[perf] 运行目录: {}", run_root.display());
+
+    let load_start = now_epoch_secs();
+    let bench_args: Vec<String> = vec![
+        "--target".into(),
+        base_url,
+        "--format".into(),
+        "openai".into(),
+        "--keys".into(),
+        PERF_MASTER_KEY.into(),
+        "--model".into(),
+        PERF_MODEL.into(),
+        "--mode".into(),
+        format!("concurrent={PERF_CONCURRENCY}"),
+        "--prompt-min".into(),
+        PERF_PROMPT_CHARS.to_string(),
+        "--prompt-max".into(),
+        PERF_PROMPT_CHARS.to_string(),
+        "--stream".into(),
+        "false".into(),
+        "--shared-prefix".into(),
+        "--duration".into(),
+        format!("{PERF_DURATION_SECS}s"),
+        "--report".into(),
+        bench_report.to_string_lossy().into_owned(),
+    ];
+    let arg_refs: Vec<&str> = bench_args.iter().map(|s| s.as_str()).collect();
+    println!(
+        "[perf] 固定负载：concurrent={PERF_CONCURRENCY} × {PERF_PROMPT_CHARS} 字符 × {PERF_DURATION_SECS}s（shared-prefix, 非流式）"
+    );
+    let mut bench = e2e_tools::ManagedChild::spawn(
+        "bench-perf",
+        release_bench_bin().to_str().unwrap(),
+        &arg_refs,
+        &bench_log,
+        &[],
+    )?;
+    let bench_exit = match tokio::time::timeout(
+        std::time::Duration::from_secs(PERF_DURATION_SECS + 90),
+        bench.wait(),
+    )
+    .await
+    {
+        Ok(res) => res.unwrap_or(-1),
+        Err(_) => {
+            let _ = bench.kill9();
+            println!("[perf] bench-client 超时，已终止");
+            -1
+        }
+    };
+    let load_end = now_epoch_secs();
+    println!("[perf] 负载结束（exit={bench_exit}），等待测量窗口桶落库…");
+
+    // 等测量窗口末尾的 10s 桶落库（桶墙钟对齐，ts_secs 为桶起点）
+    let db = env.db.clone();
+    let poll_res = e2e_tools::poll::poll_until(
+        std::time::Duration::from_secs(45),
+        std::time::Duration::from_secs(1),
+        move || {
+            let db = db.clone();
+            Box::pin(async move {
+                let v = db
+                    .scalar_opt(
+                        "SELECT COUNT(*) FROM boom_stress_sample WHERE instance_id=$1 AND ts_secs >= $2",
+                        &[
+                            e2e_tools::Bind::S(PERF_INSTANCE.to_string()),
+                            e2e_tools::Bind::I(load_end),
+                        ],
+                    )
+                    .await?;
+                let n = v.and_then(|x| x.as_i64()).unwrap_or(0);
+                Ok(if n > 0 { Some(()) } else { None })
+            })
+        },
+    )
+    .await;
+    let poll_ok = poll_res.is_ok();
+
+    let rows = if poll_ok {
+        env.db
+            .rows(
+                "SELECT ts_secs, cpu_pct, rss_bytes, inflight FROM boom_stress_sample \
+                 WHERE instance_id=$1 AND ts_secs >= $2 AND ts_secs <= $3 ORDER BY ts_secs ASC",
+                &[
+                    e2e_tools::Bind::S(PERF_INSTANCE.to_string()),
+                    e2e_tools::Bind::I(load_start + PERF_WARMUP_DISCARD_SECS),
+                    e2e_tools::Bind::I(load_end),
+                ],
+            )
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let bench_json: Option<serde_json::Value> = std::fs::read_to_string(&bench_report)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+
+    env.teardown().await;
+
+    let bench_ok = bench_json.is_some();
+    let mut metrics = perf_metrics_from(
+        bench_json
+            .as_ref()
+            .unwrap_or(&serde_json::Value::Null),
+        0,
+    );
+    perf_apply_bucket_stats(&mut metrics, &rows);
+    let invalid = perf_invalid_reasons(&metrics, bench_exit, bench_ok, poll_ok);
+
+    let (git_sha, git_dirty) = perf_git_info();
+    let machine = perf_machine_info();
+    let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let baseline_path = perf_baseline_path();
+    let ts = now_epoch_secs();
+    let report_path = e2e_root()
+        .join("reports")
+        .join(format!("perf-{ts}.md"));
+    let header = format!(
+        "- 时间: {now_iso}\n- 场景: {PERF_SCENARIO_NAME}\n- git: {git_sha}{}\n- 机器: {}\n",
+        if git_dirty { " (dirty)" } else { "" },
+        machine
+    );
+
+    // 录基线（--save-baseline）：先要求本次测量有效
+    if save_baseline {
+        if !invalid.is_empty() {
+            perf_write_report(&report_path, &header, &metrics, &[], &invalid, &rows);
+            anyhow::bail!("本次测量无效，不写基线: {}", invalid.join("; "));
+        }
+        let tol = load_baseline_scenario(&baseline_path, PERF_SCENARIO_NAME)
+            .map(|b| perf_tolerance_from(&b))
+            .unwrap_or_default();
+        if git_dirty {
+            println!("[perf] 警告：工作区有未提交改动，基线基于脏树录制（git_dirty=true）");
+        }
+        let entry = serde_json::json!({
+            "recorded_at": now_iso,
+            "git_sha": git_sha,
+            "git_dirty": git_dirty,
+            "machine": machine,
+            "scenario": {
+                "concurrency": PERF_CONCURRENCY,
+                "prompt_chars": PERF_PROMPT_CHARS,
+                "duration_secs": PERF_DURATION_SECS,
+                "shared_prefix": true,
+                "stream": false,
+                "mock_chars": PERF_MOCK_CHARS,
+                "schedule_policy": "kvc_aware",
+                "deployments": 3,
+            },
+            "metrics": {
+                "rss_peak_mb": perf_round2(metrics.rss_peak_mb),
+                "rss_mean_mb": perf_round2(metrics.rss_mean_mb),
+                "rss_growth_pct": perf_round2(metrics.rss_growth_pct),
+                "cpu_mean_pct": perf_round2(metrics.cpu_mean_pct),
+                "cpu_peak_pct": perf_round2(metrics.cpu_peak_pct),
+                "success_qps": perf_round2(metrics.success_qps),
+                "e2e_p99_ms": perf_round2(metrics.e2e_p99_ms),
+            },
+            "tolerance": {
+                "rss_pct": tol.rss_pct,
+                "cpu_mean_pct": tol.cpu_mean_pct,
+                "cpu_peak_pct": tol.cpu_peak_pct,
+                "growth_pp": tol.growth_pp,
+                "qps_pct": tol.qps_pct,
+            },
+        });
+        write_baseline_entry(&baseline_path, PERF_SCENARIO_NAME, entry)?;
+        perf_write_report(&report_path, &header, &metrics, &[], &[], &rows);
+        println!("[perf] 基线已写入 {}", baseline_path.display());
+        println!("[perf] 报告: {}", report_path.display());
+        return Ok(());
+    }
+
+    // 校验模式：读基线比对
+    let Some(baseline) = load_baseline_scenario(&baseline_path, PERF_SCENARIO_NAME) else {
+        perf_write_report(&report_path, &header, &metrics, &[], &invalid, &rows);
+        anyhow::bail!(
+            "缺少基线（{} 无场景 {PERF_SCENARIO_NAME}）；首次请先跑 `e2e-runner perf --save-baseline`",
+            baseline_path.display()
+        );
+    };
+    if baseline.get("machine") != Some(&machine) {
+        println!(
+            "[perf] 警告：当前机器与基线记录不一致（基线 {} / 当前 {}）——跨机 CPU 不可直接比，结论以同机复测为准",
+            baseline.get("machine").unwrap_or(&serde_json::Value::Null),
+            machine
+        );
+    }
+    let tol = perf_tolerance_from(&baseline);
+    let verdicts = perf_verdicts(&metrics, &baseline, tol);
+    perf_write_report(&report_path, &header, &metrics, &verdicts, &invalid, &rows);
+
+    println!();
+    println!("场景: {PERF_SCENARIO_NAME}");
+    println!("机器: {}", machine);
+    println!(
+        "git : {git_sha}{}",
+        if git_dirty { " (dirty)" } else { "" }
+    );
+    println!("报告: {}", report_path.display());
+    println!();
+    println!("{:<24} {:>10} {:>10} {:>12}  {}", "指标", "实测", "基线", "阈值", "判定");
+    for v in &verdicts {
+        println!(
+            "{:<24} {:>10.2} {:>10.2} {:>10} {:.2}  {}",
+            format!("{} ({})", v.label, v.unit),
+            v.measured,
+            v.baseline,
+            v.direction,
+            v.limit,
+            if v.ok { "PASS" } else { "FAIL" }
+        );
+    }
+    println!(
+        "负载明细: buckets={} sent={} ok={} success_qps={:.2} inflight_mean={:.2} e2e_p99={:.1}ms",
+        metrics.buckets,
+        metrics.sent,
+        metrics.ok,
+        metrics.success_qps,
+        metrics.inflight_mean,
+        metrics.e2e_p99_ms
+    );
+
+    if !invalid.is_empty() {
+        anyhow::bail!("perf 无效（{}）: {}", invalid.len(), invalid.join("; "));
+    }
+    let failed: Vec<&PerfVerdict> = verdicts.iter().filter(|v| !v.ok).collect();
+    if !failed.is_empty() {
+        let names: Vec<String> = failed.iter().map(|v| format!("{}", v.label)).collect();
+        anyhow::bail!("性能基线回归：{} 项超阈值（{}）", failed.len(), names.join("、"));
+    }
+    println!("perf PASS：全部指标在基线容差内");
     Ok(())
 }
 

@@ -1,0 +1,42 @@
+{
+  "scenarios": {
+    "kvc-shared-64x100k-120s": {
+      "git_dirty": true,
+      "git_sha": "9b13b0f29a15ccb91468df3cd5355174dd6641bd",
+      "machine": {
+        "label": "mac M5",
+        "cpu_count": 10,
+        "cpu_model": "Apple M5",
+        "os": "Darwin 25.6.0 arm64"
+      },
+      "metrics": {
+        "cpu_mean_pct": 409.2,
+        "cpu_peak_pct": 415.47,
+        "e2e_p99_ms": 14.73,
+        "rss_growth_pct": 34.63,
+        "rss_mean_mb": 284.76,
+        "rss_peak_mb": 355.03,
+        "success_qps": 7669.9
+      },
+      "recorded_at": "2026-12-24T07:15:11Z",
+      "scenario": {
+        "concurrency": 64,
+        "deployments": 3,
+        "duration_secs": 120,
+        "mock_chars": 64,
+        "prompt_chars": 100000,
+        "schedule_policy": "kvc_aware",
+        "shared_prefix": true,
+        "stream": false
+      },
+      "tolerance": {
+        "cpu_mean_pct": 0.3,
+        "cpu_peak_pct": 0.5,
+        "growth_pp": 15.0,
+        "qps_pct": 0.15,
+        "rss_pct": 0.25
+      }
+    }
+  },
+  "version": 1
+}
